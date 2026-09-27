@@ -1,4 +1,5 @@
 {
   "key.su2mc.open": "Open SU2MC sync panel",
-  "key.category.su2mc.controls": "SU2MC"
+  "key.category.su2mc.controls": "SU2MC",
+  "item.su2mc.sync_tool": "SU2MC Sync Tool"
 }

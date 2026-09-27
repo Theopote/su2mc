@@ -1,4 +1,4 @@
-# 0.1.0 实际预览协议
+# 0.2.0 实际预览协议
 
 本文件描述已实现接口。`protocol.md` 为后续完整方案，不是本次预览版的准确接口表。
 
@@ -19,6 +19,7 @@
 - instances 是 instance_id → {mesh_id, transform} 字典；row-major 4×4，米制平移，作用于列向量。
 - deleted 是待移除 instance_id 列表。replace 为 true 时替换场景，在完整计算校验成功后才提交。
 - scale 是方块/米；origin 为固定 SU 米制原点；block 为许可的完整建筑方块 ID。
+- 0.2.0 SU 插件固定 origin=[0,0,0]，MC anchor 由工具拾取确认。映射为 anchor + scale × [SU.x, SU.z, -SU.y]，不按包围盒重新居中。
 - 最近一次 request_id 的相同内容重传幂等；内容不同或 base_revision 失配返回 409。
 
 批次结构为 `{type:"batch", batch_id, sequence, session_id, revision, operations}`。每项是 `{op:"set", pos:[x,y,z], block:"minecraft:white_concrete"}` 或 `{op:"release", pos:[x,y,z]}`。空队列返回 `{type:"idle", …status}`。

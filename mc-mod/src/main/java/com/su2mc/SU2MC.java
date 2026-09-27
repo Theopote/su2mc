@@ -24,6 +24,7 @@ public class SU2MC implements ModInitializer {
 		// However, some things (like resources) may still be uninitialized.
 		// Proceed with mild caution.
 
+		SyncTool.initialize();
 		ServerTickEvents.END_SERVER_TICK.register(BRIDGE::tick);
 		ServerLifecycleEvents.SERVER_STOPPING.register(BRIDGE::stop);
 		LOGGER.info("SU2MC local bridge ready");

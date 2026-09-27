@@ -1,12 +1,13 @@
 """Package the current build without installing it into user applications."""
 import hashlib
+import json
 from pathlib import Path
 import shutil
 import zipfile
 
 ROOT = Path(__file__).resolve().parents[1]
 OUTPUT = ROOT / "dist"
-VERSION = "0.1.0"
+VERSION = "0.2.0"
 
 
 def main():
@@ -14,8 +15,17 @@ def main():
     jar = ROOT / "mc-mod" / "build" / "libs" / f"su2mc-{VERSION}.jar"
     if not jar.exists():
         raise SystemExit("Run mc-mod/gradlew.bat build first")
+    with zipfile.ZipFile(jar) as archive:
+        metadata = json.loads(archive.read("fabric.mod.json"))
+        if metadata["version"] != VERSION:
+            raise SystemExit("JAR version mismatch; rebuild before packaging")
+        for name in ("com/su2mc/SyncTool.class", "com/su2mc/client/SyncScreen.class",
+                     "assets/su2mc/items/sync_tool.json", "assets/su2mc/models/item/sync_tool.json"):
+            archive.getinfo(name)
     shutil.copy2(jar, OUTPUT / jar.name)
     plugin = ROOT / "su-plugin"
+    if f"'{VERSION}'" not in (plugin / "su2mc.rb").read_text(encoding="utf-8"):
+        raise SystemExit("SketchUp extension version mismatch")
     with zipfile.ZipFile(OUTPUT / f"su2mc-{VERSION}.rbz", "w", zipfile.ZIP_DEFLATED) as archive:
         for file in sorted(plugin.rglob("*")):
             if file.is_file():

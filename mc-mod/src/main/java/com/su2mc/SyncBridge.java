@@ -6,6 +6,9 @@ import net.minecraft.core.registries.BuiltInRegistries;
 import net.minecraft.resources.Identifier;
 import net.minecraft.server.MinecraftServer;
 import net.minecraft.server.level.ServerLevel;
+import net.minecraft.server.level.ServerPlayer;
+import net.minecraft.world.phys.BlockHitResult;
+import net.minecraft.world.phys.HitResult;
 import net.minecraft.world.level.block.Blocks;
 import net.minecraft.world.level.block.state.BlockState;
 import net.minecraft.world.level.storage.LevelResource;
@@ -34,7 +37,7 @@ public final class SyncBridge {
         Thread t = new Thread(r, "su2mc-http"); t.setDaemon(true); return t;
     });
     private final Map<BlockPos, String> owned = new HashMap<>();
-    private volatile String status = "未连接 · 按“连接”开始";
+    private volatile String status = "先用同步工具右键方块、确认原点，再连接";
     private volatile boolean connected, paused;
     private volatile int ownedCount, conflictCount, pendingCount;
     private MinecraftServer server;
@@ -47,44 +50,25 @@ public final class SyncBridge {
     private long nextPoll;
     private JsonObject batch, ack;
     private JsonArray results;
+    private boolean worldLoaded;
+    private volatile String anchorDescription = "Minecraft 原点：尚未拾取";
 
     public String status() { return status; }
     public boolean connected() { return connected; }
     public boolean paused() { return paused; }
     public String counts() { return "已管理 " + ownedCount + "  待处理 " + pendingCount + "  冲突 " + conflictCount; }
+    public String anchorDescription() { return anchorDescription; }
 
     public void connect(MinecraftServer target, UUID playerId) {
         if (connected || busy) { status = "已有连接，请使用暂停/继续"; return; }
         if (target.isDedicatedServer()) { status = "预览版只支持本机单人世界"; return; }
         try {
-            var player = target.getPlayerList().getPlayer(playerId);
-            if (player == null) throw new IOException("玩家尚未进入世界");
-            server = target;
-            level = player.level();
-            stateFile = target.getWorldPath(LevelResource.ROOT).resolve("su2mc-state.json");
+            prepareWorld(target, playerId);
+            if (anchor == null) { status = "请先用同步工具拾取方块，并在面板确认原点"; return; }
             JsonObject pairing = JsonParser.parseString(Files.readString(Path.of(System.getProperty("user.home"), ".su2mc", "connection.json"))).getAsJsonObject();
             token = pairing.get("token").getAsString();
             port = pairing.get("port").getAsInt();
             if (port < 1 || port > 65535 || token.length() < 16) throw new IOException("配对配置无效");
-            owned.clear();
-            if (Files.exists(stateFile)) {
-                JsonObject saved = JsonParser.parseString(Files.readString(stateFile)).getAsJsonObject();
-                if (!saved.get("dimension").getAsString().equals(dimension())) throw new IOException("请回到首次绑定的维度连接");
-                worldId = saved.get("world_id").getAsString();
-                anchor = pos(saved.getAsJsonArray("anchor"));
-                for (JsonElement element : saved.getAsJsonArray("owned")) {
-                    JsonObject entry = element.getAsJsonObject();
-                    String id = entry.get("block").getAsString();
-                    if (!ALLOWED.contains(id)) throw new IOException("存档包含不支持的方块");
-                    owned.put(pos(entry.getAsJsonArray("pos")), id);
-                }
-                if (saved.has("pending")) recover(saved.getAsJsonObject("pending"));
-                // A crash can save our journal before Minecraft saves a chunk.
-                owned.entrySet().removeIf(e -> level.hasChunkAt(e.getKey()) && level.getBlockState(e.getKey()).isAir());
-            } else {
-                worldId = UUID.randomUUID().toString();
-                anchor = player.blockPosition().offset(0, 0, -5);
-            }
             session = UUID.randomUUID().toString();
             generation++;
             batch = null; ack = null; cursor = 0;
@@ -98,15 +82,53 @@ public final class SyncBridge {
         } catch (Exception e) { status = "连接失败: " + concise(e); }
     }
 
-    public void setAnchor(MinecraftServer target, UUID playerId) {
-        if (busy || batch != null || ack != null || !owned.isEmpty()) { status = "已有生成内容时锚点固定；请在新测试世界设置"; return; }
-        if (!connected || server != target || level == null) { status = "请先连接，再设置锚点"; return; }
-        var player = target.getPlayerList().getPlayer(playerId);
-        if (player == null || player.level() != level) { status = "请回到绑定维度"; return; }
-        connected = false; generation++; busy = false;
-        anchor = player.blockPosition().offset(0, 0, -5);
-        try { save(null); } catch (IOException e) { status = "保存锚点失败"; return; }
-        status = "锚点已设在当前位置北侧 5 格，请重新连接";
+    private ServerPlayer prepareWorld(MinecraftServer target, UUID playerId) throws IOException {
+        if (target.isDedicatedServer()) throw new IOException("仅支持本机单人世界");
+        ServerPlayer player = target.getPlayerList().getPlayer(playerId);
+        if (player == null || player.isSpectator()) throw new IOException("请以非旁观者模式进入世界");
+        if (worldLoaded && server == target) {
+            if (player.level() != level) throw new IOException("请回到已绑定维度");
+            return player;
+        }
+        server=target; level=player.level();
+        stateFile=target.getWorldPath(LevelResource.ROOT).resolve("su2mc-state.json");
+        owned.clear(); anchor=null;
+        if (Files.exists(stateFile)) {
+            JsonObject saved=JsonParser.parseString(Files.readString(stateFile)).getAsJsonObject();
+            if (!saved.get("dimension").getAsString().equals(dimension())) throw new IOException("请回到首次绑定的维度");
+            worldId=saved.get("world_id").getAsString(); anchor=pos(saved.getAsJsonArray("anchor"));
+            for (JsonElement element:saved.getAsJsonArray("owned")) {
+                JsonObject entry=element.getAsJsonObject(); String id=entry.get("block").getAsString();
+                if (!ALLOWED.contains(id)) throw new IOException("存档包含不支持的方块");
+                owned.put(pos(entry.getAsJsonArray("pos")),id);
+            }
+            if (saved.has("pending")) recover(saved.getAsJsonObject("pending"));
+            owned.entrySet().removeIf(e->level.hasChunkAt(e.getKey()) && level.getBlockState(e.getKey()).isAir());
+        } else worldId=UUID.randomUUID().toString();
+        worldLoaded=true; ownedCount=owned.size(); updateAnchorDescription();
+        return player;
+    }
+
+    public void selectAnchor(MinecraftServer target, UUID playerId, BlockPos candidate, boolean above) {
+        if (busy || batch!=null || ack!=null) { status="请先完成当前批次及确认；若已暂停，请继续生成后重试"; return; }
+        try {
+            ServerPlayer player=prepareWorld(target,playerId);
+            if (!owned.isEmpty()) { status="已有生成内容，原点已锁定；先删除 SU 同步模型并完成同步，或使用新世界"; return; }
+            if (!player.getMainHandItem().is(SyncTool.ITEM) && !player.getOffhandItem().is(SyncTool.ITEM)) throw new IOException("请手持 SU2MC 同步工具");
+            HitResult hit=player.pick(player.blockInteractionRange(),1.0f,false);
+            if (candidate==null || !(hit instanceof BlockHitResult blockHit) || hit.getType()!=HitResult.Type.BLOCK || !blockHit.getBlockPos().equals(candidate))
+                throw new IOException("目标已变化或超出拾取距离，请重新拾取");
+            BlockPos selected=above?candidate.above():candidate;
+            if (!level.isInWorldBounds(selected) || !level.getWorldBorder().isWithinBounds(selected)) throw new IOException("坐标超出世界边界");
+            BlockPos previous=anchor; anchor=selected.immutable();
+            try { save(null); } catch(IOException e) { anchor=previous; throw e; }
+            connected=false; generation++; busy=false; updateAnchorDescription();
+            status="原点已保存。点击连接，然后在 SketchUp 同步模型";
+        } catch(Exception e) { status="原点设置失败: "+concise(e); }
+    }
+
+    private void updateAnchorDescription() {
+        anchorDescription=anchor==null?"Minecraft 原点：尚未拾取": "Minecraft 原点："+anchor.getX()+", "+anchor.getY()+", "+anchor.getZ();
     }
 
     public void togglePause() { paused = !paused; status = paused ? "生成已暂停" : "生成已继续"; }
@@ -116,6 +138,7 @@ public final class SyncBridge {
         generation++; connected = false; busy = false; paused = false;
         // The write-ahead journal already describes an unfinished batch.
         server = null; level = null; batch = null; ack = null;
+        worldLoaded=false; anchor=null; updateAnchorDescription();
         owned.clear(); ownedCount = 0;
         status = "世界已关闭 · 重新进入后连接";
     }

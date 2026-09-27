@@ -18,12 +18,15 @@ module SU2MC
 
   class << self
     def boot
-      @status = '先启动核心服务，并在 Minecraft 按 K 连接。'
+      @status = '先启动核心服务，在 Minecraft 用同步工具拾取原点并连接。'
       @auto = false
       @dirty = false
       @generation = 0
-      @scale = 1.0
-      @block = 'minecraft:white_concrete'
+      @scale = Float(Sketchup.read_default('SU2MC', 'scale', 1.0)) rescue 1.0
+      @scale = 1.0 unless @scale.finite? && @scale.between?(0.01, 100)
+      @block = Sketchup.read_default('SU2MC', 'block', 'minecraft:white_concrete')
+      @origin = [0.0, 0.0, 0.0]
+      @minecraft_anchor = nil
       @revision = 0
       @mesh_hashes = {}
       @instance_hashes = {}
@@ -31,10 +34,10 @@ module SU2MC
       @observer = Changes.new
       @pairing_path = File.join(ENV.fetch('USERPROFILE', Dir.home), '.su2mc', 'connection.json')
       commands = [
-        ['同步面板', 'panel', proc { show_panel }],
+        ['设置与连接', 'panel', proc { show_panel }],
         ['同步所选组 / 组件', 'selection', proc { select_roots }],
         ['立即同步', 'sync', proc { sync_now }],
-        ['自动同步 开 / 关', 'auto', proc { @auto = !@auto; changed; refresh }]
+        ['自动同步 开 / 关', 'auto', proc { toggle_auto }]
       ]
       menu = UI.menu('Extensions').add_submenu('SU2MC')
       @toolbar = UI::Toolbar.new('SU2MC')
@@ -60,13 +63,19 @@ module SU2MC
       @dirty = true
     end
 
+    def toggle_auto
+      @auto = !@auto
+      changed
+      refresh
+    end
+
     def show_panel
       if @dialog && @dialog.visible?
         @dialog.bring_to_front
         return
       end
-      @dialog = UI::HtmlDialog.new(dialog_title: 'SU2MC · 模型同步', preferences_key: 'SU2MC',
-                                   scrollable: true, resizable: true, width: 460, height: 620,
+      @dialog = UI::HtmlDialog.new(dialog_title: 'SU2MC · 设置与连接', preferences_key: 'SU2MC',
+                                   scrollable: true, resizable: true, width: 480, height: 760,
                                    style: UI::HtmlDialog::STYLE_DIALOG)
       @dialog.set_file(File.join(__dir__, 'panel.html'))
       @dialog.add_action_callback('ready') { |_ctx| refresh }
@@ -78,12 +87,14 @@ module SU2MC
       end
       @dialog.add_action_callback('select') { |_ctx| select_roots }
       @dialog.add_action_callback('sync') { |_ctx| sync_now }
-      @dialog.add_action_callback('auto') { |_ctx| @auto = !@auto; changed; refresh }
+      @dialog.add_action_callback('auto') { |_ctx| toggle_auto }
       @dialog.add_action_callback('settings') do |_ctx, scale, block|
         next report('正在处理，请稍候再修改设置。') if @busy || @exporting
         number = Float(scale) rescue 0
         if number.between?(0.01, 100) && block.match?(/\Aminecraft:[a-z_]+\z/)
           @scale = number; @block = block; changed
+          Sketchup.write_default('SU2MC', 'scale', @scale)
+          Sketchup.write_default('SU2MC', 'block', @block)
           @status = '设置已保存，点击立即同步应用。'
         else
           @status = '比例必须为 0.01–100 方块/米。'
@@ -96,7 +107,8 @@ module SU2MC
     def refresh
       return unless @dialog && @dialog.visible?
       data = { status: @status, auto: @auto, scale: @scale, block: @block,
-               roots: @roots.length, revision: @revision, busy: !!(@busy || @exporting) }
+               roots: @roots.length, revision: @revision, busy: !!(@busy || @exporting),
+               anchor: @minecraft_anchor, origin: @origin }
       @dialog.execute_script("window.update(#{JSON.generate(data)})")
     end
 
@@ -152,7 +164,8 @@ module SU2MC
       request('/v1/status') do |data|
         binding = data['binding']
         if binding.nil?
-          report('核心服务已就绪；请先在 Minecraft 按 K 连接。')
+          @minecraft_anchor = nil
+          report('核心服务已就绪；请先在 Minecraft 用同步工具拾取原点，再连接本机服务。')
           next
         end
         if @session != binding['session_id']
@@ -162,6 +175,7 @@ module SU2MC
           @mesh_hashes = {}; @instance_hashes = {}; @replace = true
         end
         @revision = data['revision']
+        @minecraft_anchor = binding['anchor']
         report("已连接游戏，锚点 #{binding['anchor'].join(', ')}。")
         after.call if after
       end
@@ -176,9 +190,8 @@ module SU2MC
       @model.remove_observer(@observer) if @model && @model != model
       model.add_observer(@observer) if @model != model
       @model = model; @roots = roots
-      bounds = Geom::BoundingBox.new
-      roots.each { |root| bounds.add(root.bounds) }
-      @origin = [bounds.min.x * METERS, bounds.max.y * METERS, bounds.min.z * METERS]
+      # The global model origin is fixed; never re-center on the selected bounds.
+      @origin = [0.0, 0.0, 0.0]
       @mesh_hashes = {}; @instance_hashes = {}; @replace = true; @pending = nil
       changed
       connect { sync_now }

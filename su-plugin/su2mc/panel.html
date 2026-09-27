@@ -3,17 +3,18 @@
 <style>
 :root{font-family:"Microsoft YaHei",sans-serif;color:#e9eef5;background:#151b24;font-size:14px}*{box-sizing:border-box}body{margin:0;padding:24px}h1{font-size:24px;margin:0 0 6px}p{color:#aab8c9;line-height:1.7;margin:8px 0 18px}.tag{font-size:11px;letter-spacing:2px;color:#69d5b3}.card{background:#202a37;border:1px solid #354254;border-radius:12px;padding:16px;margin:18px 0}.status{line-height:1.7;overflow-wrap:anywhere;color:#a9ead6;min-height:46px}button{font:inherit;border:1px solid #425268;border-radius:8px;padding:11px 12px;background:#2b3a4d;color:#fff;cursor:pointer}button:hover{background:#354b63}button:disabled{opacity:.45;cursor:wait}.primary{background:#2c816b;border-color:#439d84;width:100%;font-weight:bold}.row{display:flex;gap:8px;margin-top:10px}.row>*{flex:1}label{display:block;color:#b9c7d7;margin:14px 0 7px}input,select{width:100%;padding:10px;border:1px solid #405166;border-radius:7px;color:#fff;background:#151e29;font:inherit}.small{font-size:12px}#auto.active{border-color:#7ee2ba;color:#7ee2ba}footer{color:#8596ab;font-size:12px;line-height:1.6;margin-top:18px}
 </style></head><body>
-<div class="tag">SKETCHUP → MINECRAFT</div><h1>SU2MC 模型同步</h1><p>先在游戏中按 K 连接，再选择一个组或组件。</p>
+<div class="tag">SKETCHUP → MINECRAFT</div><h1>SU2MC 设置与连接</h1><p>在游戏中用同步工具拾取原点并连接，再同步这里的组或组件。</p>
 <div class="card"><div id="status" class="status">正在加载…</div><div class="row"><button onclick="sketchup.connect()">检查连接</button><button onclick="sketchup.pairing()">选择配对文件</button></div></div>
 <button class="primary action" onclick="sketchup.select()">同步所选组 / 组件</button>
 <div class="row"><button class="action" onclick="sketchup.sync()">立即同步</button><button id="auto" onclick="sketchup.auto()">自动同步：关</button></div>
 <p class="small" id="summary">尚未绑定模型</p>
+<div class="card"><strong>两端原点对应</strong><p class="small">SketchUp 模型全局原点 <b>(0, 0, 0)</b><br>↓ 对应 Minecraft 中确认的锚点</p><div id="anchor" class="status">尚未读取游戏锚点</div><p class="small">模型相对原点的位置会保留，不按选择范围重新居中。修改显示坐标轴不改变全局原点。<br>SU 红轴 +X → MC +X · 蓝轴 +Z → MC +Y · 绿轴 +Y → MC -Z</p></div>
 <div class="card"><label for="scale">分辨率 · 方块 / 米</label><input id="scale" type="number" min="0.01" max="100" step="0.25" value="1">
 <label for="block">生成方块</label><select id="block"><option value="minecraft:white_concrete">白色混凝土</option><option value="minecraft:light_gray_concrete">淡灰色混凝土</option><option value="minecraft:gray_concrete">灰色混凝土</option><option value="minecraft:stone">石头</option><option value="minecraft:bricks">红砖块</option><option value="minecraft:quartz_block">石英块</option><option value="minecraft:white_wool">白色羊毛</option></select>
 <div class="row"><button onclick="sketchup.settings(document.getElementById('scale').value,document.getElementById('block').value)">保存设置</button></div></div>
 <footer>预览版 · 表面壳体 · 最多 10 万方块<br>进入组内编辑时暂缓导出，退出编辑后继续。选定范围保持不变，后续选择其他对象不会改变同步范围。</footer>
 <script>
 let initialized=false;
-window.update=function(s){document.getElementById('status').textContent=s.status;document.getElementById('auto').textContent='自动同步：'+(s.auto?'开':'关');document.getElementById('auto').classList.toggle('active',s.auto);document.getElementById('summary').textContent='已选 '+s.roots+' 个根对象 · 场景版本 '+s.revision;document.querySelectorAll('.action').forEach(b=>b.disabled=s.busy);if(!initialized){document.getElementById('scale').value=s.scale;document.getElementById('block').value=s.block;initialized=true;}};
+window.update=function(s){document.getElementById('status').textContent=s.status;document.getElementById('auto').textContent='自动同步：'+(s.auto?'开':'关');document.getElementById('auto').classList.toggle('active',s.auto);document.getElementById('summary').textContent='已选 '+s.roots+' 个根对象 · 场景版本 '+s.revision;document.getElementById('anchor').textContent=s.anchor?'上次连接的锚点：('+s.anchor.join(', ')+')':'尚未读取游戏锚点 · 点击检查连接';document.querySelectorAll('.action').forEach(b=>b.disabled=s.busy);if(!initialized){document.getElementById('scale').value=s.scale;document.getElementById('block').value=s.block;initialized=true;}};
 document.addEventListener('DOMContentLoaded',()=>sketchup.ready());
 </script></body></html>
