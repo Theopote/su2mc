@@ -1,0 +1,110 @@
+"""Authenticated loopback HTTP bridge. Run with Python 3.12."""
+
+import argparse
+import hmac
+import json
+import logging
+import secrets
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from urllib.parse import parse_qs, urlsplit
+
+from .engine import Conflict, Engine
+
+MAX_BODY = 8 * 1024 * 1024
+
+
+def handler_factory(engine, token):
+    class Handler(BaseHTTPRequestHandler):
+        def setup(self):
+            super().setup()
+            self.connection.settimeout(30)
+
+        def log_message(self, format, *args):
+            # Do not log tokens, source geometry or query strings.
+            pass
+
+        def reply(self, code, value):
+            payload = json.dumps(value, ensure_ascii=False, allow_nan=False).encode("utf-8")
+            self.send_response(code)
+            self.send_header("Content-Type", "application/json; charset=utf-8")
+            self.send_header("Content-Length", str(len(payload)))
+            self.send_header("Cache-Control", "no-store")
+            self.end_headers()
+            self.wfile.write(payload)
+
+        def dispatch(self, post=False):
+            try:
+                auth = self.headers.get("Authorization", "")
+                if not hmac.compare_digest(auth, "Bearer " + token):
+                    self.reply(401, {"error": "Invalid pairing token"})
+                    return
+                if self.headers.get("Origin"):
+                    self.reply(403, {"error": "Browser requests are not accepted"})
+                    return
+                route = urlsplit(self.path)
+                if post:
+                    if self.headers.get("Transfer-Encoding"):
+                        raise ValueError("Chunked requests are not supported")
+                    size = int(self.headers.get("Content-Length", "0"))
+                    if not 0 < size <= MAX_BODY:
+                        self.reply(413, {"error": "Request exceeds 8 MiB or is empty"})
+                        return
+                    data = json.loads(self.rfile.read(size))
+                    routes = {"/v1/bind": engine.bind, "/v1/scene": engine.scene, "/v1/ack": engine.ack}
+                    if route.path not in routes:
+                        self.reply(404, {"error": "Unknown endpoint"})
+                        return
+                    result = routes[route.path](data)
+                elif route.path in ("/v1/health", "/v1/status"):
+                    result = engine.status()
+                elif route.path == "/v1/batch":
+                    result = engine.batch(parse_qs(route.query).get("session", [""])[0])
+                else:
+                    self.reply(404, {"error": "Unknown endpoint"})
+                    return
+                self.reply(200, result)
+            except Conflict as exc:
+                self.reply(409, {"error": str(exc)})
+            except (ValueError, KeyError, TypeError, IndexError, AttributeError) as exc:
+                self.reply(400, {"error": str(exc)})
+            except (BrokenPipeError, ConnectionResetError, TimeoutError):
+                pass
+            except Exception:
+                logging.exception("Request failed")
+                self.reply(500, {"error": "Internal error; see core console"})
+
+        def do_GET(self):
+            self.dispatch()
+
+        def do_POST(self):
+            self.dispatch(True)
+
+    return Handler
+
+
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--port", type=int, default=28761)
+    parser.add_argument("--data-dir", type=Path, default=Path.home() / ".su2mc")
+    args = parser.parse_args()
+    args.data_dir.mkdir(parents=True, exist_ok=True)
+    config_file = args.data_dir / "connection.json"
+    token = json.loads(config_file.read_text("utf-8"))["token"] if config_file.exists() else secrets.token_hex(24)
+    config_file.write_text(json.dumps({"port": args.port, "token": token}, indent=2), encoding="utf-8")
+    server = ThreadingHTTPServer(("127.0.0.1", args.port), handler_factory(Engine(), token))
+    server.daemon_threads = True
+    print(f"SU2MC core listening on 127.0.0.1:{args.port}")
+    print(f"Pairing file: {config_file.resolve()}")
+    print("Select this file in SketchUp; Minecraft reads it from your home directory.")
+    print("Preview: 100,000 blocks / 256-block radius. Keep this console open.", flush=True)
+    try:
+        server.serve_forever()
+    except KeyboardInterrupt:
+        pass
+    finally:
+        server.server_close()
+
+
+if __name__ == "__main__":
+    main()

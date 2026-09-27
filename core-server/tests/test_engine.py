@@ -1,0 +1,206 @@
+import copy
+import json
+import math
+import threading
+import unittest
+import urllib.error
+import urllib.request
+from http.server import ThreadingHTTPServer
+
+from su2mc_core.engine import BLOCKS, Conflict, Engine, IDENTITY
+from su2mc_core.geometry import intersects, voxelize
+from su2mc_core.server import handler_factory
+
+
+def cube(size=1):
+    return {"vertices": [[0,0,0],[size,0,0],[size,size,0],[0,size,0],
+                         [0,0,size],[size,0,size],[size,size,size],[0,size,size]],
+            "triangles": [[0,2,1],[0,3,2],[4,5,6],[4,6,7],[0,1,5],[0,5,4],
+                          [1,2,6],[1,6,5],[2,3,7],[2,7,6],[3,0,4],[3,4,7]]}
+
+
+def instance(x=0):
+    matrix = list(IDENTITY)
+    matrix[3] = x
+    return {"mesh_id": "cube", "transform": matrix}
+
+
+class GeometryTests(unittest.TestCase):
+    def test_unit_cube_is_one_block(self):
+        self.assertEqual(voxelize(cube(), IDENTITY, 1, [0,0,0], [0,80,0]), {(0,80,-1)})
+
+    def test_three_meter_cube_has_hollow_center(self):
+        cells = voxelize(cube(3), IDENTITY, 1, [0,0,0], [0,80,0])
+        self.assertEqual(len(cells), 26)
+        self.assertNotIn((1,81,-2), cells)
+
+    def test_negative_fractional_translation_uses_floor(self):
+        matrix = list(IDENTITY); matrix[3] = -0.25
+        cells = voxelize(cube(), matrix, 1, [0,0,0], [0,80,0])
+        self.assertEqual(cells, {(-1,80,-1),(0,80,-1)})
+
+    def test_large_triangle_fills_interior_not_only_vertices(self):
+        mesh={"vertices":[[0,0,0],[8,0,0],[0,8,0]],"triangles":[[0,1,2]]}
+        cells=voxelize(mesh,IDENTITY,1,[0,0,0],[0,80,0])
+        self.assertIn((2,80,-3),cells)
+        self.assertNotIn((7,80,-8),cells)
+
+    def test_budget_rejects_excess_work(self):
+        with self.assertRaisesRegex(ValueError,"work limit"):
+            voxelize(cube(100),IDENTITY,1,[0,0,0],[0,0,0],[10])
+
+    def test_degenerate_triangle_is_ignored(self):
+        mesh={"vertices":[[0,0,0],[1,0,0],[2,0,0]],"triangles":[[0,1,2]]}
+        self.assertEqual(voxelize(mesh,IDENTITY,1,[0,0,0],[0,0,0]),set())
+
+
+class EngineTests(unittest.TestCase):
+    def setUp(self):
+        self.engine=Engine()
+        self.binding={"world_id":"world","session_id":"session","dimension":"minecraft:overworld","anchor":[0,80,0]}
+        self.engine.bind(self.binding)
+        self.serial=0
+
+    def scene(self, **kwargs):
+        self.serial+=1
+        data={"session_id":"session","request_id":str(self.serial),"base_revision":self.engine.revision,
+              "replace":False,"meshes":{},"instances":{},"deleted":[],"scale":1,
+              "origin":[0,0,0],"block":"minecraft:white_concrete"}
+        data.update(kwargs)
+        return data
+
+    def initial(self, **kwargs):
+        data=self.scene(meshes={"cube":cube()},instances={"a":instance()},**kwargs)
+        self.engine.scene(data)
+        return data
+
+    def drain(self):
+        all_ops=[]
+        for _ in range(100):
+            batch=self.engine.batch("session")
+            if batch["type"]=="idle": return all_ops
+            all_ops+=batch["operations"]
+            self.engine.ack({"session_id":"session","batch_id":batch["batch_id"],"results":["ok"]*len(batch["operations"])})
+        self.fail("Queue did not converge")
+
+    def test_no_scene_does_not_delete_existing_world(self):
+        binding={**self.binding,"session_id":"new","owned":[{"pos":[0,80,-1],"block":"minecraft:white_concrete"}]}
+        self.engine.bind(binding)
+        self.assertEqual(self.engine.batch("new")["type"],"idle")
+
+    def test_transform_delta_reuses_mesh_and_releases_old_position(self):
+        self.initial(); self.drain()
+        self.engine.scene(self.scene(instances={"a":instance(5)}))
+        ops=self.drain()
+        self.assertEqual({(o["op"],tuple(o["pos"])) for o in ops},{("release",(0,80,-1)),("set",(5,80,-1))})
+        self.assertEqual(self.engine.metrics["mesh_uploads"],1)
+
+    def test_overlapping_instance_delete_preserves_other(self):
+        self.engine.scene(self.scene(meshes={"cube":cube()},instances={"a":instance(),"b":instance()}))
+        self.drain()
+        self.engine.scene(self.scene(deleted=["a"]))
+        self.assertEqual(self.drain(),[])
+        self.assertEqual(len(self.engine.acknowledged),1)
+        self.engine.scene(self.scene(deleted=["b"]))
+        self.assertEqual(self.drain()[0]["op"],"release")
+
+    def test_duplicate_request_and_batch_ack_are_idempotent(self):
+        payload=self.initial(); self.engine.scene(payload)
+        self.assertEqual(self.engine.revision,1)
+        batch=self.engine.batch("session")
+        self.assertEqual(batch,self.engine.batch("session"))
+        ack={"session_id":"session","batch_id":batch["batch_id"],"results":["ok"]}
+        self.engine.ack(ack); self.engine.ack(ack)
+        self.assertEqual(self.engine.metrics["applied"],1)
+        with self.assertRaises(Conflict): self.engine.ack({**ack,"results":["conflict"]})
+
+    def test_new_scene_during_inflight_converges_from_actual_ack(self):
+        self.initial()
+        batch=self.engine.batch("session")
+        self.engine.scene(self.scene(instances={"a":instance(2)}))
+        self.assertEqual(self.engine.batch("session"),batch)
+        self.engine.ack({"session_id":"session","batch_id":batch["batch_id"],"results":["ok"]})
+        self.drain()
+        self.assertEqual(self.engine.acknowledged,self.engine.desired)
+        self.assertEqual(set(self.engine.acknowledged),{(2,80,-1)})
+
+    def test_conflict_is_not_retried_in_hot_loop(self):
+        self.initial(); batch=self.engine.batch("session")
+        self.engine.ack({"session_id":"session","batch_id":batch["batch_id"],"results":["conflict"]})
+        self.assertEqual(self.engine.batch("session")["type"],"idle")
+        self.assertEqual(self.engine.status()["conflicts"],1)
+        self.engine.scene(self.scene())
+        self.assertEqual(self.engine.batch("session")["type"],"batch")
+
+    def test_invalid_geometry_does_not_advance_revision(self):
+        bad=cube(); bad["triangles"][0][0]=9999
+        with self.assertRaises(ValueError): self.engine.scene(self.scene(meshes={"cube":bad},instances={"a":instance()}))
+        self.assertEqual(self.engine.revision,0)
+        self.assertFalse(self.engine.computing.locked())
+
+    def test_outdated_session_and_revision_rejected(self):
+        self.initial()
+        with self.assertRaises(Conflict): self.engine.scene(self.scene(base_revision=0))
+        with self.assertRaises(Conflict): self.engine.batch("old-session")
+
+    def test_noop_does_not_recompute_or_write(self):
+        self.initial(); self.drain(); before=dict(self.engine.metrics)
+        self.engine.scene(self.scene())
+        self.assertEqual(self.drain(),[])
+        self.assertEqual(self.engine.metrics,before)
+
+    def test_changing_block_reuses_geometry(self):
+        self.initial(); self.drain()
+        before=self.engine.metrics['recomputed_instances']
+        self.engine.scene(self.scene(block='minecraft:stone'))
+        self.assertEqual(self.drain()[0]['block'],'minecraft:stone')
+        self.assertEqual(self.engine.metrics['recomputed_instances'],before)
+
+    def test_incremental_matches_fresh_for_rotation_scaling_and_delete(self):
+        self.initial(); self.drain()
+        for step in range(10):
+            angle=step*0.2
+            matrix=[2*math.cos(angle),-math.sin(angle),0,step/4,2*math.sin(angle),math.cos(angle),0,0,0,0,0.5,0,0,0,0,1]
+            data=self.scene(instances={"a":{"mesh_id":"cube","transform":matrix}})
+            self.engine.scene(data); self.drain()
+            fresh=Engine(); fresh.bind(self.binding)
+            fresh.scene({**data,"base_revision":0,"meshes":{"cube":cube()},"replace":True})
+            self.assertEqual(self.engine.acknowledged,fresh.desired)
+
+
+class HttpTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.server=ThreadingHTTPServer(("127.0.0.1",0),handler_factory(Engine(),"test-token"))
+        cls.thread=threading.Thread(target=cls.server.serve_forever,daemon=True);cls.thread.start()
+        cls.url=f"http://127.0.0.1:{cls.server.server_port}"
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.server.shutdown();cls.server.server_close();cls.thread.join()
+
+    def test_auth_required(self):
+        with self.assertRaises(urllib.error.HTTPError) as result: urllib.request.urlopen(self.url+"/v1/status")
+        self.assertEqual(result.exception.code,401)
+
+    def test_status_and_rejected_browser_origin(self):
+        headers={"Authorization":"Bearer test-token"}
+        with urllib.request.urlopen(urllib.request.Request(self.url+"/v1/status",headers=headers)) as response:
+            self.assertEqual(json.load(response)["protocol"],1)
+        with self.assertRaises(urllib.error.HTTPError) as result:
+            urllib.request.urlopen(urllib.request.Request(self.url+"/v1/status",headers={**headers,"Origin":"http://example.com"}))
+        self.assertEqual(result.exception.code,403)
+
+    def test_full_http_cube_roundtrip(self):
+        def call(path,data=None):
+            req=urllib.request.Request(self.url+path,data=None if data is None else json.dumps(data).encode(),headers={"Authorization":"Bearer test-token","Content-Type":"application/json"})
+            with urllib.request.urlopen(req) as response:return json.load(response)
+        call('/v1/bind',{"world_id":"http-world","session_id":"http-session","dimension":"minecraft:overworld","anchor":[0,80,0]})
+        status=call('/v1/scene',{"session_id":"http-session","request_id":"one","base_revision":0,"replace":True,"meshes":{"cube":cube()},"instances":{"a":instance()},"deleted":[],"scale":1,"origin":[0,0,0],"block":"minecraft:white_concrete"})
+        self.assertEqual(status['target_blocks'],1)
+        batch=call('/v1/batch?session=http-session')
+        call('/v1/ack',{"session_id":"http-session","batch_id":batch['batch_id'],"results":["ok"]})
+        self.assertEqual(call('/v1/status')['pending'],0)
+
+
+if __name__=='__main__': unittest.main()

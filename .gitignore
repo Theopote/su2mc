@@ -1,0 +1,27 @@
+# Local development environments
+venv/
+.venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.ruff_cache/
+*.egg-info/
+
+# IDE and operating system files
+.idea/
+.vscode/
+.DS_Store
+Thumbs.db
+
+# Build products and game runtime
+**/.gradle/
+**/build/
+**/dist/
+mc-mod/run/
+
+# Local configuration and runtime data
+.env
+.env.*
+!.env.example
+.su2mc/
+*.log

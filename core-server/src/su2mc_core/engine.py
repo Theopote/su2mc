@@ -1,0 +1,222 @@
+"""One world binding, immutable in-flight batches and incremental instance cache."""
+
+import copy
+import hashlib
+import json
+import threading
+import uuid
+
+from .geometry import MAX_TESTS, MAX_VOXELS, validate_mesh, vector, voxelize
+
+IDENTITY = [1,0,0,0, 0,1,0,0, 0,0,1,0, 0,0,0,1]
+COLORS = "white orange magenta light_blue yellow lime pink gray light_gray cyan purple blue brown green red black".split()
+BLOCKS = {f"minecraft:{c}_{kind}" for c in COLORS for kind in ("concrete", "wool")}
+BLOCKS |= {"minecraft:stone", "minecraft:smooth_stone", "minecraft:bricks", "minecraft:quartz_block"}
+
+
+class Conflict(ValueError):
+    pass
+
+
+def digest(value):
+    return hashlib.sha256(json.dumps(value, sort_keys=True, separators=(",", ":"), allow_nan=False).encode()).hexdigest()
+
+
+def position(value):
+    vector(value, 3)
+    if any(type(v) is not int or abs(v) > 30_000_000 for v in value):
+        raise ValueError("Invalid block position")
+    return tuple(value)
+
+
+class Engine:
+    def __init__(self):
+        self.lock = threading.RLock()
+        self.computing = threading.Lock()
+        self.binding = None
+        self.revision = 0
+        self.meshes = {}
+        self.instances = {}
+        self.contributions = {}
+        self.settings = None
+        self.desired = {}
+        self.acknowledged = {}
+        self.conflicts = {}
+        self.inflight = None
+        self.sequence = 0
+        self.ready = False
+        self.last_request = None
+        self.last_ack = None
+        self.metrics = {"mesh_uploads": 0, "recomputed_instances": 0, "applied": 0}
+
+    def bind(self, data):
+        anchor = position(data["anchor"])
+        world = str(data["world_id"])
+        dimension = str(data["dimension"])
+        session = str(data["session_id"])
+        if not world or not dimension or not session:
+            raise ValueError("Missing binding identity")
+        owned = data.get("owned", [])
+        if len(owned) > MAX_VOXELS:
+            raise ValueError("Too many owned blocks")
+        states = {}
+        for entry in owned:
+            if entry["block"] not in BLOCKS:
+                raise ValueError("Unsupported owned block")
+            states[position(entry["pos"])] = entry["block"]
+        with self.lock:
+            if self.binding and self.binding["session_id"] == session:
+                if (world, dimension, list(anchor)) != (self.binding["world_id"], self.binding["dimension"], self.binding["anchor"]):
+                    raise Conflict("Session cannot change world or anchor")
+                return self.status()
+            if self.computing.locked():
+                raise Conflict("Scene computing; retry binding shortly")
+            self.binding = {"session_id": session, "world_id": world, "dimension": dimension, "anchor": list(anchor)}
+            self.revision = 0
+            self.meshes, self.instances, self.contributions = {}, {}, {}
+            self.settings, self.last_request, self.last_ack = None, None, None
+            self.desired, self.acknowledged, self.conflicts = {}, states, {}
+            self.inflight, self.sequence, self.ready = None, 0, False
+            return self.status()
+
+    def check(self, session):
+        if not self.binding or session != self.binding["session_id"]:
+            raise Conflict("Minecraft binding changed; reconnect and synchronize selection")
+
+    def scene(self, data):
+        fingerprint = digest(data)
+        with self.lock:
+            self.check(data["session_id"])
+            if self.last_request and data["request_id"] == self.last_request[0]:
+                if fingerprint != self.last_request[1]:
+                    raise Conflict("Request ID reused with different content")
+                return self.status()
+            if type(data["base_revision"]) is not int or data["base_revision"] != self.revision:
+                raise Conflict("Scene revision mismatch; synchronize selection again")
+            if not self.computing.acquire(blocking=False):
+                raise Conflict("Scene computing; retry shortly")
+            meshes = {} if data.get("replace", False) else dict(self.meshes)
+            instances = {} if data.get("replace", False) else dict(self.instances)
+            previous = dict(self.contributions)
+            old_instances = self.instances
+            old_settings = self.settings
+            anchor = self.binding["anchor"]
+        try:
+            uploads = data.get("meshes", {})
+            if not isinstance(uploads, dict) or len(uploads) > 1000:
+                raise ValueError("Invalid mesh collection")
+            for key, mesh in uploads.items():
+                validate_mesh(mesh)
+                meshes[key] = mesh
+            for key in data.get("deleted", []):
+                instances.pop(key, None)
+            instances.update(data.get("instances", {}))
+            if len(instances) > 1000:
+                raise ValueError("Too many instances")
+            scale = data["scale"]
+            if type(scale) not in (int, float) or not 0.01 <= scale <= 100:
+                raise ValueError("Scale must be between 0.01 and 100 blocks per meter")
+            origin = vector(data["origin"], 3)
+            block = data["block"]
+            if block not in BLOCKS:
+                raise ValueError("Choose a supported concrete, wool or basic building block")
+            settings = (scale, origin)
+            contributions = {}
+            budget = [MAX_TESTS]
+            recomputed = 0
+            contribution_count = 0
+            for key, instance in sorted(instances.items()):
+                mesh_id = instance["mesh_id"]
+                if mesh_id not in meshes:
+                    raise ValueError("Instance references an unknown mesh")
+                if settings == old_settings and key in previous and instance == old_instances.get(key) and mesh_id not in uploads:
+                    contributions[key] = previous[key]
+                else:
+                    contributions[key] = voxelize(meshes[mesh_id], instance["transform"], scale, origin, anchor, budget)
+                    recomputed += 1
+                contribution_count += len(contributions[key])
+                if contribution_count > 200_000:
+                    raise ValueError("Instance contribution limit exceeded; reduce selection")
+            desired = {}
+            for cells in contributions.values():
+                desired.update((p, block) for p in cells)
+                if len(desired) > MAX_VOXELS:
+                    raise ValueError("Scene exceeds 100,000 blocks; reduce resolution")
+            # Bound the managed area even if a malicious source supplies giant transforms.
+            if any(any(abs(p[i]-anchor[i]) > 256 for i in range(3)) for p in desired):
+                raise ValueError("Preview supports only 256 blocks from the anchor on each axis")
+            with self.lock:
+                self.check(data["session_id"])
+                self.meshes = {i["mesh_id"]: meshes[i["mesh_id"]] for i in instances.values()}
+                self.instances, self.contributions = instances, contributions
+                self.settings, self.desired = settings, desired
+                self.revision += 1
+                self.ready = True
+                # Retry conflicts on an explicit new scene revision, never in a hot loop.
+                self.conflicts.clear()
+                self.last_request = (data["request_id"], fingerprint)
+                self.metrics["mesh_uploads"] += len(uploads)
+                self.metrics["recomputed_instances"] += recomputed
+                return self.status()
+        finally:
+            self.computing.release()
+
+    def batch(self, session):
+        with self.lock:
+            self.check(session)
+            if self.inflight:
+                return copy.deepcopy(self.inflight)
+            operations = []
+            if self.ready:
+                for p in sorted(self.desired.keys() | self.acknowledged.keys()):
+                    if p in self.conflicts or self.desired.get(p) == self.acknowledged.get(p):
+                        continue
+                    operation = {"pos": list(p), "op": "set" if p in self.desired else "release"}
+                    if p in self.desired:
+                        operation["block"] = self.desired[p]
+                    operations.append(operation)
+                    if len(operations) == 512:
+                        break
+            if not operations:
+                return {"type": "idle", **self.status()}
+            self.sequence += 1
+            self.inflight = {"type": "batch", "batch_id": str(uuid.uuid4()), "sequence": self.sequence,
+                             "session_id": session, "revision": self.revision, "operations": operations}
+            return copy.deepcopy(self.inflight)
+
+    def ack(self, data):
+        with self.lock:
+            self.check(data["session_id"])
+            fingerprint = digest(data)
+            if self.last_ack and data["batch_id"] == self.last_ack[0]:
+                if fingerprint != self.last_ack[1]:
+                    raise Conflict("ACK changed")
+                return self.status()
+            if not self.inflight or self.inflight["batch_id"] != data["batch_id"]:
+                raise Conflict("Unknown batch")
+            results = data["results"]
+            operations = self.inflight["operations"]
+            if len(results) != len(operations) or any(r not in ("ok", "conflict") for r in results):
+                raise ValueError("One ok/conflict result required for every operation")
+            for op, result in zip(operations, results):
+                p = tuple(op["pos"])
+                if result == "ok":
+                    if op["op"] == "release":
+                        self.acknowledged.pop(p, None)
+                    else:
+                        self.acknowledged[p] = op["block"]
+                    self.metrics["applied"] += 1
+                else:
+                    self.conflicts[p] = "World changed or location unavailable"
+            self.last_ack = (data["batch_id"], fingerprint)
+            self.inflight = None
+            return self.status()
+
+    def status(self):
+        with self.lock:
+            pending = sum(self.desired.get(p) != self.acknowledged.get(p) and p not in self.conflicts
+                          for p in self.desired.keys() | self.acknowledged.keys()) if self.ready else 0
+            return {"protocol": 1, "binding": self.binding, "revision": self.revision,
+                    "ready": self.ready, "computing": self.computing.locked(),
+                    "target_blocks": len(self.desired), "owned_blocks": len(self.acknowledged),
+                    "pending": pending, "conflicts": len(self.conflicts), "metrics": dict(self.metrics)}
