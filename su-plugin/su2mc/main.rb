@@ -82,22 +82,29 @@ module SU2MC
       @pairing_path = File.join(ENV.fetch('USERPROFILE', Dir.home), '.su2mc', 'connection.json')
       commands = [
         ['设置与连接', 'panel', proc { show_panel }],
-        ['启动并连接', 'sync', proc { start_service }],
+        ['启动并连接', 'connect', proc { start_service }],
         ['同步所选组 / 组件', 'selection', proc { select_roots }],
         ['立即同步', 'sync', proc { sync_now }],
-        ['自动同步 开 / 关', 'auto', proc { toggle_auto }]
+        ['自动同步 开 / 关', 'auto_off', proc { toggle_auto }]
       ]
       menu = UI.menu('Extensions').add_submenu('SU2MC')
       @toolbar = UI::Toolbar.new('SU2MC')
+      @commands = {}
       commands.each do |label, icon, action|
         command = UI::Command.new(label, &action)
         command.tooltip = "SU2MC · #{label}"
         command.status_bar_text = label
         command.small_icon = File.join(__dir__, 'icons', "#{icon}.svg")
         command.large_icon = command.small_icon
+        @commands[icon] = command
+        if icon == 'auto_off'
+          @auto_command = command
+          command.set_validation_proc { @auto ? MF_CHECKED : MF_UNCHECKED }
+        end
         menu.add_item(command)
         @toolbar.add_item(command)
       end
+      update_auto_command
       @toolbar.get_last_state == TB_NEVER_SHOWN ? @toolbar.show : @toolbar.restore
       @health_timer = UI.start_timer(1, true) { poll_health }
       @timer = UI.start_timer(0.35, true) do
@@ -227,7 +234,23 @@ module SU2MC
       @dialog.show
     end
 
+    def update_auto_command
+      return unless @auto_command
+      enabled = !!@auto
+      return if @auto_icon_state == enabled
+      icon = File.join(__dir__, 'icons', enabled ? 'auto_on.svg' : 'auto_off.svg')
+      @auto_command.small_icon = icon
+      @auto_command.large_icon = icon
+      label = enabled ? '自动同步：已开启（点击关闭）' : '自动同步：已关闭（点击开启）'
+      @auto_command.tooltip = "SU2MC · #{label}"
+      @auto_command.status_bar_text = label
+      @auto_command.menu_text = label
+      @auto_icon_state = enabled
+      UI.refresh_toolbars
+    end
+
     def refresh
+      update_auto_command
       return unless @dialog && @dialog.visible?
       data = { status: @status, auto: @auto, scale: @scale, block: @block, mode: @mode, palette: @palette,
                roots: @roots.length, revision: @revision, busy: !!(@busy || @exporting || @starting),

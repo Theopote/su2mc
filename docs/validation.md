@@ -1,5 +1,8 @@
 # 0.5.1 外部建议采纳与加固验证（2026-10-03）
 
+- 工具条修订：启动并连接改为插头；自动同步关闭为灰色左滑块，开启为绿色右滑块，同时更新提示文字、菜单文字与原生勾选状态。面板关闭时仍更新工具条。保持 0.5.1 协议版本，仅需更新 RBZ。
+- 真实 SketchUp 26.2.243 命令验证通过：初始关闭、点击开启/关闭、面板关闭时更新、自动关闭后复位。结果 .su2mc/sketchup-smoke/toolbar-result.json；验证图标路径与 validation 返回值，未进行截图验收。SVG XML 校验和重新打包后的 RBZ 核心启动检查通过。
+
 - 38 项 Python 测试通过：新增 MC 在线 lease 到期、SU status 不延长 lease、暂停期间心跳保持批次/revision不变、有效 batch/ack 更新在线时间、错误认证和过期会话拒绝。
 - Fabric build 通过。新增 MC 暂停时 HTTP heartbeat、可达状态分离与立即安排重试、界面离线红色；这些真实 Minecraft 交互和网络中断场景尚未进行游戏内验收。
 - 真实 SketchUp 2026 / Ruby 3.2.2 隔离缓存测试通过：两立方体初次 52 方块；纯移动 rebuilt=0/reused=3；一个定义推拉 rebuilt=1/reused=2、目标60，另一网格对象保留；面材料 RGB 编辑 rebuilt=0、只提交颜色，核心不重算体素也不增加 mesh_uploads；标签文件夹隐藏目标34、恢复60。
