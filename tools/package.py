@@ -7,7 +7,7 @@ import zipfile
 
 ROOT = Path(__file__).resolve().parents[1]
 OUTPUT = ROOT / "dist"
-VERSION = "0.2.0"
+VERSION = "0.5.0"
 
 
 def main():
@@ -30,10 +30,13 @@ def main():
         for file in sorted(plugin.rglob("*")):
             if file.is_file():
                 archive.write(file, file.relative_to(plugin).as_posix())
+        for file in sorted((ROOT / "core-server" / "src").rglob("*.py")):
+            archive.write(file, 'su2mc/core/' + file.relative_to(ROOT / "core-server" / "src").as_posix())
     with zipfile.ZipFile(OUTPUT / f"su2mc-core-{VERSION}.zip", "w", zipfile.ZIP_DEFLATED) as archive:
         for file in sorted((ROOT / "core-server" / "src").rglob("*.py")):
             archive.write(file, file.relative_to(ROOT).as_posix())
         archive.write(ROOT / "start-core.cmd", "start-core.cmd")
+        archive.write(ROOT / "check-connection.cmd", "check-connection.cmd")
         archive.write(ROOT / "docs" / "quickstart.md", "README.md")
     shutil.copy2(ROOT / "docs" / "quickstart.md", OUTPUT / "README.md")
     names = [f"su2mc-{VERSION}.jar", f"su2mc-{VERSION}.rbz", f"su2mc-core-{VERSION}.zip"]

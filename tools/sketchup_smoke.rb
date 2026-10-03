@@ -14,8 +14,8 @@ module SU2MCSmoke
     model = Sketchup.active_model
     started = false
     begin
-      raise 'Use the disposable smoke-model.skp' unless File.expand_path(model.path) == File.join(OUT, 'smoke-model.skp')
-      %w[su2mc.rb su2mc/main.rb].each do |path|
+      raise 'Use the disposable smoke-model.skp' unless ['smoke-model.skp', 'edit-model.skp'].include?(File.basename(model.path)) && File.dirname(File.expand_path(model.path)) == OUT
+      %w[su2mc.rb su2mc/main.rb su2mc/service.rb].each do |path|
         RubyVM::InstructionSequence.compile_file(File.join(ROOT, 'su-plugin', path))
       end
       SU2MC.instance_variable_get(:@dialog)&.close if defined?(SU2MC)
@@ -58,6 +58,21 @@ module SU2MCSmoke
       matrix = snapshots['nested'][:instances].values.first['transform']
       raise 'Nested transform mismatch' unless (matrix[3]-1).abs < 1e-8 && (matrix[7]-2).abs < 1e-8
       result[:checks] << 'Nested transforms'
+      model.commit_operation
+      started = false
+      model.active_path = [nested, child]
+      SU2MC.instance_variable_set(:@export_model, model)
+      SU2MC.instance_variable_set(:@edit_inverse, model.edit_transform.inverse)
+      capture.call('editing_nested', [nested])
+      before = snapshots['nested'][:meshes].values.first['vertices'].flatten
+      during = snapshots['editing_nested'][:meshes].values.first['vertices'].flatten
+      raise 'Open edit context changes local geometry' unless before.zip(during).all? { |a,b| (a-b).abs < 1e-8 }
+      before = snapshots['nested'][:instances].values.first['transform']
+      during = snapshots['editing_nested'][:instances].values.first['transform']
+      raise "Open edit context changes transform: #{before.inspect} -> #{during.inspect}; parent #{nested.transformation.to_a.inspect}; child #{child.transformation.to_a.inspect}; edit #{model.edit_transform.to_a.inspect}" unless before.zip(during).all? { |a,b| (a-b).abs < 1e-8 }
+      model.active_path = nil
+      SU2MC.instance_variable_set(:@export_model, nil)
+      result[:checks] << 'Nested active edit context preserves geometry and transforms'
       File.write(File.join(OUT, 'scenes.json'), JSON.pretty_generate(snapshots))
       SU2MC.show_panel
       result[:checks] << 'Toolbar and HtmlDialog created'

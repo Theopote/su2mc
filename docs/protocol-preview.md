@@ -1,8 +1,8 @@
-# 0.2.0 实际预览协议
+# 0.5.0 实际预览协议
 
 本文件描述已实现接口。`protocol.md` 为后续完整方案，不是本次预览版的准确接口表。
 
-全部请求需 `Authorization: Bearer <token>`。服务仅绑定 loopback；拒绝带 Origin 的浏览器请求，不开放 CORS。JSON UTF-8，单请求上限 8 MiB，不支持分片、压缩或 chunked request。
+全部请求需 `Authorization: Bearer <token>`。服务仅绑定 loopback；带 Origin 的请求须同时携带 X-SU2MC-Client: sketchup 及有效 Bearer 配对认证；其他 Origin 请求被拒绝，不开放 CORS 和 OPTIONS 预检。JSON UTF-8，单请求上限 8 MiB，不支持分片、压缩或 chunked request。
 
 | 方法与路径 | 行为 |
 | --- | --- |
@@ -15,11 +15,11 @@
 
 `/v1/scene` 字段：`session_id`、`request_id`、`base_revision`、`replace`、`meshes`、`instances`、`deleted`、`scale`、`origin`、`block`。
 
-- meshes 是 mesh_id → {vertices, triangles} 字典；米制局部坐标，三角形 0 起始索引。
-- instances 是 instance_id → {mesh_id, transform} 字典；row-major 4×4，米制平移，作用于列向量。
+- meshes 是 mesh_id → {vertices, triangles, colors?} 字典；米制局部坐标，三角形 0 起始索引。
+- instances 是 instance_id → {mesh_id, transform, color?} 字典；row-major 4×4，米制平移，作用于列向量。
 - deleted 是待移除 instance_id 列表。replace 为 true 时替换场景，在完整计算校验成功后才提交。
 - scale 是方块/米；origin 为固定 SU 米制原点；block 为许可的完整建筑方块 ID。
-- 0.2.0 SU 插件固定 origin=[0,0,0]，MC anchor 由工具拾取确认。映射为 anchor + scale × [SU.x, SU.z, -SU.y]，不按包围盒重新居中。
+- 0.5.0 SU 插件固定 origin=[0,0,0]，MC anchor 由工具拾取确认。映射为 anchor + scale × [SU.x, SU.z, -SU.y]，不按包围盒重新居中。
 - 最近一次 request_id 的相同内容重传幂等；内容不同或 base_revision 失配返回 409。
 
 批次结构为 `{type:"batch", batch_id, sequence, session_id, revision, operations}`。每项是 `{op:"set", pos:[x,y,z], block:"minecraft:white_concrete"}` 或 `{op:"release", pos:[x,y,z]}`。空队列返回 `{type:"idle", …status}`。
@@ -29,3 +29,13 @@ ACK 为 `{session_id, batch_id, results:["ok","conflict",…]}`，每项按操�
 冲突位置不自动热循环重试，新场景提交会清除冲突抑制并再尝试。MC 正常断网保留批次；核心重启导致会话失效，游戏端提示重新连接，然后 SU 提交完整选定场景。Core 当前为内存状态，不具备 SQLite 持久恢复。
 
 MC 按 tick 最多执行 256 项操作且预算约 2 ms，不包含批次日志文件 I/O 耗时。操作和区块保存都不具备全批原子性。MC 当前没有多在途序列窗口；sequence 用于诊断，幂等依赖 batch_id 和保留 ACK。
+
+## 颜色增量（0.5.0）
+
+scene 可增加 mode="single"|"color"（默认 single）、palette=["stable"]（默认稳定完整方块），可选 all/full_cube/stone/wood/earth/terracotta/glass/metal/plants/lighting/functional/partial/fluids/concrete/wool/glazed_terracotta；多个分类为并集。colors 是每个三角形对应的 RGB 整数三元组或 null，长度须等于 triangles；instance.color 为组/组件继承的 RGB 或 null。缺失/空材质回退至 block。
+
+mesh_colors={mesh_id:colors} 只替换已有网格的三角形颜色，不传几何。场景校验失败不提交颜色或 revision。几何、变换和比例不变时复用 cell→triangle 缓存，再计算方块差分。边界重叠采用第一个相交三角形；实例按 ID 排序，后者覆盖前者，删除后恢复剩余贡献。
+
+status 包含 palette_version、color_count、最多 32 条 color_matches（rgb、block、delta_e）。MC 接收器校验实际注册表的所有非空气原版方块，使用默认方块状态；放置前检查 canSurvive，放置后确认实际状态，不可放置的位置报告冲突。所有者仍保存 block_id，邻接连接形状变化可能产生冲突，尚未保存任意方块状态属性。
+
+status 新增 catalog_count（完整目录数量）、candidate_count（当前选择候选数）、palette_categories（id/label/count）。color_matches 新增 source，区分模型纹理、特殊纹理近似、生物群系染色近似和地图色近似。目录记录包含没有可见颜色的空气、屏障等，但 all 匹配集合只包含有代表色的条目。

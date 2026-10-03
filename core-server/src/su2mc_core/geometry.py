@@ -60,7 +60,7 @@ def intersects(triangle, cell):
     return True
 
 
-def voxelize(mesh, matrix, scale, origin, anchor, budget=None):
+def voxelize(mesh, matrix, scale, origin, anchor, budget=None, with_triangles=False):
     vector(matrix, 16)
     if matrix[12:] != [0, 0, 0, 1]:
         raise ValueError("Only affine transforms are supported")
@@ -72,12 +72,12 @@ def voxelize(mesh, matrix, scale, origin, anchor, budget=None):
         if any(not isfinite(points[-1][i]) or abs(points[-1][i]-anchor[i]) > 257 for i in range(3)):
             raise ValueError("Mesh exceeds preview's 256-block anchor range")
     if not points:
-        return set()
+        return {} if with_triangles else set()
     # Outer bounds are half-open; a perfectly planar mesh still occupies one layer.
     low = [floor(min(p[i] for p in points) + 1e-9) for i in range(3)]
     high = [max(low[i], ceil(max(p[i] for p in points) - 1e-9)-1) for i in range(3)]
-    occupied = set()
-    for indices in mesh["triangles"]:
+    occupied = {} if with_triangles else set()
+    for triangle_index, indices in enumerate(mesh["triangles"]):
         tri = [points[i] for i in indices]
         if dot(cross(sub(tri[1], tri[0]), sub(tri[2], tri[0])), cross(sub(tri[1], tri[0]), sub(tri[2], tri[0]))) < 1e-20:
             continue
@@ -92,7 +92,10 @@ def voxelize(mesh, matrix, scale, origin, anchor, budget=None):
             raise ValueError("Voxel work limit exceeded; reduce resolution or selection")
         for cell in product(*ranges):
             if cell not in occupied and intersects(tri, cell):
-                occupied.add(cell)
+                if with_triangles:
+                    occupied[cell] = triangle_index
+                else:
+                    occupied.add(cell)
                 if len(occupied) > MAX_VOXELS:
                     raise ValueError("Voxel limit exceeded")
     return occupied

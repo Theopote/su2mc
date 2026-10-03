@@ -79,3 +79,19 @@ publishing {
 		// retrieving dependencies.
 	}
 }
+
+sourceSets {
+    catalog {
+        java.srcDir 'src/catalog/java'
+        compileClasspath += sourceSets.main.compileClasspath + sourceSets.main.output
+        runtimeClasspath += sourceSets.main.runtimeClasspath + sourceSets.main.output
+    }
+}
+
+// Export vanilla registry metadata in isolation (no Minecraft world).
+tasks.register('exportBlockCatalog', JavaExec) {
+    dependsOn catalogClasses
+    classpath = sourceSets.catalog.runtimeClasspath
+    mainClass = 'com.su2mc.ExportBlockCatalog'
+    args rootProject.file('../.su2mc/block-registry.json').absolutePath
+}

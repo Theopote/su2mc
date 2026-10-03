@@ -2,7 +2,6 @@ package com.su2mc.client;
 
 import com.su2mc.SU2MC;
 import com.su2mc.SyncTool;
-import net.minecraft.core.BlockPos;
 import net.minecraft.client.Minecraft;
 import net.minecraft.network.chat.Component;
 import net.fabricmc.api.ClientModInitializer;
@@ -13,7 +12,6 @@ import com.mojang.blaze3d.platform.InputConstants;
 
 public final class SU2MCClient implements ClientModInitializer {
     private static boolean openRequested;
-    private static BlockPos target;
 
     public static void beginPick() {
         var client = Minecraft.getInstance();
@@ -23,20 +21,19 @@ public final class SU2MCClient implements ClientModInitializer {
             return;
         }
         client.gui.setScreen(null);
-        client.player.sendOverlayMessage(Component.literal("用同步工具右键目标方块，然后在面板确认原点。K 可返回面板。"));
+        client.player.sendOverlayMessage(Component.literal("用同步工具右键方块即可设置模型参考点。K 可返回面板。"));
     }
 
     @Override public void onInitializeClient() {
-        SyncTool.clientUse = pos -> { target = pos; openRequested = true; };
+        SyncTool.clientUse = pos -> openRequested = true;
         var category = KeyMapping.Category.register(SU2MC.id("controls"));
         var open = KeyMappingHelper.registerKeyMapping(new KeyMapping("key.su2mc.open", InputConstants.KEY_K, category));
         ClientTickEvents.END_CLIENT_TICK.register(client -> {
-            if (client.player == null) { target = null; openRequested = false; return; }
-            while (open.consumeClick()) { target = null; openRequested = true; }
+            if (client.player == null) { openRequested = false; return; }
+            while (open.consumeClick()) openRequested = true;
             if (openRequested) {
                 openRequested = false;
-                client.gui.setScreen(new SyncScreen(target));
-                target = null;
+                client.gui.setScreen(new SyncScreen());
             }
         });
     }

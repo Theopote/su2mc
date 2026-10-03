@@ -7,11 +7,11 @@ import threading
 import uuid
 
 from .geometry import MAX_TESTS, MAX_VOXELS, validate_mesh, vector, voxelize
+from .colors import FAMILIES, DEFAULT_PALETTE, candidates, nearest, rgb
+from .palette import PALETTE, PALETTE_VERSION, CATALOG, CATEGORY_LABELS, CATEGORY_BLOCKS
 
 IDENTITY = [1,0,0,0, 0,1,0,0, 0,0,1,0, 0,0,0,1]
-COLORS = "white orange magenta light_blue yellow lime pink gray light_gray cyan purple blue brown green red black".split()
-BLOCKS = {f"minecraft:{c}_{kind}" for c in COLORS for kind in ("concrete", "wool")}
-BLOCKS |= {"minecraft:stone", "minecraft:smooth_stone", "minecraft:bricks", "minecraft:quartz_block"}
+BLOCKS = {block for block, entry in CATALOG.items() if not entry['air']}
 
 
 class Conflict(ValueError):
@@ -47,6 +47,9 @@ class Engine:
         self.ready = False
         self.last_request = None
         self.last_ack = None
+        self.color_matches = []
+        self.color_count = 0
+        self.candidate_count = len(candidates(DEFAULT_PALETTE))
         self.metrics = {"mesh_uploads": 0, "recomputed_instances": 0, "applied": 0}
 
     def bind(self, data):
@@ -77,6 +80,7 @@ class Engine:
             self.settings, self.last_request, self.last_ack = None, None, None
             self.desired, self.acknowledged, self.conflicts = {}, states, {}
             self.inflight, self.sequence, self.ready = None, 0, False
+            self.color_matches, self.color_count = [], 0
             return self.status()
 
     def check(self, session):
@@ -99,6 +103,7 @@ class Engine:
             instances = {} if data.get("replace", False) else dict(self.instances)
             previous = dict(self.contributions)
             old_instances = self.instances
+            old_meshes = self.meshes
             old_settings = self.settings
             anchor = self.binding["anchor"]
         try:
@@ -107,7 +112,23 @@ class Engine:
                 raise ValueError("Invalid mesh collection")
             for key, mesh in uploads.items():
                 validate_mesh(mesh)
+                colors = mesh.get('colors', [None] * len(mesh['triangles']))
+                if not isinstance(colors, list) or len(colors) != len(mesh['triangles']):
+                    raise ValueError('One RGB or null required for each triangle')
+                for color in colors:
+                    if color is not None:
+                        rgb(color)
                 meshes[key] = mesh
+            patches = data.get('mesh_colors', {})
+            if not isinstance(patches, dict) or len(patches) > 1000:
+                raise ValueError('Invalid mesh color collection')
+            for key, colors in patches.items():
+                if key not in meshes or not isinstance(colors, list) or len(colors) != len(meshes[key]['triangles']):
+                    raise ValueError('Color patch requires an existing mesh and one RGB or null per triangle')
+                for color in colors:
+                    if color is not None:
+                        rgb(color)
+                meshes[key] = {**meshes[key], 'colors': colors}
             for key in data.get("deleted", []):
                 instances.pop(key, None)
             instances.update(data.get("instances", {}))
@@ -119,7 +140,15 @@ class Engine:
             origin = vector(data["origin"], 3)
             block = data["block"]
             if block not in BLOCKS:
-                raise ValueError("Choose a supported concrete, wool or basic building block")
+                raise ValueError("Choose a registered non-air vanilla block")
+            mode = data.get('mode', 'single')
+            families = data.get('palette', list(DEFAULT_PALETTE))
+            if mode not in ('single', 'color') or not isinstance(families, list) or not families or any(f not in FAMILIES for f in families):
+                raise ValueError('Invalid color mode or palette families')
+            families = tuple(sorted(set(families)))
+            candidate_count = len(candidates(families))
+            geometry_hashes = {key: digest({'vertices':mesh['vertices'], 'triangles':mesh['triangles']}) for key,mesh in meshes.items()}
+            old_hashes = {key: digest({'vertices':mesh['vertices'], 'triangles':mesh['triangles']}) for key,mesh in old_meshes.items()}
             settings = (scale, origin)
             contributions = {}
             budget = [MAX_TESTS]
@@ -129,17 +158,38 @@ class Engine:
                 mesh_id = instance["mesh_id"]
                 if mesh_id not in meshes:
                     raise ValueError("Instance references an unknown mesh")
-                if settings == old_settings and key in previous and instance == old_instances.get(key) and mesh_id not in uploads:
+                if instance.get('color') is not None:
+                    rgb(instance['color'])
+                old_instance = old_instances.get(key, {})
+                same_transform = instance['transform'] == old_instance.get('transform') and mesh_id == old_instance.get('mesh_id')
+                if settings == old_settings and key in previous and same_transform and geometry_hashes[mesh_id] == old_hashes.get(mesh_id):
                     contributions[key] = previous[key]
                 else:
-                    contributions[key] = voxelize(meshes[mesh_id], instance["transform"], scale, origin, anchor, budget)
+                    contributions[key] = voxelize(meshes[mesh_id], instance["transform"], scale, origin, anchor, budget, with_triangles=True)
                     recomputed += 1
                 contribution_count += len(contributions[key])
                 if contribution_count > 200_000:
                     raise ValueError("Instance contribution limit exceeded; reduce selection")
             desired = {}
-            for cells in contributions.values():
-                desired.update((p, block) for p in cells)
+            matches = {}
+            for key, cells in contributions.items():
+                instance = instances[key]
+                mesh = meshes[instance['mesh_id']]
+                if mode == 'single':
+                    desired.update((p, block) for p in cells)
+                else:
+                    triangle_blocks = []
+                    for color in mesh.get('colors', [None] * len(mesh['triangles'])):
+                        color = color if color is not None else instance.get('color')
+                        if color is None:
+                            triangle_blocks.append(block)
+                            continue
+                        source = rgb(color)
+                        if source not in matches:
+                            mapped, distance = nearest(source, families)
+                            matches[source] = {'rgb':list(source), 'block':mapped, 'delta_e':round(distance, 3), 'source':CATALOG[mapped]['source']}
+                        triangle_blocks.append(matches[source]['block'])
+                    desired.update((p, triangle_blocks[triangle]) for p,triangle in cells.items())
                 if len(desired) > MAX_VOXELS:
                     raise ValueError("Scene exceeds 100,000 blocks; reduce resolution")
             # Bound the managed area even if a malicious source supplies giant transforms.
@@ -150,6 +200,9 @@ class Engine:
                 self.meshes = {i["mesh_id"]: meshes[i["mesh_id"]] for i in instances.values()}
                 self.instances, self.contributions = instances, contributions
                 self.settings, self.desired = settings, desired
+                self.color_count = len(matches)
+                self.candidate_count = candidate_count
+                self.color_matches = [matches[color] for color in sorted(matches)[:32]]
                 self.revision += 1
                 self.ready = True
                 # Retry conflicts on an explicit new scene revision, never in a hot loop.
@@ -219,4 +272,6 @@ class Engine:
             return {"protocol": 1, "binding": self.binding, "revision": self.revision,
                     "ready": self.ready, "computing": self.computing.locked(),
                     "target_blocks": len(self.desired), "owned_blocks": len(self.acknowledged),
-                    "pending": pending, "conflicts": len(self.conflicts), "metrics": dict(self.metrics)}
+                    "pending": pending, "conflicts": len(self.conflicts), "metrics": dict(self.metrics),
+                    "palette_version": PALETTE_VERSION, "candidate_count": self.candidate_count,
+                    "catalog_count": len(CATALOG), "palette_categories": [{"id":key, "label":label, "count":len(CATEGORY_BLOCKS[key])} for key,label in CATEGORY_LABELS.items()], "color_count": self.color_count, "color_matches": self.color_matches}

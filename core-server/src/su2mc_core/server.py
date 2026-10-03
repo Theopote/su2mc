@@ -10,6 +10,7 @@ from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
 
 from .engine import Conflict, Engine
+from . import __version__
 
 MAX_BODY = 8 * 1024 * 1024
 
@@ -25,6 +26,7 @@ def handler_factory(engine, token):
             pass
 
         def reply(self, code, value):
+            value = {**value, 'core_version': __version__}
             payload = json.dumps(value, ensure_ascii=False, allow_nan=False).encode("utf-8")
             self.send_response(code)
             self.send_header("Content-Type", "application/json; charset=utf-8")
@@ -39,7 +41,11 @@ def handler_factory(engine, token):
                 if not hmac.compare_digest(auth, "Bearer " + token):
                     self.reply(401, {"error": "Invalid pairing token"})
                     return
-                if self.headers.get("Origin"):
+                # SketchUp's native HTTP layer can attach Origin when invoked
+                # from HtmlDialog. Bearer authentication is still mandatory.
+                # A web page cannot send these headers without a CORS preflight,
+                # which this server does not accept.
+                if self.headers.get("Origin") and self.headers.get("X-SU2MC-Client") != "sketchup":
                     self.reply(403, {"error": "Browser requests are not accepted"})
                     return
                 route = urlsplit(self.path)
@@ -91,8 +97,21 @@ def main():
     args.data_dir.mkdir(parents=True, exist_ok=True)
     config_file = args.data_dir / "connection.json"
     token = json.loads(config_file.read_text("utf-8"))["token"] if config_file.exists() else secrets.token_hex(24)
-    config_file.write_text(json.dumps({"port": args.port, "token": token}, indent=2), encoding="utf-8")
-    server = ThreadingHTTPServer(("127.0.0.1", args.port), handler_factory(Engine(), token))
+    if not 1 <= args.port <= 65535:
+        parser.error('--port must be between 1 and 65535')
+    try:
+        server = ThreadingHTTPServer(("127.0.0.1", args.port), handler_factory(Engine(), token))
+    except OSError:
+        parser.exit(1, f'Cannot listen on 127.0.0.1:{args.port}. Run check-connection.cmd; another core may already be running.\n')
+    # Publish only after binding succeeds; a failed second launch must not
+    # redirect both clients away from a running core.
+    try:
+        temporary = config_file.with_suffix('.json.tmp')
+        temporary.write_text(json.dumps({"port": args.port, "token": token}, indent=2), encoding="utf-8")
+        temporary.replace(config_file)
+    except OSError:
+        server.server_close()
+        raise
     server.daemon_threads = True
     print(f"SU2MC core listening on 127.0.0.1:{args.port}")
     print(f"Pairing file: {config_file.resolve()}")

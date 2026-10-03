@@ -193,7 +193,7 @@ class HttpTests(unittest.TestCase):
 
     def test_full_http_cube_roundtrip(self):
         def call(path,data=None):
-            req=urllib.request.Request(self.url+path,data=None if data is None else json.dumps(data).encode(),headers={"Authorization":"Bearer test-token","Content-Type":"application/json"})
+            req=urllib.request.Request(self.url+path,data=None if data is None else json.dumps(data).encode(),headers={"Authorization":"Bearer test-token","Content-Type":"application/json", "Origin":"null", "X-SU2MC-Client":"sketchup"})
             with urllib.request.urlopen(req) as response:return json.load(response)
         call('/v1/bind',{"world_id":"http-world","session_id":"http-session","dimension":"minecraft:overworld","anchor":[0,80,0]})
         status=call('/v1/scene',{"session_id":"http-session","request_id":"one","base_revision":0,"replace":True,"meshes":{"cube":cube()},"instances":{"a":instance()},"deleted":[],"scale":1,"origin":[0,0,0],"block":"minecraft:white_concrete"})
@@ -201,6 +201,25 @@ class HttpTests(unittest.TestCase):
         batch=call('/v1/batch?session=http-session')
         call('/v1/ack',{"session_id":"http-session","batch_id":batch['batch_id'],"results":["ok"]})
         self.assertEqual(call('/v1/status')['pending'],0)
+
+    def test_native_sketchup_origin_with_pairing_is_accepted(self):
+        headers={'Authorization':'Bearer test-token', 'Origin':'null', 'X-SU2MC-Client':'sketchup'}
+        request=urllib.request.Request(self.url+'/v1/status',headers=headers)
+        with urllib.request.urlopen(request) as response:
+            data=json.load(response)
+            self.assertEqual(data['protocol'],1)
+            self.assertTrue(data['core_version'])
+        request=urllib.request.Request(self.url+'/v1/status',headers={**headers,'Authorization':'Bearer wrong'})
+        with self.assertRaises(urllib.error.HTTPError) as result:
+            urllib.request.urlopen(request)
+        self.assertEqual(result.exception.code,401)
+
+    def test_web_preflight_is_not_allowed(self):
+        request=urllib.request.Request(self.url+'/v1/status',method='OPTIONS',headers={
+            'Origin':'https://example.com','Access-Control-Request-Headers':'authorization,x-su2mc-client'})
+        with self.assertRaises(urllib.error.HTTPError) as result:
+            urllib.request.urlopen(request)
+        self.assertEqual(result.exception.code,501)
 
 
 if __name__=='__main__': unittest.main()

@@ -1,20 +1,40 @@
 <!doctype html>
 <html lang="zh-CN"><head><meta charset="UTF-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <style>
-:root{font-family:"Microsoft YaHei",sans-serif;color:#e9eef5;background:#151b24;font-size:14px}*{box-sizing:border-box}body{margin:0;padding:24px}h1{font-size:24px;margin:0 0 6px}p{color:#aab8c9;line-height:1.7;margin:8px 0 18px}.tag{font-size:11px;letter-spacing:2px;color:#69d5b3}.card{background:#202a37;border:1px solid #354254;border-radius:12px;padding:16px;margin:18px 0}.status{line-height:1.7;overflow-wrap:anywhere;color:#a9ead6;min-height:46px}button{font:inherit;border:1px solid #425268;border-radius:8px;padding:11px 12px;background:#2b3a4d;color:#fff;cursor:pointer}button:hover{background:#354b63}button:disabled{opacity:.45;cursor:wait}.primary{background:#2c816b;border-color:#439d84;width:100%;font-weight:bold}.row{display:flex;gap:8px;margin-top:10px}.row>*{flex:1}label{display:block;color:#b9c7d7;margin:14px 0 7px}input,select{width:100%;padding:10px;border:1px solid #405166;border-radius:7px;color:#fff;background:#151e29;font:inherit}.small{font-size:12px}#auto.active{border-color:#7ee2ba;color:#7ee2ba}footer{color:#8596ab;font-size:12px;line-height:1.6;margin-top:18px}
+:root{font-family:"Microsoft YaHei",sans-serif;color:#e9eef5;background:#171e28;font-size:13px}*{box-sizing:border-box}body{margin:0;padding:16px}header{display:flex;align-items:center;justify-content:space-between;margin-bottom:12px}h1{font-size:20px;margin:0}.badge{font-size:11px;color:#94a5b8}.status{font-size:12px;line-height:1.6;color:#a9ead6;overflow-wrap:anywhere;min-height:38px}button{font:inherit;border:1px solid #425268;border-radius:6px;padding:8px 10px;background:#2b3a4d;color:#fff;cursor:pointer}button:hover{background:#354b63}button:disabled{opacity:.5;cursor:wait}.primary{background:#287b66;border-color:#429c83;width:100%;font-weight:bold}.row{display:flex;gap:8px;margin:8px 0}.row>*{flex:1;min-width:0}.reference{padding:10px 12px;background:#202c39;border:1px solid #354254;border-radius:7px;margin:10px 0}.reference strong{font-size:12px;color:#9be3cf}.hint{font-size:11px;color:#aab8c9;line-height:1.6}.summary{font-size:11px;color:#aab8c9;margin:6px 0 10px}label{font-size:12px;color:#b9c7d7;display:block}input,select{display:block;width:100%;margin-top:5px;padding:7px;border:1px solid #405166;border-radius:5px;color:#fff;background:#151e29;font:inherit}details{margin-top:12px;border-top:1px solid #354254;padding-top:8px}summary{cursor:pointer;color:#aab8c9;font-size:12px}#auto.active{border-color:#7ee2ba;color:#7ee2ba}p{margin:8px 0}a{color:#9be3cf}
 </style></head><body>
-<div class="tag">SKETCHUP → MINECRAFT</div><h1>SU2MC 设置与连接</h1><p>在游戏中用同步工具拾取原点并连接，再同步这里的组或组件。</p>
-<div class="card"><div id="status" class="status">正在加载…</div><div class="row"><button onclick="sketchup.connect()">检查连接</button><button onclick="sketchup.pairing()">选择配对文件</button></div></div>
+<header><h1>SU2MC</h1><span class="badge" id="badge">尚未连接</span></header>
+<div id="status" class="status" role="status" aria-live="polite">正在加载…</div>
+<button class="primary action" onclick="sketchup.start()">启动并连接</button>
+<div class="reference"><strong id="anchor">模型参考点：等待游戏设点</strong><div class="hint">对应 SketchUp 全局原点 (0, 0, 0)</div></div>
 <button class="primary action" onclick="sketchup.select()">同步所选组 / 组件</button>
-<div class="row"><button class="action" onclick="sketchup.sync()">立即同步</button><button id="auto" onclick="sketchup.auto()">自动同步：关</button></div>
-<p class="small" id="summary">尚未绑定模型</p>
-<div class="card"><strong>两端原点对应</strong><p class="small">SketchUp 模型全局原点 <b>(0, 0, 0)</b><br>↓ 对应 Minecraft 中确认的锚点</p><div id="anchor" class="status">尚未读取游戏锚点</div><p class="small">模型相对原点的位置会保留，不按选择范围重新居中。修改显示坐标轴不改变全局原点。<br>SU 红轴 +X → MC +X · 蓝轴 +Z → MC +Y · 绿轴 +Y → MC -Z</p></div>
-<div class="card"><label for="scale">分辨率 · 方块 / 米</label><input id="scale" type="number" min="0.01" max="100" step="0.25" value="1">
-<label for="block">生成方块</label><select id="block"><option value="minecraft:white_concrete">白色混凝土</option><option value="minecraft:light_gray_concrete">淡灰色混凝土</option><option value="minecraft:gray_concrete">灰色混凝土</option><option value="minecraft:stone">石头</option><option value="minecraft:bricks">红砖块</option><option value="minecraft:quartz_block">石英块</option><option value="minecraft:white_wool">白色羊毛</option></select>
-<div class="row"><button onclick="sketchup.settings(document.getElementById('scale').value,document.getElementById('block').value)">保存设置</button></div></div>
-<footer>预览版 · 表面壳体 · 最多 10 万方块<br>进入组内编辑时暂缓导出，退出编辑后继续。选定范围保持不变，后续选择其他对象不会改变同步范围。</footer>
+<div class="row"><button class="action" onclick="sketchup.sync()">立即同步</button><button id="auto" class="action" onclick="sketchup.auto()">自动同步：关</button></div>
+<div id="summary" class="summary">尚未绑定模型</div><label>同步范围<select id="scope" class="action" onchange="sketchup.scope(this.value)"><option value="model">整个模型 · 包含新建对象</option><option value="selection">所选组 / 组件</option></select></label>
+<div class="row"><label>比例 · 方块 / 米<input id="scale" type="number" min="0.01" max="100" step="0.25" value="1"></label>
+<label>单色 / 未着色回退方块<select id="block"><option value="minecraft:white_concrete">白色混凝土</option><option value="minecraft:light_gray_concrete">淡灰色混凝土</option><option value="minecraft:gray_concrete">灰色混凝土</option><option value="minecraft:stone">石头</option><option value="minecraft:bricks">红砖块</option><option value="minecraft:quartz_block">石英块</option><option value="minecraft:white_wool">白色羊毛</option></select></label></div>
+<div class="row"><label>输出模式<select id="mode"><option value="single">单一方块</option><option value="color">材质颜色映射</option></select></label><label>颜色候选<select id="palette"><option value="stable">稳定完整方块</option><option value="all">全部可见方块 · 含特殊</option><option value="full_cube">完整方块 · 含透明与重力</option><option value="concrete">混凝土 · 16 色</option><option value="wool">羊毛 · 16 色</option><option value="glazed_terracotta">带釉陶瓦 · 16 色</option><option value="stone">石材与矿石</option><option value="wood">木材与木制品</option><option value="earth">自然地表</option><option value="terracotta">陶瓦</option><option value="glass">玻璃与透明材质</option><option value="metal">金属与宝石</option><option value="plants">植物与树叶</option><option value="lighting">发光方块</option><option value="functional">功能与特殊方块</option><option value="partial">非完整形状</option><option value="fluids">液体与含水方块</option></select></label></div>
+<button class="action" style="width:100%" onclick="sketchup.settings(document.getElementById('scale').value,document.getElementById('block').value,document.getElementById('mode').value,document.getElementById('palette').value)">保存设置</button>
+<p class="hint">颜色模式：面正面材质优先，其次背面、组/组件继承材质。纹理使用基础色，透明度暂不参与匹配。全部候选包含植物、液体和非完整形状；可能需要支撑或随游戏变化。默认使用稳定完整方块。</p><details><summary>高级设置与说明</summary><div id="matches" class="hint"></div><div class="row"><button class="action" onclick="sketchup.connect()">刷新连接</button><button class="action" onclick="sketchup.pairing()">配对文件</button></div><button class="action" style="width:100%" onclick="sketchup.python()">选择 Python 3.12</button>
+<p class="hint">游戏中手持同步工具，右键方块直接设点；右键空气或 K 打开面板。模型保留相对原点的位置。SU +X → MC +X，SU +Z → MC +Y，SU +Y → MC -Z。修改显示坐标轴不改变全局原点。</p>
+<p class="hint">表面壳体 · 最多 10 万方块。完成绘制、推拉等操作后自动更新，支持组内编辑。启动问题日志：用户目录 .su2mc/core.log。旧服务将自动切换到匹配版本。</p></details>
 <script>
-let initialized=false;
-window.update=function(s){document.getElementById('status').textContent=s.status;document.getElementById('auto').textContent='自动同步：'+(s.auto?'开':'关');document.getElementById('auto').classList.toggle('active',s.auto);document.getElementById('summary').textContent='已选 '+s.roots+' 个根对象 · 场景版本 '+s.revision;document.getElementById('anchor').textContent=s.anchor?'上次连接的锚点：('+s.anchor.join(', ')+')':'尚未读取游戏锚点 · 点击检查连接';document.querySelectorAll('.action').forEach(b=>b.disabled=s.busy);if(!initialized){document.getElementById('scale').value=s.scale;document.getElementById('block').value=s.block;initialized=true;}};
+let initialized=false,categorySignature="";
+window.update=function(s){
+document.getElementById('status').textContent=s.status;
+const signature=JSON.stringify(s.palette_categories||[]);
+if((s.palette_categories||[]).length && signature!==categorySignature){
+ const select=document.getElementById('palette'), selected=initialized?select.value:s.palette;
+ select.replaceChildren(...s.palette_categories.map(c=>{const o=document.createElement('option');o.value=c.id;o.textContent=c.label+' · '+c.count+' 种';return o;}));
+ select.value=selected||'stable';categorySignature=signature;
+}
+document.getElementById('matches').textContent=(s.color_matches||[]).slice(0,6).map(m=>'RGB '+m.rgb.join(',')+' → '+m.block+' (ΔE '+m.delta_e+')').join('；');
+document.getElementById('badge').textContent=s.anchor?'游戏已绑定':s.core_ready?'服务已启动':'尚未连接';
+document.getElementById('anchor').textContent=s.anchor?'模型参考点：('+s.anchor.join(', ')+')':'模型参考点：等待游戏设点';
+document.getElementById('auto').textContent='自动同步：'+(s.auto?'开':'关');
+document.getElementById('auto').classList.toggle('active',s.auto);
+document.getElementById('summary').textContent=(s.scope==='model'?'整个模型':'已选 '+s.roots+' 个根对象')+' · 场景版本 '+s.revision+(s.candidate_count?' · 候选 '+s.candidate_count+' 种':''); document.getElementById('scope').value=s.scope || 'model';
+document.querySelectorAll('.action').forEach(b=>b.disabled=s.busy);
+if(!initialized){document.getElementById('scale').value=s.scale;document.getElementById('block').value=s.block;document.getElementById('mode').value=s.mode||'single';document.getElementById('palette').value=s.palette||'stable';initialized=true;}
+};
 document.addEventListener('DOMContentLoaded',()=>sketchup.ready());
 </script></body></html>

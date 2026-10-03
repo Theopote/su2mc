@@ -7,6 +7,8 @@ import net.minecraft.resources.Identifier;
 import net.minecraft.server.MinecraftServer;
 import net.minecraft.server.level.ServerLevel;
 import net.minecraft.server.level.ServerPlayer;
+import net.minecraft.network.chat.Component;
+import net.minecraft.network.protocol.game.ClientboundSetActionBarTextPacket;
 import net.minecraft.world.phys.BlockHitResult;
 import net.minecraft.world.phys.HitResult;
 import net.minecraft.world.level.block.Blocks;
@@ -28,16 +30,18 @@ public final class SyncBridge {
     private static final Gson JSON = new GsonBuilder().setPrettyPrinting().create();
     private static final Set<String> ALLOWED = new HashSet<>();
     static {
-        for (String color : "white orange magenta light_blue yellow lime pink gray light_gray cyan purple blue brown green red black".split(" "))
-            for (String kind : List.of("concrete", "wool")) ALLOWED.add("minecraft:" + color + "_" + kind);
-        ALLOWED.addAll(List.of("minecraft:stone", "minecraft:smooth_stone", "minecraft:bricks", "minecraft:quartz_block"));
+        // Validate against the actual registry, never silently substitute unknown IDs with air.
+        for (var block : BuiltInRegistries.BLOCK) {
+            String id = BuiltInRegistries.BLOCK.getKey(block).toString();
+            if (id.startsWith("minecraft:") && !block.defaultBlockState().isAir()) ALLOWED.add(id);
+        }
     }
     private final HttpClient http = HttpClient.newBuilder().connectTimeout(Duration.ofSeconds(3)).build();
     private final ExecutorService io = Executors.newSingleThreadExecutor(r -> {
         Thread t = new Thread(r, "su2mc-http"); t.setDaemon(true); return t;
     });
     private final Map<BlockPos, String> owned = new HashMap<>();
-    private volatile String status = "先用同步工具右键方块、确认原点，再连接";
+    private volatile String status = "用同步工具右键方块即可设置模型参考点";
     private volatile boolean connected, paused;
     private volatile int ownedCount, conflictCount, pendingCount;
     private MinecraftServer server;
@@ -51,21 +55,33 @@ public final class SyncBridge {
     private JsonObject batch, ack;
     private JsonArray results;
     private boolean worldLoaded;
-    private volatile String anchorDescription = "Minecraft 原点：尚未拾取";
+    private boolean automaticConnect;
+    private long nextConnect;
+    private long nextPairingCheck;
+    private UUID referencePlayer;
+    private volatile boolean referenceAbove;
+    private volatile String anchorDescription = "模型参考点：尚未设置";
 
     public String status() { return status; }
+    static boolean supportsBlock(String id) { return ALLOWED.contains(id); }
     public boolean connected() { return connected; }
     public boolean paused() { return paused; }
     public String counts() { return "已管理 " + ownedCount + "  待处理 " + pendingCount + "  冲突 " + conflictCount; }
     public String anchorDescription() { return anchorDescription; }
+    public boolean referenceAbove() { return referenceAbove; }
+    public void toggleReferenceAbove() { referenceAbove = !referenceAbove; }
 
     public void connect(MinecraftServer target, UUID playerId) {
         if (connected || busy) { status = "已有连接，请使用暂停/继续"; return; }
         if (target.isDedicatedServer()) { status = "预览版只支持本机单人世界"; return; }
         try {
             prepareWorld(target, playerId);
-            if (anchor == null) { status = "请先用同步工具拾取方块，并在面板确认原点"; return; }
-            JsonObject pairing = JsonParser.parseString(Files.readString(Path.of(System.getProperty("user.home"), ".su2mc", "connection.json"))).getAsJsonObject();
+            referencePlayer=playerId;
+            if (anchor == null) { status = "请先用同步工具右键方块设置模型参考点"; return; }
+            String profile = System.getenv("USERPROFILE");
+            Path pairingFile = Path.of(profile == null || profile.isBlank() ? System.getProperty("user.home") : profile, ".su2mc", "connection.json");
+            if (!Files.isRegularFile(pairingFile)) throw new IOException("请在 SketchUp 点击启动并连接；参考点已保留");
+            JsonObject pairing = JsonParser.parseString(Files.readString(pairingFile)).getAsJsonObject();
             token = pairing.get("token").getAsString();
             port = pairing.get("port").getAsInt();
             if (port < 1 || port > 65535 || token.length() < 16) throw new IOException("配对配置无效");
@@ -78,7 +94,7 @@ public final class SyncBridge {
             hello.addProperty("world_id", worldId); hello.addProperty("dimension", dimension());
             hello.addProperty("session_id", session); hello.add("anchor", xyz(anchor)); hello.add("owned", ownedJson());
             status = "正在连接本机服务…";
-            request("/v1/bind", hello, reply -> { connected = true; paused = false; status = "已连接 · 请在 SketchUp 同步所选模型"; });
+            request("/v1/bind", hello, reply -> { connected = true; automaticConnect = false; paused = false; status = "已连接 · 请在 SketchUp 同步所选模型"; });
         } catch (Exception e) { status = "连接失败: " + concise(e); }
     }
 
@@ -109,26 +125,42 @@ public final class SyncBridge {
         return player;
     }
 
-    public void selectAnchor(MinecraftServer target, UUID playerId, BlockPos candidate, boolean above) {
-        if (busy || batch!=null || ack!=null) { status="请先完成当前批次及确认；若已暂停，请继续生成后重试"; return; }
+    public void pickReference(MinecraftServer target, UUID playerId, BlockPos candidate) {
         try {
             ServerPlayer player=prepareWorld(target,playerId);
-            if (!owned.isEmpty()) { status="已有生成内容，原点已锁定；先删除 SU 同步模型并完成同步，或使用新世界"; return; }
             if (!player.getMainHandItem().is(SyncTool.ITEM) && !player.getOffhandItem().is(SyncTool.ITEM)) throw new IOException("请手持 SU2MC 同步工具");
             HitResult hit=player.pick(player.blockInteractionRange(),1.0f,false);
             if (candidate==null || !(hit instanceof BlockHitResult blockHit) || hit.getType()!=HitResult.Type.BLOCK || !blockHit.getBlockPos().equals(candidate))
                 throw new IOException("目标已变化或超出拾取距离，请重新拾取");
-            BlockPos selected=above?candidate.above():candidate;
+            BlockPos selected=referenceAbove?candidate.above():candidate;
             if (!level.isInWorldBounds(selected) || !level.getWorldBorder().isWithinBounds(selected)) throw new IOException("坐标超出世界边界");
+            if (selected.equals(anchor)) {
+                notifyReference(player,"模型参考点已确定："+format(selected));
+                if (!connected) { automaticConnect=true; referencePlayer=playerId; nextConnect=0; }
+                return;
+            }
+            if (!owned.isEmpty()) throw new IOException("已有同步模型，参考点已锁定；先删除 SU 模型并完成同步");
+            if (busy || batch!=null || ack!=null) throw new IOException("当前批次尚未完成，请稍后重试");
             BlockPos previous=anchor; anchor=selected.immutable();
             try { save(null); } catch(IOException e) { anchor=previous; throw e; }
             connected=false; generation++; busy=false; updateAnchorDescription();
-            status="原点已保存。点击连接，然后在 SketchUp 同步模型";
-        } catch(Exception e) { status="原点设置失败: "+concise(e); }
+            referencePlayer=playerId; automaticConnect=true; nextConnect=0;
+            status="模型参考点已确定："+format(selected);
+            notifyReference(player,status);
+        } catch(Exception e) {
+            status="参考点设置失败: "+concise(e);
+            ServerPlayer player=target.getPlayerList().getPlayer(playerId);
+            if (player!=null) notifyReference(player,status);
+        }
+    }
+
+    private static String format(BlockPos pos) { return "("+pos.getX()+", "+pos.getY()+", "+pos.getZ()+")"; }
+    private static void notifyReference(ServerPlayer player,String message) {
+        player.connection.send(new ClientboundSetActionBarTextPacket(Component.literal(message)));
     }
 
     private void updateAnchorDescription() {
-        anchorDescription=anchor==null?"Minecraft 原点：尚未拾取": "Minecraft 原点："+anchor.getX()+", "+anchor.getY()+", "+anchor.getZ();
+        anchorDescription=anchor==null?"模型参考点：尚未设置": "模型参考点已确定："+format(anchor);
     }
 
     public void togglePause() { paused = !paused; status = paused ? "生成已暂停" : "生成已继续"; }
@@ -139,12 +171,32 @@ public final class SyncBridge {
         // The write-ahead journal already describes an unfinished batch.
         server = null; level = null; batch = null; ack = null;
         worldLoaded=false; anchor=null; updateAnchorDescription();
+        automaticConnect=false; referencePlayer=null;
         owned.clear(); ownedCount = 0;
         status = "世界已关闭 · 重新进入后连接";
     }
 
     public void tick(MinecraftServer target) {
-        if (target != server || !connected) return;
+        if (target != server) return;
+        if (connected && !busy && batch==null && ack==null && System.currentTimeMillis()>=nextPairingCheck) {
+            nextPairingCheck=System.currentTimeMillis()+3000;
+            try {
+                String profile=System.getenv("USERPROFILE");
+                Path file=Path.of(profile==null || profile.isBlank()?System.getProperty("user.home"):profile,".su2mc","connection.json");
+                JsonObject pairing=JsonParser.parseString(Files.readString(file)).getAsJsonObject();
+                if (pairing.get("port").getAsInt()!=port || !pairing.get("token").getAsString().equals(token)) {
+                    connected=false; automaticConnect=true; generation++; nextConnect=0;
+                    status="核心服务已更新，正在自动重新连接…";
+                }
+            } catch(Exception ignored) { /* Retry after atomic pairing publication finishes. */ }
+        }
+        if (!connected) {
+            if (automaticConnect && !busy && System.currentTimeMillis()>=nextConnect) {
+                nextConnect=System.currentTimeMillis()+5000;
+                connect(target,referencePlayer);
+            }
+            return;
+        }
         if (batch != null && ack == null && !paused) applyTick();
         if (busy || System.currentTimeMillis() < nextPoll) return;
         if (ack != null) {
@@ -229,7 +281,11 @@ public final class SyncBridge {
         BlockPos p = pos(op.getAsJsonArray("pos"));
         boolean release = op.get("op").getAsString().equals("release");
         BlockState target = release ? Blocks.AIR.defaultBlockState() : state(op.get("block").getAsString());
+        if (!release && !target.canSurvive(level, p)) return false;
         if (!level.getBlockState(p).equals(target) && !level.setBlock(p, target, 3)) return false;
+        // Neighbor updates can remove unsupported plants or alter connected shapes.
+        // Never claim ownership of a state we did not actually place.
+        if (!level.getBlockState(p).equals(target)) return false;
         if (release) owned.remove(p); else owned.put(p, op.get("block").getAsString());
         return true;
     }
@@ -292,6 +348,7 @@ public final class SyncBridge {
                 String detail=concise(error);
                 if(detail.startsWith("HTTP 409") || detail.startsWith("HTTP 401")) {
                     connected=false;
+                    automaticConnect=batch==null && ack==null;
                     status="服务会话已变化，请重新连接，然后在 SU 同步所选。";
                 } else status="服务未就绪，稍后重试: "+detail;
                 return;

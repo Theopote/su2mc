@@ -1,0 +1,107 @@
+import unittest
+from su2mc_core.colors import nearest, to_lab, rgb, candidates
+from su2mc_core.palette import PALETTE, CATALOG, CATEGORY_BLOCKS
+import test_engine
+from test_engine import cube, instance
+
+class ColorMathTests(unittest.TestCase):
+    def test_d65_reference_values(self):
+        for actual, expected in zip(to_lab((255,0,0)), (53.2408,80.0925,67.2032)):
+            self.assertAlmostEqual(actual, expected, places=3)
+        self.assertEqual(to_lab((0,0,0)), (0,0,0))
+        for actual, expected in zip(to_lab((255,255,255)), (100,0,0)):
+            self.assertAlmostEqual(actual, expected, places=3)
+
+    def test_palette_round_trip_and_family_filter(self):
+        self.assertEqual(len(CATALOG), 1286)
+        self.assertEqual(len(PALETTE), 1279)
+        for block, color in PALETTE.items():
+            mapped, distance = nearest(color, ('all',))
+            self.assertEqual(PALETTE[mapped], color)
+            self.assertAlmostEqual(distance, 0)
+        self.assertTrue(nearest((255,0,0), ('wool',))[0].endswith('_wool'))
+
+    def test_categories_cover_all_and_exclude_invisible(self):
+        self.assertEqual(set(candidates(('all',))), set(PALETTE))
+        self.assertIn('minecraft:oak_planks', CATEGORY_BLOCKS['wood'])
+        self.assertIn('minecraft:stone', CATEGORY_BLOCKS['stone'])
+        self.assertIn('minecraft:glass', CATEGORY_BLOCKS['glass'])
+        self.assertIn('minecraft:water', CATEGORY_BLOCKS['fluids'])
+        self.assertIn('minecraft:oak_leaves', CATEGORY_BLOCKS['plants'])
+        self.assertIn('minecraft:sea_lantern', CATEGORY_BLOCKS['lighting'])
+        for block in candidates(('stable',)):
+            entry=CATALOG[block]
+            self.assertTrue(entry['full_cube'])
+            self.assertFalse(entry['fluid'] or entry['falling'] or entry['random_ticks'])
+        self.assertNotIn('minecraft:air', PALETTE)
+        self.assertNotIn('minecraft:barrier', PALETTE)
+        self.assertIsNone(CATALOG['minecraft:barrier']['rgb'])
+
+    def test_broader_palette_never_increases_color_distance(self):
+        for color in ((38,76,91),(113,95,80),(230,161,14),(200,210,110)):
+            basic=nearest(color, ('concrete','wool','glazed_terracotta'))[1]
+            self.assertLessEqual(nearest(color, ('all',))[1], basic)
+            self.assertLessEqual(nearest(color, ('stable',))[1], basic)
+        for groups in ((), ('missing',)):
+            with self.assertRaises(ValueError): candidates(groups)
+
+    def test_reject_invalid_rgb(self):
+        for color in ([True,0,0], [256,0,0], [1,2], [1.0,2,3]):
+            with self.assertRaises(ValueError): rgb(color)
+
+class ColorEngineTests(unittest.TestCase):
+    setUp = test_engine.EngineTests.setUp
+    scene = test_engine.EngineTests.scene
+    initial = test_engine.EngineTests.initial
+    drain = test_engine.EngineTests.drain
+    def test_color_patch_reuses_geometry_and_changes_only_painted_cells(self):
+        mesh = cube(3); mesh['colors'] = [[207,213,214]] * 12
+        self.engine.scene(self.scene(mode='color', meshes={'cube':mesh}, instances={'a':instance()}))
+        self.drain(); old = dict(self.engine.desired)
+        count = self.engine.metrics['recomputed_instances']
+        colors = list(mesh['colors']); colors[0] = list(PALETTE['minecraft:red_concrete'])
+        self.engine.scene(self.scene(mode='color', mesh_colors={'cube':colors}))
+        ops = self.drain()
+        changed = {p for p in old if old[p] != self.engine.desired[p]}
+        self.assertTrue(changed)
+        self.assertLess(len(changed), 26)
+        self.assertEqual({tuple(op['pos']) for op in ops}, changed)
+        self.assertEqual({op['block'] for op in ops}, {'minecraft:red_concrete'})
+        self.assertEqual(self.engine.metrics['recomputed_instances'], count)
+        self.assertEqual(self.engine.metrics['mesh_uploads'], 1)
+
+    def test_inheritance_override_overlap_delete_and_mode_change(self):
+        red = list(PALETTE['minecraft:red_concrete']); blue = list(PALETTE['minecraft:blue_concrete'])
+        a = {**instance(), 'color':red}; b = {**instance(), 'color':blue}
+        self.engine.scene(self.scene(mode='color', meshes={'cube':cube()}, instances={'a':a,'b':b}))
+        self.assertEqual(set(self.engine.desired.values()), {'minecraft:blue_concrete'})
+        self.drain(); count=self.engine.metrics['recomputed_instances']
+        self.engine.scene(self.scene(mode='color', deleted=['b']))
+        self.assertEqual(self.drain()[0]['block'], 'minecraft:red_concrete')
+        self.engine.scene(self.scene(mode='single'))
+        self.assertEqual(set(self.engine.desired.values()), {'minecraft:white_concrete'})
+        self.engine.scene(self.scene(mode='color', mesh_colors={'cube':[blue]*12}))
+        self.assertEqual(set(self.engine.desired.values()), {'minecraft:blue_concrete'})
+        self.assertEqual(self.engine.metrics['recomputed_instances'], count)
+
+    def test_unpainted_fallback_and_validation_atomicity(self):
+        self.initial(mode='color', block='minecraft:stone')
+        self.assertEqual(set(self.engine.desired.values()), {'minecraft:stone'})
+        for changes in ({'mesh_colors':{'cube':[[1,2,3]]}}, {'palette':[]}, {'mode':'unknown'},
+                        {'mesh_colors':{'missing':[None]*12}}, {'instances':{'a':{**instance(),'color':[999,0,0]}}}):
+            with self.assertRaises(ValueError): self.engine.scene(self.scene(mode='color', **changes) if 'mode' not in changes else self.scene(**changes))
+            self.assertEqual(self.engine.revision, 1)
+            self.assertEqual(set(self.engine.desired.values()), {'minecraft:stone'})
+
+    def test_palette_switch_reuses_geometry_and_allows_natural_blocks(self):
+        stone=list(PALETTE['minecraft:stone'])
+        self.engine.scene(self.scene(mode='color', palette=['stone'], meshes={'cube':cube()},
+                                   instances={'a':{**instance(),'color':stone}}))
+        self.assertEqual(set(self.engine.desired.values()), {'minecraft:stone'})
+        self.drain(); count=self.engine.metrics['recomputed_instances']
+        self.engine.scene(self.scene(mode='color', palette=['wool']))
+        self.assertTrue(all(block.endswith('_wool') for block in self.engine.desired.values()))
+        self.assertEqual(self.engine.metrics['recomputed_instances'], count)
+        self.engine.scene(self.scene(mode='single', block='minecraft:oak_planks'))
+        self.assertEqual(set(self.engine.desired.values()), {'minecraft:oak_planks'})
+        self.assertEqual(self.engine.metrics['recomputed_instances'], count)

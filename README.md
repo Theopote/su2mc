@@ -2,17 +2,17 @@
 
 把 SketchUp 桌面版中的建筑模型，持续同步为 Minecraft Java Edition 中的方块模型。
 
-当前阶段：**0.2.0 开发预览版**。已实现 Python 核心、SketchUp 工具条/面板及 Fabric 游戏内面板和单方块增量接收。已新增手持同步工具、方块拾取原点及设置面板；23 项核心测试、真实 SketchUp 几何导出与 JAR 构建通过；真实 SketchUp→Minecraft 联合验收仍待完成。颜色映射和安装器尚未实现。
+当前阶段：**0.5.0 开发预览版**。支持单方块和 CIELAB 材质颜色映射，完整扫描原版 1,286 个方块，1,279 个可见颜色候选；支持材质类别和形状/行为筛选。保留自动增量同步、手持同步工具与本机服务一键启动。安装器和纹理 UV 采样尚未实现。
 
 先阅读 [安装与使用](docs/quickstart.md)、[验证记录](docs/validation.md) 和 [实际预览协议](docs/protocol-preview.md)。`docs/architecture.md`、`docs/protocol.md` 是长期设计，部分功能尚未实现。
 
-开发版入口：双击根目录 `start-core.cmd`；Minecraft **K** 键打开面板；SketchUp 使用 **SU2MC 工具条**。
+开发版入口：SketchUp **SU2MC 工具条 → 启动并连接**；Minecraft 持工具右键方块设置模型参考点，右键空气或 **K** 打开面板。RBZ 已携带核心代码，后台启动仍需要 Python 3.12。
 
 ## 产品目标
 
 - 首次导入所选模型，之后自动同步移动、旋转、缩放、几何编辑和删除。
 - 操作完成后异步同步，允许逐步生成；传输和写入增量，避免重建整个世界。
-- 首版使用用户指定的单一完整方块，后续增加 CIELAB 最近色映射。
+- 可使用指定的单一方块，或按 SU 材质的 RGB 在 CIELAB 中匹配最近方块。
 - Minecraft 端使用 Fabric；本地核心使用 Python 3.12；SketchUp 端使用 Ruby API。
 - 首版锁定 SketchUp 2026、Minecraft 26.3、Windows 本机单人世界；先实现一个同步绑定。
 
@@ -58,4 +58,4 @@ Minecraft 单人游戏也有逻辑服务端；世界修改必须在该端完成�
 - 已补齐客户端入口，删除未使用的模板 mixin 配置及 ExampleMixin。
 - 项目已初始化 Git；本机配对文件和构建产物不纳入版本控制。
 
-下一步：安装 0.2.0 RBZ/JAR，完成游戏工具拾取和真实模型移动、删除验收，再优化大型模型与恢复能力。阶段细节见 [开发路线](docs/roadmap.md)。安装器安排在链路稳定后。
+下一步：安装 0.5.0 RBZ/JAR，验证真实模型材质改色与自动同步，再优化大型模型与恢复能力。阶段细节见 [开发路线](docs/roadmap.md)。安装器安排在链路稳定后。

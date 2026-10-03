@@ -33,7 +33,8 @@ public final class SyncTool {
         // Cancel block interaction, including chests, while the tool is held.
         UseBlockCallback.EVENT.register((player, world, hand, hit) -> {
             if (!player.getItemInHand(hand).is(ITEM) || player.isSpectator()) return InteractionResult.PASS;
-            if (world.isClientSide()) clientUse.accept(hit.getBlockPos().immutable());
+            if (!world.isClientSide() && world.getServer() != null)
+                SU2MC.BRIDGE.pickReference(world.getServer(), player.getUUID(), hit.getBlockPos().immutable());
             return InteractionResult.SUCCESS;
         });
         UseEntityCallback.EVENT.register((player, world, hand, entity, hit) -> {
