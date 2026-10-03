@@ -42,7 +42,7 @@ public final class SyncBridge {
     });
     private final Map<BlockPos, String> owned = new HashMap<>();
     private volatile String status = "用同步工具右键方块即可设置模型参考点";
-    private volatile boolean connected, paused;
+    private volatile boolean connected, reachable, paused;
     private volatile int ownedCount, conflictCount, pendingCount;
     private MinecraftServer server;
     private ServerLevel level;
@@ -51,7 +51,7 @@ public final class SyncBridge {
     private String worldId, session, token;
     private int port, generation, cursor;
     private boolean busy;
-    private long nextPoll;
+    private long nextPoll, nextHeartbeat;
     private JsonObject batch, ack;
     private JsonArray results;
     private boolean worldLoaded;
@@ -64,7 +64,7 @@ public final class SyncBridge {
 
     public String status() { return status; }
     static boolean supportsBlock(String id) { return ALLOWED.contains(id); }
-    public boolean connected() { return connected; }
+    public boolean connected() { return connected && reachable; }
     public boolean paused() { return paused; }
     public String counts() { return "已管理 " + ownedCount + "  待处理 " + pendingCount + "  冲突 " + conflictCount; }
     public String anchorDescription() { return anchorDescription; }
@@ -72,6 +72,7 @@ public final class SyncBridge {
     public void toggleReferenceAbove() { referenceAbove = !referenceAbove; }
 
     public void connect(MinecraftServer target, UUID playerId) {
+        if (connected && !reachable && !busy) { nextPoll=0; nextHeartbeat=0; status="正在重试连接，保留当前批次…"; return; }
         if (connected || busy) { status = "已有连接，请使用暂停/继续"; return; }
         if (target.isDedicatedServer()) { status = "预览版只支持本机单人世界"; return; }
         try {
@@ -167,7 +168,7 @@ public final class SyncBridge {
 
     public void stop(MinecraftServer target) {
         if (target != server) return;
-        generation++; connected = false; busy = false; paused = false;
+        generation++; connected = false; reachable = false; busy = false; paused = false;
         // The write-ahead journal already describes an unfinished batch.
         server = null; level = null; batch = null; ack = null;
         worldLoaded=false; anchor=null; updateAnchorDescription();
@@ -219,6 +220,10 @@ public final class SyncBridge {
                     readCounts(reply);
                 }
             });
+        } else if (System.currentTimeMillis() >= nextHeartbeat) {
+            nextHeartbeat=System.currentTimeMillis()+5000;
+            JsonObject heartbeat=new JsonObject(); heartbeat.addProperty("session_id", session);
+            request("/v1/heartbeat", heartbeat, reply -> { readCounts(reply); if (conflictCount==0) status=paused?"已连接 · 生成已暂停":"已连接 · 批次待继续"; });
         }
     }
 
@@ -345,14 +350,16 @@ public final class SyncBridge {
             if(requestGeneration!=generation || executor!=server) return;
             busy=false; nextPoll=System.currentTimeMillis()+(error==null?250:2000);
             if(error!=null) {
+                reachable=false;
                 String detail=concise(error);
                 if(detail.startsWith("HTTP 409") || detail.startsWith("HTTP 401")) {
                     connected=false;
                     automaticConnect=batch==null && ack==null;
                     status="服务会话已变化，请重新连接，然后在 SU 同步所选。";
-                } else status="服务未就绪，稍后重试: "+detail;
+                } else status="服务未连接，保留批次并自动重试: "+detail;
                 return;
             }
+            reachable=true;
             try { success.accept(reply); } catch(Exception e) { connected=false; status="响应无效: "+concise(e); }
         }));
     }

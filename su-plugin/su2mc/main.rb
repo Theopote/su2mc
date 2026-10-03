@@ -8,28 +8,39 @@ require_relative 'service'
 module SU2MC
   METERS = 0.0254
   IDENTITY = Geom::Transformation.new
-  VERSION = '0.5.0'
+  VERSION = '0.5.1'
 
   class Changes < Sketchup::ModelObserver
     def onTransactionCommit(_model); SU2MC.changed; end
-    def onTransactionUndo(_model); SU2MC.changed; end
-    def onTransactionRedo(_model); SU2MC.changed; end
-    def onActivePathChanged(_model); SU2MC.changed; end
-    def onEraseAll(_model); SU2MC.changed; end
+    def onTransactionUndo(_model); SU2MC.changed(invalidate: true); end
+    def onTransactionRedo(_model); SU2MC.changed(invalidate: true); end
+    def onActivePathChanged(_model); SU2MC.changed(invalidate: true); end
+    def onEraseAll(_model); SU2MC.changed(invalidate: true); end
   end
 
   PALETTES = %w[all full_cube stable concrete wool glazed_terracotta stone wood earth terracotta glass metal plants lighting functional partial fluids].to_h { |id| [id, [id]] }.freeze
 
   class MaterialChanges < Sketchup::MaterialsObserver
-    def onMaterialChange(_materials, _material); SU2MC.changed; end
-    def onMaterialRemove(_materials, _material); SU2MC.changed; end
+    def onMaterialChange(_materials, _material); SU2MC.material_changed; end
+    def onMaterialUndoRedo(_materials, _material); SU2MC.changed(invalidate: true); end
+    def onMaterialRemove(_materials, _material); SU2MC.changed(invalidate: true); end
+  end
+
+  class LayerChanges < Sketchup::LayersObserver
+    def onLayerChanged(_layers, _layer); SU2MC.changed(invalidate: true); end
+    def onLayerFolderChanged(_layers, _folder); SU2MC.changed(invalidate: true); end
+    def onLayerFolderRemoved(_layers, _folder); SU2MC.changed(invalidate: true); end
+    def onLayerFolderAdded(_layers, _folder); SU2MC.changed(invalidate: true); end
+    def onParentFolderChanged(_layers, _layer); SU2MC.changed(invalidate: true); end
+    def onRemoveAllLayers(_layers); SU2MC.changed(invalidate: true); end
+    def onLayerRemoved(_layers, _layer); SU2MC.changed(invalidate: true); end
   end
 
   class GeometryChanges < Sketchup::EntitiesObserver
-    def onElementAdded(_entities, _entity); SU2MC.changed; end
-    def onElementModified(_entities, _entity); SU2MC.changed; end
-    def onElementRemoved(_entities, _id); SU2MC.changed; end
-    def onEraseEntities(_entities); SU2MC.changed; end
+    def onElementAdded(entities, entity); SU2MC.geometry_changed(entities, entity); end
+    def onElementModified(entities, entity); SU2MC.geometry_changed(entities, entity); end
+    def onElementRemoved(entities, _id); SU2MC.geometry_changed(entities); end
+    def onEraseEntities(entities); SU2MC.geometry_changed(entities); end
   end
 
   class << self
@@ -38,6 +49,13 @@ module SU2MC
       @auto = false
       @dirty = false
       @generation = 0
+      @mesh_cache = {}
+      @material_epoch = 0
+      @export_hashes = {}
+      @layer_observer = LayerChanges.new
+      @connection_wanted = false
+      @minecraft_online = false
+      @next_health = Time.at(0)
       @scale = Float(Sketchup.read_default('SU2MC', 'scale', 1.0)) rescue 1.0
       @scale = 1.0 unless @scale.finite? && @scale.between?(0.01, 100)
       @block = Sketchup.read_default('SU2MC', 'block', 'minecraft:white_concrete')
@@ -81,6 +99,7 @@ module SU2MC
         @toolbar.add_item(command)
       end
       @toolbar.get_last_state == TB_NEVER_SHOWN ? @toolbar.show : @toolbar.restore
+      @health_timer = UI.start_timer(1, true) { poll_health }
       @timer = UI.start_timer(0.35, true) do
         if @auto && @dirty && !@busy && !@exporting && !@starting &&
             @model == Sketchup.active_model && Time.now >= (@retry_at || Time.at(0)) &&
@@ -90,7 +109,26 @@ module SU2MC
       end
     end
 
-    def changed
+    def material_changed
+      @material_epoch = (@material_epoch || 0) + 1
+      changed
+    end
+
+    def mesh_cache_key(entities)
+      parent = entities.parent
+      parent.is_a?(Sketchup::Model) ? 'model-geometry' : "definition-#{parent.persistent_id}"
+    end
+
+    def geometry_changed(entities, entity = nil)
+      # Moving/adding an instance does not change its parent's direct face mesh.
+      unless entity.is_a?(Sketchup::Group) || entity.is_a?(Sketchup::ComponentInstance)
+        @mesh_cache.delete(mesh_cache_key(entities)) if @mesh_cache
+      end
+      changed
+    end
+
+    def changed(invalidate: false)
+      @mesh_cache.clear if invalidate && @mesh_cache
       @generation += 1
       @dirty = true
       @last_change = Time.now
@@ -109,12 +147,15 @@ module SU2MC
       if @model && @model != model
         @model.remove_observer(@observer)
         @model.materials.remove_observer(@material_observer)
+        @model.layers.remove_observer(@layer_observer)
         @watched_entities.each { |entities| entities.remove_observer(@geometry_observer) rescue nil }
         @watched_entities = []
       end
       if @model != model
         model.add_observer(@observer)
         model.materials.add_observer(@material_observer)
+        model.layers.add_observer(@layer_observer)
+        @mesh_cache = {}
       end
       @model = model
       watch_geometry
@@ -190,7 +231,7 @@ module SU2MC
       return unless @dialog && @dialog.visible?
       data = { status: @status, auto: @auto, scale: @scale, block: @block, mode: @mode, palette: @palette,
                roots: @roots.length, revision: @revision, busy: !!(@busy || @exporting || @starting),
-               anchor: @minecraft_anchor, origin: @origin, core_ready: @core_ready, scope: @scope,
+               anchor: @minecraft_anchor, origin: @origin, core_ready: @core_ready, minecraft_online: @minecraft_online, scope: @scope,
                color_matches: @color_matches, palette_categories: @palette_categories, candidate_count: @candidate_count }
       @dialog.execute_script("window.update(#{JSON.generate(data)})")
     end
@@ -218,15 +259,14 @@ module SU2MC
       @request = req
       finished = false
       timeout_timer = nil
-      if path == '/v1/status'
-        timeout_timer = UI.start_timer(4, false) do
-          unless finished
-            finished = true
-            req.cancel
-            @busy = false
-            @core_ready = false
-            failure ? failure.call('核心服务响应超时') : report('服务未响应，点击启动并连接重试。')
-          end
+      timeout = path == '/v1/scene' ? 60 : (path == '/v1/status' ? 4 : 10)
+      timeout_timer = UI.start_timer(timeout, false) do
+        unless finished
+          finished = true
+          req.cancel
+          @busy = false; @core_ready = false; @minecraft_online = false
+          @dirty = true; @retry_at = Time.now + 5
+          failure ? failure.call('核心服务响应超时') : report('服务响应超时，保留同步请求并稍后重试。')
         end
       end
       req.start do |_request, response|
@@ -244,7 +284,8 @@ module SU2MC
               failure.call("HTTP #{response.status_code}: #{body['error']}")
               next
             end
-            if response.status_code == 409
+            @core_ready = false; @minecraft_online = false if [401, 403, 500].include?(response.status_code)
+            if response.status_code == 409 && !body['error'].to_s.start_with?('Scene computing; retry')
               @session = nil; @pending = nil
             elsif [400, 413].include?(response.status_code)
               @pending = nil; @dirty = true
@@ -263,6 +304,7 @@ module SU2MC
             end
           end
         rescue StandardError => e
+          @core_ready = false; @minecraft_online = false
           if failure
             failure.call(e.message)
             next
@@ -278,11 +320,28 @@ module SU2MC
       @busy = false
       return failure.call(e.message) if failure
       @dirty = true; @retry_at = Time.now + 5
-      @core_ready = false
+      @core_ready = false; @minecraft_online = false
       report("连接失败: #{e.message}。点击启动并连接重试。")
     end
 
+    def poll_health
+      return unless @connection_wanted && !@busy && !@exporting && !@starting && @pending.nil?
+      return if Time.now < (@next_health || Time.at(0))
+      @next_health = Time.now + 5
+      request('/v1/status', failure: proc { |error|
+        @core_ready = false; @minecraft_online = false
+        report("服务未连接：#{error}；每 5 秒自动检测，可点击启动并连接。")
+      }) do |data|
+        if data['core_version'] != VERSION
+          @starting = true; launch_service('UPGRADE')
+        else
+          accept_status(data, quiet: true)
+        end
+      end
+    end
+
     def start_service
+      @connection_wanted = true
       return report('正在启动或处理，请稍候。') if @starting || @busy || @exporting
       # Normal flow always uses the shared Windows profile, not a stale test file.
       @pairing_path = File.join(ENV.fetch('USERPROFILE', Dir.home), '.su2mc', 'connection.json')
@@ -335,6 +394,7 @@ module SU2MC
     end
 
     def connect(&after)
+      @connection_wanted = true
       return if @busy || @exporting || @starting
       request('/v1/status') do |data|
         if data['core_version'] != VERSION
@@ -346,15 +406,20 @@ module SU2MC
       end
     end
 
-    def accept_status(data, &after)
+    def accept_status(data, quiet: false, &after)
+        was_ready = @core_ready
+        previous_session = @session
+        previous_online = @minecraft_online
+        @connection_wanted = true
         @core_ready = true
+        @minecraft_online = data.fetch('minecraft_online', true)
         @color_matches = data['color_matches'] || []
         @palette_categories = data['palette_categories'] || []
         @candidate_count = data['candidate_count']
         binding = data['binding']
         if binding.nil?
           @minecraft_anchor = nil
-          @session = nil
+          @session = nil; @pending = nil
           @retry_at = Time.now + 2
           return report('服务已启动；在 Minecraft 用同步工具右键一个方块设置参考点。')
         end
@@ -364,9 +429,10 @@ module SU2MC
         elsif @revision != data['revision'] && @pending.nil?
           @color_hashes = {}; @mesh_hashes = {}; @instance_hashes = {}; @replace = true
         end
+        changed if @session != previous_session
         @revision = data['revision']
         @minecraft_anchor = binding['anchor']
-        report("已连接 · 模型参考点 #{binding['anchor'].join(', ')}")
+        report("#{@minecraft_online ? '已连接' : '服务已连接 · 游戏离线'} · 模型参考点 #{binding['anchor'].join(', ')}") unless quiet && was_ready && @session == previous_session && @minecraft_online == previous_online
         after.call if after
     end
 
@@ -401,6 +467,9 @@ module SU2MC
       fiber = Fiber.new do
         meshes = {}; instances = {}
         @face_count = 0
+        @export_hashes = {}
+        @used_cache_keys = {}
+        @export_metrics = { built: 0, reused: 0 }
         if @scope == 'model'
           collect_definition(@model, IDENTITY, ['model'], meshes, instances)
         else
@@ -416,9 +485,11 @@ module SU2MC
             report('模型已变化，等待下一次同步。')
             next
           end
+          @slice_deadline = monotonic + 0.004
           result = fiber.resume
           next if fiber.alive?
           UI.stop_timer(timer); @exporting = false
+          @mesh_cache.delete_if { |cache_key, _| !@used_cache_keys.key?(cache_key) }
           prepare_payload(*result)
         rescue StandardError => e
           UI.stop_timer(timer); @exporting = false; @auto = false
@@ -427,8 +498,40 @@ module SU2MC
       end
     end
 
+    def monotonic
+      Process.clock_gettime(Process::CLOCK_MONOTONIC)
+    end
+
+    def yield_export
+      @slice_deadline ||= monotonic + 0.004
+      return if monotonic < @slice_deadline
+      Fiber.yield
+      @slice_deadline = monotonic + 0.004
+    end
+
+    def layer_visible?(layer)
+      return false unless layer.visible?
+      folder = layer.folder
+      while folder
+        return false unless folder.visible?
+        folder = folder.folder
+      end
+      true
+    end
+
+    def recolor_cached(cached)
+      return cached if cached[:material_epoch] == (@material_epoch || 0)
+      colors = cached[:materials].each_with_index.map do |material, index|
+        yield_export if (index % 256).zero?
+        material && material.valid? ? material_rgb(material) : nil
+      end
+      return { **cached, material_epoch: @material_epoch || 0 } if colors == cached[:mesh]['colors']
+      { **cached, mesh: { **cached[:mesh], 'colors' => colors }, material_epoch: @material_epoch || 0,
+        color_hash: Digest::SHA256.hexdigest(JSON.generate(colors)) }
+    end
+
     def collect(entity, parent_transform, path, meshes, instances, adjustment = IDENTITY, inherited = nil)
-      return if entity.hidden? || !entity.layer.visible?
+      return if entity.hidden? || !layer_visible?(entity.layer)
       definition = entity.definition
       transform = parent_transform * adjustment * entity.transformation
       path = path + [entity.persistent_id.to_s]
@@ -442,27 +545,51 @@ module SU2MC
       # the open-path instance transforms identity. Restore the mesh frame and
       # its instance transform together, including other shared instances.
       transform = transform * adjustment.inverse
+      @mesh_cache ||= {}; @export_hashes ||= {}; @used_cache_keys ||= {}
+      @export_metrics ||= { built: 0, reused: 0 }
+      @used_cache_keys[key] = true
+      if !meshes.key?(key) && (cached = @mesh_cache[key])
+        cached = recolor_cached(cached)
+        @mesh_cache[key] = cached
+        meshes[key] = cached[:mesh]
+        @export_hashes[key] = cached
+        @face_count += cached[:faces]
+        raise '模型面数超过 50,000，请缩小选择范围。' if @face_count > 50_000
+        @export_metrics[:reused] += 1
+      end
       unless meshes.key?(key)
-        vertices = []; triangles = []; colors = []
+        faces_before = @face_count
+        vertices = []; triangles = []; colors = []; materials = []
         definition.entities.grep(Sketchup::Face).sort_by(&:persistent_id).each do |face|
-          next if face.hidden? || !face.layer.visible?
+          next if face.hidden? || !layer_visible?(face.layer)
           mesh = face.mesh(0)
+          raise '单个面网格过大，请拆分面。' if mesh.count_polygons > 50_000 || mesh.count_points > 150_000
           offset = vertices.length
-          mesh.points.each do |point|
+          mesh.points.each_with_index do |point, index|
             p = point.transform(adjustment)
             vertices << [p.x*METERS, p.y*METERS, p.z*METERS]
+            yield_export if (index % 256).zero?
           end
-          mesh.polygons.each do |polygon|
+          mesh.polygons.each_with_index do |polygon, index|
             raise '遇到非三角网格' unless polygon.length == 3
             triangles << polygon.map { |index| offset + index.abs - 1 }
-            colors << material_rgb(face.material || face.back_material)
+            material = face.material || face.back_material
+            materials << material
+            colors << material_rgb(material)
+            yield_export if (index % 256).zero?
           end
           @face_count += 1
           raise '模型面数超过 50,000，请缩小选择范围。' if @face_count > 50_000
-          raise '单个网格过大，请拆分组。' if triangles.length > 50_000
-          Fiber.yield if (@face_count % 100).zero?
+          raise '单个网格过大，请拆分组。' if triangles.length > 50_000 || vertices.length > 150_000
+          yield_export
         end
         meshes[key] = { 'vertices' => vertices, 'triangles' => triangles, 'colors' => colors }
+        cached = { mesh: meshes[key], materials: materials, material_epoch: @material_epoch || 0, faces: @face_count - faces_before,
+                   geometry_hash: Digest::SHA256.hexdigest(JSON.generate({ 'vertices' => vertices, 'triangles' => triangles })),
+                   color_hash: Digest::SHA256.hexdigest(JSON.generate(colors)) }
+        @mesh_cache[key] = cached
+        @export_hashes[key] = cached
+        @export_metrics[:built] += 1
       end
       unless meshes[key]['triangles'].empty?
         raw = transform.to_a
@@ -474,7 +601,7 @@ module SU2MC
       definition.entities.each do |child|
         collect(child, transform, path, meshes, instances, adjustment, inherited) if child.is_a?(Sketchup::Group) || child.is_a?(Sketchup::ComponentInstance)
       end
-      Fiber.yield
+      yield_export
     end
 
     def material_rgb(material)
@@ -483,9 +610,14 @@ module SU2MC
       [color.red, color.green, color.blue]
     end
 
+    def cached_hash(key, mesh, field)
+      cached = (@export_hashes || {})[key]
+      cached && cached[:mesh].equal?(mesh) ? cached[field] : yield
+    end
+
     def prepare_payload(meshes, instances)
-      mesh_hashes = meshes.transform_values { |v| Digest::SHA256.hexdigest(JSON.generate(v.reject { |k, _| k == 'colors' })) }
-      color_hashes = meshes.transform_values { |v| Digest::SHA256.hexdigest(JSON.generate(v['colors'])) }
+      mesh_hashes = meshes.to_h { |k, v| [k, cached_hash(k, v, :geometry_hash) { Digest::SHA256.hexdigest(JSON.generate(v.reject { |field, _| field == 'colors' })) }] }
+      color_hashes = meshes.to_h { |k, v| [k, cached_hash(k, v, :color_hash) { Digest::SHA256.hexdigest(JSON.generate(v['colors'])) }] }
       instance_hashes = instances.transform_values { |v| Digest::SHA256.hexdigest(JSON.generate(v)) }
       payload = { 'session_id' => @session, 'request_id' => SecureRandom.uuid,
                   'base_revision' => @revision, 'replace' => !!@replace,
@@ -504,6 +636,7 @@ module SU2MC
       report('正在计算和提交增量…')
       request('/v1/scene', pending[0]) do |data|
         @mesh_hashes = pending[1]; @instance_hashes = pending[2]; @color_hashes = pending[3]
+        @core_ready = true; @minecraft_online = data.fetch('minecraft_online', true)
         @revision = data['revision']; @pending = nil; @replace = false
         @color_matches = data['color_matches'] || []
         @palette_categories = data['palette_categories'] || []

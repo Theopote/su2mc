@@ -1,3 +1,15 @@
+# 0.5.1 外部建议采纳与加固验证（2026-10-03）
+
+- 38 项 Python 测试通过：新增 MC 在线 lease 到期、SU status 不延长 lease、暂停期间心跳保持批次/revision不变、有效 batch/ack 更新在线时间、错误认证和过期会话拒绝。
+- Fabric build 通过。新增 MC 暂停时 HTTP heartbeat、可达状态分离与立即安排重试、界面离线红色；这些真实 Minecraft 交互和网络中断场景尚未进行游戏内验收。
+- 真实 SketchUp 2026 / Ruby 3.2.2 隔离缓存测试通过：两立方体初次 52 方块；纯移动 rebuilt=0/reused=3；一个定义推拉 rebuilt=1/reused=2、目标60，另一网格对象保留；面材料 RGB 编辑 rebuilt=0、只提交颜色，核心不重算体素也不增加 mesh_uploads；标签文件夹隐藏目标34、恢复60。
+- 空闲连接测试关闭本次启动的隔离核心，SU 自动检测离线；重启相同端口核心后空闲检测恢复；新的MC模拟会话绑定触发自动快照重发，目标恢复60，无需进一步修改模型。结果 .su2mc/sketchup-smoke/cache-v2/result.json。
+- 原生编辑回归通过：保持组内编辑推拉3m立方体至4m，26→34方块；非零组平移正确。结果 .su2mc/sketchup-smoke/edit-v051/result.json。
+- 初次缓存测试使用 Entities 对象作 Hash 键发现不同 API 包装对象不能可靠定位缓存；改用父定义 persistent_id 后完整重跑通过。只操作项目内临时模型和隔离核心，不保存模型或修改实际 Minecraft 世界。
+- RBZ 解压后的独立 pythonw 核心认证 HTTP、完整目录改色、heartbeat 与revision保持检查通过。
+
+时间片是软预算；Face#mesh、排序/哈希/JSON编码和MC单次方块联动/日志I/O仍可能超时。未验证大场景TPS，未增加OKLab/ΔE2000，也未增加macOS支持。详见 [建议核查](review-v0.5-suggestions.md)。
+
 # 0.5.0 完整方块目录验证（2026-10-03）
 
 - Minecraft 26.3 实际注册表扫描 1,286 个方块；导出器逐项核验 MC 接收器支持所有非空气原版 ID，空气不接受为生成目标。解析默认模型状态和纹理后得到 1,279 个颜色候选、17 个重叠分类；7 个不可见记录保留但不匹配。

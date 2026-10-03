@@ -5,6 +5,7 @@ import hashlib
 import json
 import threading
 import uuid
+import time
 
 from .geometry import MAX_TESTS, MAX_VOXELS, validate_mesh, vector, voxelize
 from .colors import FAMILIES, DEFAULT_PALETTE, candidates, nearest, rgb
@@ -30,7 +31,9 @@ def position(value):
 
 
 class Engine:
-    def __init__(self):
+    def __init__(self, clock=None):
+        self.clock = clock or time.monotonic
+        self.last_mc_seen = None
         self.lock = threading.RLock()
         self.computing = threading.Lock()
         self.binding = None
@@ -71,9 +74,11 @@ class Engine:
             if self.binding and self.binding["session_id"] == session:
                 if (world, dimension, list(anchor)) != (self.binding["world_id"], self.binding["dimension"], self.binding["anchor"]):
                     raise Conflict("Session cannot change world or anchor")
+                self.last_mc_seen = self.clock()
                 return self.status()
             if self.computing.locked():
                 raise Conflict("Scene computing; retry binding shortly")
+            self.last_mc_seen = self.clock()
             self.binding = {"session_id": session, "world_id": world, "dimension": dimension, "anchor": list(anchor)}
             self.revision = 0
             self.meshes, self.instances, self.contributions = {}, {}, {}
@@ -214,9 +219,16 @@ class Engine:
         finally:
             self.computing.release()
 
+    def heartbeat(self, data):
+        with self.lock:
+            self.check(data['session_id'])
+            self.last_mc_seen = self.clock()
+            return self.status()
+
     def batch(self, session):
         with self.lock:
             self.check(session)
+            self.last_mc_seen = self.clock()
             if self.inflight:
                 return copy.deepcopy(self.inflight)
             operations = []
@@ -240,6 +252,7 @@ class Engine:
     def ack(self, data):
         with self.lock:
             self.check(data["session_id"])
+            self.last_mc_seen = self.clock()
             fingerprint = digest(data)
             if self.last_ack and data["batch_id"] == self.last_ack[0]:
                 if fingerprint != self.last_ack[1]:
@@ -270,6 +283,7 @@ class Engine:
             pending = sum(self.desired.get(p) != self.acknowledged.get(p) and p not in self.conflicts
                           for p in self.desired.keys() | self.acknowledged.keys()) if self.ready else 0
             return {"protocol": 1, "binding": self.binding, "revision": self.revision,
+                    "minecraft_online": self.last_mc_seen is not None and self.clock()-self.last_mc_seen <= 15,
                     "ready": self.ready, "computing": self.computing.locked(),
                     "target_blocks": len(self.desired), "owned_blocks": len(self.acknowledged),
                     "pending": pending, "conflicts": len(self.conflicts), "metrics": dict(self.metrics),

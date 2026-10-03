@@ -36,8 +36,9 @@ public final class SyncScreen extends Screen {
         g.centeredText(font,title,width/2,top,0xFFFFFFFF);
         String message=minecraft.getSingleplayerServer()==null?"仅支持本机单人世界":SU2MC.BRIDGE.status();
         String first=font.plainSubstrByWidth(message,panelWidth);
-        g.text(font,first,left,top+19,0xFF8DE2C5);
-        g.text(font,font.plainSubstrByWidth(message.substring(first.length()),panelWidth),left,top+31,0xFF8DE2C5);
+        int connectionColor=SU2MC.BRIDGE.connected()?0xFF8DE2C5:0xFFFF8A8A;
+        g.text(font,first,left,top+19,connectionColor);
+        g.text(font,font.plainSubstrByWidth(message.substring(first.length()),panelWidth),left,top+31,connectionColor);
         g.text(font,font.plainSubstrByWidth(SU2MC.BRIDGE.anchorDescription(),panelWidth),left,top+48,0xFFFFFFFF);
         g.text(font,"对应 SketchUp 模型全局原点 (0, 0, 0)",left,top+62,0xFFB5BFCD);
         g.text(font,font.plainSubstrByWidth(SU2MC.BRIDGE.counts(),panelWidth),left,top+76,0xFFB5BFCD);

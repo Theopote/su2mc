@@ -1,4 +1,4 @@
-# 0.5.0 实际预览协议
+# 0.5.1 实际预览协议
 
 本文件描述已实现接口。`protocol.md` 为后续完整方案，不是本次预览版的准确接口表。
 
@@ -19,7 +19,7 @@
 - instances 是 instance_id → {mesh_id, transform, color?} 字典；row-major 4×4，米制平移，作用于列向量。
 - deleted 是待移除 instance_id 列表。replace 为 true 时替换场景，在完整计算校验成功后才提交。
 - scale 是方块/米；origin 为固定 SU 米制原点；block 为许可的完整建筑方块 ID。
-- 0.5.0 SU 插件固定 origin=[0,0,0]，MC anchor 由工具拾取确认。映射为 anchor + scale × [SU.x, SU.z, -SU.y]，不按包围盒重新居中。
+- 0.5.1 SU 插件固定 origin=[0,0,0]，MC anchor 由工具拾取确认。映射为 anchor + scale × [SU.x, SU.z, -SU.y]，不按包围盒重新居中。
 - 最近一次 request_id 的相同内容重传幂等；内容不同或 base_revision 失配返回 409。
 
 批次结构为 `{type:"batch", batch_id, sequence, session_id, revision, operations}`。每项是 `{op:"set", pos:[x,y,z], block:"minecraft:white_concrete"}` 或 `{op:"release", pos:[x,y,z]}`。空队列返回 `{type:"idle", …status}`。
@@ -30,7 +30,7 @@ ACK 为 `{session_id, batch_id, results:["ok","conflict",…]}`，每项按操�
 
 MC 按 tick 最多执行 256 项操作且预算约 2 ms，不包含批次日志文件 I/O 耗时。操作和区块保存都不具备全批原子性。MC 当前没有多在途序列窗口；sequence 用于诊断，幂等依赖 batch_id 和保留 ACK。
 
-## 颜色增量（0.5.0）
+## 颜色增量（0.5.1）
 
 scene 可增加 mode="single"|"color"（默认 single）、palette=["stable"]（默认稳定完整方块），可选 all/full_cube/stone/wood/earth/terracotta/glass/metal/plants/lighting/functional/partial/fluids/concrete/wool/glazed_terracotta；多个分类为并集。colors 是每个三角形对应的 RGB 整数三元组或 null，长度须等于 triangles；instance.color 为组/组件继承的 RGB 或 null。缺失/空材质回退至 block。
 
@@ -39,3 +39,9 @@ mesh_colors={mesh_id:colors} 只替换已有网格的三角形颜色，不传几
 status 包含 palette_version、color_count、最多 32 条 color_matches（rgb、block、delta_e）。MC 接收器校验实际注册表的所有非空气原版方块，使用默认方块状态；放置前检查 canSurvive，放置后确认实际状态，不可放置的位置报告冲突。所有者仍保存 block_id，邻接连接形状变化可能产生冲突，尚未保存任意方块状态属性。
 
 status 新增 catalog_count（完整目录数量）、candidate_count（当前选择候选数）、palette_categories（id/label/count）。color_matches 新增 source，区分模型纹理、特殊纹理近似、生物群系染色近似和地图色近似。目录记录包含没有可见颜色的空气、屏障等，但 all 匹配集合只包含有代表色的条目。
+
+## HTTP 在线检测（0.5.1）
+
+POST /v1/heartbeat 请求 {session_id}；需原有 Bearer 认证，过期会话返回 409。bind、batch、ack、heartbeat 更新 MC 在线时间。status 的 minecraft_online 在 15 秒 lease 内为 true，超时为 false；GET status/health 不延长 lease。heartbeat 不改变 scene revision、目标方块、批次、确认或所有权。
+
+HTTP 连接失败与逻辑会话分开处理：MC 保留在途批次/ACK 并重新请求，暂停时也维持心跳。SU 对所有请求设取消看门狗；场景超时后保留 request_id 与提交内容，不能据本地超时判断核心未接受。Scene computing; retry 的 409 保留待提交请求；真正失配的会话/版本则重新读取状态并生成快照。

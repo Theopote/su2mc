@@ -28,7 +28,8 @@ if((s.palette_categories||[]).length && signature!==categorySignature){
  select.value=selected||'stable';categorySignature=signature;
 }
 document.getElementById('matches').textContent=(s.color_matches||[]).slice(0,6).map(m=>'RGB '+m.rgb.join(',')+' → '+m.block+' (ΔE '+m.delta_e+')').join('；');
-document.getElementById('badge').textContent=s.anchor?'游戏已绑定':s.core_ready?'服务已启动':'尚未连接';
+document.getElementById('badge').textContent=!s.core_ready?'服务未连接':s.anchor?(s.minecraft_online?'游戏在线':'游戏离线'):'等待游戏设点';
+document.getElementById('badge').style.color=(!s.core_ready||!s.minecraft_online)?'#ff8a8a':'#a9ead6';
 document.getElementById('anchor').textContent=s.anchor?'模型参考点：('+s.anchor.join(', ')+')':'模型参考点：等待游戏设点';
 document.getElementById('auto').textContent='自动同步：'+(s.auto?'开':'关');
 document.getElementById('auto').classList.toggle('active',s.auto);

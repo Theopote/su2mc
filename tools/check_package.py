@@ -11,7 +11,7 @@ import urllib.request
 import zipfile
 
 ROOT = Path(__file__).resolve().parents[1]
-VERSION = '0.5.0'
+VERSION = '0.5.1'
 
 
 def main():
@@ -78,10 +78,13 @@ def main():
                 assert result['color_matches'][0]['block'] == 'minecraft:stone'
                 assert result['metrics']['recomputed_instances'] == 1
                 assert len(result['palette_categories']) == 17
+                result = post('/v1/heartbeat', {'session_id':'package-test'})
+                assert result['minecraft_online'] is True and result['revision'] == 2
+                assert result['target_blocks'] == 1 and result['pending'] == 1
             finally:
                 process.terminate()
                 process.wait(timeout=10)
-        print('RBZ extracted core: background startup + authenticated native-Origin HTTP + color mapping passed')
+        print('RBZ extracted core: background startup + authenticated native-Origin HTTP + color mapping + heartbeat passed')
 
 
 if __name__ == '__main__':

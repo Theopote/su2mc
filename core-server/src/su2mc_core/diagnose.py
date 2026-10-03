@@ -9,7 +9,7 @@ def main():
     path = Path.home() / '.su2mc' / 'connection.json'
     print(f'Pairing file: {path}')
     if not path.exists():
-        print('NOT READY: pairing file missing. Run start-core.cmd and keep it open.')
+        print('NOT READY: pairing file missing. SketchUp SU2MC -> Start and connect.')
         return 1
     try:
         config = json.loads(path.read_text('utf-8'))
@@ -23,13 +23,15 @@ def main():
         with opener.open(request, timeout=3) as response:
             status = json.load(response)
         print(f'OK: authenticated core reachable on 127.0.0.1:{port}')
+        print(f"Core version: {status.get('core_version', 'unknown')}")
+        print(f"Minecraft online: {status.get('minecraft_online', 'unknown')}")
         binding = status.get('binding')
         if binding is None:
-            print('NEXT: Minecraft singleplayer -> tool right-click block -> confirm origin -> connect.')
+            print('NEXT: Minecraft singleplayer -> tool right-click block (sets reference and connects).')
         else:
             print(f"World binding present. Anchor: {binding.get('anchor')}")
             print(f"Scene revision: {status.get('revision')}; pending: {status.get('pending')}")
-            print('NEXT: SketchUp SU2MC -> check connection -> sync selected group.')
+            print('NEXT: SketchUp SU2MC -> Start and connect -> enable automatic sync.')
         return 0
     except urllib.error.HTTPError as error:
         print(f'FAILED: HTTP {error.code}. For 401, ensure both apps use this pairing file.')

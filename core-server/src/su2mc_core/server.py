@@ -57,7 +57,7 @@ def handler_factory(engine, token):
                         self.reply(413, {"error": "Request exceeds 8 MiB or is empty"})
                         return
                     data = json.loads(self.rfile.read(size))
-                    routes = {"/v1/bind": engine.bind, "/v1/scene": engine.scene, "/v1/ack": engine.ack}
+                    routes = {"/v1/bind": engine.bind, "/v1/scene": engine.scene, "/v1/ack": engine.ack, "/v1/heartbeat": engine.heartbeat}
                     if route.path not in routes:
                         self.reply(404, {"error": "Unknown endpoint"})
                         return
