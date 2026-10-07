@@ -2,9 +2,9 @@
 
 把 SketchUp 桌面版中的建筑模型，持续同步为 Minecraft Java Edition 中的方块模型。
 
-当前阶段：**0.6.0 开发预览版**。支持单方块和 CIELAB 材质颜色映射，完整扫描原版 1,286 个方块，1,279 个可见颜色候选；支持材质类别和形状/行为筛选。支持定义网格缓存、按时间片导出、HTTP 在线检测与断线重试；保留自动增量同步、手持同步工具与本机服务一键启动。安装器和纹理 UV 采样尚未实现。
+当前阶段：**0.6.0 开发预览版**。新增 Minecraft 参考点周围区域反向导入（半径滑动条、隐藏面剔除、贪婪合并）。支持单方块和 CIELAB 材质颜色映射，完整扫描原版 1,286 个方块，1,279 个可见颜色候选；支持材质类别和形状/行为筛选。支持定义网格缓存、按时间片导出、HTTP 在线检测与断线重试；保留自动增量同步、手持同步工具与本机服务一键启动。安装器和纹理 UV 采样尚未实现。
 
-先阅读 [安装与使用](docs/quickstart.md)、[验证记录](docs/validation.md) 和 [实际预览协议](docs/protocol-preview.md)。`docs/architecture.md`、`docs/protocol.md` 是长期设计，部分功能尚未实现。
+先阅读 [反向导入](docs/reverse-import.md)、[安装与使用](docs/quickstart.md)、[验证记录](docs/validation.md) 和 [实际预览协议](docs/protocol-preview.md)。`docs/architecture.md`、`docs/protocol.md` 是长期设计，部分功能尚未实现。
 
 开发版入口：SketchUp **SU2MC 工具条 → 启动并连接**；Minecraft 持工具右键方块设置模型参考点，右键空气或 **K** 打开面板。RBZ 已携带核心代码，后台启动仍需要 Python 3.12。
 

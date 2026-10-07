@@ -9,6 +9,7 @@ import net.minecraft.network.chat.Component;
 import java.util.function.BiConsumer;
 import java.util.UUID;
 import net.minecraft.server.MinecraftServer;
+import org.jspecify.annotations.NonNull;
 
 public final class SyncScreen extends Screen {
     private int left, top, panelWidth;
@@ -24,9 +25,7 @@ public final class SyncScreen extends Screen {
         addRenderableWidget(Button.builder(Component.literal("返回游戏设置参考点"), b -> SU2MCClient.beginPick()).bounds(left+half+8,top+92,half,20).build());
         addRenderableWidget(Button.builder(Component.literal("暂停 / 继续生成"), b -> onServer((s,p)->SU2MC.BRIDGE.togglePause())).bounds(left,top+118,half,20).build());
         addRenderableWidget(Button.builder(Component.literal("返回游戏"), b -> onClose()).bounds(left+half+8,top+118,half,20).build());
-        positionMode=addRenderableWidget(Button.builder(Component.literal("拾取位置："+(SU2MC.BRIDGE.referenceAbove()?"上方一格":"方块本身")), b -> {
-            onServer((s,p)->SU2MC.BRIDGE.toggleReferenceAbove());
-        }).bounds(left,top+144,panelWidth,20).build());
+        positionMode=addRenderableWidget(Button.builder(Component.literal("拾取位置："+(SU2MC.BRIDGE.referenceAbove()?"上方一格":"方块本身")), b -> onServer((s, p)->SU2MC.BRIDGE.toggleReferenceAbove())).bounds(left,top+144,panelWidth,20).build());
         addRenderableWidget(new AbstractSliderButton(left,top+170,half,20,Component.empty(),(exportRadius-1)/15.0) {
             { updateMessage(); }
             @Override protected void updateMessage() { setMessage(Component.literal("导出半径："+(1+(int)Math.round(value*15))+" 格")); }
@@ -40,7 +39,7 @@ public final class SyncScreen extends Screen {
         var server = minecraft.getSingleplayerServer();
         if(server!=null && minecraft.player!=null) { UUID id=minecraft.player.getUUID(); server.execute(()->action.accept(server,id)); }
     }
-    @Override public void extractRenderState(GuiGraphicsExtractor g,int mx,int my,float delta) {
+    @Override public void extractRenderState(@NonNull GuiGraphicsExtractor g, int mx, int my, float delta) {
         super.extractRenderState(g,mx,my,delta);
         positionMode.setMessage(Component.literal("下次拾取："+(SU2MC.BRIDGE.referenceAbove()?"上方一格":"方块本身")));
         g.centeredText(font,title,width/2,top,0xFFFFFFFF);

@@ -556,7 +556,7 @@ module SU2MC
     end
 
     def collect(entity, parent_transform, path, meshes, instances, adjustment = IDENTITY, inherited = nil)
-      return if entity.get_attribute('SU2MC', 'reverse_import', false)
+      return if entity.get_attribute('SU2MC', 'reverse_import', false) && !(@scope == 'selection' && @roots.include?(entity)) && !(@scope == 'selection' && @roots.include?(entity))
       return if entity.hidden? || !layer_visible?(entity.layer)
       definition = entity.definition
       transform = parent_transform * adjustment * entity.transformation
