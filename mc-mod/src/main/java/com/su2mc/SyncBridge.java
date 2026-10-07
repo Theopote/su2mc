@@ -183,7 +183,7 @@ public final class SyncBridge {
             ServerPlayer player=prepareWorld(target,playerId);
             if (!player.getMainHandItem().is(SyncTool.ITEM) && !player.getOffhandItem().is(SyncTool.ITEM)) throw new IOException("请手持 SU2MC 同步工具");
             HitResult hit=player.pick(player.blockInteractionRange(),1.0f,false);
-            if (candidate==null || !(hit instanceof BlockHitResult blockHit) || hit.getType()!=HitResult.Type.BLOCK || !blockHit.getBlockPos().equals(candidate))
+            if (!(hit instanceof BlockHitResult blockHit) || hit.getType() != HitResult.Type.BLOCK || !blockHit.getBlockPos().equals(candidate))
                 throw new IOException("目标已变化或超出拾取距离，请重新拾取");
             BlockPos selected=referenceAbove?candidate.above():candidate;
             if (!level.isInWorldBounds(selected) || !level.getWorldBorder().isWithinBounds(selected)) throw new IOException("坐标超出世界边界");
