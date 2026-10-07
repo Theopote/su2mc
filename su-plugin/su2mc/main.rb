@@ -4,11 +4,12 @@ require 'json'
 require 'digest'
 require 'securerandom'
 require_relative 'service'
+require_relative 'reverse'
 
 module SU2MC
   METERS = 0.0254
   IDENTITY = Geom::Transformation.new
-  VERSION = '0.5.1'
+  VERSION = '0.6.0'
 
   class Changes < Sketchup::ModelObserver
     def onTransactionCommit(_model); SU2MC.changed; end
@@ -359,6 +360,7 @@ module SU2MC
           @starting = true; launch_service('UPGRADE')
         else
           accept_status(data, quiet: true)
+          receive_reverse(data['reverse_pending']) if data['reverse_pending']
         end
       end
     end
@@ -554,6 +556,7 @@ module SU2MC
     end
 
     def collect(entity, parent_transform, path, meshes, instances, adjustment = IDENTITY, inherited = nil)
+      return if entity.get_attribute('SU2MC', 'reverse_import', false)
       return if entity.hidden? || !layer_visible?(entity.layer)
       definition = entity.definition
       transform = parent_transform * adjustment * entity.transformation

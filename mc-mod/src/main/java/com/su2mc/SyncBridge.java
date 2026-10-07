@@ -61,6 +61,49 @@ public final class SyncBridge {
     private UUID referencePlayer;
     private volatile boolean referenceAbove;
     private volatile String anchorDescription = "模型参考点：尚未设置";
+    private JsonObject reverseUpload;
+    private JsonArray reverseBlocks;
+    private int reverseRadius, reverseCursor;
+    private volatile String reverseStatus = "导出后 SketchUp 自动接收；特殊形状按体素近似";
+    private volatile boolean reverseScanning;
+    private String reverseSentId;
+    public String reverseStatus() { return reverseStatus; }
+
+    public void exportArea(MinecraftServer target, UUID playerId, int radius) {
+        if (target != server || !connected() || anchor == null) { reverseStatus="请先设置参考点并连接服务"; return; }
+        var player=target.getPlayerList().getPlayer(playerId);
+        if (player==null || player.level()!=level) { reverseStatus="请回到已绑定维度"; return; }
+        if (reverseScanning || reverseUpload!=null || busy || batch!=null || ack!=null || pendingCount>0) { reverseStatus="正在处理，请等待生成或上次导出完成"; return; }
+        if (radius<1 || radius>16) { reverseStatus="导出半径必须为 1–16 格"; return; }
+        reverseRadius=radius; reverseCursor=0; reverseBlocks=new JsonArray(); reverseScanning=true;
+        reverseStatus="正在分帧扫描方块…";
+    }
+
+    private void scanReverseTick() {
+        int side=2*reverseRadius+1, total=side*side*side;
+        long deadline=System.nanoTime()+2_000_000;
+        int processed=0;
+        while(reverseCursor<total && processed++<1024 && System.nanoTime()<deadline) {
+            int index=reverseCursor++;
+            int x=index%side-reverseRadius, y=(index/side)%side-reverseRadius, z=index/(side*side)-reverseRadius;
+            BlockPos p=anchor.offset(x,y,z);
+            if (!level.isInWorldBounds(p)) continue;
+            if (!level.hasChunkAt(p)) { reverseScanning=false; reverseBlocks=null; reverseStatus="范围包含未加载区块，请缩小范围或靠近参考点"; return; }
+            BlockState state=level.getBlockState(p);
+            if (state.isAir()) continue;
+            JsonObject entry=new JsonObject(); entry.add("pos",xyz(new BlockPos(x,y,z)));
+            entry.addProperty("block",BuiltInRegistries.BLOCK.getKey(state.getBlock()).toString());
+            entry.addProperty("opaque",state.canOcclude() && state.isCollisionShapeFullBlock(level,p));
+            reverseBlocks.add(entry);
+        }
+        reverseStatus="扫描方块 "+reverseCursor+" / "+total;
+        if (reverseCursor==total) {
+            reverseScanning=false; reverseUpload=new JsonObject();
+            reverseUpload.addProperty("session_id",session); reverseUpload.addProperty("job_id",UUID.randomUUID().toString());
+            reverseUpload.addProperty("radius",reverseRadius); reverseUpload.add("blocks",reverseBlocks); reverseBlocks=null;
+            reverseStatus="正在合并表面并发送到 SketchUp…";
+        }
+    }
 
     public String status() { return status; }
     static boolean supportsBlock(String id) { return ALLOWED.contains(id); }
@@ -88,6 +131,7 @@ public final class SyncBridge {
             if (port < 1 || port > 65535 || token.length() < 16) throw new IOException("配对配置无效");
             session = UUID.randomUUID().toString();
             generation++;
+            reverseScanning=false; reverseBlocks=null; reverseUpload=null; reverseSentId=null;
             batch = null; ack = null; cursor = 0;
             ownedCount = owned.size(); conflictCount = 0; pendingCount = 0;
             save(null);
@@ -168,6 +212,7 @@ public final class SyncBridge {
 
     public void stop(MinecraftServer target) {
         if (target != server) return;
+        reverseScanning=false; reverseBlocks=null; reverseUpload=null; reverseSentId=null;
         generation++; connected = false; reachable = false; busy = false; paused = false;
         // The write-ahead journal already describes an unfinished batch.
         server = null; level = null; batch = null; ack = null;
@@ -179,6 +224,7 @@ public final class SyncBridge {
 
     public void tick(MinecraftServer target) {
         if (target != server) return;
+        if (reverseScanning) scanReverseTick();
         if (connected && !busy && batch==null && ack==null && System.currentTimeMillis()>=nextPairingCheck) {
             nextPairingCheck=System.currentTimeMillis()+3000;
             try {
@@ -200,6 +246,15 @@ public final class SyncBridge {
         }
         if (batch != null && ack == null && !paused) applyTick();
         if (busy || System.currentTimeMillis() < nextPoll) return;
+        if (reverseScanning) return;
+        if (reverseUpload!=null) {
+            request("/v1/reverse",reverseUpload,reply->{
+                reverseSentId=reply.get("job_id").getAsString();
+                reverseUpload=null;
+                reverseStatus="已发送："+reply.getAsJsonObject("stats").get("merged_faces").getAsInt()+" 个合并面，等待 SketchUp 接收";
+            });
+            return;
+        }
         if (ack != null) {
             request("/v1/ack", ack, reply -> { ack = null; batch = null; readCounts(reply); });
         } else if (batch == null && !paused) {
@@ -228,6 +283,9 @@ public final class SyncBridge {
     }
 
     private void readCounts(JsonObject reply) {
+        if (reverseSentId!=null && reply.has("reverse_pending") && reply.get("reverse_pending").isJsonNull()) {
+            reverseSentId=null; reverseStatus="SketchUp 已接收，可在 SketchUp 撤销本次导入";
+        }
         pendingCount = reply.get("pending").getAsInt();
         conflictCount = reply.get("conflicts").getAsInt();
         ownedCount = owned.size();
@@ -340,7 +398,7 @@ public final class SyncBridge {
         URI uri = URI.create("http://127.0.0.1:"+port+path);
         CompletableFuture.supplyAsync(() -> {
             try {
-                HttpRequest.Builder b = HttpRequest.newBuilder(uri).timeout(Duration.ofSeconds(10)).header("Authorization", "Bearer "+requestToken);
+                HttpRequest.Builder b = HttpRequest.newBuilder(uri).timeout(Duration.ofSeconds(path.equals("/v1/reverse")?60:10)).header("Authorization", "Bearer "+requestToken);
                 if(body!=null) b.header("Content-Type","application/json").POST(HttpRequest.BodyPublishers.ofString(JSON.toJson(body))); else b.GET();
                 HttpResponse<String> response = http.send(b.build(), HttpResponse.BodyHandlers.ofString());
                 if(response.statusCode()!=200) throw new IOException("HTTP "+response.statusCode()+": "+response.body().substring(0,Math.min(response.body().length(),180)));
@@ -352,6 +410,9 @@ public final class SyncBridge {
             if(error!=null) {
                 reachable=false;
                 String detail=concise(error);
+                if (path.equals("/v1/reverse") && (detail.startsWith("HTTP 400") || detail.startsWith("HTTP 413") || detail.startsWith("HTTP 409"))) {
+                    reverseUpload=null; reverseStatus="导出被拒绝："+detail; reachable=true; return;
+                }
                 if(detail.startsWith("HTTP 409") || detail.startsWith("HTTP 401")) {
                     connected=false;
                     automaticConnect=batch==null && ack==null;

@@ -57,7 +57,8 @@ def handler_factory(engine, token):
                         self.reply(413, {"error": "Request exceeds 8 MiB or is empty"})
                         return
                     data = json.loads(self.rfile.read(size))
-                    routes = {"/v1/bind": engine.bind, "/v1/scene": engine.scene, "/v1/ack": engine.ack, "/v1/heartbeat": engine.heartbeat}
+                    routes = {"/v1/bind": engine.bind, "/v1/scene": engine.scene, "/v1/ack": engine.ack, "/v1/heartbeat": engine.heartbeat,
+                              "/v1/reverse": engine.reverse_upload, "/v1/reverse/ack": engine.reverse_ack}
                     if route.path not in routes:
                         self.reply(404, {"error": "Unknown endpoint"})
                         return
@@ -66,6 +67,8 @@ def handler_factory(engine, token):
                     result = engine.status()
                 elif route.path == "/v1/batch":
                     result = engine.batch(parse_qs(route.query).get("session", [""])[0])
+                elif route.path == '/v1/reverse':
+                    result = engine.reverse_get(parse_qs(route.query).get('session', [''])[0])
                 else:
                     self.reply(404, {"error": "Unknown endpoint"})
                     return

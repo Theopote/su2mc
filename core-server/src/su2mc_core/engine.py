@@ -10,6 +10,7 @@ import time
 from .geometry import MAX_TESTS, MAX_VOXELS, validate_mesh, vector, voxelize
 from .colors import FAMILIES, DEFAULT_PALETTE, candidates, nearest, rgb
 from .palette import PALETTE, PALETTE_VERSION, CATALOG, CATEGORY_LABELS, CATEGORY_BLOCKS
+from .reverse import mesh_area
 
 IDENTITY = [1,0,0,0, 0,1,0,0, 0,0,1,0, 0,0,0,1]
 BLOCKS = {block for block, entry in CATALOG.items() if not entry['air']}
@@ -34,6 +35,9 @@ class Engine:
     def __init__(self, clock=None):
         self.clock = clock or time.monotonic
         self.last_mc_seen = None
+        self.reverse_job = None
+        self.reverse_receipt = None
+        self.reverse_computing = threading.Lock()
         self.lock = threading.RLock()
         self.computing = threading.Lock()
         self.binding = None
@@ -80,6 +84,8 @@ class Engine:
                 raise Conflict("Scene computing; retry binding shortly")
             self.last_mc_seen = self.clock()
             self.binding = {"session_id": session, "world_id": world, "dimension": dimension, "anchor": list(anchor)}
+            self.reverse_job = None
+            self.reverse_receipt = None
             self.revision = 0
             self.meshes, self.instances, self.contributions = {}, {}, {}
             self.settings, self.last_request, self.last_ack = None, None, None
@@ -278,11 +284,65 @@ class Engine:
             self.inflight = None
             return self.status()
 
+    def reverse_upload(self, data):
+        session = data['session_id']
+        job_id = data['job_id']
+        if not isinstance(job_id, str) or not 1 <= len(job_id) <= 80:
+            raise ValueError('Invalid export job ID')
+        fingerprint = digest(data)
+        with self.lock:
+            self.check(session)
+            if self.reverse_receipt and self.reverse_receipt['session_id'] == session and self.reverse_receipt['job_id'] == job_id:
+                if self.reverse_receipt['digest'] != fingerprint:
+                    raise Conflict('Export job ID reused with different data')
+                return {'job_id': job_id, 'stats': self.reverse_receipt['stats']}
+            if self.reverse_job and self.reverse_job['session_id'] == session:
+                if self.reverse_job['job_id'] == job_id:
+                    return {'job_id': job_id, 'stats': self.reverse_job['stats']}
+                raise Conflict('A reverse import is awaiting SketchUp receipt')
+            binding = dict(self.binding)
+        if not self.reverse_computing.acquire(blocking=False):
+            raise Conflict('Reverse export computing; retry')
+        try:
+            result = mesh_area(data)
+            with self.lock:
+                self.check(session)
+                if self.reverse_receipt and self.reverse_receipt['job_id'] == job_id:
+                    if self.reverse_receipt['digest'] != fingerprint:
+                        raise Conflict('Export job ID reused with different data')
+                    return {'job_id': job_id, 'stats': self.reverse_receipt['stats']}
+                if self.reverse_job:
+                    if self.reverse_job['job_id'] != job_id or self.reverse_receipt['digest'] != fingerprint:
+                        raise Conflict('A reverse import is awaiting SketchUp receipt')
+                    return {'job_id': job_id, 'stats': self.reverse_job['stats']}
+                self.reverse_job = {**result, 'job_id': job_id, 'session_id': session,
+                                    'anchor': binding['anchor'], 'dimension': binding['dimension']}
+                self.reverse_receipt = {'job_id': job_id, 'session_id': session, 'digest': fingerprint, 'stats': result['stats']}
+                self.last_mc_seen = self.clock()
+            return {'job_id': job_id, 'stats': result['stats']}
+        finally:
+            self.reverse_computing.release()
+
+    def reverse_get(self, session):
+        with self.lock:
+            self.check(session)
+            job = self.reverse_job
+            return dict(job) if job and job['session_id'] == session else {'job_id': None}
+
+    def reverse_ack(self, data):
+        with self.lock:
+            self.check(data['session_id'])
+            if self.reverse_job and self.reverse_job['job_id'] != data['job_id']:
+                raise Conflict('Reverse job changed')
+            self.reverse_job = None
+            return {'received': True}
+
     def status(self):
         with self.lock:
             pending = sum(self.desired.get(p) != self.acknowledged.get(p) and p not in self.conflicts
                           for p in self.desired.keys() | self.acknowledged.keys()) if self.ready else 0
             return {"protocol": 1, "binding": self.binding, "revision": self.revision,
+                    "reverse_pending": self.reverse_job['job_id'] if self.reverse_job and self.reverse_job['session_id'] == self.binding['session_id'] else None,
                     "minecraft_online": self.last_mc_seen is not None and self.clock()-self.last_mc_seen <= 15,
                     "ready": self.ready, "computing": self.computing.locked(),
                     "target_blocks": len(self.desired), "owned_blocks": len(self.acknowledged),
