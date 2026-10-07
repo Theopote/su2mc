@@ -2,6 +2,7 @@ package com.su2mc;
 
 import com.google.gson.*;
 import net.minecraft.core.BlockPos;
+import net.minecraft.core.SectionPos;
 import net.minecraft.core.registries.BuiltInRegistries;
 import net.minecraft.resources.Identifier;
 import net.minecraft.server.MinecraftServer;
@@ -79,6 +80,13 @@ public final class SyncBridge {
         reverseStatus="正在分帧扫描方块…";
     }
 
+    /** Query the server chunk cache without requesting chunk loading/generation. */
+    private boolean hasLoadedChunk(BlockPos pos) {
+        return level.getChunkSource().hasChunk(
+            SectionPos.blockToSectionCoord(pos.getX()),
+            SectionPos.blockToSectionCoord(pos.getZ()));
+    }
+
     private void scanReverseTick() {
         int side=2*reverseRadius+1, total=side*side*side;
         long deadline=System.nanoTime()+2_000_000;
@@ -88,7 +96,7 @@ public final class SyncBridge {
             int x=index%side-reverseRadius, y=(index/side)%side-reverseRadius, z=index/(side*side)-reverseRadius;
             BlockPos p=anchor.offset(x,y,z);
             if (!level.isInWorldBounds(p)) continue;
-            if (!level.hasChunkAt(p)) { reverseScanning=false; reverseBlocks=null; reverseStatus="范围包含未加载区块，请缩小范围或靠近参考点"; return; }
+            if (!hasLoadedChunk(p)) { reverseScanning=false; reverseBlocks=null; reverseStatus="范围包含未加载区块，请缩小范围或靠近参考点"; return; }
             BlockState state=level.getBlockState(p);
             if (state.isAir()) continue;
             JsonObject entry=new JsonObject(); entry.add("pos",xyz(new BlockPos(x,y,z)));
@@ -164,7 +172,7 @@ public final class SyncBridge {
                 owned.put(pos(entry.getAsJsonArray("pos")),id);
             }
             if (saved.has("pending")) recover(saved.getAsJsonObject("pending"));
-            owned.entrySet().removeIf(e->level.hasChunkAt(e.getKey()) && level.getBlockState(e.getKey()).isAir());
+            owned.entrySet().removeIf(e->hasLoadedChunk(e.getKey()) && level.getBlockState(e.getKey()).isAir());
         } else worldId=UUID.randomUUID().toString();
         worldLoaded=true; ownedCount=owned.size(); updateAnchorDescription();
         return player;
@@ -332,7 +340,7 @@ public final class SyncBridge {
 
     private boolean eligible(JsonObject op) {
         BlockPos p = pos(op.getAsJsonArray("pos"));
-        if (!level.isInWorldBounds(p) || !level.getWorldBorder().isWithinBounds(p) || !level.hasChunkAt(p)) return false;
+        if (!level.isInWorldBounds(p) || !level.getWorldBorder().isWithinBounds(p) || !hasLoadedChunk(p)) return false;
         BlockState actual = level.getBlockState(p);
         String previous = owned.get(p);
         if (previous != null) return actual.equals(state(previous));
@@ -358,7 +366,7 @@ public final class SyncBridge {
         for (int i = 0; i < ops.size(); i++) {
             if (!checks.get(i).getAsBoolean()) continue;
             JsonObject op = ops.get(i).getAsJsonObject(); BlockPos p = pos(op.getAsJsonArray("pos"));
-            if (!level.hasChunkAt(p)) throw new IOException("存在中断批次，请靠近上次生成位置后连接");
+            if (!hasLoadedChunk(p)) throw new IOException("存在中断批次，请靠近上次生成位置后连接");
             BlockState current = level.getBlockState(p);
             if (op.get("op").getAsString().equals("release")) {
                 if (current.isAir()) owned.remove(p);
