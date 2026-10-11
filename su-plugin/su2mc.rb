@@ -1,4 +1,6 @@
 # frozen_string_literal: true
+# Copyright (c) 2026 SU2MC Contributors
+# MIT License - see LICENSE file for details
 require 'sketchup.rb'
 require 'extensions.rb'
 

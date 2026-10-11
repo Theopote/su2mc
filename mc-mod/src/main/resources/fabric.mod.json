@@ -7,7 +7,7 @@
 	"authors": [
 		"SU2MC"
 	],
-	"license": "CC0-1.0",
+	"license": "MIT",
 	"icon": "assets/su2mc/icon.png",
 	"environment": "*",
 	"entrypoints": {

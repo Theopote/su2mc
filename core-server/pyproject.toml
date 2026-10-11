@@ -8,6 +8,8 @@ version = "0.5.1"
 description = "Local SketchUp to Minecraft incremental voxel bridge"
 requires-python = ">=3.12"
 dependencies = []
+license = {text = "MIT"}
+readme = "../README.md"
 
 [project.scripts]
 su2mc-core = "su2mc_core.server:main"
