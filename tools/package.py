@@ -20,6 +20,8 @@ def main():
         if metadata["version"] != VERSION:
             raise SystemExit("JAR version mismatch; rebuild before packaging")
         for name in ("com/su2mc/SyncTool.class", "com/su2mc/client/SyncScreen.class",
+                     "com/su2mc/client/SyncPanelOverlay.class", "com/su2mc/client/mixin/MouseHandlerMixin.class",
+                     "com/su2mc/client/mixin/KeyboardHandlerMixin.class", "su2mc.client.mixins.json",
                      "assets/su2mc/items/sync_tool.json", "assets/su2mc/models/item/sync_tool.json"):
             archive.getinfo(name)
     shutil.copy2(jar, OUTPUT / jar.name)

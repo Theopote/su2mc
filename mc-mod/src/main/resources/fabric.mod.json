@@ -1,27 +1,33 @@
 {
-	"schemaVersion": 1,
-	"id": "su2mc",
-	"version": "${version}",
-	"name": "SU2MC",
-	"description": "Incrementally synchronize SketchUp models into a local Minecraft world.",
-	"authors": [
-		"SU2MC"
-	],
-	"license": "MIT",
-	"icon": "assets/su2mc/icon.png",
-	"environment": "*",
-	"entrypoints": {
-		"main": [
-			"com.su2mc.SU2MC"
-		],
-		"client": [
-			"com.su2mc.client.SU2MCClient"
-		]
-	},
-	"depends": {
-		"fabricloader": ">=0.19.5",
-		"minecraft": "~26.3",
-		"java": ">=25",
-		"fabric-api": "*"
-	}
+  "schemaVersion": 1,
+  "id": "su2mc",
+  "version": "${version}",
+  "name": "SU2MC",
+  "description": "Incrementally synchronize SketchUp models into a local Minecraft world.",
+  "authors": [
+    "SU2MC"
+  ],
+  "license": "MIT",
+  "icon": "assets/su2mc/icon.png",
+  "environment": "*",
+  "entrypoints": {
+    "main": [
+      "com.su2mc.SU2MC"
+    ],
+    "client": [
+      "com.su2mc.client.SU2MCClient"
+    ]
+  },
+  "depends": {
+    "fabricloader": ">=0.19.5",
+    "minecraft": "~26.3",
+    "java": ">=25",
+    "fabric-api": "*"
+  },
+  "mixins": [
+    {
+      "config": "su2mc.client.mixins.json",
+      "environment": "client"
+    }
+  ]
 }

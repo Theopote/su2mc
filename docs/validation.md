@@ -1,3 +1,10 @@
+# 0.6.0 Minecraft 侧栏修订验证（2026-10-13）
+
+- 输入状态检查通过：UI/游戏归属、跨边界释放、拖动捕获、Esc 重复事件与关闭清理。
+- 原生 Minecraft 26.3 / Fabric 0.19.5 客户端加载生产鼠标/键盘 Mixin 成功；1280×720、640×360、320×240 GUI 坐标尺寸下四分之一宽度与控件边界及滚动检查通过。结果 .su2mc/panel-runtime/panel-runtime-result.json。
+- Fabric Client GameTest 独立单人世界通过：HUD 不安装全屏 Screen、释放光标、中键专用视角、UI 内外键盘路由、进入 UI 释放 held W、滑条拖出面板变为半径16但不攻击、Esc 关闭恢复抓鼠且不打开暂停菜单。结果 .su2mc/panel-gametest/panel-gametest-result.json；截图 screenshots/0000_su2mc-left-sidebar.png。测试模组不进入发布 JAR，不使用实际世界或核心服务。
+- Fabric 发布构建、打包检查与提取 RBZ 核心检查通过；发布 JAR 不含测试模组。再次 GameTest 验证工具重复使用不会关闭已打开侧栏。此次仅需更新 JAR；协议与 RBZ/核心版本仍为 0.6.0。普通游戏中的其他模组兼容性、自由鼠标射线拾取不在本次验证范围。
+
 # 0.6.0 反向导入验证（2026-10-08）
 
 - 46 项 Python 测试通过；新增 8 项几何/隐藏面/法线/色彩边界/范围/面数/幂等/认证 HTTP 测试。10×10×1 墙体 240 暴露小面合并为 6 个矩形面；空腔保留内壁。

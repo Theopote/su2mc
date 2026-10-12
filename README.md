@@ -10,6 +10,8 @@
 
 先阅读 [反向导入](docs/reverse-import.md)、[安装与使用](docs/quickstart.md)、[验证记录](docs/validation.md) 和 [实际预览协议](docs/protocol-preview.md)。`docs/architecture.md`、`docs/protocol.md` 是长期设计，部分功能尚未实现。
 
+Minecraft 界面现为左侧四分之一宽度的 HUD 面板，鼠标内外分配 UI/游戏操作，面板外按住中键转视角。详见 [侧栏交互](docs/minecraft-sidebar.md)。
+
 开发版入口：SketchUp **SU2MC 工具条 → 启动并连接**；Minecraft 持工具右键方块设置模型参考点，右键空气或 **K** 打开面板。RBZ 已携带核心代码，后台启动仍需要 Python 3.12。
 
 ## 产品目标
