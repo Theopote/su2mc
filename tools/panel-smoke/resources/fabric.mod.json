@@ -1,0 +1,1 @@
+{"schemaVersion": 1, "id": "su2mc_panel_smoke", "version": "1", "name": "Isolated SU2MC sidebar smoke test", "environment": "client", "entrypoints": {"client": ["com.su2mc.smoke.PanelRuntimeSmoke"], "fabric-client-gametest": ["com.su2mc.smoke.PanelGameTest"]}}

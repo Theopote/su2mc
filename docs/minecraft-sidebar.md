@@ -1,0 +1,27 @@
+# Minecraft 左侧栏（0.6.0 界面修订）
+
+面板为 HUD 叠加层，占 GUI 宽度的四分之一，贴在屏幕左侧，背景仅覆盖面板范围，不暂停游戏或模糊整个世界。更新 JAR 即可，RBZ 和核心协议仍为 0.6.0。
+
+- 按 K 打开/关闭，用工具右键空气打开；Esc 关闭面板，避免同一次 Esc 再打开暂停菜单。
+- 鼠标在面板范围内时，键盘/鼠标操作 UI；滚轮翻页，Tab / Enter 和方向键操作控件。窄窗口或较大的 GUI 比例下内容可滚动，键盘焦点会自动滚入可见区域。
+- 鼠标在面板范围外时，键盘和左右键进入原版游戏交互，滚轮切换快捷栏。视角仍按中心准星瞄准，点击不是自由鼠标射线拾取。
+- 面板打开期间，只有在面板外按住中键并拖动才转动视角；中键不再拾取方块。沿用游戏鼠标灵敏度和 X/Y 反转设置。
+- UI 内开始的滑条拖动，即使移出面板，也由 UI 持续接收直到释放，不变成攻击/放置。
+- 鼠标移入面板会释放游戏按下状态。此前按住的键直到释放都不再发送游戏动作，移出后需重新按键，避免粘住移动/攻击。
+- 打开背包、聊天等原版界面、离开世界或失去窗口焦点时关闭侧栏。关闭后恢复原版鼠标控制；其他原版 Screen 优先。
+
+交互参考 F:/development/formacraft-1.21.10 的 HUD InputRouter 和 MouseMixin 思路，按 Minecraft 26.3 的输入 API 独立实现。26.3 使用 SDL 的按钮/键码，未复制旧 GLFW 编号。布局沿 GUI 缩放坐标计算，在整除时四分之一、其余仅有像素取整误差。
+
+实现文件：SyncPanelOverlay.java 管理生命周期和事件路由；PanelInputState.java 跟踪按下/释放归属；SyncScreen.java 仅作为控件容器，不传给 gui.setScreen；两个客户端 Mixin 拦截鼠标和键盘输入。客户端 Mixin 配置不加载至专用服务器。
+
+开发验证命令（项目根目录）：
+
+```powershell
+javac -d .su2mc/panel-input-test mc-mod/src/client/java/com/su2mc/client/PanelInputState.java tools/PanelInputSmoke.java
+java -cp .su2mc/panel-input-test PanelInputSmoke
+cd mc-mod
+.\gradlew.bat runPanelSmoke -I ../tools/panel-smoke/smoke.gradle
+.\gradlew.bat runPanelGameTest -I ../tools/panel-smoke/smoke.gradle
+```
+
+运行目录分别为 .su2mc/panel-runtime 与 .su2mc/panel-gametest，测试模组不会进入发布 JAR。GameTest 创建独立临时单人世界并按 SDK 测试输入；不读取用户现有世界或连接核心。

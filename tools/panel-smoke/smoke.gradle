@@ -1,0 +1,24 @@
+allprojects {
+    afterEvaluate { p ->
+        if (p.plugins.hasPlugin('net.fabricmc.fabric-loom')) {
+            p.sourceSets.create('panelSmoke') {
+                java.srcDir p.file('../tools/panel-smoke/src')
+                resources.srcDir p.file('../tools/panel-smoke/resources')
+                compileClasspath += p.sourceSets.client.compileClasspath + p.sourceSets.client.output + p.sourceSets.main.output
+                runtimeClasspath += p.sourceSets.client.runtimeClasspath + p.sourceSets.client.output + p.sourceSets.main.output
+            }
+            p.loom.mods.create('su2mc_panel_smoke') { sourceSet p.sourceSets.panelSmoke }
+            p.loom.runs.create('panelGameTest') {
+                client()
+                source p.sourceSets.panelSmoke
+                runDir '../.su2mc/panel-gametest'
+                vmArg '-Dfabric.client.gametest=true'
+            }
+            p.loom.runs.create('panelSmoke') {
+                client()
+                source p.sourceSets.panelSmoke
+                runDir '../.su2mc/panel-runtime'
+            }
+        }
+    }
+}
