@@ -1,3 +1,13 @@
+# 0.7.0 实际协议变化
+
+以下历史协议草案中的增量删除/所有权替换规则已被替代。当前实现使用 server.py 的 /v1/scene、/v1/batch、/v1/ack。
+
+每个新 scene 请求重新排入完整 desired 位置，只有 set 操作，没有 release。相同 request_id 重试幂等；不同 request_id 即使内容不变，也重新提交。MC 仅允许空气位置写入，ACK 分为 ok（放置）、skipped（非空气）和 conflict（位置不可用/放置失败）。跨版本须同时更新 SU、核心与 MC。
+
+反向 POST /v1/reverse 支持 radius 1–64、palette:[{block,opaque}]、runs:[[start,length,palette_index]]。线性索引 x 最快、y 次之、z 最慢，从 (-radius,-radius,-radius) 开始；空气不编码，游程按起点排序且不得重叠。老 blocks 格式仍支持。新 job_id 产生新导入组，原 job_id 重试不重复导入。
+
+---
+
 # 通信协议 v0.1 草案
 
 这是长期实现约定草案。接口稳定后补 JSON Schema 和 Ruby/Python/Java 共用样例测试。

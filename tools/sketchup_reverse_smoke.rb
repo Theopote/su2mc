@@ -54,9 +54,12 @@ module SU2MCReverseSmoke
         raise 'Duplicate import' unless result==group && @model.entities.grep(Sketchup::Group).length==before
         @checks << 'receipt clears queue and duplicate receipt does not add group'
         meshes={}; instances={}
+        SU2MC.instance_variable_set(:@slice_deadline, SU2MC.monotonic+60)
+        SU2MC.instance_variable_set(:@used_cache_keys, {})
+        SU2MC.instance_variable_set(:@export_hashes, {})
         SU2MC.collect(group,SU2MC::IDENTITY,[],meshes,instances)
-        raise 'Import echoed' unless meshes.empty? && instances.empty?
-        @checks << 'imported group excluded from forward collection'
+        raise 'Visible import missing from full collection' if meshes.empty? || instances.empty?
+        @checks << 'visible imported group included in full forward collection'
         @model.undo
         raise 'Undo failed' if group.valid?
         @checks << 'entire import undone in one operation'

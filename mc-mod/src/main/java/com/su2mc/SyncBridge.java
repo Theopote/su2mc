@@ -41,10 +41,60 @@ public final class SyncBridge {
     private final ExecutorService io = Executors.newSingleThreadExecutor(r -> {
         Thread t = new Thread(r, "su2mc-http"); t.setDaemon(true); return t;
     });
+    private final Map<BlockPos,String> undoBlocks = new LinkedHashMap<>();
+    private String undoStamp;
+    private volatile int undoCount;
+    private volatile boolean undoRunning, undoRequested;
+    private Iterator<Map.Entry<BlockPos,String>> undoIterator;
+    private int undoRemoved, undoPreserved;
+    private volatile String undoStatus="仅撤销最近一次实际新增的模型方块";
+    public String undoStatus() { return undoStatus; }
+    public boolean canUndo() { return undoCount>0 && !undoRunning && !undoRequested; }
+
+    public void undoImport(MinecraftServer target, UUID playerId) {
+        if(target!=server || !worldLoaded) { undoStatus=status="请先连接当前世界"; return; }
+        var player=target.getPlayerList().getPlayer(playerId);
+        if(player==null || player.level()!=level || player.isSpectator()) { undoStatus=status="请回到绑定维度"; return; }
+        if(undoRunning || undoRequested) return;
+        if(batch!=null || ack!=null || pendingCount>0 || reverseScanning || reverseUpload!=null) { undoStatus=status="请等待当前生成或导出完成后撤销"; return; }
+        if(undoBlocks.isEmpty()) { undoStatus=status="没有可撤销的导入"; return; }
+        undoRequested=true; paused=true; undoStatus=status="正在准备撤销，生成已暂停";
+    }
+
+    private void undoTick() {
+        if(undoRequested) {
+            if(busy) return;
+            undoRequested=false;
+            if(batch!=null || ack!=null || pendingCount>0) { undoStatus=status="有新的生成任务，请完成后再撤销"; return; }
+            for(var p:undoBlocks.keySet()) if(!hasLoadedChunk(p)) { undoStatus=status="撤销范围含未加载区块，请靠近原建筑后重试"; return; }
+            undoIterator=undoBlocks.entrySet().iterator(); undoRunning=true; undoRemoved=undoPreserved=0;
+        }
+        if(!undoRunning) return;
+        long deadline=System.nanoTime()+2_000_000L; int processed=0;
+        while(undoIterator.hasNext() && processed++<256 && System.nanoTime()<deadline) {
+            var entry=undoIterator.next(); var p=entry.getKey();
+            if(!hasLoadedChunk(p)) { undoRunning=false; undoIterator=null; undoStatus=status="区块卸载，撤销已暂停；靠近后再次撤销"; break; }
+            if(level.getBlockEntity(p)==null && level.getBlockState(p).equals(state(entry.getValue()))) {
+                if(!level.setBlock(p,Blocks.AIR.defaultBlockState(),3)) { undoRunning=false; undoIterator=null; undoStatus=status="方块移除失败，请重试撤销"; break; }
+                owned.remove(p); undoRemoved++;
+            } else undoPreserved++;
+            undoIterator.remove();
+        }
+        undoCount=undoBlocks.size(); ownedCount=owned.size();
+        if(undoRunning && !undoIterator.hasNext()) { undoRunning=false; undoIterator=null; undoStatus=status="撤销完成：移除 "+undoRemoved+"，保留已变更 "+undoPreserved+"；生成保持暂停"; }
+        try { if(!undoRunning) save(null); } catch(IOException e) { undoRunning=false; undoIterator=null; undoStatus=status="撤销记录保存失败："+concise(e); }
+    }
+
+    private void recordUndo(BlockPos p,String id,JsonObject source) {
+        String stamp=source==null?"manual":source.get("session_id").getAsString()+":"+source.get("revision").getAsInt();
+        if(!stamp.equals(undoStamp)) { undoBlocks.clear(); undoStamp=stamp; }
+        undoBlocks.put(p.immutable(),id); undoCount=undoBlocks.size();
+    }
+
     private final Map<BlockPos, String> owned = new HashMap<>();
     private volatile String status = "用同步工具右键方块即可设置模型参考点";
     private volatile boolean connected, reachable, paused;
-    private volatile int ownedCount, conflictCount, pendingCount;
+    private volatile int ownedCount, conflictCount, pendingCount, skippedCount;
     private MinecraftServer server;
     private ServerLevel level;
     private BlockPos anchor;
@@ -63,7 +113,10 @@ public final class SyncBridge {
     private volatile boolean referenceAbove;
     private volatile String anchorDescription = "模型参考点：尚未设置";
     private JsonObject reverseUpload;
-    private JsonArray reverseBlocks;
+    private JsonArray reverseBlocks, reversePalette;
+    private final Map<String,Integer> reversePaletteIds = new HashMap<>();
+    private JsonArray reverseRun;
+    private int reverseLastIndex;
     private int reverseRadius, reverseCursor;
     private volatile String reverseStatus = "导出后 SketchUp 自动接收；特殊形状按体素近似";
     private volatile boolean reverseScanning;
@@ -74,9 +127,9 @@ public final class SyncBridge {
         if (target != server || !connected() || anchor == null) { reverseStatus="请先设置参考点并连接服务"; return; }
         var player=target.getPlayerList().getPlayer(playerId);
         if (player==null || player.level()!=level) { reverseStatus="请回到已绑定维度"; return; }
-        if (reverseScanning || reverseUpload!=null || busy || batch!=null || ack!=null || pendingCount>0) { reverseStatus="正在处理，请等待生成或上次导出完成"; return; }
-        if (radius<1 || radius>16) { reverseStatus="导出半径必须为 1–16 格"; return; }
-        reverseRadius=radius; reverseCursor=0; reverseBlocks=new JsonArray(); reverseScanning=true;
+        if (undoRunning || undoRequested || reverseScanning || reverseUpload!=null || busy || batch!=null || ack!=null || pendingCount>0) { reverseStatus="正在处理，请等待生成或上次导出完成"; return; }
+        if (radius<1 || radius>64) { reverseStatus="导出半径必须为 1–64 格"; return; }
+        reverseRadius=radius; reverseCursor=0; reverseBlocks=new JsonArray(); reversePalette=new JsonArray(); reversePaletteIds.clear(); reverseRun=null; reverseScanning=true;
         reverseStatus="正在分帧扫描方块…";
     }
 
@@ -99,16 +152,28 @@ public final class SyncBridge {
             if (!hasLoadedChunk(p)) { reverseScanning=false; reverseBlocks=null; reverseStatus="范围包含未加载区块，请缩小范围或靠近参考点"; return; }
             BlockState state=level.getBlockState(p);
             if (state.isAir()) continue;
-            JsonObject entry=new JsonObject(); entry.add("pos",xyz(new BlockPos(x,y,z)));
-            entry.addProperty("block",BuiltInRegistries.BLOCK.getKey(state.getBlock()).toString());
-            entry.addProperty("opaque",state.canOcclude() && state.isCollisionShapeFullBlock(level,p));
-            reverseBlocks.add(entry);
+            String block=BuiltInRegistries.BLOCK.getKey(state.getBlock()).toString();
+            boolean opaque=state.canOcclude() && state.isCollisionShapeFullBlock(level,p);
+            String key=block+":"+opaque;
+            Integer paletteId=reversePaletteIds.get(key);
+            if(paletteId==null) {
+                paletteId=reversePalette.size(); reversePaletteIds.put(key,paletteId);
+                JsonObject entry=new JsonObject(); entry.addProperty("block",block); entry.addProperty("opaque",opaque); reversePalette.add(entry);
+            }
+            if(reverseRun!=null && index==reverseLastIndex+1 && reverseRun.get(2).getAsInt()==paletteId) {
+                reverseRun.set(1,new com.google.gson.JsonPrimitive(reverseRun.get(1).getAsInt()+1));
+            } else {
+                reverseRun=new JsonArray(); reverseRun.add(index); reverseRun.add(1); reverseRun.add(paletteId); reverseBlocks.add(reverseRun);
+                // Bound worst-case fragmented data, independently of radius.
+                if(reverseBlocks.size()>100000) { reverseScanning=false; reverseBlocks=null; reverseStatus="模型过于碎片化，请缩小导出半径"; return; }
+            }
+            reverseLastIndex=index;
         }
         reverseStatus="扫描方块 "+reverseCursor+" / "+total;
         if (reverseCursor==total) {
             reverseScanning=false; reverseUpload=new JsonObject();
             reverseUpload.addProperty("session_id",session); reverseUpload.addProperty("job_id",UUID.randomUUID().toString());
-            reverseUpload.addProperty("radius",reverseRadius); reverseUpload.add("blocks",reverseBlocks); reverseBlocks=null;
+            reverseUpload.addProperty("radius",reverseRadius); reverseUpload.add("runs",reverseBlocks); reverseUpload.add("palette",reversePalette); reverseBlocks=null;
             reverseStatus="正在合并表面并发送到 SketchUp…";
         }
     }
@@ -117,13 +182,14 @@ public final class SyncBridge {
     static boolean supportsBlock(String id) { return ALLOWED.contains(id); }
     public boolean connected() { return connected && reachable; }
     public boolean paused() { return paused; }
-    public String counts() { return "已管理 " + ownedCount + "  待处理 " + pendingCount + "  冲突 " + conflictCount; }
+    public String counts() { return "已管理 " + ownedCount + "  待处理 " + pendingCount + "  跳过 " + skippedCount + "  失败 " + conflictCount; }
     public String anchorDescription() { return anchorDescription; }
     public boolean referenceAbove() { return referenceAbove; }
     public void toggleReferenceAbove() { referenceAbove = !referenceAbove; }
 
     public void connect(MinecraftServer target, UUID playerId) {
         if (connected && !reachable && !busy) { nextPoll=0; nextHeartbeat=0; status="正在重试连接，保留当前批次…"; return; }
+        if (undoRunning || undoRequested) { status="请等待撤销完成"; return; }
         if (connected || busy) { status = "已有连接，请使用暂停/继续"; return; }
         if (target.isDedicatedServer()) { status = "预览版只支持本机单人世界"; return; }
         try {
@@ -161,7 +227,7 @@ public final class SyncBridge {
         }
         server=target; level=player.level();
         stateFile=target.getWorldPath(LevelResource.ROOT).resolve("su2mc-state.json");
-        owned.clear(); anchor=null;
+        owned.clear(); undoBlocks.clear(); undoStamp=null; undoCount=0; anchor=null;
         if (Files.exists(stateFile)) {
             JsonObject saved=JsonParser.parseString(Files.readString(stateFile)).getAsJsonObject();
             if (!saved.get("dimension").getAsString().equals(dimension())) throw new IOException("请回到首次绑定的维度");
@@ -170,6 +236,15 @@ public final class SyncBridge {
                 JsonObject entry=element.getAsJsonObject(); String id=entry.get("block").getAsString();
                 if (!ALLOWED.contains(id)) throw new IOException("存档包含不支持的方块");
                 owned.put(pos(entry.getAsJsonArray("pos")),id);
+            }
+            if(saved.has("undo")) {
+                JsonObject undo=saved.getAsJsonObject("undo"); undoStamp=undo.get("stamp").getAsString();
+                for(var element:undo.getAsJsonArray("blocks")) {
+                    var row=element.getAsJsonObject(); String id=row.get("block").getAsString();
+                    if(!ALLOWED.contains(id)) throw new IOException("撤销记录方块无效");
+                    undoBlocks.put(pos(row.getAsJsonArray("pos")),id);
+                }
+                undoCount=undoBlocks.size();
             }
             if (saved.has("pending")) recover(saved.getAsJsonObject("pending"));
             owned.entrySet().removeIf(e->hasLoadedChunk(e.getKey()) && level.getBlockState(e.getKey()).isAir());
@@ -192,8 +267,7 @@ public final class SyncBridge {
                 if (!connected) { automaticConnect=true; referencePlayer=playerId; nextConnect=0; }
                 return;
             }
-            if (!owned.isEmpty()) throw new IOException("已有同步模型，参考点已锁定；先删除 SU 模型并完成同步");
-            if (busy || batch!=null || ack!=null) throw new IOException("当前批次尚未完成，请稍后重试");
+            if (undoRunning || undoRequested || busy || batch!=null || ack!=null) throw new IOException("当前批次尚未完成，请稍后重试");
             BlockPos previous=anchor; anchor=selected.immutable();
             try { save(null); } catch(IOException e) { anchor=previous; throw e; }
             connected=false; generation++; busy=false; updateAnchorDescription();
@@ -216,7 +290,7 @@ public final class SyncBridge {
         anchorDescription=anchor==null?"模型参考点：尚未设置": "模型参考点已确定："+format(anchor);
     }
 
-    public void togglePause() { paused = !paused; status = paused ? "生成已暂停" : "生成已继续"; }
+    public void togglePause() { if(undoRunning || undoRequested) { status="正在撤销，请等待完成"; return; } paused = !paused; status = paused ? "生成已暂停" : "生成已继续"; }
 
     public void stop(MinecraftServer target) {
         if (target != server) return;
@@ -227,11 +301,13 @@ public final class SyncBridge {
         worldLoaded=false; anchor=null; updateAnchorDescription();
         automaticConnect=false; referencePlayer=null;
         owned.clear(); ownedCount = 0;
+        undoBlocks.clear(); undoCount=0; undoRunning=false; undoRequested=false; undoIterator=null;
         status = "世界已关闭 · 重新进入后连接";
     }
 
     public void tick(MinecraftServer target) {
         if (target != server) return;
+        if(undoRunning || undoRequested) { undoTick(); return; }
         if (reverseScanning) scanReverseTick();
         if (connected && !busy && batch==null && ack==null && System.currentTimeMillis()>=nextPairingCheck) {
             nextPairingCheck=System.currentTimeMillis()+3000;
@@ -274,6 +350,7 @@ public final class SyncBridge {
                         JsonArray checks = new JsonArray();
                         for (JsonElement e : reply.getAsJsonArray("operations")) checks.add(eligible(e.getAsJsonObject()));
                         reply.add("eligible", checks);
+                        reply.addProperty("undo_tracking",true);
                         save(reply);
                         batch = reply; results = new JsonArray(); cursor = 0;
                         status = "正在生成…";
@@ -296,8 +373,9 @@ public final class SyncBridge {
         }
         pendingCount = reply.get("pending").getAsInt();
         conflictCount = reply.get("conflicts").getAsInt();
+        skippedCount = reply.has("skipped") ? reply.get("skipped").getAsInt() : 0;
         ownedCount = owned.size();
-        if (conflictCount > 0) status = "存在冲突：保留已有方块。移动到附近后在 SU 点击立即同步可重试";
+        if (conflictCount > 0) status = "部分位置未加载或无法放置；靠近后可重新提交。已有方块已跳过";
     }
 
     private void applyTick() {
@@ -310,7 +388,9 @@ public final class SyncBridge {
             boolean ok = false;
             try { ok = allowed && apply(operation); }
             catch (RuntimeException e) { SU2MC.LOGGER.warn("SU2MC block rejected", e); }
-            results.add(ok ? "ok" : "conflict"); cursor++;
+            BlockPos resultPos=pos(operation.getAsJsonArray("pos"));
+            boolean occupied=level.isInWorldBounds(resultPos) && hasLoadedChunk(resultPos) && !level.getBlockState(resultPos).isAir();
+            results.add(ok ? "ok" : occupied ? "skipped" : "conflict"); cursor++;
         }
         ownedCount = owned.size();
         if (cursor == operations.size()) {
@@ -333,7 +413,7 @@ public final class SyncBridge {
             if (!seen.add(p) || Math.abs((long)p.getX()-anchor.getX()) > 256 || Math.abs((long)p.getY()-anchor.getY()) > 256 || Math.abs((long)p.getZ()-anchor.getZ()) > 256)
                 throw new IOException("重复坐标或超出锚点范围");
             String action = op.get("op").getAsString();
-            if (!action.equals("release") && !action.equals("set")) throw new IOException("未知操作");
+            if (!action.equals("set")) throw new IOException("未知操作");
             if (action.equals("set") && !ALLOWED.contains(op.get("block").getAsString())) throw new IOException("方块不在许可列表");
         }
     }
@@ -342,13 +422,11 @@ public final class SyncBridge {
         BlockPos p = pos(op.getAsJsonArray("pos"));
         if (!level.isInWorldBounds(p) || !level.getWorldBorder().isWithinBounds(p) || !hasLoadedChunk(p)) return false;
         BlockState actual = level.getBlockState(p);
-        String previous = owned.get(p);
-        if (previous != null) return actual.equals(state(previous));
         return actual.isAir();
     }
 
     private boolean apply(JsonObject op) {
-        if (!eligible(op)) return false;
+        if (!op.get("op").getAsString().equals("set") || !eligible(op)) return false;
         BlockPos p = pos(op.getAsJsonArray("pos"));
         boolean release = op.get("op").getAsString().equals("release");
         BlockState target = release ? Blocks.AIR.defaultBlockState() : state(op.get("block").getAsString());
@@ -358,6 +436,7 @@ public final class SyncBridge {
         // Never claim ownership of a state we did not actually place.
         if (!level.getBlockState(p).equals(target)) return false;
         if (release) owned.remove(p); else owned.put(p, op.get("block").getAsString());
+        recordUndo(p,op.get("block").getAsString(),batch);
         return true;
     }
 
@@ -372,6 +451,7 @@ public final class SyncBridge {
                 if (current.isAir()) owned.remove(p);
             } else if (current.equals(state(op.get("block").getAsString()))) {
                 owned.put(p, op.get("block").getAsString());
+                if(pending.has("undo_tracking")) recordUndo(p,op.get("block").getAsString(),pending);
             }
         }
     }
@@ -393,6 +473,11 @@ public final class SyncBridge {
     private void save(JsonObject pending) throws IOException {
         JsonObject value = new JsonObject(); value.addProperty("world_id", worldId); value.addProperty("dimension", dimension());
         value.add("anchor", xyz(anchor)); value.add("owned", ownedJson()); if(pending!=null) value.add("pending",pending);
+        if(!undoBlocks.isEmpty()) {
+            JsonObject undo=new JsonObject(); undo.addProperty("stamp",undoStamp); JsonArray rows=new JsonArray();
+            undoBlocks.forEach((p,id)->{ JsonObject row=new JsonObject(); row.add("pos",xyz(p)); row.addProperty("block",id); rows.add(row); });
+            undo.add("blocks",rows); value.add("undo",undo);
+        }
         Path temp = stateFile.resolveSibling("su2mc-state.json.tmp");
         Files.writeString(temp, JSON.toJson(value), StandardCharsets.UTF_8);
         try { Files.move(temp,stateFile,StandardCopyOption.ATOMIC_MOVE,StandardCopyOption.REPLACE_EXISTING); }
@@ -407,7 +492,7 @@ public final class SyncBridge {
         CompletableFuture.supplyAsync(() -> {
             try {
                 HttpRequest.Builder b = HttpRequest.newBuilder(uri).timeout(Duration.ofSeconds(path.equals("/v1/reverse")?60:10)).header("Authorization", "Bearer "+requestToken);
-                if(body!=null) b.header("Content-Type","application/json").POST(HttpRequest.BodyPublishers.ofString(JSON.toJson(body))); else b.GET();
+                if(body!=null) b.header("Content-Type","application/json").POST(HttpRequest.BodyPublishers.ofString(body.toString())); else b.GET();
                 HttpResponse<String> response = http.send(b.build(), HttpResponse.BodyHandlers.ofString());
                 if(response.statusCode()!=200) throw new IOException("HTTP "+response.statusCode()+": "+response.body().substring(0,Math.min(response.body().length(),180)));
                 return JsonParser.parseString(response.body()).getAsJsonObject();

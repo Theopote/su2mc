@@ -88,21 +88,22 @@ class EngineTests(unittest.TestCase):
         self.engine.bind(binding)
         self.assertEqual(self.engine.batch("new")["type"],"idle")
 
-    def test_transform_delta_reuses_mesh_and_releases_old_position(self):
+    def test_transform_reuses_mesh_and_preserves_old_position(self):
         self.initial(); self.drain()
         self.engine.scene(self.scene(instances={"a":instance(5)}))
         ops=self.drain()
-        self.assertEqual({(o["op"],tuple(o["pos"])) for o in ops},{("release",(0,80,-1)),("set",(5,80,-1))})
+        self.assertEqual({(o["op"],tuple(o["pos"])) for o in ops},{("set",(5,80,-1))})
         self.assertEqual(self.engine.metrics["mesh_uploads"],1)
 
     def test_overlapping_instance_delete_preserves_other(self):
         self.engine.scene(self.scene(meshes={"cube":cube()},instances={"a":instance(),"b":instance()}))
         self.drain()
         self.engine.scene(self.scene(deleted=["a"]))
-        self.assertEqual(self.drain(),[])
+        self.assertEqual(len(self.drain()),1)
         self.assertEqual(len(self.engine.acknowledged),1)
         self.engine.scene(self.scene(deleted=["b"]))
-        self.assertEqual(self.drain()[0]["op"],"release")
+        self.assertEqual(self.drain(),[])
+        self.assertEqual(len(self.engine.acknowledged),1)
 
     def test_duplicate_request_and_batch_ack_are_idempotent(self):
         payload=self.initial(); self.engine.scene(payload)
@@ -121,8 +122,7 @@ class EngineTests(unittest.TestCase):
         self.assertEqual(self.engine.batch("session"),batch)
         self.engine.ack({"session_id":"session","batch_id":batch["batch_id"],"results":["ok"]})
         self.drain()
-        self.assertEqual(self.engine.acknowledged,self.engine.desired)
-        self.assertEqual(set(self.engine.acknowledged),{(2,80,-1)})
+        self.assertEqual(set(self.engine.acknowledged),{(0,80,-1),(2,80,-1)})
 
     def test_conflict_is_not_retried_in_hot_loop(self):
         self.initial(); batch=self.engine.batch("session")
@@ -131,6 +131,18 @@ class EngineTests(unittest.TestCase):
         self.assertEqual(self.engine.status()["conflicts"],1)
         self.engine.scene(self.scene())
         self.assertEqual(self.engine.batch("session")["type"],"batch")
+
+    def test_occupied_skip_is_normal_and_next_click_retries_every_position(self):
+        payload=self.initial(); batch=self.engine.batch('session')
+        ack={'session_id':'session','batch_id':batch['batch_id'],'results':['skipped']}
+        self.engine.ack(ack); self.engine.ack(ack)
+        self.assertEqual(self.engine.status()['skipped'],1)
+        self.assertEqual(self.engine.status()['conflicts'],0)
+        self.assertEqual(self.engine.status()['pending'],0)
+        self.engine.scene(payload)  # A transport retry must not enqueue a new stamp.
+        self.assertEqual(self.engine.status()['pending'],0)
+        self.engine.scene(self.scene())
+        self.assertEqual(self.engine.status()['pending'],1)
 
     def test_invalid_geometry_does_not_advance_revision(self):
         bad=cube(); bad["triangles"][0][0]=9999
@@ -143,11 +155,11 @@ class EngineTests(unittest.TestCase):
         with self.assertRaises(Conflict): self.engine.scene(self.scene(base_revision=0))
         with self.assertRaises(Conflict): self.engine.batch("old-session")
 
-    def test_noop_does_not_recompute_or_write(self):
+    def test_repeated_stamp_requeues_without_recomputing(self):
         self.initial(); self.drain(); before=dict(self.engine.metrics)
         self.engine.scene(self.scene())
-        self.assertEqual(self.drain(),[])
-        self.assertEqual(self.engine.metrics,before)
+        self.assertEqual(len(self.drain()),1)
+        self.assertEqual(self.engine.metrics["recomputed_instances"],before["recomputed_instances"])
 
     def test_changing_block_reuses_geometry(self):
         self.initial(); self.drain()
@@ -165,7 +177,8 @@ class EngineTests(unittest.TestCase):
             self.engine.scene(data); self.drain()
             fresh=Engine(); fresh.bind(self.binding)
             fresh.scene({**data,"base_revision":0,"meshes":{"cube":cube()},"replace":True})
-            self.assertEqual(self.engine.acknowledged,fresh.desired)
+            self.assertEqual(self.engine.desired,fresh.desired)
+            self.assertTrue(set(fresh.desired)<=set(self.engine.acknowledged))
 
 
 class HttpTests(unittest.TestCase):

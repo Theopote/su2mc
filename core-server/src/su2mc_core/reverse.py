@@ -1,19 +1,66 @@
 """Bounded voxel surface extraction; winding is outward in Minecraft XYZ."""
 from collections import defaultdict
+from array import array
 from .palette import CATALOG
 
-MAX_RADIUS = 16
+MAX_RADIUS = 64
 MAX_FACES = 12000
+
+
+
+class VoxelGrid:
+    """Compact bounded grid: a 129-cube uses about 4 MiB of voxel storage."""
+    def __init__(self, radius):
+        self.radius=radius; self.side=2*radius+1
+        self.codes=array('H',[0])*(self.side**3)
+        self.palette=[None]; self.ids={}; self.count=0
+    def index(self,p):
+        return p[0]+self.radius+(p[1]+self.radius)*self.side+(p[2]+self.radius)*self.side**2
+    def __setitem__(self,p,value):
+        if value not in self.ids:
+            self.ids[value]=len(self.palette); self.palette.append(value)
+        self.codes[self.index(p)]=self.ids[value]; self.count+=1
+    def get(self,p):
+        if any(abs(v)>self.radius for v in p): return None
+        return self.palette[self.codes[self.index(p)]]
+    def items(self):
+        side=self.side; r=self.radius
+        for index,code in enumerate(self.codes):
+            if code: yield (index%side-r,(index//side)%side-r,index//side**2-r), self.palette[code]
+    def values(self):
+        return self.palette[1:]
+    def __len__(self): return self.count
 
 
 def mesh_area(data):
     radius = data['radius']
     if type(radius) is not int or not 1 <= radius <= MAX_RADIUS:
-        raise ValueError('Export radius must be 1–16')
-    rows = data['blocks']
-    if not isinstance(rows, list) or len(rows) > (2*radius+1)**3:
+        raise ValueError('Export radius must be 1–64')
+    if 'runs' in data:
+        palette = data['palette']; runs = data['runs']
+        side = 2*radius+1; total = side**3
+        if not isinstance(palette,list) or len(palette)>2*len(CATALOG) or not isinstance(runs,list) or len(runs)>100000:
+            raise ValueError('Export palette or runs exceed limits')
+        for entry in palette:
+            if entry['block'] not in CATALOG or CATALOG[entry['block']]['air'] or type(entry['opaque']) is not bool:
+                raise ValueError('Invalid export palette')
+        def decode():
+            previous_end = 0
+            for run in runs:
+                if not isinstance(run,list) or len(run)!=3 or any(type(v) is not int for v in run):
+                    raise ValueError('Invalid export run')
+                start,length,material = run
+                if start<previous_end or length<1 or start+length>total or not 0<=material<len(palette):
+                    raise ValueError('Export run outside bounds or overlapping')
+                for index in range(start,start+length):
+                    yield {**palette[material], 'pos':[index%side-radius,(index//side)%side-radius,index//(side*side)-radius]}
+                previous_end = start+length
+        rows = decode()
+    else:
+        rows = data['blocks']
+    if 'runs' not in data and (not isinstance(rows, list) or len(rows) > (2*radius+1)**3):
         raise ValueError('Too many export blocks')
-    cells = {}
+    cells = VoxelGrid(radius)
     seen = set()
     omitted = 0
     for row in rows:
@@ -21,9 +68,9 @@ def mesh_area(data):
         if not isinstance(p, list) or len(p) != 3 or any(type(v) is not int or abs(v) > radius for v in p):
             raise ValueError('Export position outside bounds')
         key = tuple(p)
-        if key in seen:
+        if 'runs' not in data and key in seen:
             raise ValueError('Duplicate export position')
-        seen.add(key)
+        if 'runs' not in data: seen.add(key)
         block = row['block']
         entry = CATALOG.get(block)
         if entry is None or entry['air']:
@@ -48,6 +95,8 @@ def mesh_area(data):
                 plane = p[axis] + (sign == 1)
                 masks[(axis, sign, plane, block)][(p[u], p[v])] = True
                 exposed += 1
+                if exposed>500000:
+                    raise ValueError("Export exceeds surface complexity limit; reduce radius")
     faces = []
     for (axis, sign, plane, block), mask in sorted(masks.items()):
         u, v = (axis+1) % 3, (axis+2) % 3

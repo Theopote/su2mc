@@ -9,7 +9,7 @@ require_relative 'reverse'
 module SU2MC
   METERS = 0.0254
   IDENTITY = Geom::Transformation.new
-  VERSION = '0.6.0'
+  VERSION = '0.7.0'
 
   class Changes < Sketchup::ModelObserver
     def onTransactionCommit(_model); SU2MC.changed; end
@@ -556,7 +556,6 @@ module SU2MC
     end
 
     def collect(entity, parent_transform, path, meshes, instances, adjustment = IDENTITY, inherited = nil)
-      return if entity.get_attribute('SU2MC', 'reverse_import', false) && !(@scope == 'selection' && @roots.include?(entity)) && !(@scope == 'selection' && @roots.include?(entity))
       return if entity.hidden? || !layer_visible?(entity.layer)
       definition = entity.definition
       transform = parent_transform * adjustment * entity.transformation
@@ -646,20 +645,18 @@ module SU2MC
       color_hashes = meshes.to_h { |k, v| [k, cached_hash(k, v, :color_hash) { Digest::SHA256.hexdigest(JSON.generate(v['colors'])) }] }
       instance_hashes = instances.transform_values { |v| Digest::SHA256.hexdigest(JSON.generate(v)) }
       payload = { 'session_id' => @session, 'request_id' => SecureRandom.uuid,
-                  'base_revision' => @revision, 'replace' => !!@replace,
+                  'base_revision' => @revision, 'replace' => true,
                   'scale' => @scale, 'block' => @block, 'origin' => @origin,
                   'mode' => @mode || 'single', 'palette' => PALETTES.fetch(@palette || 'stable'),
-                  'meshes' => meshes.select { |k, _| @replace || mesh_hashes[k] != @mesh_hashes[k] },
-                  'mesh_colors' => meshes.select { |k, _| !@replace && mesh_hashes[k] == @mesh_hashes[k] && color_hashes[k] != (@color_hashes || {})[k] }.transform_values { |v| v['colors'] },
-                  'instances' => instances.select { |k, _| @replace || instance_hashes[k] != @instance_hashes[k] },
-                  'deleted' => @instance_hashes.keys - instance_hashes.keys }
+                  'meshes' => meshes, 'mesh_colors' => {},
+                  'instances' => instances, 'deleted' => [] }
       @pending = [payload, mesh_hashes, instance_hashes, color_hashes]
       send_pending
     end
 
     def send_pending
       pending = @pending
-      report('正在计算和提交增量…')
+      report('正在提交完整模型，已有方块将跳过…')
       request('/v1/scene', pending[0]) do |data|
         @mesh_hashes = pending[1]; @instance_hashes = pending[2]; @color_hashes = pending[3]
         @core_ready = true; @minecraft_online = data.fetch('minecraft_online', true)

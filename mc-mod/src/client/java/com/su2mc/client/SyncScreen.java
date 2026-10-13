@@ -17,9 +17,9 @@ import org.jspecify.annotations.NonNull;
 
 /** Widget container rendered as a HUD sidebar; never installed as the game's Screen. */
 public final class SyncScreen extends Screen {
-    private static final int VIEW_TOP=30, BOTTOM_SPACE=28, CONTENT_HEIGHT=334;
+    private static final int VIEW_TOP=30, BOTTOM_SPACE=28, CONTENT_HEIGHT=386;
     private int panelWidth, scroll;
-    private Button positionMode;
+    private Button positionMode, undoButton;
     private int exportRadius=8;
     public SyncScreen() { super(Component.literal("SU2MC · 模型同步")); }
     public boolean contains(double x,double y) { return x>=0 && x<panelWidth && y>=0 && y<height; }
@@ -31,13 +31,14 @@ public final class SyncScreen extends Screen {
         button("设置参考点",116,b->SU2MCClient.beginPick());
         button("暂停 / 继续生成",140,b->onServer((s,p)->SU2MC.BRIDGE.togglePause()));
         positionMode=button("拾取位置：方块本身",164,b->onServer((s,p)->SU2MC.BRIDGE.toggleReferenceAbove()));
-        addRenderableWidget(new AbstractSliderButton(6,VIEW_TOP+188-scroll,w,20,Component.empty(),(exportRadius-1)/15.0) {
+        addRenderableWidget(new AbstractSliderButton(6,VIEW_TOP+188-scroll,w,20,Component.empty(),(exportRadius-1)/63.0) {
             { updateMessage(); }
-            @Override protected void updateMessage() { setMessage(fit("导出半径："+(1+(int)Math.round(value*15))+" 格")); }
-            @Override protected void applyValue() { exportRadius=1+(int)Math.round(value*15); }
+            @Override protected void updateMessage() { setMessage(fit("导出半径："+(1+(int)Math.round(value*63))+" 格")); }
+            @Override protected void applyValue() { exportRadius=1+(int)Math.round(value*63); }
         });
         button("导入到 SketchUp",212,b->{ int radius=exportRadius; onServer((s,p)->SU2MC.BRIDGE.exportArea(s,p,radius)); });
-        button("关闭面板",310,b->SyncPanelOverlay.close(true));
+        undoButton=button("撤销上次导入",310,b->onServer(SU2MC.BRIDGE::undoImport));
+        button("关闭面板",362,b->SyncPanelOverlay.close(true));
     }
     private Component fit(String text) { return Component.literal(font.plainSubstrByWidth(text,Math.max(1,panelWidth-20))); }
     private Button button(String text,int y,Button.OnPress action) {
@@ -84,6 +85,7 @@ public final class SyncScreen extends Screen {
         g.fill(0,0,panelWidth,height,0xED151D27);
         g.fill(panelWidth-1,0,panelWidth,height,0xFF2E856E);
         g.text(font,font.plainSubstrByWidth(title.getString(),Math.max(1,panelWidth-12)),6,10,0xFFFFFFFF);
+        undoButton.active=SU2MC.BRIDGE.canUndo();
         positionMode.setMessage(fit("拾取位置："+(SU2MC.BRIDGE.referenceAbove()?"上方一格":"方块本身")));
         g.enableScissor(0,VIEW_TOP,panelWidth,Math.max(VIEW_TOP,height-BOTTOM_SPACE));
         super.extractRenderState(g,mx,my,delta);
@@ -92,9 +94,10 @@ public final class SyncScreen extends Screen {
         text(g,SU2MC.BRIDGE.anchorDescription(),30,2,0xFFFFFFFF);
         text(g,"SU 原点 (0,0,0)",56,1,0xFFB5BFCD);
         text(g,SU2MC.BRIDGE.counts(),72,1,0xFFB5BFCD);
-        text(g,"范围 1–16 · 边长 "+(2*exportRadius+1)+" 格",238,1,0xFFB5BFCD);
+        text(g,"范围 1–64 · 边长 "+(2*exportRadius+1)+" 格",238,1,0xFFB5BFCD);
         text(g,SU2MC.BRIDGE.reverseStatus(),254,2,0xFFB5BFCD);
         text(g,"右键方块设点；特殊形状按体素近似。",282,2,0xFFB5BFCD);
+        text(g,SU2MC.BRIDGE.undoStatus(),334,2,0xFFB5BFCD);
         g.disableScissor();
         if(maxScroll()>0) {
             int track=Math.max(1,height-VIEW_TOP-BOTTOM_SPACE), thumb=Math.max(12,track*track/CONTENT_HEIGHT);

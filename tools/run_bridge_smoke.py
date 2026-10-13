@@ -35,7 +35,7 @@ try:
         status=engine.status()
         if status['revision']==5 and status['pending']==0:
             assert status['target_blocks']==26 and status['conflicts']==0
-            assert min(p[0] for p in engine.acknowledged)==101
+            assert min(p[0] for p in engine.desired)==101
             report={'ok':True,'revisions':5,'operations':operations,'status':status}
             (output/'core-result.json').write_text(json.dumps(report,indent=2),encoding='utf-8')
             print(f'Real SketchUp HTTP: 5 scene revisions accepted; {operations} simulated block operations; target=26',flush=True)

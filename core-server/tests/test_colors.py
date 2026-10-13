@@ -54,7 +54,7 @@ class ColorEngineTests(unittest.TestCase):
     scene = test_engine.EngineTests.scene
     initial = test_engine.EngineTests.initial
     drain = test_engine.EngineTests.drain
-    def test_color_patch_reuses_geometry_and_changes_only_painted_cells(self):
+    def test_color_patch_reuses_geometry_and_resubmits_full_stamp(self):
         mesh = cube(3); mesh['colors'] = [[207,213,214]] * 12
         self.engine.scene(self.scene(mode='color', meshes={'cube':mesh}, instances={'a':instance()}))
         self.drain(); old = dict(self.engine.desired)
@@ -65,8 +65,8 @@ class ColorEngineTests(unittest.TestCase):
         changed = {p for p in old if old[p] != self.engine.desired[p]}
         self.assertTrue(changed)
         self.assertLess(len(changed), 26)
-        self.assertEqual({tuple(op['pos']) for op in ops}, changed)
-        self.assertEqual({op['block'] for op in ops}, {'minecraft:red_concrete'})
+        self.assertEqual({tuple(op['pos']) for op in ops}, set(self.engine.desired))
+        self.assertIn('minecraft:red_concrete', {op['block'] for op in ops})
         self.assertEqual(self.engine.metrics['recomputed_instances'], count)
         self.assertEqual(self.engine.metrics['mesh_uploads'], 1)
 

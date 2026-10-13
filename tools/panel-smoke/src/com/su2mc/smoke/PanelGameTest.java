@@ -13,6 +13,65 @@ public final class PanelGameTest implements FabricClientGameTest {
     private static void check(boolean result,String detail) { if(!result) throw new AssertionError(detail); }
     public void runTest(ClientGameTestContext c) {
         try(var world=c.worldBuilder().create()) {
+            world.getServer().runOnServer(server -> {
+                try {
+                    var level=server.overworld();
+                    var bridge=new com.su2mc.SyncBridge();
+                    var field=com.su2mc.SyncBridge.class.getDeclaredField("level"); field.setAccessible(true); field.set(bridge,level);
+                    var apply=com.su2mc.SyncBridge.class.getDeclaredMethod("apply",com.google.gson.JsonObject.class); apply.setAccessible(true);
+                    var pos=server.getPlayerList().getPlayers().getFirst().blockPosition().offset(2,5,2);
+                    level.setBlock(pos,net.minecraft.world.level.block.Blocks.AIR.defaultBlockState(),3);
+                    var op=new com.google.gson.JsonObject(); var xyz=new com.google.gson.JsonArray(); xyz.add(pos.getX()); xyz.add(pos.getY()); xyz.add(pos.getZ());
+                    op.add("pos",xyz); op.addProperty("op","set"); op.addProperty("block","minecraft:stone");
+                    check((boolean)apply.invoke(bridge,op),"air position was not filled");
+                    op.addProperty("block","minecraft:red_concrete");
+                    check(!(boolean)apply.invoke(bridge,op),"previous SU block was overwritten");
+                    check(level.getBlockState(pos).is(net.minecraft.world.level.block.Blocks.STONE),"existing stone changed");
+                    level.setBlock(pos,net.minecraft.world.level.block.Blocks.DIRT.defaultBlockState(),3);
+                    check(!(boolean)apply.invoke(bridge,op),"player block was overwritten");
+                    level.setBlock(pos,net.minecraft.world.level.block.Blocks.AIR.defaultBlockState(),3);
+                    check((boolean)apply.invoke(bridge,op),"a cleared position could not be filled again");
+                    op.addProperty("op","release"); check(!(boolean)apply.invoke(bridge,op),"release deleted a placed block");
+                    check(level.getBlockState(pos).is(net.minecraft.core.registries.BuiltInRegistries.BLOCK.getValue(net.minecraft.resources.Identifier.parse("minecraft:red_concrete"))),"placed block disappeared");
+                    var edited=pos.offset(1,0,0);
+                    xyz.set(0,new com.google.gson.JsonPrimitive(edited.getX())); op.addProperty("op","set"); op.addProperty("block","minecraft:stone");
+                    level.setBlock(edited,net.minecraft.world.level.block.Blocks.AIR.defaultBlockState(),3);
+                    check((boolean)apply.invoke(bridge,op),"second placement failed");
+                    level.setBlock(edited,net.minecraft.world.level.block.Blocks.DIRT.defaultBlockState(),3);
+                    for(String name:new String[]{"server","anchor","stateFile","worldId","worldLoaded"}) {
+                        var f=com.su2mc.SyncBridge.class.getDeclaredField(name); f.setAccessible(true);
+                        f.set(bridge,switch(name) { case "server" -> server; case "anchor" -> pos; case "stateFile" -> Path.of("undo-test.json"); case "worldId" -> "undo-test"; default -> true; });
+                    }
+                    bridge.undoImport(server,server.getPlayerList().getPlayers().getFirst().getUUID());
+                    var undoTick=com.su2mc.SyncBridge.class.getDeclaredMethod("undoTick"); undoTick.setAccessible(true); undoTick.invoke(bridge);
+                    check(level.getBlockState(pos).isAir(),"undo did not remove imported block");
+                    check(level.getBlockState(edited).is(net.minecraft.world.level.block.Blocks.DIRT),"undo deleted player edit");
+                    check(!bridge.canUndo() && bridge.paused(),"undo did not consume history and pause generation");
+                    check(Files.readString(Path.of("undo-test.json")).contains("undo-test"),"undo state not saved");
+                    level.setBlock(edited,net.minecraft.world.level.block.Blocks.AIR.defaultBlockState(),3);
+                    var batchField=com.su2mc.SyncBridge.class.getDeclaredField("batch"); batchField.setAccessible(true);
+                    var stamp=new com.google.gson.JsonObject(); stamp.addProperty("session_id","undo-session"); stamp.addProperty("revision",1); batchField.set(bridge,stamp);
+                    xyz.set(0,new com.google.gson.JsonPrimitive(pos.getX()));
+                    check((boolean)apply.invoke(bridge,op),"older import failed");
+                    stamp=new com.google.gson.JsonObject(); stamp.addProperty("session_id","undo-session"); stamp.addProperty("revision",2); batchField.set(bridge,stamp);
+                    xyz.set(0,new com.google.gson.JsonPrimitive(edited.getX()));
+                    check((boolean)apply.invoke(bridge,op),"latest import failed");
+                    batchField.set(bridge,null);
+                    var fileField=com.su2mc.SyncBridge.class.getDeclaredField("stateFile"); fileField.setAccessible(true);
+                    fileField.set(bridge,server.getWorldPath(net.minecraft.world.level.storage.LevelResource.ROOT).resolve("su2mc-state.json"));
+                    var save=com.su2mc.SyncBridge.class.getDeclaredMethod("save",com.google.gson.JsonObject.class); save.setAccessible(true); save.invoke(bridge,(Object)null);
+                    var reloaded=new com.su2mc.SyncBridge();
+                    var prepare=com.su2mc.SyncBridge.class.getDeclaredMethod("prepareWorld",net.minecraft.server.MinecraftServer.class,java.util.UUID.class); prepare.setAccessible(true);
+                    var playerId=server.getPlayerList().getPlayers().getFirst().getUUID(); prepare.invoke(reloaded,server,playerId);
+                    check(reloaded.canUndo(),"undo history did not survive reload");
+                    reloaded.undoImport(server,playerId); undoTick.invoke(reloaded);
+                    check(level.getBlockState(edited).isAir(),"latest import not undone after reload");
+                    check(level.getBlockState(pos).is(net.minecraft.world.level.block.Blocks.STONE),"undo removed an older import");
+                    reloaded.undoImport(server,playerId); undoTick.invoke(reloaded);
+                    check(level.getBlockState(pos).is(net.minecraft.world.level.block.Blocks.STONE),"second undo removed older import");
+                    level.setBlock(pos,net.minecraft.world.level.block.Blocks.AIR.defaultBlockState(),3);
+                } catch(Exception e) { throw new RuntimeException(e); }
+            });
             var input=c.getInput();
             input.resizeWindow(1280,720);
             c.waitTicks(5);
@@ -58,14 +117,14 @@ public final class PanelGameTest implements FabricClientGameTest {
             c.runOnClient(mc->{
                 var field=SyncPanelOverlay.class.getDeclaredField("panel"); field.setAccessible(true);
                 var panel=field.get(null); var radius=SyncScreen.class.getDeclaredField("exportRadius"); radius.setAccessible(true);
-                check(radius.getInt(panel)==16,"slider did not retain capture outside UI");
+                check(radius.getInt(panel)==64,"slider did not retain capture outside UI");
                 check(!mc.options.keyAttack.isDown(),"slider drag became world attack");
             });
             input.setCursorPos(40,120); input.scroll(30); c.waitTicks(2);
             c.takeScreenshot("su2mc-left-sidebar");
             input.pressKey(InputConstants.KEY_ESCAPE); c.waitTick();
             c.runOnClient(mc->{check(!SyncPanelOverlay.isOpen(),"escape did not close sidebar"); check(mc.mouseHandler.isMouseGrabbed(),"cursor not restored");check(mc.gui.screen()==null,"escape leaked to pause menu");});
-            try { Files.writeString(Path.of("panel-gametest-result.json"),"{\"ok\":true,\"checks\":[\"HUD-only sidebar and free cursor\",\"middle-only camera movement\",\"UI/game keyboard routing and held-key release\",\"slider capture outside sidebar without world attack\",\"escape close and cursor restoration\"]}"); } catch(Exception e) { throw new RuntimeException(e); }
+            try { Files.writeString(Path.of("panel-gametest-result.json"),"{\"ok\":true,\"checks\":[\"Undo removes imported blocks and protects player edits; pauses and saves history; air-only stamps preserve SU and player blocks\",\"HUD-only sidebar and free cursor\",\"middle-only camera movement\",\"UI/game keyboard routing and held-key release\",\"slider capture outside sidebar without world attack\",\"escape close and cursor restoration\"]}"); } catch(Exception e) { throw new RuntimeException(e); }
         } catch(ReflectiveOperationException e) { throw new RuntimeException(e); }
     }
 }

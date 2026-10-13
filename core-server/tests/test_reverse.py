@@ -50,12 +50,31 @@ class ReverseTests(unittest.TestCase):
     def test_empty_invisible_and_bounds(self):
         self.assertEqual(mesh_area({'radius':1,'blocks':[]})['faces'],[])
         self.assertEqual(mesh_area({'radius':1,'blocks':[row(0,0,0,'minecraft:barrier')]})['stats']['omitted'],1)
-        for data in ({'radius':0,'blocks':[]},{'radius':17,'blocks':[]}, {'radius':1,'blocks':[row(2,0,0)]}, {'radius':1,'blocks':[row(0,0,0),row(0,0,0)]}):
+        for data in ({'radius':0,'blocks':[]},{'radius':65,'blocks':[]}, {'radius':1,'blocks':[row(2,0,0)]}, {'radius':1,'blocks':[row(0,0,0),row(0,0,0)]}):
             with self.assertRaises(ValueError): mesh_area(data)
 
     def test_checkerboard_face_limit(self):
         blocks=[row(x,y,z) for x in range(-8,9) for y in range(-8,9) for z in range(-8,9) if (x+y+z)%2==0]
         with self.assertRaisesRegex(ValueError,'12,000'): mesh_area({'radius':8,'blocks':blocks})
+
+    def test_compressed_radius_64_cube(self):
+        total=129**3
+        data={'radius':64,'palette':[{'block':'minecraft:stone','opaque':True}], 'runs':[[0,total,0]]}
+        result=mesh_area(data)
+        self.assertEqual(result['stats']['blocks'],total)
+        self.assertEqual(result['stats']['exposed_faces'],6*129**2)
+        self.assertEqual(len(result['faces']),6)
+        self.assertEqual(min(p[0] for f in result['faces'] for p in f['points']),-64)
+        self.assertEqual(max(p[0] for f in result['faces'] for p in f['points']),65)
+        self.assertLess(len(json.dumps(data)),200)
+
+    def test_compressed_runs_validate_bounds_and_overlap(self):
+        base={'radius':1,'palette':[{'block':'minecraft:stone','opaque':True}]}
+        for runs in ([[0,28,0]], [[0,2,0],[1,2,0]], [[0,1,1]], [[0,0,0]], [[True,1,0]]):
+            with self.assertRaises(ValueError): mesh_area({**base,'runs':runs})
+        blocks=[row(-1,-1,-1),row(0,-1,-1),row(1,0,0,'minecraft:red_concrete')]
+        compressed={**base,'palette':base['palette']+[{'block':'minecraft:red_concrete','opaque':True}], 'runs':[[0,2,0],[14,1,1]]}
+        self.assertEqual(mesh_area(compressed),mesh_area({'radius':1,'blocks':blocks}))
 
     def test_queue_session_idempotence_and_ack(self):
         engine=Engine()

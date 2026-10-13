@@ -1,4 +1,4 @@
-"""One world binding, immutable in-flight batches and incremental instance cache."""
+"""One world binding, repeatable air-only stamps and incremental geometry cache."""
 
 import copy
 import hashlib
@@ -49,6 +49,8 @@ class Engine:
         self.desired = {}
         self.acknowledged = {}
         self.conflicts = {}
+        self.remaining = set()
+        self.skipped = 0
         self.inflight = None
         self.sequence = 0
         self.ready = False
@@ -91,6 +93,7 @@ class Engine:
             self.settings, self.last_request, self.last_ack = None, None, None
             self.desired, self.acknowledged, self.conflicts = {}, states, {}
             self.inflight, self.sequence, self.ready = None, 0, False
+            self.remaining, self.skipped = set(), 0
             self.color_matches, self.color_count = [], 0
             return self.status()
 
@@ -215,6 +218,8 @@ class Engine:
                 self.candidate_count = candidate_count
                 self.color_matches = [matches[color] for color in sorted(matches)[:32]]
                 self.revision += 1
+                self.remaining = set(desired)
+                self.skipped = 0
                 self.ready = True
                 # Retry conflicts on an explicit new scene revision, never in a hot loop.
                 self.conflicts.clear()
@@ -239,12 +244,8 @@ class Engine:
                 return copy.deepcopy(self.inflight)
             operations = []
             if self.ready:
-                for p in sorted(self.desired.keys() | self.acknowledged.keys()):
-                    if p in self.conflicts or self.desired.get(p) == self.acknowledged.get(p):
-                        continue
-                    operation = {"pos": list(p), "op": "set" if p in self.desired else "release"}
-                    if p in self.desired:
-                        operation["block"] = self.desired[p]
+                for p in sorted(self.remaining):
+                    operation = {"pos": list(p), "op": "set", "block": self.desired[p]}
                     operations.append(operation)
                     if len(operations) == 512:
                         break
@@ -268,18 +269,23 @@ class Engine:
                 raise Conflict("Unknown batch")
             results = data["results"]
             operations = self.inflight["operations"]
-            if len(results) != len(operations) or any(r not in ("ok", "conflict") for r in results):
-                raise ValueError("One ok/conflict result required for every operation")
+            if len(results) != len(operations) or any(r not in ("ok", "skipped", "conflict") for r in results):
+                raise ValueError("One ok/skipped/conflict result required for every operation")
             for op, result in zip(operations, results):
                 p = tuple(op["pos"])
+                current = self.inflight["revision"] == self.revision
+                if current:
+                    self.remaining.discard(p)
                 if result == "ok":
                     if op["op"] == "release":
                         self.acknowledged.pop(p, None)
                     else:
                         self.acknowledged[p] = op["block"]
                     self.metrics["applied"] += 1
-                else:
-                    self.conflicts[p] = "World changed or location unavailable"
+                elif current and result == "skipped":
+                    self.skipped += 1
+                elif current:
+                    self.conflicts[p] = "Location unavailable or block placement failed"
             self.last_ack = (data["batch_id"], fingerprint)
             self.inflight = None
             return self.status()
@@ -339,13 +345,12 @@ class Engine:
 
     def status(self):
         with self.lock:
-            pending = sum(self.desired.get(p) != self.acknowledged.get(p) and p not in self.conflicts
-                          for p in self.desired.keys() | self.acknowledged.keys()) if self.ready else 0
+            pending = len(self.remaining) if self.ready else 0
             return {"protocol": 1, "binding": self.binding, "revision": self.revision,
                     "reverse_pending": self.reverse_job['job_id'] if self.reverse_job and self.reverse_job['session_id'] == self.binding['session_id'] else None,
                     "minecraft_online": self.last_mc_seen is not None and self.clock()-self.last_mc_seen <= 15,
                     "ready": self.ready, "computing": self.computing.locked(),
                     "target_blocks": len(self.desired), "owned_blocks": len(self.acknowledged),
-                    "pending": pending, "conflicts": len(self.conflicts), "metrics": dict(self.metrics),
+                    "pending": pending, "skipped": self.skipped, "conflicts": len(self.conflicts), "metrics": dict(self.metrics),
                     "palette_version": PALETTE_VERSION, "candidate_count": self.candidate_count,
                     "catalog_count": len(CATALOG), "palette_categories": [{"id":key, "label":label, "count":len(CATEGORY_BLOCKS[key])} for key,label in CATEGORY_LABELS.items()], "color_count": self.color_count, "color_matches": self.color_matches}
