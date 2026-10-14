@@ -9,7 +9,7 @@ require_relative 'reverse'
 module SU2MC
   METERS = 0.0254
   IDENTITY = Geom::Transformation.new
-  VERSION = '0.7.0'
+  VERSION = '0.9.0'
 
   class Changes < Sketchup::ModelObserver
     def onTransactionCommit(_model); SU2MC.changed; end
@@ -84,8 +84,8 @@ module SU2MC
       commands = [
         ['设置与连接', 'panel', proc { show_panel }],
         ['启动并连接', 'connect', proc { start_service }],
-        ['同步所选组 / 组件', 'selection', proc { select_roots }],
-        ['立即同步', 'sync', proc { sync_now }],
+        ['同步所选组 / 组件', 'selection', proc { manual_update(:selection) }],
+        ['立即同步', 'sync', proc { manual_update(:model) }],
         ['自动同步 开 / 关', 'auto_off', proc { toggle_auto }]
       ]
       menu = UI.menu('Extensions').add_submenu('SU2MC')
@@ -109,7 +109,7 @@ module SU2MC
       @toolbar.get_last_state == TB_NEVER_SHOWN ? @toolbar.show : @toolbar.restore
       @health_timer = UI.start_timer(1, true) { poll_health }
       @timer = UI.start_timer(0.35, true) do
-        if @auto && @dirty && !@busy && !@exporting && !@starting &&
+        if @auto && @dirty && !@processing_job && !@busy && !@exporting && !@starting &&
             @model == Sketchup.active_model && Time.now >= (@retry_at || Time.at(0)) &&
             Time.now - (@last_change || Time.at(0)) >= 0.35
           sync_now
@@ -142,9 +142,37 @@ module SU2MC
       @last_change = Time.now
     end
 
+    def confirm_update(action)
+      point = @minecraft_anchor ? @minecraft_anchor.join(', ') : '尚未设置，连接后确定'
+      message = "#{action}？\n\n将向 Minecraft 世界生成方块。\n参考点：#{point}\n比例：#{@scale} 方块 / 米\n已有非空气方块会跳过；可在游戏中撤销最近一次新增。"
+      confirmed = UI.messagebox(message, MB_YESNO) == IDYES
+      report('已取消更新。') unless confirmed
+      confirmed
+    end
+
+    def manual_update(kind)
+      return report('正在处理当前模型，请稍候。') if @busy || @exporting || @starting || @processing_job
+      if kind == :selection
+        model = Sketchup.active_model
+        return report('请退出组/组件编辑后，选择顶层组或组件。') unless model.active_path.nil?
+        return report('请先选择至少一个组或组件。') unless model.selection.any? { |entity| entity.is_a?(Sketchup::Group) || entity.is_a?(Sketchup::ComponentInstance) }
+      end
+      return unless confirm_update(kind == :selection ? '同步所选组 / 组件' : '更新当前同步范围到 Minecraft')
+      show_panel
+      set_progress('正在提取模型')
+      kind == :selection ? select_roots : sync_now
+    end
+
+    def set_progress(label, value = nil, total = nil)
+      @progress = { label: label, value: value, total: total }
+      refresh
+    end
+
     def toggle_auto
       return report('正在处理，请稍候。') if @busy || @exporting || @starting
+      return unless @auto || confirm_update('开启自动同步（后续模型变化将自动提交）')
       @auto = !@auto
+      show_panel if @auto
       bind_model(Sketchup.active_model) unless @model
       changed
       report(@auto ? '自动同步已开启；建模操作完成后自动更新。' : '自动同步已关闭。')
@@ -181,7 +209,7 @@ module SU2MC
       return if @busy || @exporting || @starting
       return unless %w[model selection].include?(scope)
       if scope == 'selection'
-        select_roots
+        manual_update(:selection)
       else
         @scope = 'model'
         bind_model(Sketchup.active_model)
@@ -213,8 +241,8 @@ module SU2MC
         @pairing_path = chosen if chosen
         connect if chosen
       end
-      @dialog.add_action_callback('select') { |_ctx| select_roots }
-      @dialog.add_action_callback('sync') { |_ctx| sync_now }
+      @dialog.add_action_callback('select') { |_ctx| manual_update(:selection) }
+      @dialog.add_action_callback('sync') { |_ctx| manual_update(:model) }
       @dialog.add_action_callback('auto') { |_ctx| toggle_auto }
       @dialog.add_action_callback('scope') { |_ctx, scope| set_scope(scope) }
       @dialog.add_action_callback('settings') do |_ctx, scale, block, mode, palette|
@@ -256,7 +284,7 @@ module SU2MC
       data = { status: @status, auto: @auto, scale: @scale, block: @block, mode: @mode, palette: @palette,
                roots: @roots.length, revision: @revision, busy: !!(@busy || @exporting || @starting),
                anchor: @minecraft_anchor, origin: @origin, core_ready: @core_ready, minecraft_online: @minecraft_online, scope: @scope,
-               color_matches: @color_matches, palette_categories: @palette_categories, candidate_count: @candidate_count }
+               color_matches: @color_matches, palette_categories: @palette_categories, candidate_count: @candidate_count, progress: @progress }
       @dialog.execute_script("window.update(#{JSON.generate(data)})")
     end
 
@@ -277,7 +305,7 @@ module SU2MC
                       'X-SU2MC-Client' => 'sketchup' }
       req.body = JSON.generate(payload) if payload
       if payload && req.body.bytesize > 8 * 1024 * 1024
-        raise '数据超过预览版 8 MiB 上限，请减少同步范围。'
+        raise '单个网络分段过大，请重新提交。'
       end
       @busy = true
       @request = req
@@ -444,11 +472,12 @@ module SU2MC
         binding = data['binding']
         if binding.nil?
           @minecraft_anchor = nil
-          @session = nil; @pending = nil
+          @session = nil; @pending = nil; @processing_job = nil; @tracking_import = false; @progress = nil
           @retry_at = Time.now + 2
           return report('服务已启动；在 Minecraft 用同步工具右键一个方块设置参考点。')
         end
         if @session != binding['session_id']
+          @processing_job = nil; @tracking_import = false; @progress = nil
           @session = binding['session_id']; @color_hashes = {}; @mesh_hashes = {}; @instance_hashes = {}
           @pending = nil; @replace = true
         elsif @revision != data['revision'] && @pending.nil?
@@ -456,6 +485,36 @@ module SU2MC
         end
         changed if @session != previous_session
         @revision = data['revision']
+        job = data['scene_job']
+        if job && job['session_id'] == @session
+          if job['state'] == 'computing'
+            @processing_job = job['request_id']
+            report('正在后台计算体素，可继续建模；完成后逐批生成。')
+          elsif @processing_job == job['request_id']
+            @processing_job = nil
+            if job['state'] == 'failed'
+              @auto = false
+              report("模型计算失败：#{job['error']}")
+            else
+              report("计算完成：#{data['target_blocks']} 方块，正在逐批生成。")
+            end
+          end
+        elsif @processing_job
+          @processing_job = nil
+        end
+        if @tracking_import
+          if job && job['state'] == 'failed'
+            @tracking_import = false
+            set_progress('计算失败，请查看上方提示')
+          elsif data['computing']
+            set_progress('正在后台计算体素')
+          elsif data['ready']
+            total = data['target_blocks'].to_i
+            remaining = data['pending'].to_i
+            set_progress(remaining.zero? ? "处理完成：跳过 #{data['skipped']}，失败 #{data['conflicts']}" : "Minecraft 处理中 #{total - remaining} / #{total}", total.zero? ? 1 : total - remaining, [total, 1].max)
+            @tracking_import = false if remaining.zero?
+          end
+        end
         @minecraft_anchor = binding['anchor']
         report("#{@minecraft_online ? '已连接' : '服务已连接 · 游戏离线'} · 模型参考点 #{binding['anchor'].join(', ')}") unless quiet && was_ready && @session == previous_session && @minecraft_online == previous_online
         after.call if after
@@ -476,6 +535,7 @@ module SU2MC
     end
 
     def sync_now
+      return report('后台正在计算模型，请稍候。') if @processing_job
       return report('正在处理，请稍候。') if @busy || @exporting
       bind_model(Sketchup.active_model) unless @model
       return report('同步暂停：请切回已绑定的 SketchUp 文档。') unless @model == Sketchup.active_model
@@ -488,6 +548,7 @@ module SU2MC
       @export_model = @model
       @edit_inverse = @model.edit_transform.inverse
       watch_geometry
+      set_progress('正在提取模型')
       report('正在提取模型…')
       fiber = Fiber.new do
         meshes = {}; instances = {}
@@ -579,7 +640,6 @@ module SU2MC
         meshes[key] = cached[:mesh]
         @export_hashes[key] = cached
         @face_count += cached[:faces]
-        raise '模型面数超过 50,000，请缩小选择范围。' if @face_count > 50_000
         @export_metrics[:reused] += 1
       end
       unless meshes.key?(key)
@@ -588,7 +648,6 @@ module SU2MC
         definition.entities.grep(Sketchup::Face).sort_by(&:persistent_id).each do |face|
           next if face.hidden? || !layer_visible?(face.layer)
           mesh = face.mesh(0)
-          raise '单个面网格过大，请拆分面。' if mesh.count_polygons > 50_000 || mesh.count_points > 150_000
           offset = vertices.length
           mesh.points.each_with_index do |point, index|
             p = point.transform(adjustment)
@@ -604,8 +663,6 @@ module SU2MC
             yield_export if (index % 256).zero?
           end
           @face_count += 1
-          raise '模型面数超过 50,000，请缩小选择范围。' if @face_count > 50_000
-          raise '单个网格过大，请拆分组。' if triangles.length > 50_000 || vertices.length > 150_000
           yield_export
         end
         meshes[key] = { 'vertices' => vertices, 'triangles' => triangles, 'colors' => colors }
@@ -622,7 +679,6 @@ module SU2MC
         [3, 7, 11].each { |i| matrix[i] *= METERS }
         instances[path.join('/')] = { 'mesh_id' => key, 'transform' => matrix, 'color' => inherited }
       end
-      raise '实例超过 1,000，请缩小选择范围。' if instances.length > 1000
       definition.entities.each do |child|
         collect(child, transform, path, meshes, instances, adjustment, inherited) if child.is_a?(Sketchup::Group) || child.is_a?(Sketchup::ComponentInstance)
       end
@@ -655,16 +711,35 @@ module SU2MC
     end
 
     def send_pending
+      return if @busy || @pending.nil?
       pending = @pending
-      report('正在提交完整模型，已有方块将跳过…')
-      request('/v1/scene', pending[0]) do |data|
+      if @upload_id != pending[0]['request_id']
+        @upload_id = pending[0]['request_id']; @upload_text = JSON.generate(pending[0]); @upload_index = 0
+      end
+      chunk_size = 256 * 1024
+      parts = (@upload_text.length.to_f / chunk_size).ceil
+      if @upload_index < parts
+        set_progress("上传模型 #{@upload_index} / #{parts} 段", @upload_index, parts)
+        report("正在上传模型：第 #{@upload_index + 1} / #{parts} 段…")
+        request('/v1/scene/part', { 'session_id' => @session, 'request_id' => @upload_id,
+                'index' => @upload_index, 'text' => @upload_text[@upload_index * chunk_size, chunk_size] }) do |_data|
+          @upload_index += 1
+          UI.start_timer(0.001, false) { send_pending if @pending.equal?(pending) }
+        end
+        return
+      end
+      request('/v1/scene/commit', { 'session_id' => @session, 'request_id' => @upload_id, 'parts' => parts }) do |data|
         @mesh_hashes = pending[1]; @instance_hashes = pending[2]; @color_hashes = pending[3]
         @core_ready = true; @minecraft_online = data.fetch('minecraft_online', true)
+        @tracking_import = true
+        set_progress('正在后台计算体素')
+        @processing_job = @upload_id
+        @upload_text = nil; @upload_id = nil
         @revision = data['revision']; @pending = nil; @replace = false
         @color_matches = data['color_matches'] || []
         @palette_categories = data['palette_categories'] || []
         @candidate_count = data['candidate_count']
-        report("模型已提交：目标 #{data['target_blocks']} 方块，待写入 #{data['pending']}，冲突 #{data['conflicts']}。")
+        report('模型上传完成，正在后台计算体素，可继续建模。')
       end
     end
   end

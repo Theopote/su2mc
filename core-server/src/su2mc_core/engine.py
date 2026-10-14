@@ -1,5 +1,7 @@
 """One world binding, repeatable air-only stamps and incremental geometry cache."""
 
+from collections import deque
+from itertools import islice
 import copy
 import hashlib
 import json
@@ -7,7 +9,7 @@ import threading
 import uuid
 import time
 
-from .geometry import MAX_TESTS, MAX_VOXELS, validate_mesh, vector, voxelize
+from .geometry import validate_mesh, vector, voxelize
 from .colors import FAMILIES, DEFAULT_PALETTE, candidates, nearest, rgb
 from .palette import PALETTE, PALETTE_VERSION, CATALOG, CATEGORY_LABELS, CATEGORY_BLOCKS
 from .reverse import mesh_area
@@ -49,6 +51,8 @@ class Engine:
         self.desired = {}
         self.acknowledged = {}
         self.conflicts = {}
+        self.dispatch_order = deque()
+        self.scene_job = None
         self.remaining = set()
         self.skipped = 0
         self.inflight = None
@@ -69,8 +73,6 @@ class Engine:
         if not world or not dimension or not session:
             raise ValueError("Missing binding identity")
         owned = data.get("owned", [])
-        if len(owned) > MAX_VOXELS:
-            raise ValueError("Too many owned blocks")
         states = {}
         for entry in owned:
             if entry["block"] not in BLOCKS:
@@ -94,6 +96,7 @@ class Engine:
             self.desired, self.acknowledged, self.conflicts = {}, states, {}
             self.inflight, self.sequence, self.ready = None, 0, False
             self.remaining, self.skipped = set(), 0
+            self.dispatch_order.clear()
             self.color_matches, self.color_count = [], 0
             return self.status()
 
@@ -122,7 +125,7 @@ class Engine:
             anchor = self.binding["anchor"]
         try:
             uploads = data.get("meshes", {})
-            if not isinstance(uploads, dict) or len(uploads) > 1000:
+            if not isinstance(uploads, dict):
                 raise ValueError("Invalid mesh collection")
             for key, mesh in uploads.items():
                 validate_mesh(mesh)
@@ -134,7 +137,7 @@ class Engine:
                         rgb(color)
                 meshes[key] = mesh
             patches = data.get('mesh_colors', {})
-            if not isinstance(patches, dict) or len(patches) > 1000:
+            if not isinstance(patches, dict):
                 raise ValueError('Invalid mesh color collection')
             for key, colors in patches.items():
                 if key not in meshes or not isinstance(colors, list) or len(colors) != len(meshes[key]['triangles']):
@@ -146,8 +149,6 @@ class Engine:
             for key in data.get("deleted", []):
                 instances.pop(key, None)
             instances.update(data.get("instances", {}))
-            if len(instances) > 1000:
-                raise ValueError("Too many instances")
             scale = data["scale"]
             if type(scale) not in (int, float) or not 0.01 <= scale <= 100:
                 raise ValueError("Scale must be between 0.01 and 100 blocks per meter")
@@ -165,7 +166,7 @@ class Engine:
             old_hashes = {key: digest({'vertices':mesh['vertices'], 'triangles':mesh['triangles']}) for key,mesh in old_meshes.items()}
             settings = (scale, origin)
             contributions = {}
-            budget = [MAX_TESTS]
+            budget = None
             recomputed = 0
             contribution_count = 0
             for key, instance in sorted(instances.items()):
@@ -182,8 +183,6 @@ class Engine:
                     contributions[key] = voxelize(meshes[mesh_id], instance["transform"], scale, origin, anchor, budget, with_triangles=True)
                     recomputed += 1
                 contribution_count += len(contributions[key])
-                if contribution_count > 200_000:
-                    raise ValueError("Instance contribution limit exceeded; reduce selection")
             desired = {}
             matches = {}
             for key, cells in contributions.items():
@@ -204,11 +203,6 @@ class Engine:
                             matches[source] = {'rgb':list(source), 'block':mapped, 'delta_e':round(distance, 3), 'source':CATALOG[mapped]['source']}
                         triangle_blocks.append(matches[source]['block'])
                     desired.update((p, triangle_blocks[triangle]) for p,triangle in cells.items())
-                if len(desired) > MAX_VOXELS:
-                    raise ValueError("Scene exceeds 100,000 blocks; reduce resolution")
-            # Bound the managed area even if a malicious source supplies giant transforms.
-            if any(any(abs(p[i]-anchor[i]) > 256 for i in range(3)) for p in desired):
-                raise ValueError("Preview supports only 256 blocks from the anchor on each axis")
             with self.lock:
                 self.check(data["session_id"])
                 self.meshes = {i["mesh_id"]: meshes[i["mesh_id"]] for i in instances.values()}
@@ -219,6 +213,7 @@ class Engine:
                 self.color_matches = [matches[color] for color in sorted(matches)[:32]]
                 self.revision += 1
                 self.remaining = set(desired)
+                self.dispatch_order = deque(sorted(desired, key=lambda p:(p[0]//16,p[2]//16,p[1],p[0],p[2])))
                 self.skipped = 0
                 self.ready = True
                 # Retry conflicts on an explicit new scene revision, never in a hot loop.
@@ -244,13 +239,14 @@ class Engine:
                 return copy.deepcopy(self.inflight)
             operations = []
             if self.ready:
-                for p in sorted(self.remaining):
+                for p in list(islice(self.dispatch_order,512)):
                     operation = {"pos": list(p), "op": "set", "block": self.desired[p]}
                     operations.append(operation)
                     if len(operations) == 512:
                         break
             if not operations:
                 return {"type": "idle", **self.status()}
+            for _ in operations: self.dispatch_order.popleft()
             self.sequence += 1
             self.inflight = {"type": "batch", "batch_id": str(uuid.uuid4()), "sequence": self.sequence,
                              "session_id": session, "revision": self.revision, "operations": operations}
@@ -349,7 +345,7 @@ class Engine:
             return {"protocol": 1, "binding": self.binding, "revision": self.revision,
                     "reverse_pending": self.reverse_job['job_id'] if self.reverse_job and self.reverse_job['session_id'] == self.binding['session_id'] else None,
                     "minecraft_online": self.last_mc_seen is not None and self.clock()-self.last_mc_seen <= 15,
-                    "ready": self.ready, "computing": self.computing.locked(),
+                    "ready": self.ready, "computing": self.computing.locked() or bool(self.scene_job and self.scene_job["state"] == "computing"), "scene_job": self.scene_job,
                     "target_blocks": len(self.desired), "owned_blocks": len(self.acknowledged),
                     "pending": pending, "skipped": self.skipped, "conflicts": len(self.conflicts), "metrics": dict(self.metrics),
                     "palette_version": PALETTE_VERSION, "candidate_count": self.candidate_count,

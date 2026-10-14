@@ -19,7 +19,7 @@ import org.jspecify.annotations.NonNull;
 public final class SyncScreen extends Screen {
     private static final int VIEW_TOP=30, BOTTOM_SPACE=28, CONTENT_HEIGHT=386;
     private int panelWidth, scroll;
-    private Button positionMode, undoButton;
+    private Button positionMode, undoButton, collapseButton;
     private int exportRadius=8;
     public SyncScreen() { super(Component.literal("SU2MC · 模型同步")); }
     public boolean contains(double x,double y) { return x>=0 && x<panelWidth && y>=0 && y<height; }
@@ -27,6 +27,7 @@ public final class SyncScreen extends Screen {
         panelWidth=Math.max(1,width/4);
         scroll=Math.min(scroll,maxScroll());
         int w=Math.max(1,panelWidth-12);
+        collapseButton=addRenderableWidget(Button.builder(Component.literal(">"), b->SyncPanelOverlay.collapse()).bounds(Math.max(0,panelWidth-20),5,18,20).tooltip(Tooltip.create(Component.literal("收起到右侧边缘"))).build());
         button("重新连接",92,b->onServer(SU2MC.BRIDGE::connect));
         button("设置参考点",116,b->SU2MCClient.beginPick());
         button("暂停 / 继续生成",140,b->onServer((s,p)->SU2MC.BRIDGE.togglePause()));
@@ -50,14 +51,14 @@ public final class SyncScreen extends Screen {
     private void scrollTo(int value) {
         int previous=scroll;
         scroll=Math.max(0,Math.min(maxScroll(),value));
-        for(var child:children()) if(child instanceof AbstractWidget widget) widget.setY(widget.getY()+previous-scroll);
+        for(var child:children()) if(child instanceof AbstractWidget widget) { if(widget!=collapseButton) widget.setY(widget.getY()+previous-scroll); }
     }
     @Override public boolean mouseScrolled(double x,double y,double horizontal,double vertical) {
         scrollTo(scroll-(int)Math.round(vertical*24)); return true;
     }
     @Override public boolean keyPressed(KeyEvent event) {
         boolean handled=super.keyPressed(event);
-        if(getFocused() instanceof AbstractWidget widget) {
+        if(getFocused() instanceof AbstractWidget widget && widget!=collapseButton) {
             if(widget.getY()<VIEW_TOP) scrollTo(scroll+widget.getY()-VIEW_TOP);
             else if(widget.getY()+widget.getHeight()>height-BOTTOM_SPACE)
                 scrollTo(scroll+widget.getY()+widget.getHeight()-(height-BOTTOM_SPACE));
@@ -65,6 +66,7 @@ public final class SyncScreen extends Screen {
         return handled;
     }
     @Override public boolean mouseClicked(MouseButtonEvent event,boolean doubleClick) {
+        if(event.y()<VIEW_TOP) return super.mouseClicked(event,doubleClick);
         if (event.y()<VIEW_TOP || event.y()>=height-BOTTOM_SPACE) return false;
         return super.mouseClicked(event,doubleClick);
     }
@@ -84,7 +86,7 @@ public final class SyncScreen extends Screen {
     @Override public void extractRenderState(@NonNull GuiGraphicsExtractor g,int mx,int my,float delta) {
         g.fill(0,0,panelWidth,height,0xED151D27);
         g.fill(panelWidth-1,0,panelWidth,height,0xFF2E856E);
-        g.text(font,font.plainSubstrByWidth(title.getString(),Math.max(1,panelWidth-12)),6,10,0xFFFFFFFF);
+        g.text(font,font.plainSubstrByWidth(title.getString(),Math.max(1,panelWidth-28)),6,10,0xFFFFFFFF);
         undoButton.active=SU2MC.BRIDGE.canUndo();
         positionMode.setMessage(fit("拾取位置："+(SU2MC.BRIDGE.referenceAbove()?"上方一格":"方块本身")));
         g.enableScissor(0,VIEW_TOP,panelWidth,Math.max(VIEW_TOP,height-BOTTOM_SPACE));
@@ -99,6 +101,7 @@ public final class SyncScreen extends Screen {
         text(g,"右键方块设点；特殊形状按体素近似。",282,2,0xFFB5BFCD);
         text(g,SU2MC.BRIDGE.undoStatus(),334,2,0xFFB5BFCD);
         g.disableScissor();
+        collapseButton.extractRenderState(g,mx,my,delta);
         if(maxScroll()>0) {
             int track=Math.max(1,height-VIEW_TOP-BOTTOM_SPACE), thumb=Math.max(12,track*track/CONTENT_HEIGHT);
             int y=VIEW_TOP+(track-thumb)*scroll/maxScroll();

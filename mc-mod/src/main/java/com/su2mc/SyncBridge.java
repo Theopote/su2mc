@@ -8,6 +8,8 @@ import net.minecraft.resources.Identifier;
 import net.minecraft.server.MinecraftServer;
 import net.minecraft.server.level.ServerLevel;
 import net.minecraft.server.level.ServerPlayer;
+import net.minecraft.server.level.TicketType;
+import net.minecraft.world.level.ChunkPos;
 import net.minecraft.network.chat.Component;
 import net.minecraft.network.protocol.game.ClientboundSetActionBarTextPacket;
 import net.minecraft.world.phys.BlockHitResult;
@@ -43,9 +45,12 @@ public final class SyncBridge {
     });
     private final Map<BlockPos,String> undoBlocks = new LinkedHashMap<>();
     private String undoStamp;
+    private final List<JsonObject> undoLogPending = new ArrayList<>();
+    private boolean resetUndoLog;
     private volatile int undoCount;
     private volatile boolean undoRunning, undoRequested;
     private Iterator<Map.Entry<BlockPos,String>> undoIterator;
+    private Map.Entry<BlockPos,String> undoCurrent;
     private int undoRemoved, undoPreserved;
     private volatile String undoStatus="仅撤销最近一次实际新增的模型方块";
     public String undoStatus() { return undoStatus; }
@@ -66,29 +71,38 @@ public final class SyncBridge {
             if(busy) return;
             undoRequested=false;
             if(batch!=null || ack!=null || pendingCount>0) { undoStatus=status="有新的生成任务，请完成后再撤销"; return; }
-            for(var p:undoBlocks.keySet()) if(!hasLoadedChunk(p)) { undoStatus=status="撤销范围含未加载区块，请靠近原建筑后重试"; return; }
-            undoIterator=undoBlocks.entrySet().iterator(); undoRunning=true; undoRemoved=undoPreserved=0;
+            undoIterator=undoBlocks.entrySet().iterator(); undoCurrent=null; undoRunning=true; undoRemoved=undoPreserved=0;
         }
         if(!undoRunning) return;
         long deadline=System.nanoTime()+2_000_000L; int processed=0;
-        while(undoIterator.hasNext() && processed++<256 && System.nanoTime()<deadline) {
-            var entry=undoIterator.next(); var p=entry.getKey();
-            if(!hasLoadedChunk(p)) { undoRunning=false; undoIterator=null; undoStatus=status="区块卸载，撤销已暂停；靠近后再次撤销"; break; }
+        while((undoCurrent!=null || undoIterator.hasNext()) && processed++<256 && System.nanoTime()<deadline) {
+            if(undoCurrent==null) undoCurrent=undoIterator.next();
+            var entry=undoCurrent; var p=entry.getKey();
+            if(!ensureImportChunk(p)) {
+                if(chunkLoadFailed) { undoRunning=false; undoIterator=null; undoCurrent=null; undoStatus=status="撤销区块加载失败，可重试"; }
+                break;
+            }
             if(level.getBlockEntity(p)==null && level.getBlockState(p).equals(state(entry.getValue()))) {
                 if(!level.setBlock(p,Blocks.AIR.defaultBlockState(),3)) { undoRunning=false; undoIterator=null; undoStatus=status="方块移除失败，请重试撤销"; break; }
                 owned.remove(p); undoRemoved++;
             } else undoPreserved++;
-            undoIterator.remove();
+            JsonObject removed=new JsonObject(); removed.add("remove",xyz(p)); undoLogPending.add(removed);
+            undoIterator.remove(); undoCurrent=null;
         }
         undoCount=undoBlocks.size(); ownedCount=owned.size();
-        if(undoRunning && !undoIterator.hasNext()) { undoRunning=false; undoIterator=null; undoStatus=status="撤销完成：移除 "+undoRemoved+"，保留已变更 "+undoPreserved+"；生成保持暂停"; }
-        try { if(!undoRunning) save(null); } catch(IOException e) { undoRunning=false; undoIterator=null; undoStatus=status="撤销记录保存失败："+concise(e); }
+        if(undoRunning && undoCurrent==null && !undoIterator.hasNext()) { undoRunning=false; undoIterator=null; undoStatus=status="撤销完成：移除 "+undoRemoved+"，保留已变更 "+undoPreserved+"；生成保持暂停"; }
+        if(!undoRunning) releaseImportChunk();
+        try { flushUndoLog(); if(!undoRunning) save(null); } catch(IOException e) { undoRunning=false; undoIterator=null; undoStatus=status="撤销记录保存失败："+concise(e); }
     }
 
     private void recordUndo(BlockPos p,String id,JsonObject source) {
         String stamp=source==null?"manual":source.get("session_id").getAsString()+":"+source.get("revision").getAsInt();
-        if(!stamp.equals(undoStamp)) { undoBlocks.clear(); undoStamp=stamp; }
+        if(!stamp.equals(undoStamp)) {
+            undoBlocks.clear(); undoStamp=stamp; undoLogPending.clear(); resetUndoLog=true;
+            JsonObject header=new JsonObject(); header.addProperty("stamp",stamp); undoLogPending.add(header);
+        }
         undoBlocks.put(p.immutable(),id); undoCount=undoBlocks.size();
+        JsonObject row=new JsonObject(); row.add("pos",xyz(p)); row.addProperty("block",id); undoLogPending.add(row);
     }
 
     private final Map<BlockPos, String> owned = new HashMap<>();
@@ -131,6 +145,28 @@ public final class SyncBridge {
         if (radius<1 || radius>64) { reverseStatus="导出半径必须为 1–64 格"; return; }
         reverseRadius=radius; reverseCursor=0; reverseBlocks=new JsonArray(); reversePalette=new JsonArray(); reversePaletteIds.clear(); reverseRun=null; reverseScanning=true;
         reverseStatus="正在分帧扫描方块…";
+    }
+
+    // Keep just the currently requested distant chunk alive; never load the
+    // entire model area at once or wait synchronously for terrain generation.
+    private static final TicketType IMPORT_TICKET = new TicketType(6000,TicketType.FLAG_LOADING);
+    private ChunkPos importChunk;
+    private CompletableFuture<?> importChunkFuture;
+    private boolean chunkLoadFailed;
+    private void releaseImportChunk() {
+        if(importChunk!=null && level!=null) level.getChunkSource().removeTicketWithRadius(IMPORT_TICKET,importChunk,0);
+        importChunk=null; importChunkFuture=null;
+    }
+    private boolean ensureImportChunk(BlockPos p) {
+        if(hasLoadedChunk(p)) return true;
+        ChunkPos chunk=new ChunkPos(SectionPos.blockToSectionCoord(p.getX()),SectionPos.blockToSectionCoord(p.getZ()));
+        if(!chunk.equals(importChunk)) {
+            releaseImportChunk(); importChunk=chunk; chunkLoadFailed=false;
+            importChunkFuture=level.getChunkSource().addTicketAndLoadWithRadius(IMPORT_TICKET,chunk,0);
+        }
+        if(importChunkFuture.isCompletedExceptionally()) { chunkLoadFailed=true; paused=true; status="区块加载失败，已暂停；可继续重试"; releaseImportChunk(); }
+        else status="正在加载模型区块 "+chunk.x()+", "+chunk.z()+"…";
+        return false;
     }
 
     /** Query the server chunk cache without requesting chunk loading/generation. */
@@ -211,7 +247,7 @@ public final class SyncBridge {
             save(null);
             JsonObject hello = new JsonObject();
             hello.addProperty("world_id", worldId); hello.addProperty("dimension", dimension());
-            hello.addProperty("session_id", session); hello.add("anchor", xyz(anchor)); hello.add("owned", ownedJson());
+            hello.addProperty("session_id", session); hello.add("anchor", xyz(anchor)); hello.add("owned", new JsonArray());
             status = "正在连接本机服务…";
             request("/v1/bind", hello, reply -> { connected = true; automaticConnect = false; paused = false; status = "已连接 · 请在 SketchUp 同步所选模型"; });
         } catch (Exception e) { status = "连接失败: " + concise(e); }
@@ -227,7 +263,7 @@ public final class SyncBridge {
         }
         server=target; level=player.level();
         stateFile=target.getWorldPath(LevelResource.ROOT).resolve("su2mc-state.json");
-        owned.clear(); undoBlocks.clear(); undoStamp=null; undoCount=0; anchor=null;
+        owned.clear(); undoBlocks.clear(); undoLogPending.clear(); resetUndoLog=false; undoStamp=null; undoCount=0; anchor=null;
         if (Files.exists(stateFile)) {
             JsonObject saved=JsonParser.parseString(Files.readString(stateFile)).getAsJsonObject();
             if (!saved.get("dimension").getAsString().equals(dimension())) throw new IOException("请回到首次绑定的维度");
@@ -239,10 +275,26 @@ public final class SyncBridge {
             }
             if(saved.has("undo")) {
                 JsonObject undo=saved.getAsJsonObject("undo"); undoStamp=undo.get("stamp").getAsString();
-                for(var element:undo.getAsJsonArray("blocks")) {
-                    var row=element.getAsJsonObject(); String id=row.get("block").getAsString();
-                    if(!ALLOWED.contains(id)) throw new IOException("撤销记录方块无效");
-                    undoBlocks.put(pos(row.getAsJsonArray("pos")),id);
+                if(undo.has("log")) {
+                    Path log=stateFile.resolveSibling("su2mc-undo.jsonl");
+                    if(!Files.isRegularFile(log)) throw new IOException("撤销记录文件缺失");
+                    try(var lines=Files.lines(log,StandardCharsets.UTF_8)) {
+                        var iterator=lines.iterator();
+                        while(iterator.hasNext()) {
+                            String line=iterator.next(); if(line.isBlank()) continue;
+                            JsonObject row=JsonParser.parseString(line).getAsJsonObject();
+                            if(row.has("stamp")) { undoStamp=row.get("stamp").getAsString(); undoBlocks.clear(); }
+                            else if(row.has("remove")) undoBlocks.remove(pos(row.getAsJsonArray("remove")));
+                            else { String id=row.get("block").getAsString(); if(!ALLOWED.contains(id)) throw new IOException("撤销记录方块无效"); undoBlocks.put(pos(row.getAsJsonArray("pos")),id); }
+                        }
+                    }
+                } else {
+                    resetUndoLog=true; JsonObject header=new JsonObject(); header.addProperty("stamp",undoStamp); undoLogPending.add(header);
+                    for(var element:undo.getAsJsonArray("blocks")) {
+                        var row=element.getAsJsonObject(); String id=row.get("block").getAsString();
+                        if(!ALLOWED.contains(id)) throw new IOException("撤销记录方块无效");
+                        undoBlocks.put(pos(row.getAsJsonArray("pos")),id); undoLogPending.add(row.deepCopy());
+                    }
                 }
                 undoCount=undoBlocks.size();
             }
@@ -294,13 +346,14 @@ public final class SyncBridge {
 
     public void stop(MinecraftServer target) {
         if (target != server) return;
+        releaseImportChunk();
         reverseScanning=false; reverseBlocks=null; reverseUpload=null; reverseSentId=null;
         generation++; connected = false; reachable = false; busy = false; paused = false;
         // The write-ahead journal already describes an unfinished batch.
         server = null; level = null; batch = null; ack = null;
         worldLoaded=false; anchor=null; updateAnchorDescription();
         automaticConnect=false; referencePlayer=null;
-        owned.clear(); ownedCount = 0;
+        owned.clear(); ownedCount = 0; undoLogPending.clear(); resetUndoLog=false;
         undoBlocks.clear(); undoCount=0; undoRunning=false; undoRequested=false; undoIterator=null;
         status = "世界已关闭 · 重新进入后连接";
     }
@@ -384,7 +437,9 @@ public final class SyncBridge {
         int count = 0;
         while (cursor < operations.size() && count++ < 256 && System.nanoTime() < deadline) {
             JsonObject operation = operations.get(cursor).getAsJsonObject();
-            boolean allowed = batch.getAsJsonArray("eligible").get(cursor).getAsBoolean();
+            BlockPos workPos=pos(operation.getAsJsonArray("pos"));
+            if(level.isInWorldBounds(workPos) && level.getWorldBorder().isWithinBounds(workPos) && !ensureImportChunk(workPos)) break;
+            boolean allowed = true; // Recheck live air after asynchronous chunk loading.
             boolean ok = false;
             try { ok = allowed && apply(operation); }
             catch (RuntimeException e) { SU2MC.LOGGER.warn("SU2MC block rejected", e); }
@@ -394,6 +449,7 @@ public final class SyncBridge {
         }
         ownedCount = owned.size();
         if (cursor == operations.size()) {
+            releaseImportChunk();
             try {
                 save(null);
                 ack = new JsonObject(); ack.addProperty("session_id", session);
@@ -410,8 +466,8 @@ public final class SyncBridge {
         Set<BlockPos> seen = new HashSet<>();
         for (JsonElement element : operations) {
             JsonObject op = element.getAsJsonObject(); BlockPos p = pos(op.getAsJsonArray("pos"));
-            if (!seen.add(p) || Math.abs((long)p.getX()-anchor.getX()) > 256 || Math.abs((long)p.getY()-anchor.getY()) > 256 || Math.abs((long)p.getZ()-anchor.getZ()) > 256)
-                throw new IOException("重复坐标或超出锚点范围");
+            if (!seen.add(p))
+                throw new IOException("批次包含重复坐标");
             String action = op.get("op").getAsString();
             if (!action.equals("set")) throw new IOException("未知操作");
             if (action.equals("set") && !ALLOWED.contains(op.get("block").getAsString())) throw new IOException("方块不在许可列表");
@@ -445,7 +501,7 @@ public final class SyncBridge {
         for (int i = 0; i < ops.size(); i++) {
             if (!checks.get(i).getAsBoolean()) continue;
             JsonObject op = ops.get(i).getAsJsonObject(); BlockPos p = pos(op.getAsJsonArray("pos"));
-            if (!hasLoadedChunk(p)) throw new IOException("存在中断批次，请靠近上次生成位置后连接");
+            if (!hasLoadedChunk(p)) continue; // Never claim uncertain blocks in unloaded chunks after a crash.
             BlockState current = level.getBlockState(p);
             if (op.get("op").getAsString().equals("release")) {
                 if (current.isAir()) owned.remove(p);
@@ -470,13 +526,21 @@ public final class SyncBridge {
         owned.forEach((p,id)->{ JsonObject o=new JsonObject(); o.add("pos",xyz(p)); o.addProperty("block",id); array.add(o); });
         return array;
     }
+    private void flushUndoLog() throws IOException {
+        if(undoLogPending.isEmpty()) return;
+        StringBuilder text=new StringBuilder(); for(var row:undoLogPending) text.append(row.toString()).append('\n');
+        Path log=stateFile.resolveSibling("su2mc-undo.jsonl");
+        if(resetUndoLog) Files.writeString(log,text,StandardCharsets.UTF_8,StandardOpenOption.CREATE,StandardOpenOption.TRUNCATE_EXISTING);
+        else Files.writeString(log,text,StandardCharsets.UTF_8,StandardOpenOption.CREATE,StandardOpenOption.APPEND);
+        undoLogPending.clear(); resetUndoLog=false;
+    }
+
     private void save(JsonObject pending) throws IOException {
         JsonObject value = new JsonObject(); value.addProperty("world_id", worldId); value.addProperty("dimension", dimension());
-        value.add("anchor", xyz(anchor)); value.add("owned", ownedJson()); if(pending!=null) value.add("pending",pending);
-        if(!undoBlocks.isEmpty()) {
-            JsonObject undo=new JsonObject(); undo.addProperty("stamp",undoStamp); JsonArray rows=new JsonArray();
-            undoBlocks.forEach((p,id)->{ JsonObject row=new JsonObject(); row.add("pos",xyz(p)); row.addProperty("block",id); rows.add(row); });
-            undo.add("blocks",rows); value.add("undo",undo);
+        value.add("anchor", xyz(anchor)); value.add("owned", new JsonArray()); if(pending!=null) value.add("pending",pending);
+        flushUndoLog();
+        if(undoStamp!=null) {
+            JsonObject undo=new JsonObject(); undo.addProperty("stamp",undoStamp); undo.addProperty("log","su2mc-undo.jsonl"); value.add("undo",undo);
         }
         Path temp = stateFile.resolveSibling("su2mc-state.json.tmp");
         Files.writeString(temp, JSON.toJson(value), StandardCharsets.UTF_8);

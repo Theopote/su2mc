@@ -13,6 +13,8 @@ public final class PanelGameTest implements FabricClientGameTest {
     private static void check(boolean result,String detail) { if(!result) throw new AssertionError(detail); }
     public void runTest(ClientGameTestContext c) {
         try(var world=c.worldBuilder().create()) {
+            final com.su2mc.SyncBridge[] distant={null};
+            final net.minecraft.core.BlockPos[] far={null};
             world.getServer().runOnServer(server -> {
                 try {
                     var level=server.overworld();
@@ -60,6 +62,9 @@ public final class PanelGameTest implements FabricClientGameTest {
                     var fileField=com.su2mc.SyncBridge.class.getDeclaredField("stateFile"); fileField.setAccessible(true);
                     fileField.set(bridge,server.getWorldPath(net.minecraft.world.level.storage.LevelResource.ROOT).resolve("su2mc-state.json"));
                     var save=com.su2mc.SyncBridge.class.getDeclaredMethod("save",com.google.gson.JsonObject.class); save.setAccessible(true); save.invoke(bridge,(Object)null);
+                    var metadata=(Path)fileField.get(bridge);
+                    check(Files.size(metadata)<32768,"checkpoint should contain a compact undo-log reference");
+                    check(Files.exists(metadata.resolveSibling("su2mc-undo.jsonl")),"append-only undo log missing");
                     var reloaded=new com.su2mc.SyncBridge();
                     var prepare=com.su2mc.SyncBridge.class.getDeclaredMethod("prepareWorld",net.minecraft.server.MinecraftServer.class,java.util.UUID.class); prepare.setAccessible(true);
                     var playerId=server.getPlayerList().getPlayers().getFirst().getUUID(); prepare.invoke(reloaded,server,playerId);
@@ -70,12 +75,29 @@ public final class PanelGameTest implements FabricClientGameTest {
                     reloaded.undoImport(server,playerId); undoTick.invoke(reloaded);
                     check(level.getBlockState(pos).is(net.minecraft.world.level.block.Blocks.STONE),"second undo removed older import");
                     level.setBlock(pos,net.minecraft.world.level.block.Blocks.AIR.defaultBlockState(),3);
+                    distant[0]=reloaded; far[0]=pos.offset(512,5,0);
+                    var ensure=com.su2mc.SyncBridge.class.getDeclaredMethod("ensureImportChunk",net.minecraft.core.BlockPos.class); ensure.setAccessible(true);
+                    check(!(boolean)ensure.invoke(reloaded,far[0]),"distant region was already loaded");
                 } catch(Exception e) { throw new RuntimeException(e); }
+            });
+            world.getServer().waitFor(server->server.overworld().getChunkSource().hasChunk(far[0].getX()>>4,far[0].getZ()>>4),600);
+            world.getServer().runOnServer(server->{
+                var bridge=distant[0]; var p=far[0];
+                var field=com.su2mc.SyncBridge.class.getDeclaredField("session"); field.setAccessible(true); field.set(bridge,"far-test");
+                var row=new com.google.gson.JsonObject(); var xyz=new com.google.gson.JsonArray(); xyz.add(p.getX()); xyz.add(p.getY()); xyz.add(p.getZ()); row.add("pos",xyz); row.addProperty("op","set"); row.addProperty("block","minecraft:stone");
+                var batch=new com.google.gson.JsonObject(); batch.addProperty("session_id","far-test"); var ops=new com.google.gson.JsonArray(); ops.add(row); batch.add("operations",ops);
+                var validate=com.su2mc.SyncBridge.class.getDeclaredMethod("validateBatch",com.google.gson.JsonObject.class); validate.setAccessible(true); validate.invoke(bridge,batch);
+                var apply=com.su2mc.SyncBridge.class.getDeclaredMethod("apply",com.google.gson.JsonObject.class); apply.setAccessible(true);
+                check((boolean)apply.invoke(bridge,row),"placement beyond 256 blocks failed");
+                check(server.overworld().getBlockState(p).is(net.minecraft.world.level.block.Blocks.STONE),"distant block missing");
+                server.overworld().setBlock(p,net.minecraft.world.level.block.Blocks.AIR.defaultBlockState(),3);
+                var release=com.su2mc.SyncBridge.class.getDeclaredMethod("releaseImportChunk"); release.setAccessible(true); release.invoke(bridge);
             });
             var input=c.getInput();
             input.resizeWindow(1280,720);
             c.waitTicks(5);
             input.setCursorPos(850,300);
+            c.runOnClient(mc->mc.options.pauseOnLostFocus=true);
             input.pressKey(InputConstants.KEY_K);
             c.waitTicks(2);
             c.runOnClient(mc->{
@@ -86,6 +108,30 @@ public final class PanelGameTest implements FabricClientGameTest {
             c.runOnClient(mc->SyncTool.clientUse.accept(null)); c.waitTicks(2);
             c.runOnClient(mc->SyncTool.clientUse.accept(null)); c.waitTicks(2);
             c.runOnClient(mc->check(SyncPanelOverlay.active(),"repeated tool-use closed sidebar"));
+            c.runOnClient(mc->{
+                check(!mc.options.pauseOnLostFocus,"focus pause still enabled");
+                var focus=mc.getWindow().getClass().getDeclaredMethod("onFocus",boolean.class); focus.setAccessible(true); focus.invoke(mc.getWindow(),false);
+            });
+            c.waitTicks(8);
+            c.runOnClient(mc->{
+                check(SyncPanelOverlay.isOpen(),"sidebar closed after focus loss");
+                var pause=mc.getClass().getDeclaredMethod("pauseIfInactive"); pause.setAccessible(true); pause.invoke(mc);
+                check(mc.gui.screen()==null && !mc.isPaused(),"game paused on focus loss");
+                var focus=mc.getWindow().getClass().getDeclaredMethod("onFocus",boolean.class); focus.setAccessible(true); focus.invoke(mc.getWindow(),true);
+            });
+            c.waitTick();
+            double[] collapse=c.computeOnClient(mc->{
+                var field=SyncPanelOverlay.class.getDeclaredField("panel"); field.setAccessible(true);
+                var panel=field.get(null); var button=SyncScreen.class.getDeclaredField("collapseButton"); button.setAccessible(true);
+                var widget=(net.minecraft.client.gui.components.Button)button.get(panel);
+                double scale=(double)mc.getWindow().getScreenWidth()/mc.getWindow().getGuiScaledWidth();
+                return new double[]{(widget.getX()+8)*scale,(widget.getY()+8)*scale};
+            });
+            input.setCursorPos(collapse[0],collapse[1]); input.holdMouse(InputConstants.MOUSE_BUTTON_LEFT); input.releaseMouse(InputConstants.MOUSE_BUTTON_LEFT); c.waitTick();
+            c.runOnClient(mc->check(SyncPanelOverlay.collapsed(),"collapse button did not collapse panel"));
+            input.setCursorPos(1270,300); input.holdMouse(InputConstants.MOUSE_BUTTON_LEFT); input.releaseMouse(InputConstants.MOUSE_BUTTON_LEFT); c.waitTick();
+            c.runOnClient(mc->{check(!SyncPanelOverlay.collapsed(),"right tab did not expand panel");check(!mc.options.keyAttack.isDown(),"tab click leaked to world attack");});
+            input.setCursorPos(850,300);
             float yaw=c.computeOnClient(mc->mc.player.getYRot());
             input.moveCursor(30,0); c.waitTicks(2);
             check(Math.abs(c.computeOnClient(mc->mc.player.getYRot())-yaw)<0.001,"camera moved without middle button");
@@ -123,8 +169,8 @@ public final class PanelGameTest implements FabricClientGameTest {
             input.setCursorPos(40,120); input.scroll(30); c.waitTicks(2);
             c.takeScreenshot("su2mc-left-sidebar");
             input.pressKey(InputConstants.KEY_ESCAPE); c.waitTick();
-            c.runOnClient(mc->{check(!SyncPanelOverlay.isOpen(),"escape did not close sidebar"); check(mc.mouseHandler.isMouseGrabbed(),"cursor not restored");check(mc.gui.screen()==null,"escape leaked to pause menu");});
-            try { Files.writeString(Path.of("panel-gametest-result.json"),"{\"ok\":true,\"checks\":[\"Undo removes imported blocks and protects player edits; pauses and saves history; air-only stamps preserve SU and player blocks\",\"HUD-only sidebar and free cursor\",\"middle-only camera movement\",\"UI/game keyboard routing and held-key release\",\"slider capture outside sidebar without world attack\",\"escape close and cursor restoration\"]}"); } catch(Exception e) { throw new RuntimeException(e); }
+            c.runOnClient(mc->{check(!SyncPanelOverlay.isOpen(),"escape did not close sidebar"); check(mc.options.pauseOnLostFocus,"focus pause setting not restored"); check(mc.mouseHandler.isMouseGrabbed(),"cursor not restored");check(mc.gui.screen()==null,"escape leaked to pause menu");});
+            try { Files.writeString(Path.of("panel-gametest-result.json"),"{\"ok\":true,\"checks\":[\"512-block distant chunk load and placement; compact undo-log reload; undo and air-only placement protection\",\"HUD-only sidebar and free cursor\",\"middle-only camera movement\",\"UI/game keyboard routing and held-key release\",\"slider capture outside sidebar without world attack\",\"escape close and cursor restoration\"]}"); } catch(Exception e) { throw new RuntimeException(e); }
         } catch(ReflectiveOperationException e) { throw new RuntimeException(e); }
     }
 }

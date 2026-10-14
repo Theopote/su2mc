@@ -11,11 +11,13 @@ from urllib.parse import parse_qs, urlsplit
 
 from .engine import Conflict, Engine
 from . import __version__
+from .uploads import SceneUploads
 
 MAX_BODY = 8 * 1024 * 1024
 
 
 def handler_factory(engine, token):
+    uploads = SceneUploads(engine)
     class Handler(BaseHTTPRequestHandler):
         def setup(self):
             super().setup()
@@ -57,7 +59,7 @@ def handler_factory(engine, token):
                         self.reply(413, {"error": "Request exceeds 8 MiB or is empty"})
                         return
                     data = json.loads(self.rfile.read(size))
-                    routes = {"/v1/bind": engine.bind, "/v1/scene": engine.scene, "/v1/ack": engine.ack, "/v1/heartbeat": engine.heartbeat,
+                    routes = {"/v1/scene/part": uploads.part, "/v1/scene/commit": uploads.commit, "/v1/bind": engine.bind, "/v1/scene": engine.scene, "/v1/ack": engine.ack, "/v1/heartbeat": engine.heartbeat,
                               "/v1/reverse": engine.reverse_upload, "/v1/reverse/ack": engine.reverse_ack}
                     if route.path not in routes:
                         self.reply(404, {"error": "Unknown endpoint"})
@@ -119,7 +121,7 @@ def main():
     print(f"SU2MC core listening on 127.0.0.1:{args.port}")
     print(f"Pairing file: {config_file.resolve()}")
     print("Select this file in SketchUp; Minecraft reads it from your home directory.")
-    print("Preview: 100,000 blocks / 256-block radius. Keep this console open.", flush=True)
+    print("Large models: segmented uploads and background voxelization. Keep this console open.", flush=True)
     try:
         server.serve_forever()
     except KeyboardInterrupt:

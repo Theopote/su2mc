@@ -5,6 +5,7 @@
 </style></head><body>
 <header><h1>SU2MC</h1><span class="badge" id="badge">尚未连接</span></header>
 <div id="status" class="status" role="status" aria-live="polite">正在加载…</div>
+<div id="progress-box" hidden style="margin:8px 0"><label id="progress-label"></label><progress id="progress" style="width:100%;accent-color:#7ee2ba"></progress></div>
 <button class="primary action" onclick="sketchup.start()">启动并连接</button>
 <div class="reference"><strong id="anchor">模型参考点：等待游戏设点</strong><div class="hint">对应 SketchUp 全局原点 (0, 0, 0)</div></div>
 <button class="primary action" onclick="sketchup.select()">同步所选组 / 组件</button>
@@ -16,11 +17,16 @@
 <button class="action" style="width:100%" onclick="sketchup.settings(document.getElementById('scale').value,document.getElementById('block').value,document.getElementById('mode').value,document.getElementById('palette').value)">保存设置</button>
 <p class="hint">颜色模式：面正面材质优先，其次背面、组/组件继承材质。纹理使用基础色，透明度暂不参与匹配。全部候选包含植物、液体和非完整形状；可能需要支撑或随游戏变化。默认使用稳定完整方块。</p><details><summary>高级设置与说明</summary><p class="hint">正向提交：每次发送完整范围，仅补游戏中的空气位置；移动、删除或改色不会覆盖旧建筑。</p><p class="hint">反向导入：游戏 K 面板设置半径并点击“导入到 SketchUp”。退出组编辑后自动接收为独立组，可整次撤销。每次导入创建独立组；重复范围允许重叠。可见组也能完整提交回游戏，已有方块一律跳过。比例沿用方块 / 米，特殊形状按体素近似。</p><div id="matches" class="hint"></div><div class="row"><button class="action" onclick="sketchup.connect()">刷新连接</button><button class="action" onclick="sketchup.pairing()">配对文件</button></div><button class="action" style="width:100%" onclick="sketchup.python()">选择 Python 3.12</button>
 <p class="hint">游戏中手持同步工具，右键方块直接设点；右键空气或 K 打开面板。模型保留相对原点的位置。SU +X → MC +X，SU +Z → MC +Y，SU +Y → MC -Z。修改显示坐标轴不改变全局原点。</p>
-<p class="hint">表面壳体 · 最多 10 万方块。完成绘制、推拉等操作后自动更新，支持组内编辑。启动问题日志：用户目录 .su2mc/core.log。旧服务将自动切换到匹配版本。</p></details>
+<p class="hint">表面壳体 · 大模型分段上传并后台计算。完成绘制、推拉等操作后自动更新，支持组内编辑。启动问题日志：用户目录 .su2mc/core.log。旧服务将自动切换到匹配版本。</p></details>
 <script>
 let initialized=false,categorySignature="";
 window.update=function(s){
 document.getElementById('status').textContent=s.status;
+const p=s.progress, bar=document.getElementById('progress');
+document.getElementById('progress-box').hidden=!p;
+if(p){document.getElementById('progress-label').textContent=p.label;
+if(p.total!=null&&p.value!=null){bar.max=p.total;bar.value=p.value;}else{bar.removeAttribute('value');}}
+
 const signature=JSON.stringify(s.palette_categories||[]);
 if((s.palette_categories||[]).length && signature!==categorySignature){
  const select=document.getElementById('palette'), selected=initialized?select.value:s.palette;

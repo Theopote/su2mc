@@ -3,15 +3,14 @@
 from itertools import product
 from math import ceil, floor, isfinite
 
-MAX_VOXELS = 100_000
-MAX_TESTS = 2_000_000
-MAX_TRIANGLES = 50_000
+MAX_VOXELS = None
+MAX_TESTS = None
 
 
 def vector(value, length):
     if not isinstance(value, list) or len(value) != length:
         raise ValueError(f"Expected {length} numbers")
-    if any(type(v) not in (int, float) or not isfinite(v) or abs(v) > 1e9 for v in value):
+    if any(type(v) not in (int, float) or not isfinite(v) for v in value):
         raise ValueError("Coordinates must be finite numbers within limits")
     return value
 
@@ -20,8 +19,6 @@ def validate_mesh(mesh):
     vertices, triangles = mesh["vertices"], mesh["triangles"]
     if not isinstance(vertices, list) or not isinstance(triangles, list):
         raise ValueError("Mesh arrays required")
-    if len(vertices) > 150_000 or len(triangles) > MAX_TRIANGLES:
-        raise ValueError("Mesh too large for preview; reduce selection or resolution")
     for v in vertices:
         vector(v, 3)
     for tri in triangles:
@@ -64,13 +61,12 @@ def voxelize(mesh, matrix, scale, origin, anchor, budget=None, with_triangles=Fa
     vector(matrix, 16)
     if matrix[12:] != [0, 0, 0, 1]:
         raise ValueError("Only affine transforms are supported")
-    budget = budget if budget is not None else [MAX_TESTS]
     points = []
     for v in mesh["vertices"]:
         p = [sum(matrix[r*4+i] * v[i] for i in range(3)) + matrix[r*4+3] - origin[r] for r in range(3)]
         points.append((anchor[0]+scale*p[0], anchor[1]+scale*p[2], anchor[2]-scale*p[1]))
-        if any(not isfinite(points[-1][i]) or abs(points[-1][i]-anchor[i]) > 257 for i in range(3)):
-            raise ValueError("Mesh exceeds preview's 256-block anchor range")
+        if any(not isfinite(points[-1][i]) or abs(points[-1][i]) > 30_000_000 for i in range(3)):
+            raise ValueError("Model extends beyond Minecraft world coordinates")
     if not points:
         return {} if with_triangles else set()
     # Outer bounds are half-open; a perfectly planar mesh still occupies one layer.
@@ -86,16 +82,23 @@ def voxelize(mesh, matrix, scale, origin, anchor, budget=None, with_triangles=Fa
             first = min(high[i], max(low[i], floor(min(p[i] for p in tri) + 1e-9)))
             last = min(high[i], max(first, ceil(max(p[i] for p in tri) - 1e-9)-1))
             ranges.append(range(first, last+1))
-        tests = len(ranges[0])*len(ranges[1])*len(ranges[2])
-        budget[0] -= tests
-        if budget[0] < 0:
-            raise ValueError("Voxel work limit exceeded; reduce resolution or selection")
-        for cell in product(*ranges):
-            if cell not in occupied and intersects(tri, cell):
-                if with_triangles:
-                    occupied[cell] = triangle_index
-                else:
-                    occupied.add(cell)
-                if len(occupied) > MAX_VOXELS:
-                    raise ValueError("Voxel limit exceeded")
+        # Project along the dominant normal: visit a thin plane slab rather
+        # than the whole 3D bounding box of a large sloping triangle.
+        normal = cross(sub(tri[1],tri[0]), sub(tri[2],tri[0]))
+        axis = max(range(3), key=lambda i: abs(normal[i]))
+        u,v = (axis+1)%3,(axis+2)%3
+        constant = dot(normal,tri[0])
+        for x,y in product(ranges[u],ranges[v]):
+            heights = [(constant-normal[u]*xx-normal[v]*yy)/normal[axis]
+                       for xx in (x,x+1) for yy in (y,y+1)]
+            first = max(ranges[axis].start, floor(min(heights)-1e-9))
+            last = min(ranges[axis].stop-1, floor(max(heights)+1e-9))
+            for z in range(first,last+1):
+                if budget is not None:
+                    budget[0] -= 1
+                    if budget[0]<0: raise ValueError('Voxel work limit exceeded')
+                cell = [0,0,0]; cell[u]=x; cell[v]=y; cell[axis]=z; cell=tuple(cell)
+                if cell not in occupied and intersects(tri,cell):
+                    if with_triangles: occupied[cell]=triangle_index
+                    else: occupied.add(cell)
     return occupied
