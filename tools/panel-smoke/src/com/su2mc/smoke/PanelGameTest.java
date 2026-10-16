@@ -129,8 +129,8 @@ public final class PanelGameTest implements FabricClientGameTest {
             });
             input.setCursorPos(collapse[0],collapse[1]); input.holdMouse(InputConstants.MOUSE_BUTTON_LEFT); input.releaseMouse(InputConstants.MOUSE_BUTTON_LEFT); c.waitTick();
             c.runOnClient(mc->check(SyncPanelOverlay.collapsed(),"collapse button did not collapse panel"));
-            input.setCursorPos(1270,300); input.holdMouse(InputConstants.MOUSE_BUTTON_LEFT); input.releaseMouse(InputConstants.MOUSE_BUTTON_LEFT); c.waitTick();
-            c.runOnClient(mc->{check(!SyncPanelOverlay.collapsed(),"right tab did not expand panel");check(!mc.options.keyAttack.isDown(),"tab click leaked to world attack");});
+            input.setCursorPos(8,300); input.holdMouse(InputConstants.MOUSE_BUTTON_LEFT); input.releaseMouse(InputConstants.MOUSE_BUTTON_LEFT); c.waitTick();
+            c.runOnClient(mc->{check(!SyncPanelOverlay.collapsed(),"left tab did not expand panel");check(!mc.options.keyAttack.isDown(),"tab click leaked to world attack");});
             input.setCursorPos(850,300);
             float yaw=c.computeOnClient(mc->mc.player.getYRot());
             input.moveCursor(30,0); c.waitTicks(2);
@@ -166,6 +166,22 @@ public final class PanelGameTest implements FabricClientGameTest {
                 check(radius.getInt(panel)==64,"slider did not retain capture outside UI");
                 check(!mc.options.keyAttack.isDown(),"slider drag became world attack");
             });
+            double[] undoHover=c.computeOnClient(mc->{
+                var field=SyncPanelOverlay.class.getDeclaredField("panel"); field.setAccessible(true); var panel=field.get(null);
+                var undo=SyncScreen.class.getDeclaredField("undoButton"); undo.setAccessible(true);
+                var widget=(net.minecraft.client.gui.components.Button)undo.get(panel);
+                double scale=(double)mc.getWindow().getScreenWidth()/mc.getWindow().getGuiScaledWidth();
+                return new double[]{(widget.getX()+10)*scale,(widget.getY()+10)*scale};
+            });
+            input.setCursorPos(undoHover[0],undoHover[1]); c.waitTicks(2);
+            c.runOnClient(mc->{
+                var field=SyncPanelOverlay.class.getDeclaredField("panel"); field.setAccessible(true); var panel=field.get(null);
+                var hovered=SyncScreen.class.getDeclaredField("hoveredWidget"); hovered.setAccessible(true);
+                var undo=SyncScreen.class.getDeclaredField("undoButton"); undo.setAccessible(true);
+                check(hovered.get(panel)==undo.get(panel),"disabled undo button has no hover help");
+                var timer=SyncScreen.class.getDeclaredField("hoverStarted"); timer.setAccessible(true); timer.setLong(panel,0);
+            });
+            c.waitTicks(2); c.takeScreenshot("su2mc-undo-tooltip");
             input.setCursorPos(40,120); input.scroll(30); c.waitTicks(2);
             c.takeScreenshot("su2mc-left-sidebar");
             input.pressKey(InputConstants.KEY_ESCAPE); c.waitTick();

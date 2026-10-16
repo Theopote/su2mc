@@ -52,7 +52,7 @@ public final class SyncBridge {
     private Iterator<Map.Entry<BlockPos,String>> undoIterator;
     private Map.Entry<BlockPos,String> undoCurrent;
     private int undoRemoved, undoPreserved;
-    private volatile String undoStatus="仅撤销最近一次实际新增的模型方块";
+    private volatile String undoStatus="";
     public String undoStatus() { return undoStatus; }
     public boolean canUndo() { return undoCount>0 && !undoRunning && !undoRequested; }
 
@@ -106,7 +106,7 @@ public final class SyncBridge {
     }
 
     private final Map<BlockPos, String> owned = new HashMap<>();
-    private volatile String status = "用同步工具右键方块即可设置模型参考点";
+    private volatile String status = "未连接";
     private volatile boolean connected, reachable, paused;
     private volatile int ownedCount, conflictCount, pendingCount, skippedCount;
     private MinecraftServer server;
@@ -132,7 +132,7 @@ public final class SyncBridge {
     private JsonArray reverseRun;
     private int reverseLastIndex;
     private int reverseRadius, reverseCursor;
-    private volatile String reverseStatus = "导出后 SketchUp 自动接收；特殊形状按体素近似";
+    private volatile String reverseStatus = "";
     private volatile boolean reverseScanning;
     private String reverseSentId;
     public String reverseStatus() { return reverseStatus; }
@@ -249,7 +249,7 @@ public final class SyncBridge {
             hello.addProperty("world_id", worldId); hello.addProperty("dimension", dimension());
             hello.addProperty("session_id", session); hello.add("anchor", xyz(anchor)); hello.add("owned", new JsonArray());
             status = "正在连接本机服务…";
-            request("/v1/bind", hello, reply -> { connected = true; automaticConnect = false; paused = false; status = "已连接 · 请在 SketchUp 同步所选模型"; });
+            request("/v1/bind", hello, reply -> { connected = true; automaticConnect = false; paused = false; status = "已连接 · 等待模型"; });
         } catch (Exception e) { status = "连接失败: " + concise(e); }
     }
 
@@ -422,7 +422,7 @@ public final class SyncBridge {
 
     private void readCounts(JsonObject reply) {
         if (reverseSentId!=null && reply.has("reverse_pending") && reply.get("reverse_pending").isJsonNull()) {
-            reverseSentId=null; reverseStatus="SketchUp 已接收，可在 SketchUp 撤销本次导入";
+            reverseSentId=null; reverseStatus="SketchUp 已接收";
         }
         pendingCount = reply.get("pending").getAsInt();
         conflictCount = reply.get("conflicts").getAsInt();

@@ -20,7 +20,7 @@ public final class SyncPanelOverlay {
     public static boolean collapsed() { return collapsed; }
     public static void collapse() { collapsed=true; INPUT.reset(); middleDown=false; resetMouse=true; KeyMapping.releaseAll(); }
     public static void expand() { collapsed=false; INPUT.reset(); resetMouse=true; }
-    private static boolean contains(double x,double y) { return collapsed ? x>=Minecraft.getInstance().getWindow().getGuiScaledWidth()-12 && y>=0 && y<Minecraft.getInstance().getWindow().getGuiScaledHeight() : panel.contains(x,y); }
+    private static boolean contains(double x,double y) { return collapsed ? x>=0 && x<12 && y>=0 && y<Minecraft.getInstance().getWindow().getGuiScaledHeight() : panel.contains(x,y); }
     public static boolean active() {
         var mc=Minecraft.getInstance();
         return panel!=null && mc.player!=null && mc.level!=null && mc.gui.screen()==null && mc.gui.overlay()==null && mc.isWindowActive();
@@ -65,10 +65,10 @@ public final class SyncPanelOverlay {
         if(!active()) return;
         resize(); updatePointer();
         if(collapsed) {
-            int x=Minecraft.getInstance().getWindow().getGuiScaledWidth()-12;
+            int x=0;
             int h=Minecraft.getInstance().getWindow().getGuiScaledHeight();
             g.fill(x,0,x+12,h,0xED203B39);
-            g.text(Minecraft.getInstance().font,"<",x+3,h/2,0xFF8DE2C5);
+            g.text(Minecraft.getInstance().font,">",x+3,h/2,0xFF8DE2C5);
         } else panel.extractRenderState(g,(int)lastX,(int)lastY,delta);
     }
     private static void updatePointer() {
