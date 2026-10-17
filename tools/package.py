@@ -1,16 +1,26 @@
 """Package the current build without installing it into user applications."""
 import hashlib
 import json
+import re
+import tomllib
 from pathlib import Path
 import shutil
 import zipfile
 
 ROOT = Path(__file__).resolve().parents[1]
 OUTPUT = ROOT / "dist"
-VERSION = "0.9.0"
+VERSION = "0.9.1"
 
 
 def main():
+    versions = {
+        'core': re.search(r'__version__ = "([^"]+)"', (ROOT / 'core-server/src/su2mc_core/__init__.py').read_text('utf-8'))[1],
+        'python package': tomllib.loads((ROOT / 'core-server/pyproject.toml').read_text('utf-8'))['project']['version'],
+        'mod': re.search(r'^version=(.+)$', (ROOT / 'mc-mod/gradle.properties').read_text('utf-8'), re.M)[1],
+        'plugin': re.search(r"VERSION = '([^']+)'", (ROOT / 'su-plugin/su2mc/main.rb').read_text('utf-8'))[1],
+    }
+    if any(value != VERSION for value in versions.values()):
+        raise SystemExit(f'Release versions disagree: {versions}, packaging={VERSION}')
     OUTPUT.mkdir(exist_ok=True)
     jar = ROOT / "mc-mod" / "build" / "libs" / f"su2mc-{VERSION}.jar"
     if not jar.exists():

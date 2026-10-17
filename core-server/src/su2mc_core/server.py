@@ -4,6 +4,7 @@ import argparse
 import hmac
 import json
 import logging
+import threading
 import secrets
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -12,6 +13,7 @@ from urllib.parse import parse_qs, urlsplit
 from .engine import Conflict, Engine
 from . import __version__
 from .uploads import SceneUploads
+from .lifecycle import process_alive
 
 MAX_BODY = 8 * 1024 * 1024
 
@@ -40,7 +42,7 @@ def handler_factory(engine, token):
         def dispatch(self, post=False):
             try:
                 auth = self.headers.get("Authorization", "")
-                if not hmac.compare_digest(auth, "Bearer " + token):
+                if not auth.isascii() or not hmac.compare_digest(auth, "Bearer " + token):
                     self.reply(401, {"error": "Invalid pairing token"})
                     return
                 # SketchUp's native HTTP layer can attach Origin when invoked
@@ -59,7 +61,7 @@ def handler_factory(engine, token):
                         self.reply(413, {"error": "Request exceeds 8 MiB or is empty"})
                         return
                     data = json.loads(self.rfile.read(size))
-                    routes = {"/v1/scene/part": uploads.part, "/v1/scene/commit": uploads.commit, "/v1/bind": engine.bind, "/v1/scene": engine.scene, "/v1/ack": engine.ack, "/v1/heartbeat": engine.heartbeat,
+                    routes = {"/v1/scene/part": uploads.part, "/v1/scene/commit": uploads.commit, "/v1/bind": engine.bind, "/v1/scene": engine.scene, "/v1/ack": engine.ack, "/v1/ack-next": engine.ack_next, "/v1/heartbeat": engine.heartbeat,
                               "/v1/reverse": engine.reverse_upload, "/v1/reverse/ack": engine.reverse_ack}
                     if route.path not in routes:
                         self.reply(404, {"error": "Unknown endpoint"})
@@ -91,11 +93,13 @@ def handler_factory(engine, token):
         def do_POST(self):
             self.dispatch(True)
 
+    Handler.uploads = uploads
     return Handler
 
 
 def main():
     parser = argparse.ArgumentParser()
+    parser.add_argument("--parent-pid", type=int, default=None)
     parser.add_argument("--port", type=int, default=28761)
     parser.add_argument("--data-dir", type=Path, default=Path.home() / ".su2mc")
     args = parser.parse_args()
@@ -122,12 +126,26 @@ def main():
     print(f"Pairing file: {config_file.resolve()}")
     print("Select this file in SketchUp; Minecraft reads it from your home directory.")
     print("Large models: segmented uploads and background voxelization. Keep this console open.", flush=True)
+    stopped = threading.Event()
+    def watch_owner():
+        while not stopped.wait(2):
+            try:
+                published = json.loads(config_file.read_text('utf-8'))
+                replaced = published.get('port') != args.port or published.get('token') != token
+            except (OSError, ValueError):
+                replaced = False
+            if replaced or (args.parent_pid is not None and not process_alive(args.parent_pid)):
+                server.shutdown()
+                return
+    threading.Thread(target=watch_owner, name='su2mc-owner', daemon=True).start()
     try:
         server.serve_forever()
     except KeyboardInterrupt:
         pass
     finally:
+        stopped.set()
         server.server_close()
+        server.RequestHandlerClass.uploads.close()
 
 
 if __name__ == "__main__":

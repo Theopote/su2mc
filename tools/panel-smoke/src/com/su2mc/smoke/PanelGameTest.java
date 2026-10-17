@@ -11,6 +11,10 @@ import java.nio.file.Path;
 
 public final class PanelGameTest implements FabricClientGameTest {
     private static void check(boolean result,String detail) { if(!result) throw new AssertionError(detail); }
+    private static boolean busy(com.su2mc.SyncBridge bridge) {
+        try { var f=com.su2mc.SyncBridge.class.getDeclaredField("busy"); f.setAccessible(true); return (boolean)f.get(bridge); }
+        catch(ReflectiveOperationException e) { throw new RuntimeException(e); }
+    }
     public void runTest(ClientGameTestContext c) {
         try(var world=c.worldBuilder().create()) {
             final com.su2mc.SyncBridge[] distant={null};
@@ -93,6 +97,42 @@ public final class PanelGameTest implements FabricClientGameTest {
                 server.overworld().setBlock(p,net.minecraft.world.level.block.Blocks.AIR.defaultBlockState(),3);
                 var release=com.su2mc.SyncBridge.class.getDeclaredMethod("releaseImportChunk"); release.setAccessible(true); release.invoke(bridge);
             });
+            // Use a local HTTP peer to verify the actual tick branches keep alive.
+            var heartbeats=new java.util.concurrent.atomic.AtomicInteger();
+            com.sun.net.httpserver.HttpServer peer;
+            try {
+                peer=com.sun.net.httpserver.HttpServer.create(new java.net.InetSocketAddress("127.0.0.1",0),0);
+                peer.createContext("/v1/heartbeat",exchange->{
+                    heartbeats.incrementAndGet(); exchange.getRequestBody().readAllBytes();
+                    byte[] body="{\"pending\":0,\"conflicts\":0,\"skipped\":0}".getBytes(java.nio.charset.StandardCharsets.UTF_8);
+                    exchange.sendResponseHeaders(200,body.length);
+                    try(var output=exchange.getResponseBody()) { output.write(body); }
+                });
+                peer.start();
+            } catch(java.io.IOException e) { throw new RuntimeException(e); }
+            try {
+                world.getServer().runOnServer(server->{
+                    var bridge=distant[0];
+                    for(String name:new String[]{"port","token","connected","nextPoll","nextHeartbeat","nextPairingCheck","undoRequested"}) {
+                        var f=com.su2mc.SyncBridge.class.getDeclaredField(name); f.setAccessible(true);
+                        f.set(bridge,switch(name) { case "port" -> peer.getAddress().getPort(); case "token" -> "test"; case "nextPoll","nextHeartbeat" -> 0L; case "nextPairingCheck" -> Long.MAX_VALUE; default -> true; });
+                    }
+                    bridge.tick(server);
+                });
+                world.getServer().waitFor(server->heartbeats.get()==1,100);
+                world.getServer().waitFor(server->!busy(distant[0]),100);
+                world.getServer().runOnServer(server->{
+                    var bridge=distant[0];
+                    for(String name:new String[]{"reverseScanning","reverseRadius","anchor","nextPoll","nextHeartbeat"}) {
+                        var f=com.su2mc.SyncBridge.class.getDeclaredField(name); f.setAccessible(true);
+                        f.set(bridge,switch(name) { case "reverseScanning" -> true; case "reverseRadius" -> 64; case "anchor" -> new net.minecraft.core.BlockPos(0,10000,0); default -> 0L; });
+                    }
+                    bridge.tick(server);
+                });
+                world.getServer().waitFor(server->heartbeats.get()==2,100);
+                world.getServer().waitFor(server->!busy(distant[0]),100);
+                world.getServer().runOnServer(server->{distant[0].stop(server);});
+            } finally { peer.stop(0); }
             var input=c.getInput();
             input.resizeWindow(1280,720);
             c.waitTicks(5);

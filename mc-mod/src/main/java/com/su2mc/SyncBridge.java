@@ -360,7 +360,7 @@ public final class SyncBridge {
 
     public void tick(MinecraftServer target) {
         if (target != server) return;
-        if(undoRunning || undoRequested) { undoTick(); return; }
+        if(undoRunning || undoRequested) { undoTick(); keepAlive(); return; }
         if (reverseScanning) scanReverseTick();
         if (connected && !busy && batch==null && ack==null && System.currentTimeMillis()>=nextPairingCheck) {
             nextPairingCheck=System.currentTimeMillis()+3000;
@@ -383,7 +383,7 @@ public final class SyncBridge {
         }
         if (batch != null && ack == null && !paused) applyTick();
         if (busy || System.currentTimeMillis() < nextPoll) return;
-        if (reverseScanning) return;
+        if (reverseScanning) { keepAlive(); return; }
         if (reverseUpload!=null) {
             request("/v1/reverse",reverseUpload,reply->{
                 reverseSentId=reply.get("job_id").getAsString();
@@ -393,32 +393,42 @@ public final class SyncBridge {
             return;
         }
         if (ack != null) {
-            request("/v1/ack", ack, reply -> { ack = null; batch = null; readCounts(reply); });
-        } else if (batch == null && !paused) {
-            request("/v1/batch?session=" + session, null, reply -> {
-                if (reply.get("type").getAsString().equals("batch")) {
-                    try {
-                        validateBatch(reply);
-                        // Validate eligibility on the server thread before journaling; no world edits yet.
-                        JsonArray checks = new JsonArray();
-                        for (JsonElement e : reply.getAsJsonArray("operations")) checks.add(eligible(e.getAsJsonObject()));
-                        reply.add("eligible", checks);
-                        reply.addProperty("undo_tracking",true);
-                        save(reply);
-                        batch = reply; results = new JsonArray(); cursor = 0;
-                        status = "正在生成…";
-                    } catch (Exception e) { connected = false; status = "批次拒绝: " + concise(e); }
-                } else {
-                    status = paused ? "生成已暂停" : (reply.get("pending").getAsInt() == 0 ? "已连接 · 等待模型变化" : "正在同步…");
-                    readCounts(reply);
-                }
+            request("/v1/ack-next", ack, reply -> {
+                ack = null; batch = null; readCounts(reply); acceptBatch(reply.getAsJsonObject("next"));
             });
-        } else if (System.currentTimeMillis() >= nextHeartbeat) {
-            nextHeartbeat=System.currentTimeMillis()+5000;
-            JsonObject heartbeat=new JsonObject(); heartbeat.addProperty("session_id", session);
-            request("/v1/heartbeat", heartbeat, reply -> { readCounts(reply); if (conflictCount==0) status=paused?"已连接 · 生成已暂停":"已连接 · 批次待继续"; });
+        } else if (batch == null && !paused) {
+            request("/v1/batch?session=" + session, null, this::acceptBatch);
+        } else {
+            keepAlive();
         }
     }
+
+    private void keepAlive() {
+        if (!connected || busy || System.currentTimeMillis() < nextHeartbeat || System.currentTimeMillis() < nextPoll) return;
+        nextHeartbeat=System.currentTimeMillis()+5000;
+        JsonObject heartbeat=new JsonObject(); heartbeat.addProperty("session_id",session);
+        request("/v1/heartbeat",heartbeat,this::readCounts);
+    }
+
+    private void acceptBatch(JsonObject reply) {
+        if (reply.get("type").getAsString().equals("batch")) {
+            try {
+                validateBatch(reply);
+                // Validate eligibility on the server thread before journaling; no world edits yet.
+                JsonArray checks = new JsonArray();
+                for (JsonElement e : reply.getAsJsonArray("operations")) checks.add(eligible(e.getAsJsonObject()));
+                reply.add("eligible", checks);
+                reply.addProperty("undo_tracking",true);
+                save(reply);
+                batch = reply; results = new JsonArray(); cursor = 0;
+                status = "正在生成…";
+            } catch (Exception e) { connected = false; status = "批次拒绝: " + concise(e); }
+        } else {
+            status = paused ? "生成已暂停" : (reply.get("pending").getAsInt() == 0 ? "已连接 · 等待模型变化" : "正在同步…");
+            readCounts(reply);
+        }
+    }
+
 
     private void readCounts(JsonObject reply) {
         if (reverseSentId!=null && reply.has("reverse_pending") && reply.get("reverse_pending").isJsonNull()) {
@@ -439,9 +449,8 @@ public final class SyncBridge {
             JsonObject operation = operations.get(cursor).getAsJsonObject();
             BlockPos workPos=pos(operation.getAsJsonArray("pos"));
             if(level.isInWorldBounds(workPos) && level.getWorldBorder().isWithinBounds(workPos) && !ensureImportChunk(workPos)) break;
-            boolean allowed = true; // Recheck live air after asynchronous chunk loading.
             boolean ok = false;
-            try { ok = allowed && apply(operation); }
+            try { ok = apply(operation); }
             catch (RuntimeException e) { SU2MC.LOGGER.warn("SU2MC block rejected", e); }
             BlockPos resultPos=pos(operation.getAsJsonArray("pos"));
             boolean occupied=level.isInWorldBounds(resultPos) && hasLoadedChunk(resultPos) && !level.getBlockState(resultPos).isAir();
@@ -455,6 +464,7 @@ public final class SyncBridge {
                 ack = new JsonObject(); ack.addProperty("session_id", session);
                 ack.addProperty("batch_id", batch.get("batch_id").getAsString()); ack.add("results", results);
                 status = "批次已执行 · 等待确认";
+                nextPoll=0;
             } catch (IOException e) { paused = true; status = "保存所有权失败，已暂停：" + concise(e); }
         }
     }
@@ -521,11 +531,6 @@ public final class SyncBridge {
         return new BlockPos(v[0],v[1],v[2]);
     }
     private static JsonArray xyz(BlockPos p) { JsonArray a=new JsonArray(); a.add(p.getX()); a.add(p.getY()); a.add(p.getZ()); return a; }
-    private JsonArray ownedJson() {
-        JsonArray array = new JsonArray();
-        owned.forEach((p,id)->{ JsonObject o=new JsonObject(); o.add("pos",xyz(p)); o.addProperty("block",id); array.add(o); });
-        return array;
-    }
     private void flushUndoLog() throws IOException {
         if(undoLogPending.isEmpty()) return;
         StringBuilder text=new StringBuilder(); for(var row:undoLogPending) text.append(row.toString()).append('\n');
@@ -578,7 +583,10 @@ public final class SyncBridge {
                 return;
             }
             reachable=true;
-            try { success.accept(reply); } catch(Exception e) { connected=false; status="响应无效: "+concise(e); }
+            try {
+                success.accept(reply);
+                if (ack!=null || (batch!=null && !paused)) nextPoll=0;
+            } catch(Exception e) { connected=false; status="响应无效: "+concise(e); }
         }));
     }
     private static String concise(Throwable e) {

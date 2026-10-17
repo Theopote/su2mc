@@ -1,5 +1,7 @@
 """Ordered retryable scene uploads, staged on disk and computed off the HTTP thread."""
 import hashlib
+import os
+import time
 import json
 import tempfile
 import shutil
@@ -7,13 +9,33 @@ import weakref
 import threading
 from pathlib import Path
 from .engine import Conflict
+from .lifecycle import process_alive
+
+
+def cleanup_abandoned(root):
+    # Only remove directories bearing our marker, older than a day, whose
+    # creating process is gone. Never infer ownership from the name alone.
+    for directory in Path(root).glob('su2mc-upload-*'):
+        marker = directory / 'owner.json'
+        try:
+            if directory.is_symlink() or directory.is_junction() or not directory.is_dir():
+                continue
+            owner = json.loads(marker.read_text('utf-8'))
+            if not isinstance(owner,dict) or owner.get('format') != 'su2mc-upload-v1' or type(owner.get('pid')) is not int or owner['pid'] <= 0:
+                continue
+            if time.time() - marker.stat().st_mtime > 86400 and not process_alive(owner['pid']):
+                shutil.rmtree(directory)
+        except (OSError, ValueError):
+            continue
 
 
 class SceneUploads:
     def __init__(self, engine):
         self.engine=engine
         self.lock=threading.RLock()
+        cleanup_abandoned(tempfile.gettempdir())
         self.directory=Path(tempfile.mkdtemp(prefix='su2mc-upload-'))
+        (self.directory/'owner.json').write_text(json.dumps({'format':'su2mc-upload-v1','pid':os.getpid()}),encoding='utf-8')
         self._cleanup=weakref.finalize(self,shutil.rmtree,self.directory,ignore_errors=True)
         self.path=self.directory/'scene.json'
         self.identity=None

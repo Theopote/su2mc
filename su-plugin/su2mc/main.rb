@@ -9,7 +9,7 @@ require_relative 'reverse'
 module SU2MC
   METERS = 0.0254
   IDENTITY = Geom::Transformation.new
-  VERSION = '0.9.0'
+  VERSION = '0.9.1'
 
   class Changes < Sketchup::ModelObserver
     def onTransactionCommit(_model); SU2MC.changed; end
@@ -336,7 +336,10 @@ module SU2MC
               failure.call("HTTP #{response.status_code}: #{body['error']}")
               next
             end
-            @core_ready = false; @minecraft_online = false if [401, 403, 500].include?(response.status_code)
+            if [401, 403, 500].include?(response.status_code)
+              @core_ready = false
+              @minecraft_online = false
+            end
             if response.status_code == 409 && !body['error'].to_s.start_with?('Scene computing; retry')
               @session = nil; @pending = nil
             elsif [400, 413].include?(response.status_code)

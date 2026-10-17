@@ -11,7 +11,7 @@ import urllib.request
 import zipfile
 
 ROOT = Path(__file__).resolve().parents[1]
-VERSION = '0.9.0'
+VERSION = '0.9.1'
 
 
 def main():
@@ -81,10 +81,25 @@ def main():
                 result = post('/v1/heartbeat', {'session_id':'package-test'})
                 assert result['minecraft_online'] is True and result['revision'] == 2
                 assert result['target_blocks'] == 1 and result['pending'] == 1
+                request=urllib.request.Request(f'http://127.0.0.1:{port}/v1/batch?session=package-test',headers=headers)
+                with opener.open(request,timeout=3) as response: batch=json.load(response)
+                ack={'session_id':'package-test','batch_id':batch['batch_id'],'results':['ok']*len(batch['operations'])}
+                result=post('/v1/ack-next',ack)
+                assert result['pending']==0 and result['next']['type']=='idle'
+                assert post('/v1/ack-next',ack)['next']['type']=='idle'
+
             finally:
-                process.terminate()
-                process.wait(timeout=10)
-        print('RBZ extracted core: background startup + authenticated native-Origin HTTP + color mapping + heartbeat passed')
+                if process.poll() is None:
+                    # Exercise graceful replacement instead of terminating pythonw.
+                    pairing_file=data/'connection.json'
+                    pairing=json.loads(pairing_file.read_text('utf-8'))
+                    pairing['port']=port+1
+                    pairing_file.write_text(json.dumps(pairing),encoding='utf-8')
+                    try: process.wait(timeout=10)
+                    except subprocess.TimeoutExpired:
+                        process.terminate();process.wait(timeout=10)
+                        raise RuntimeError('Bundled core did not stop after pairing replacement')
+        print('RBZ extracted core: background startup + authenticated native-Origin HTTP + color mapping + heartbeat + ACK-next retry + graceful replacement passed')
 
 
 if __name__ == '__main__':

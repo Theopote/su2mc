@@ -45,3 +45,12 @@ status 新增 catalog_count（完整目录数量）、candidate_count（当前�
 POST /v1/heartbeat 请求 {session_id}；需原有 Bearer 认证，过期会话返回 409。bind、batch、ack、heartbeat 更新 MC 在线时间。status 的 minecraft_online 在 15 秒 lease 内为 true，超时为 false；GET status/health 不延长 lease。heartbeat 不改变 scene revision、目标方块、批次、确认或所有权。
 
 HTTP 连接失败与逻辑会话分开处理：MC 保留在途批次/ACK 并重新请求，暂停时也维持心跳。SU 对所有请求设取消看门狗；场景超时后保留 request_id 与提交内容，不能据本地超时判断核心未接受。Scene computing; retry 的 409 保留待提交请求；真正失配的会话/版本则重新读取状态并生成快照。
+
+
+## 批次流水线与服务生命周期（0.9.1）
+
+POST /v1/ack-next 接受与 /v1/ack 相同的请求，返回原 ACK 状态字段及 next（下一不可变 batch 或 idle）。确认与取下一批在同一锁内完成。同一 ACK 的重试不会重复累计，下一批在确认前保持不变；修改重试结果仍返回 409。旧 /v1/ack 接口保留。
+
+MC 有待执行批次或待确认结果时不等待固定 250ms；idle 仍间隔轮询，失败保持 2 秒退避。撤销与反向扫描分支每 5 秒发送心跳，不改写其操作提示。
+
+SketchUp 启动核心时传入 --parent-pid；核心检测进程退出或本配对文件已被另一端口/令牌替换后正常退出，清理上传目录。新上传目录含创建进程标记；下次启动只清理超过一天且创建进程已退出的带标记目录，不删除无标记旧目录。0.9.0 及更早核心不具备此退出机制，首次升级应手动退出旧核心一次。

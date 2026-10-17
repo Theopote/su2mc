@@ -1,0 +1,119 @@
+import json
+import os
+import socket
+import re
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import unittest
+import urllib.error
+import urllib.request
+from pathlib import Path
+from http.server import ThreadingHTTPServer
+from unittest.mock import patch
+from su2mc_core.engine import Engine, Conflict
+from su2mc_core.server import handler_factory
+from su2mc_core.uploads import cleanup_abandoned
+from su2mc_core.lifecycle import process_alive
+
+
+class ReliabilityTests(unittest.TestCase):
+    def test_ack_next_retry_keeps_next_batch_and_rejects_changed_ack(self):
+        engine=Engine()
+        engine.bind({'session_id':'s','world_id':'w','dimension':'minecraft:overworld','anchor':[0,80,0]})
+        engine.ready=True
+        engine.desired={(x,80,0):'minecraft:stone' for x in range(1100)}
+        engine.remaining=set(engine.desired)
+        engine.dispatch_order.extend(engine.desired)
+        first=engine.batch('s')
+        ack={'session_id':'s','batch_id':first['batch_id'],'results':['ok']*512}
+        reply=engine.ack_next(ack)
+        self.assertEqual(reply['pending'],588)
+        self.assertEqual(len(reply['next']['operations']),512)
+        self.assertNotEqual(first['batch_id'],reply['next']['batch_id'])
+        self.assertEqual(engine.ack_next(ack)['next'],reply['next'])
+        self.assertEqual(engine.metrics['applied'],512)
+        with self.assertRaises(Conflict):
+            engine.ack_next({**ack,'results':['skipped']*512})
+        next_ack={'session_id':'s','batch_id':reply['next']['batch_id'],'results':['skipped']*512}
+        third=engine.ack_next(next_ack)
+        self.assertEqual(len(third['next']['operations']),76)
+        final=engine.ack_next({'session_id':'s','batch_id':third['next']['batch_id'],'results':['ok']*76})
+        self.assertEqual(final['pending'],0)
+        self.assertEqual(final['next']['type'],'idle')
+
+    def test_non_ascii_authorization_returns_401(self):
+        handler=handler_factory(Engine(),'token')
+        server=ThreadingHTTPServer(('127.0.0.1',0),handler)
+        thread=threading.Thread(target=server.serve_forever,daemon=True);thread.start()
+        try:
+            request=urllib.request.Request(f'http://127.0.0.1:{server.server_port}/v1/status',headers={'Authorization':'Bearer \u00e9'})
+            with self.assertRaises(urllib.error.HTTPError) as result:
+                urllib.request.urlopen(request,timeout=3)
+            self.assertEqual(result.exception.code,401)
+        finally:
+            server.shutdown();server.server_close();thread.join();handler.uploads.close()
+
+    def test_stale_upload_cleanup_preserves_live_unknown_and_recent_directories(self):
+        with tempfile.TemporaryDirectory() as root:
+            for name in ('dead','live','recent','unknown'):
+                directory=Path(root)/('su2mc-upload-'+name);directory.mkdir()
+                if name!='unknown':
+                    marker=directory/'owner.json'
+                    marker.write_text(json.dumps({'format':'su2mc-upload-v1','pid':123 if name=='live' else 456}))
+                    if name!='recent':os.utime(marker,(time.time()-90000,)*2)
+            with patch('su2mc_core.uploads.process_alive',side_effect=lambda pid:pid==123):cleanup_abandoned(root)
+            self.assertFalse((Path(root)/'su2mc-upload-dead').exists())
+            for name in ('live','recent','unknown'):self.assertTrue((Path(root)/('su2mc-upload-'+name)).exists())
+
+    def test_process_liveness(self):
+        self.assertTrue(process_alive(os.getpid()))
+        self.assertFalse(process_alive(-1))
+        child=subprocess.Popen([sys.executable,'-c','pass'])
+        child.wait(timeout=5)
+        self.assertFalse(process_alive(child.pid))
+
+    def test_replaced_pairing_stops_old_core(self):
+        with tempfile.TemporaryDirectory() as directory:
+            with socket.socket() as reserve:
+                reserve.bind(('127.0.0.1',0));port=reserve.getsockname()[1]
+            process=subprocess.Popen([sys.executable,'-m','su2mc_core.server','--port',str(port),'--data-dir',directory],stdout=subprocess.PIPE,stderr=subprocess.PIPE,text=True)
+            try:
+                path=Path(directory)/'connection.json'
+                deadline=time.monotonic()+10
+                while not path.exists():
+                    if process.poll() is not None:self.fail(process.communicate()[1])
+                    if time.monotonic()>deadline:self.fail('Core did not publish pairing')
+                    time.sleep(.05)
+                pairing=json.loads(path.read_text());pairing['port']=port+1
+                path.write_text(json.dumps(pairing))
+                self.assertEqual(process.wait(timeout=10),0)
+            finally:
+                if process.poll() is None:process.terminate()
+                process.communicate(timeout=5)
+
+    def test_dead_parent_stops_core(self):
+        child=subprocess.Popen([sys.executable,'-c','pass']);child.wait(timeout=5)
+        with tempfile.TemporaryDirectory() as directory:
+            with socket.socket() as reserve:
+                reserve.bind(('127.0.0.1',0));port=reserve.getsockname()[1]
+            result=subprocess.run([sys.executable,'-m','su2mc_core.server','--port',str(port),'--data-dir',directory,'--parent-pid',str(child.pid)],capture_output=True,text=True,timeout=10)
+            self.assertEqual(result.returncode,0,result.stderr)
+            self.assertTrue((Path(directory)/'connection.json').exists())
+
+    def test_release_versions_agree(self):
+        from su2mc_core import __version__
+        root=Path(__file__).resolve().parents[2]
+        files={
+            'core-server/pyproject.toml':r'version = "([^"\n]+)"',
+            'mc-mod/gradle.properties':r'^version=(.+)$',
+            'su-plugin/su2mc.rb':r"extension.version = '([^']+)'",
+            'su-plugin/su2mc/main.rb':r"VERSION = '([^']+)'",
+            'tools/package.py':r'VERSION = "([^"\n]+)"',
+            'tools/check_package.py':r"VERSION = '([^']+)'",
+        }
+        for name,pattern in files.items():
+            with self.subTest(file=name):
+                self.assertEqual(re.search(pattern,(root/name).read_text('utf-8'),re.M)[1],__version__)

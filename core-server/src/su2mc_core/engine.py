@@ -286,6 +286,13 @@ class Engine:
             self.inflight = None
             return self.status()
 
+    def ack_next(self, data):
+        # Keep acknowledgment and the next immutable batch under the same lock.
+        # A retry of the same ACK returns the still-inflight next batch.
+        with self.lock:
+            status = self.ack(data)
+            return {**status, 'next': self.batch(data['session_id'])}
+
     def reverse_upload(self, data):
         session = data['session_id']
         job_id = data['job_id']

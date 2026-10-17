@@ -1,10 +1,7 @@
-"""Bounded, deterministic surface voxelizer; no native dependencies needed."""
+"""Deterministic surface voxelizer; no native dependencies needed."""
 
 from itertools import product
 from math import ceil, floor, isfinite
-
-MAX_VOXELS = None
-MAX_TESTS = None
 
 
 def vector(value, length):

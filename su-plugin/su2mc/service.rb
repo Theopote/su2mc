@@ -37,6 +37,7 @@ module SU2MC
       log = File.join(directory, 'core.log')
       pid = Process.spawn({'PYTHONPATH' => source, 'PYTHONUNBUFFERED' => '1'}, *python,
                           '-m', 'su2mc_core.server', '--port', port.to_s, '--data-dir', directory,
+                          '--parent-pid', Process.pid.to_s,
                           out: [log, 'a'], err: [:child, :out], in: File::NULL,
                           chdir: source, new_pgroup: true)
       Process.detach(pid)
