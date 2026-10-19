@@ -5,7 +5,9 @@
   "client": [
     "MouseHandlerMixin",
     "KeyboardHandlerMixin",
-    "GameRendererMixin"
+    "GameRendererMixin",
+    "KeyBindingMixin",
+    "MinecraftClientMixin"
   ],
   "injectors": {
     "defaultRequire": 1

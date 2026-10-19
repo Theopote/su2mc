@@ -1,0 +1,17 @@
+package com.su2mc.client.mixin;
+
+import com.su2mc.client.SyncPanelOverlay;
+import net.minecraft.client.option.KeyBinding;
+import org.spongepowered.asm.mixin.Mixin;
+import org.spongepowered.asm.mixin.injection.At;
+import org.spongepowered.asm.mixin.injection.Inject;
+import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
+
+/** FormaCraft KeyBindingMixin: while the cursor is over the sidebar, do not re-poll GLFW into KeyBindings. */
+@Mixin(KeyBinding.class)
+public class KeyBindingMixin {
+    @Inject(method="updatePressedStates",at=@At("HEAD"),cancellable=true)
+    private static void su2mc$blockWhileOverUi(CallbackInfo ci) {
+        if(SyncPanelOverlay.isOpen() && SyncPanelOverlay.isMouseInsideUI()) ci.cancel();
+    }
+}

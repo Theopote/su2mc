@@ -34,10 +34,14 @@ public final class SyncPanelOverlay {
     public static double getMouseX() { return mouseX; }
     public static double getMouseY() { return mouseY; }
 
-    /** FormaCraft {@code InputRouter.updateMouse}. */
+    /** FormaCraft {@code InputRouter.updateMouse} + enter-panel unpress (prevents sticky WASD). */
     public static void updateMouse(double x,double y) {
         mouseX=x;
         mouseY=y;
+        if(!open) return;
+        // Entering the panel must release game holds; otherwise a later UI-consumed
+        // key release never reaches KeyBinding and the player keeps walking.
+        if(INPUT.move(isMouseInsideUI(x,y))) KeyBinding.unpressAll();
     }
 
     /** FormaCraft {@code InputRouter.isMouseInsideUI}. */
@@ -159,8 +163,8 @@ public final class SyncPanelOverlay {
         updateMouse(x,y);
         if(!active() || panel==null) return false;
 
+        // updateMouse already ran INPUT.move / unpressAll for enter-panel.
         boolean inside=isMouseInsideUI(x,y);
-        if(INPUT.move(inside)) KeyBinding.unpressAll();
 
         // FormaCraft: only handle presses here.
         if(action!=1) return false;
@@ -231,6 +235,8 @@ public final class SyncPanelOverlay {
         if(isMouseInsideUI() || INPUT.suppressed(keyCode)) {
             boolean uiKey=INPUT.key(keyCode,release);
             if(release) {
+                // Even when cancelling vanilla, clear the binding so movement cannot stick.
+                clearKeyBinding(keyCode);
                 if(!collapsed && panel!=null) panel.keyReleased(event);
                 return true;
             }
@@ -241,6 +247,11 @@ public final class SyncPanelOverlay {
         INPUT.key(keyCode,release);
         if(release && !collapsed && panel!=null) panel.keyReleased(event);
         return false;
+    }
+
+    private static void clearKeyBinding(int keyCode) {
+        var key=InputUtil.Type.KEYSYM.createFromCode(keyCode);
+        KeyBinding.setKeyPressed(key,false);
     }
 
     public static boolean character(CharInput event) {
