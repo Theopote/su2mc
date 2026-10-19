@@ -37,7 +37,8 @@ public final class SU2MCClient implements ClientModInitializer {
         ClientTickEvents.END_CLIENT_TICK.register(client -> {
             SyncPanelOverlay.tick();
             if (client.player == null) { openRequested = false; return; }
-            while (open.wasPressed()) SyncPanelOverlay.toggle();
+            // Panel key is handled in Keyboard mixin (PRESS only). Do not use
+            // KeyBinding.wasPressed(): GLFW REPEAT would toggle every tick.
             if (openRequested) {
                 openRequested = false;
                 if (!SyncPanelOverlay.isOpen()) SyncPanelOverlay.open();

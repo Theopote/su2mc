@@ -110,8 +110,16 @@ public final class SyncPanelOverlay {
         if(!collapsed) panel.mouseScrolled(lastX,lastY,horizontal,vertical); return true;
     }
     public static boolean key(KeyInput event,int action) {
-        int key=event.key(); boolean release=action==InputUtil.GLFW_RELEASE;
+        int key=event.key();
+        boolean release=action==InputUtil.GLFW_RELEASE;
+        boolean press=action==InputUtil.GLFW_PRESS;
         if(!active()) {
+            var mc=MinecraftClient.getInstance();
+            // Own the panel key in-world so GLFW REPEAT never reaches KeyBinding.
+            if(SU2MCClient.isPanelKey(event) && mc.currentScreen==null && mc.getOverlay()==null && mc.player!=null) {
+                if(press) open();
+                return true;
+            }
             boolean suppressed=INPUT.suppressed(key);
             if(release) INPUT.key(key,true);
             return suppressed && !release;
@@ -119,7 +127,7 @@ public final class SyncPanelOverlay {
         updatePointer();
         if(!release && (key==InputUtil.GLFW_KEY_ESCAPE || SU2MCClient.isPanelKey(event))) {
             INPUT.suppressKey(key);
-            if(action==InputUtil.GLFW_PRESS) close(true);
+            if(press) close(true);
             return true;
         }
         boolean consumed=INPUT.key(key,release);

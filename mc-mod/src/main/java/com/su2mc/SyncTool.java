@@ -23,7 +23,7 @@ public final class SyncTool {
     public static Consumer<BlockPos> clientUse = ignored -> {};
 
     public static void initialize() {
-        ItemGroupEvents.modifyEntriesEvent(RegistryKey.of(RegistryKeys.ITEM_GROUP, Identifier.ofVanilla("tools")))
+        ItemGroupEvents.modifyEntriesEvent(RegistryKey.of(RegistryKeys.ITEM_GROUP, Identifier.ofVanilla("tools_and_utilities")))
                 .register(entries -> entries.addAfter(Items.COMPASS, ITEM));
         UseItemCallback.EVENT.register((player, world, hand) -> {
             if (!player.getStackInHand(hand).isOf(ITEM) || player.isSpectator()) return ActionResult.PASS;
