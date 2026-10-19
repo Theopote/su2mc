@@ -133,9 +133,41 @@ public final class SyncScreen extends Screen {
             g.fill(panelWidth-3,y,panelWidth-1,y+thumb,0xFF63B79E);
         }
         if(hovered!=null && hoverHelp.containsKey(hovered) && System.nanoTime()-hoverStarted>=400_000_000L)
-            g.drawTooltip(textRenderer,Tooltip.wrapLines(client,hoverHelp.get(hovered)),
-                net.minecraft.client.gui.tooltip.HoveredTooltipPositioner.INSTANCE,mx,my,false);
+            drawHudTooltip(g,hoverHelp.get(hovered),mx,my);
     }
+
+    /**
+     * HUD sidebars are not installed as {@code currentScreen}, so vanilla
+     * {@code DrawContext.drawTooltip} may defer/skip rendering. Draw immediately
+     * like FormaCraft {@code UiTheme.drawTooltip}.
+     */
+    private void drawHudTooltip(DrawContext g,Text tip,int mouseX,int mouseY) {
+        if(client==null || tip==null) return;
+        java.util.List<Text> lines=new java.util.ArrayList<>();
+        for(String part:tip.getString().split("\n",-1)) lines.add(Text.literal(part));
+        if(lines.isEmpty()) return;
+        int padding=4, lineGap=2, maxW=0;
+        for(Text line:lines) maxW=Math.max(maxW,textRenderer.getWidth(line));
+        int lineH=textRenderer.fontHeight;
+        int boxW=maxW+padding*2;
+        int boxH=padding*2+lines.size()*lineH+Math.max(0,lines.size()-1)*lineGap;
+        int x=mouseX+12, y=mouseY-12;
+        int sw=width, sh=height;
+        if(x+boxW>sw) x=Math.max(0,mouseX-boxW-8);
+        if(y+boxH>sh) y=Math.max(0,sh-boxH-2);
+        if(y<0) y=mouseY+12;
+        g.fill(x,y,x+boxW,y+boxH,0xF0100010);
+        g.fill(x,y,x+boxW,y+1,0x505000FF);
+        g.fill(x,y+boxH-1,x+boxW,y+boxH,0x505000FF);
+        g.fill(x,y,x+1,y+boxH,0x505000FF);
+        g.fill(x+boxW-1,y,x+boxW,y+boxH,0x505000FF);
+        int ty=y+padding;
+        for(Text line:lines) {
+            g.drawTextWithShadow(textRenderer,line,x+padding,ty,0xFFFFFFFF);
+            ty+=lineH+lineGap;
+        }
+    }
+
     @Override public void close() { SyncPanelOverlay.close(true); }
     @Override public boolean shouldPause() { return false; }
 }

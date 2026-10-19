@@ -29,8 +29,8 @@ public class MouseHandlerMixin {
     @Inject(method="onCursorPos",at=@At("HEAD"))
     private void su2mc$onCursorPosHead(long window,double x,double y,CallbackInfo ci) {
         if(!SyncPanelOverlay.isOpen()) return;
-        double scale=client.getWindow().getScaleFactor();
-        SyncPanelOverlay.updateMouse(x/scale,y/scale);
+        // Use the same scaleX/Y math as vanilla Screens / widget hit tests.
+        SyncPanelOverlay.updateMouse(Mouse.scaleX(client.getWindow(),x),Mouse.scaleY(client.getWindow(),y));
     }
 
     @Inject(method="onCursorPos",at=@At("RETURN"))
@@ -39,9 +39,8 @@ public class MouseHandlerMixin {
         // UI closed → do not touch deltas.
         if(!SyncPanelOverlay.isOpen()) return;
 
-        double scale=client.getWindow().getScaleFactor();
-        double sx=x/scale;
-        double sy=y/scale;
+        double sx=Mouse.scaleX(client.getWindow(),x);
+        double sy=Mouse.scaleY(client.getWindow(),y);
         boolean inside=SyncPanelOverlay.isMouseInsideUI(sx,sy);
 
         // Slider drag: keep UI ownership even if cursor leaves the panel.
@@ -78,9 +77,8 @@ public class MouseHandlerMixin {
         }
 
         int button=mouseInput.button();
-        double scale=client.getWindow().getScaleFactor();
-        double mouseX=client.mouse.getX()/scale;
-        double mouseY=client.mouse.getY()/scale;
+        double mouseX=client.mouse.getScaledX(client.getWindow());
+        double mouseY=client.mouse.getScaledY(client.getWindow());
         SyncPanelOverlay.updateMouse(mouseX,mouseY);
 
         // Track buttons before UI routing (FormaCraft).

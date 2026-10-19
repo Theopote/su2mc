@@ -44,6 +44,14 @@ public final class SyncPanelOverlay {
         if(INPUT.move(isMouseInsideUI(x,y))) KeyBinding.unpressAll();
     }
 
+    /** Prefer Mouse.scaleX/Y so tooltip hit-tests match widget GUI coordinates. */
+    public static void syncMouseFromClient() {
+        var mc=MinecraftClient.getInstance();
+        if(mc==null) return;
+        var window=mc.getWindow();
+        updateMouse(mc.mouse.getScaledX(window),mc.mouse.getScaledY(window));
+    }
+
     /** FormaCraft {@code InputRouter.isMouseInsideUI}. */
     public static boolean isMouseInsideUI(double x,double y) {
         if(!open || panel==null) return false;
@@ -144,6 +152,7 @@ public final class SyncPanelOverlay {
     public static void render(DrawContext g,float delta) {
         if(!active() || panel==null) return;
         resize();
+        syncMouseFromClient();
         if(collapsed) {
             int h=mcHeight();
             g.fill(0,0,12,h,0xED203B39);

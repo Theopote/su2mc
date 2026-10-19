@@ -18,8 +18,7 @@ public class MinecraftClientMixin {
         if(!SyncPanelOverlay.isOpen()) return;
         MinecraftClient client=(MinecraftClient)(Object)this;
         if(client.currentScreen!=null) return;
-        double scale=client.getWindow().getScaleFactor();
-        SyncPanelOverlay.updateMouse(client.mouse.getX()/scale,client.mouse.getY()/scale);
+        SyncPanelOverlay.syncMouseFromClient();
         if(SyncPanelOverlay.isMouseInsideUI()) ci.cancel();
     }
 }
