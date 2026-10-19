@@ -1,22 +1,22 @@
 package com.su2mc;
 
 import com.google.gson.*;
-import net.minecraft.core.BlockPos;
-import net.minecraft.core.SectionPos;
-import net.minecraft.core.registries.BuiltInRegistries;
-import net.minecraft.resources.Identifier;
+import net.minecraft.block.Blocks;
+import net.minecraft.block.BlockState;
+import net.minecraft.network.packet.s2c.play.OverlayMessageS2CPacket;
+import net.minecraft.registry.Registries;
 import net.minecraft.server.MinecraftServer;
-import net.minecraft.server.level.ServerLevel;
-import net.minecraft.server.level.ServerPlayer;
-import net.minecraft.server.level.TicketType;
-import net.minecraft.world.level.ChunkPos;
-import net.minecraft.network.chat.Component;
-import net.minecraft.network.protocol.game.ClientboundSetActionBarTextPacket;
-import net.minecraft.world.phys.BlockHitResult;
-import net.minecraft.world.phys.HitResult;
-import net.minecraft.world.level.block.Blocks;
-import net.minecraft.world.level.block.state.BlockState;
-import net.minecraft.world.level.storage.LevelResource;
+import net.minecraft.server.network.ServerPlayerEntity;
+import net.minecraft.server.world.ChunkTicketType;
+import net.minecraft.server.world.ServerWorld;
+import net.minecraft.text.Text;
+import net.minecraft.util.Identifier;
+import net.minecraft.util.WorldSavePath;
+import net.minecraft.util.hit.BlockHitResult;
+import net.minecraft.util.hit.HitResult;
+import net.minecraft.util.math.BlockPos;
+import net.minecraft.util.math.ChunkPos;
+import net.minecraft.util.math.ChunkSectionPos;
 
 import java.io.IOException;
 import java.net.URI;
@@ -27,16 +27,15 @@ import java.time.Duration;
 import java.util.*;
 import java.util.concurrent.*;
 import java.util.function.Consumer;
-
 /** World access is confined to the integrated server thread. HTTP never touches a world. */
 public final class SyncBridge {
     private static final Gson JSON = new GsonBuilder().setPrettyPrinting().create();
     private static final Set<String> ALLOWED = new HashSet<>();
     static {
         // Validate against the actual registry, never silently substitute unknown IDs with air.
-        for (var block : BuiltInRegistries.BLOCK) {
-            String id = BuiltInRegistries.BLOCK.getKey(block).toString();
-            if (id.startsWith("minecraft:") && !block.defaultBlockState().isAir()) ALLOWED.add(id);
+        for (var block : Registries.BLOCK) {
+            String id = Registries.BLOCK.getId(block).toString();
+            if (id.startsWith("minecraft:") && !block.getDefaultState().isAir()) ALLOWED.add(id);
         }
     }
     private final HttpClient http = HttpClient.newBuilder().connectTimeout(Duration.ofSeconds(3)).build();
@@ -58,8 +57,8 @@ public final class SyncBridge {
 
     public void undoImport(MinecraftServer target, UUID playerId) {
         if(target!=server || !worldLoaded) { undoStatus=status="请先连接当前世界"; return; }
-        var player=target.getPlayerList().getPlayer(playerId);
-        if(player==null || player.level()!=level || player.isSpectator()) { undoStatus=status="请回到绑定维度"; return; }
+        var player=target.getPlayerManager().getPlayer(playerId);
+        if(player==null || player.getEntityWorld()!=level || player.isSpectator()) { undoStatus=status="请回到绑定维度"; return; }
         if(undoRunning || undoRequested) return;
         if(batch!=null || ack!=null || pendingCount>0 || reverseScanning || reverseUpload!=null) { undoStatus=status="请等待当前生成或导出完成后撤销"; return; }
         if(undoBlocks.isEmpty()) { undoStatus=status="没有可撤销的导入"; return; }
@@ -83,14 +82,18 @@ public final class SyncBridge {
                 break;
             }
             if(level.getBlockEntity(p)==null && level.getBlockState(p).equals(state(entry.getValue()))) {
-                if(!level.setBlock(p,Blocks.AIR.defaultBlockState(),3)) { undoRunning=false; undoIterator=null; undoStatus=status="方块移除失败，请重试撤销"; break; }
+                if(!level.setBlockState(p,Blocks.AIR.getDefaultState(),3)) { undoRunning=false; undoIterator=null; undoStatus=status="方块移除失败，请重试撤销"; break; }
                 owned.remove(p); undoRemoved++;
             } else undoPreserved++;
             JsonObject removed=new JsonObject(); removed.add("remove",xyz(p)); undoLogPending.add(removed);
             undoIterator.remove(); undoCurrent=null;
         }
         undoCount=undoBlocks.size(); ownedCount=owned.size();
-        if(undoRunning && undoCurrent==null && !undoIterator.hasNext()) { undoRunning=false; undoIterator=null; undoStatus=status="撤销完成：移除 "+undoRemoved+"，保留已变更 "+undoPreserved+"；生成保持暂停"; }
+        if (undoIterator != null && undoRunning && undoCurrent == null && !undoIterator.hasNext()) {
+            undoRunning = false;
+            undoIterator = null;
+            undoStatus = status = "撤销完成：移除 " + undoRemoved + "，保留已变更 " + undoPreserved + "；生成保持暂停";
+        }
         if(!undoRunning) releaseImportChunk();
         try { flushUndoLog(); if(!undoRunning) save(null); } catch(IOException e) { undoRunning=false; undoIterator=null; undoStatus=status="撤销记录保存失败："+concise(e); }
     }
@@ -101,7 +104,7 @@ public final class SyncBridge {
             undoBlocks.clear(); undoStamp=stamp; undoLogPending.clear(); resetUndoLog=true;
             JsonObject header=new JsonObject(); header.addProperty("stamp",stamp); undoLogPending.add(header);
         }
-        undoBlocks.put(p.immutable(),id); undoCount=undoBlocks.size();
+        undoBlocks.put(p.toImmutable(),id); undoCount=undoBlocks.size();
         JsonObject row=new JsonObject(); row.add("pos",xyz(p)); row.addProperty("block",id); undoLogPending.add(row);
     }
 
@@ -110,7 +113,7 @@ public final class SyncBridge {
     private volatile boolean connected, reachable, paused;
     private volatile int ownedCount, conflictCount, pendingCount, skippedCount;
     private MinecraftServer server;
-    private ServerLevel level;
+    private ServerWorld level;
     private BlockPos anchor;
     private Path stateFile;
     private String worldId, session, token;
@@ -139,8 +142,8 @@ public final class SyncBridge {
 
     public void exportArea(MinecraftServer target, UUID playerId, int radius) {
         if (target != server || !connected() || anchor == null) { reverseStatus="请先设置参考点并连接服务"; return; }
-        var player=target.getPlayerList().getPlayer(playerId);
-        if (player==null || player.level()!=level) { reverseStatus="请回到已绑定维度"; return; }
+        var player=target.getPlayerManager().getPlayer(playerId);
+        if (player==null || player.getEntityWorld()!=level) { reverseStatus="请回到已绑定维度"; return; }
         if (undoRunning || undoRequested || reverseScanning || reverseUpload!=null || busy || batch!=null || ack!=null || pendingCount>0) { reverseStatus="正在处理，请等待生成或上次导出完成"; return; }
         if (radius<1 || radius>64) { reverseStatus="导出半径必须为 1–64 格"; return; }
         reverseRadius=radius; reverseCursor=0; reverseBlocks=new JsonArray(); reversePalette=new JsonArray(); reversePaletteIds.clear(); reverseRun=null; reverseScanning=true;
@@ -149,31 +152,31 @@ public final class SyncBridge {
 
     // Keep just the currently requested distant chunk alive; never load the
     // entire model area at once or wait synchronously for terrain generation.
-    private static final TicketType IMPORT_TICKET = new TicketType(6000,TicketType.FLAG_LOADING);
+    private static final ChunkTicketType IMPORT_TICKET = new ChunkTicketType(6000,ChunkTicketType.FOR_LOADING);
     private ChunkPos importChunk;
     private CompletableFuture<?> importChunkFuture;
     private boolean chunkLoadFailed;
     private void releaseImportChunk() {
-        if(importChunk!=null && level!=null) level.getChunkSource().removeTicketWithRadius(IMPORT_TICKET,importChunk,0);
+        if(importChunk!=null && level!=null) level.getChunkManager().removeTicket(IMPORT_TICKET,importChunk,0);
         importChunk=null; importChunkFuture=null;
     }
     private boolean ensureImportChunk(BlockPos p) {
         if(hasLoadedChunk(p)) return true;
-        ChunkPos chunk=new ChunkPos(SectionPos.blockToSectionCoord(p.getX()),SectionPos.blockToSectionCoord(p.getZ()));
+        ChunkPos chunk=new ChunkPos(ChunkSectionPos.getSectionCoord(p.getX()),ChunkSectionPos.getSectionCoord(p.getZ()));
         if(!chunk.equals(importChunk)) {
             releaseImportChunk(); importChunk=chunk; chunkLoadFailed=false;
-            importChunkFuture=level.getChunkSource().addTicketAndLoadWithRadius(IMPORT_TICKET,chunk,0);
+            importChunkFuture=level.getChunkManager().addChunkLoadingTicket(IMPORT_TICKET,chunk,0);
         }
         if(importChunkFuture.isCompletedExceptionally()) { chunkLoadFailed=true; paused=true; status="区块加载失败，已暂停；可继续重试"; releaseImportChunk(); }
-        else status="正在加载模型区块 "+chunk.x()+", "+chunk.z()+"…";
+        else status="正在加载模型区块 "+chunk.x+", "+chunk.z+"…";
         return false;
     }
 
     /** Query the server chunk cache without requesting chunk loading/generation. */
     private boolean hasLoadedChunk(BlockPos pos) {
-        return level.getChunkSource().hasChunk(
-            SectionPos.blockToSectionCoord(pos.getX()),
-            SectionPos.blockToSectionCoord(pos.getZ()));
+        return level.getChunkManager().isChunkLoaded(
+            ChunkSectionPos.getSectionCoord(pos.getX()),
+            ChunkSectionPos.getSectionCoord(pos.getZ()));
     }
 
     private void scanReverseTick() {
@@ -183,13 +186,13 @@ public final class SyncBridge {
         while(reverseCursor<total && processed++<1024 && System.nanoTime()<deadline) {
             int index=reverseCursor++;
             int x=index%side-reverseRadius, y=(index/side)%side-reverseRadius, z=index/(side*side)-reverseRadius;
-            BlockPos p=anchor.offset(x,y,z);
-            if (!level.isInWorldBounds(p)) continue;
+            BlockPos p=anchor.add(x,y,z);
+            if (!level.isInBuildLimit(p)) continue;
             if (!hasLoadedChunk(p)) { reverseScanning=false; reverseBlocks=null; reverseStatus="范围包含未加载区块，请缩小范围或靠近参考点"; return; }
             BlockState state=level.getBlockState(p);
             if (state.isAir()) continue;
-            String block=BuiltInRegistries.BLOCK.getKey(state.getBlock()).toString();
-            boolean opaque=state.canOcclude() && state.isCollisionShapeFullBlock(level,p);
+            String block=Registries.BLOCK.getId(state.getBlock()).toString();
+            boolean opaque=state.isOpaque() && state.isFullCube(level,p);
             String key=block+":"+opaque;
             Integer paletteId=reversePaletteIds.get(key);
             if(paletteId==null) {
@@ -227,7 +230,7 @@ public final class SyncBridge {
         if (connected && !reachable && !busy) { nextPoll=0; nextHeartbeat=0; status="正在重试连接，保留当前批次…"; return; }
         if (undoRunning || undoRequested) { status="请等待撤销完成"; return; }
         if (connected || busy) { status = "已有连接，请使用暂停/继续"; return; }
-        if (target.isDedicatedServer()) { status = "预览版只支持本机单人世界"; return; }
+        if (target.isDedicated()) { status = "预览版只支持本机单人世界"; return; }
         try {
             prepareWorld(target, playerId);
             referencePlayer=playerId;
@@ -253,16 +256,16 @@ public final class SyncBridge {
         } catch (Exception e) { status = "连接失败: " + concise(e); }
     }
 
-    private ServerPlayer prepareWorld(MinecraftServer target, UUID playerId) throws IOException {
-        if (target.isDedicatedServer()) throw new IOException("仅支持本机单人世界");
-        ServerPlayer player = target.getPlayerList().getPlayer(playerId);
+    private ServerPlayerEntity prepareWorld(MinecraftServer target, UUID playerId) throws IOException {
+        if (target.isDedicated()) throw new IOException("仅支持本机单人世界");
+        ServerPlayerEntity player = target.getPlayerManager().getPlayer(playerId);
         if (player == null || player.isSpectator()) throw new IOException("请以非旁观者模式进入世界");
         if (worldLoaded && server == target) {
-            if (player.level() != level) throw new IOException("请回到已绑定维度");
+            if (player.getEntityWorld() != level) throw new IOException("请回到已绑定维度");
             return player;
         }
-        server=target; level=player.level();
-        stateFile=target.getWorldPath(LevelResource.ROOT).resolve("su2mc-state.json");
+        server=target; level=player.getEntityWorld();
+        stateFile=target.getSavePath(WorldSavePath.ROOT).resolve("su2mc-state.json");
         owned.clear(); undoBlocks.clear(); undoLogPending.clear(); resetUndoLog=false; undoStamp=null; undoCount=0; anchor=null;
         if (Files.exists(stateFile)) {
             JsonObject saved=JsonParser.parseString(Files.readString(stateFile)).getAsJsonObject();
@@ -307,20 +310,20 @@ public final class SyncBridge {
 
     public void pickReference(MinecraftServer target, UUID playerId, BlockPos candidate) {
         try {
-            ServerPlayer player=prepareWorld(target,playerId);
-            if (!player.getMainHandItem().is(SyncTool.ITEM) && !player.getOffhandItem().is(SyncTool.ITEM)) throw new IOException("请手持 SU2MC 同步工具");
-            HitResult hit=player.pick(player.blockInteractionRange(),1.0f,false);
+            ServerPlayerEntity player=prepareWorld(target,playerId);
+            if (!player.getMainHandStack().isOf(SyncTool.ITEM) && !player.getOffHandStack().isOf(SyncTool.ITEM)) throw new IOException("请手持 SU2MC 同步工具");
+            HitResult hit=player.raycast(player.getBlockInteractionRange(),1.0f,false);
             if (!(hit instanceof BlockHitResult blockHit) || hit.getType() != HitResult.Type.BLOCK || !blockHit.getBlockPos().equals(candidate))
                 throw new IOException("目标已变化或超出拾取距离，请重新拾取");
-            BlockPos selected=referenceAbove?candidate.above():candidate;
-            if (!level.isInWorldBounds(selected) || !level.getWorldBorder().isWithinBounds(selected)) throw new IOException("坐标超出世界边界");
+            BlockPos selected=referenceAbove?candidate.up():candidate;
+            if (!level.isInBuildLimit(selected) || !level.getWorldBorder().contains(selected)) throw new IOException("坐标超出世界边界");
             if (selected.equals(anchor)) {
                 notifyReference(player,"模型参考点已确定："+format(selected));
                 if (!connected) { automaticConnect=true; referencePlayer=playerId; nextConnect=0; }
                 return;
             }
             if (undoRunning || undoRequested || busy || batch!=null || ack!=null) throw new IOException("当前批次尚未完成，请稍后重试");
-            BlockPos previous=anchor; anchor=selected.immutable();
+            BlockPos previous=anchor; anchor=selected.toImmutable();
             try { save(null); } catch(IOException e) { anchor=previous; throw e; }
             connected=false; generation++; busy=false; updateAnchorDescription();
             referencePlayer=playerId; automaticConnect=true; nextConnect=0;
@@ -328,14 +331,14 @@ public final class SyncBridge {
             notifyReference(player,status);
         } catch(Exception e) {
             status="参考点设置失败: "+concise(e);
-            ServerPlayer player=target.getPlayerList().getPlayer(playerId);
+            ServerPlayerEntity player=target.getPlayerManager().getPlayer(playerId);
             if (player!=null) notifyReference(player,status);
         }
     }
 
     private static String format(BlockPos pos) { return "("+pos.getX()+", "+pos.getY()+", "+pos.getZ()+")"; }
-    private static void notifyReference(ServerPlayer player,String message) {
-        player.connection.send(new ClientboundSetActionBarTextPacket(Component.literal(message)));
+    private static void notifyReference(ServerPlayerEntity player,String message) {
+        player.networkHandler.sendPacket(new OverlayMessageS2CPacket(Text.literal(message)));
     }
 
     private void updateAnchorDescription() {
@@ -448,12 +451,12 @@ public final class SyncBridge {
         while (cursor < operations.size() && count++ < 256 && System.nanoTime() < deadline) {
             JsonObject operation = operations.get(cursor).getAsJsonObject();
             BlockPos workPos=pos(operation.getAsJsonArray("pos"));
-            if(level.isInWorldBounds(workPos) && level.getWorldBorder().isWithinBounds(workPos) && !ensureImportChunk(workPos)) break;
+            if(level.isInBuildLimit(workPos) && level.getWorldBorder().contains(workPos) && !ensureImportChunk(workPos)) break;
             boolean ok = false;
             try { ok = apply(operation); }
             catch (RuntimeException e) { SU2MC.LOGGER.warn("SU2MC block rejected", e); }
             BlockPos resultPos=pos(operation.getAsJsonArray("pos"));
-            boolean occupied=level.isInWorldBounds(resultPos) && hasLoadedChunk(resultPos) && !level.getBlockState(resultPos).isAir();
+            boolean occupied=level.isInBuildLimit(resultPos) && hasLoadedChunk(resultPos) && !level.getBlockState(resultPos).isAir();
             results.add(ok ? "ok" : occupied ? "skipped" : "conflict"); cursor++;
         }
         ownedCount = owned.size();
@@ -486,7 +489,7 @@ public final class SyncBridge {
 
     private boolean eligible(JsonObject op) {
         BlockPos p = pos(op.getAsJsonArray("pos"));
-        if (!level.isInWorldBounds(p) || !level.getWorldBorder().isWithinBounds(p) || !hasLoadedChunk(p)) return false;
+        if (!level.isInBuildLimit(p) || !level.getWorldBorder().contains(p) || !hasLoadedChunk(p)) return false;
         BlockState actual = level.getBlockState(p);
         return actual.isAir();
     }
@@ -495,9 +498,9 @@ public final class SyncBridge {
         if (!op.get("op").getAsString().equals("set") || !eligible(op)) return false;
         BlockPos p = pos(op.getAsJsonArray("pos"));
         boolean release = op.get("op").getAsString().equals("release");
-        BlockState target = release ? Blocks.AIR.defaultBlockState() : state(op.get("block").getAsString());
-        if (!release && !target.canSurvive(level, p)) return false;
-        if (!level.getBlockState(p).equals(target) && !level.setBlock(p, target, 3)) return false;
+        BlockState target = release ? Blocks.AIR.getDefaultState() : state(op.get("block").getAsString());
+        if (!release && !target.canPlaceAt(level, p)) return false;
+        if (!level.getBlockState(p).equals(target) && !level.setBlockState(p, target, 3)) return false;
         // Neighbor updates can remove unsupported plants or alter connected shapes.
         // Never claim ownership of a state we did not actually place.
         if (!level.getBlockState(p).equals(target)) return false;
@@ -506,7 +509,7 @@ public final class SyncBridge {
         return true;
     }
 
-    private void recover(JsonObject pending) throws IOException {
+    private void recover(JsonObject pending) {
         JsonArray ops = pending.getAsJsonArray("operations"), checks = pending.getAsJsonArray("eligible");
         for (int i = 0; i < ops.size(); i++) {
             if (!checks.get(i).getAsBoolean()) continue;
@@ -522,8 +525,8 @@ public final class SyncBridge {
         }
     }
 
-    private BlockState state(String id) { return BuiltInRegistries.BLOCK.getValue(Identifier.parse(id)).defaultBlockState(); }
-    private String dimension() { return level.dimension().identifier().toString(); }
+    private BlockState state(String id) { return Registries.BLOCK.get(Identifier.of(id)).getDefaultState(); }
+    private String dimension() { return level.getRegistryKey().getValue().toString(); }
     private static BlockPos pos(JsonArray a) {
         if (a.size() != 3) throw new IllegalArgumentException("Invalid position");
         int[] v = new int[3];

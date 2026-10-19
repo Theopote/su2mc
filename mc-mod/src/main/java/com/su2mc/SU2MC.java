@@ -1,13 +1,12 @@
 package com.su2mc;
 
 import net.fabricmc.api.ModInitializer;
-
-import net.minecraft.resources.Identifier;
+import net.fabricmc.fabric.api.event.lifecycle.v1.ServerLifecycleEvents;
+import net.fabricmc.fabric.api.event.lifecycle.v1.ServerTickEvents;
+import net.minecraft.util.Identifier;
 
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
-import net.fabricmc.fabric.api.event.lifecycle.v1.ServerLifecycleEvents;
-import net.fabricmc.fabric.api.event.lifecycle.v1.ServerTickEvents;
 
 public class SU2MC implements ModInitializer {
 	public static final String MOD_ID = "su2mc";
@@ -31,6 +30,6 @@ public class SU2MC implements ModInitializer {
 	}
 
 	public static Identifier id(String path) {
-		return Identifier.fromNamespaceAndPath(MOD_ID, path);
+		return Identifier.of(MOD_ID, path);
 	}
 }
