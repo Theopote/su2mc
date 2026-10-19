@@ -8,140 +8,200 @@ import net.minecraft.client.input.KeyInput;
 import net.minecraft.client.input.CharInput;
 import net.minecraft.client.input.MouseInput;
 import net.minecraft.client.util.InputUtil;
+import org.lwjgl.glfw.GLFW;
 
 /**
- * HUD sidebar lifecycle and input routing.
- * <ul>
- *   <li>Cursor inside panel → mouse/keyboard drive the UI only (game bindings suppressed).</li>
- *   <li>Cursor outside panel → mouse/keyboard drive the game; camera turns only while middle-dragging.</li>
- * </ul>
+ * HUD sidebar lifecycle + FormaCraft-style input helpers used by {@code MouseHandlerMixin}.
+ * <p>
+ * Cursor policy (FormaCraft {@code FormacraftUIState}): never call {@code Mouse.unlockCursor}
+ * / {@code lockCursor} while open — only switch GLFW cursor mode. Vanilla {@code cursorLocked}
+ * stays true; free-look is blocked by zeroing deltas in the mouse mixin.
  */
 public final class SyncPanelOverlay {
     private static final PanelInputState INPUT=new PanelInputState();
     private static SyncScreen panel;
-    private static boolean middleDown, resetMouse, collapsed, previousPause, wasActive;
-    private static double lastX,lastY;
+    /** Same role as FormaCraft {@code FormacraftUIState.isOpen}. */
+    private static boolean open;
+    private static boolean collapsed, previousPause, wasActive;
+    private static double mouseX, mouseY;
+
     private SyncPanelOverlay() {}
-    public static boolean isOpen() { return panel!=null; }
-    /** True while the sidebar owns the HUD (hotbar/hands should stay hidden). */
-    public static boolean hidesVanillaHud() { return panel!=null; }
+
+    public static boolean isOpen() { return open; }
+    public static boolean hidesVanillaHud() { return open; }
     public static boolean collapsed() { return collapsed; }
-    public static void collapse() { collapsed=true; INPUT.reset(); middleDown=false; resetMouse=true; KeyBinding.unpressAll(); }
-    public static void expand() { collapsed=false; INPUT.reset(); resetMouse=true; }
-    private static boolean contains(double x,double y) { return collapsed ? x>=0 && x<12 && y>=0 && y<MinecraftClient.getInstance().getWindow().getScaledHeight() : panel.contains(x,y); }
+
+    public static double getMouseX() { return mouseX; }
+    public static double getMouseY() { return mouseY; }
+
+    /** FormaCraft {@code InputRouter.updateMouse}. */
+    public static void updateMouse(double x,double y) {
+        mouseX=x;
+        mouseY=y;
+    }
+
+    /** FormaCraft {@code InputRouter.isMouseInsideUI}. */
+    public static boolean isMouseInsideUI(double x,double y) {
+        if(!open || panel==null) return false;
+        if(collapsed) return x>=0 && x<12 && y>=0 && y<MinecraftClient.getInstance().getWindow().getScaledHeight();
+        return panel.contains(x,y);
+    }
+
+    public static boolean isMouseInsideUI() { return isMouseInsideUI(mouseX,mouseY); }
+
+    public static void collapse() { collapsed=true; INPUT.reset(); KeyBinding.unpressAll(); }
+    public static void expand() { collapsed=false; INPUT.reset(); }
+
     public static boolean active() {
         var mc=MinecraftClient.getInstance();
-        return panel!=null && mc.player!=null && mc.world!=null && mc.currentScreen==null && mc.getOverlay()==null && mc.isWindowFocused();
+        return open && mc.player!=null && mc.world!=null
+            && mc.currentScreen==null && mc.getOverlay()==null && mc.isWindowFocused();
     }
-    public static void toggle() { if(isOpen()) close(true); else open(); }
+
+    public static void toggle() { if(open) close(true); else open(); }
+
     public static void open() {
         var mc=MinecraftClient.getInstance();
         if(mc.player==null || mc.currentScreen!=null || mc.getOverlay()!=null) return;
-        if(panel!=null) return;
-        previousPause=mc.options.pauseOnLostFocus; mc.options.pauseOnLostFocus=false;
-        collapsed=false; wasActive=mc.isWindowFocused();
-        panel=new SyncScreen(); resize();
-        INPUT.reset(); middleDown=false; resetMouse=true; KeyBinding.unpressAll();
-        mc.mouse.unlockCursor();
-        updatePointer();
+        if(open) return;
+        previousPause=mc.options.pauseOnLostFocus;
+        mc.options.pauseOnLostFocus=false;
+        collapsed=false;
+        wasActive=mc.isWindowFocused();
+        panel=new SyncScreen();
+        open=true;
+        resize();
+        INPUT.reset();
+        KeyBinding.unpressAll();
+        // FormaCraft: GLFW only — do NOT call unlockCursor.
+        updateCursor();
     }
+
     public static void close(boolean grab) {
-        if(panel==null) return;
-        MinecraftClient.getInstance().options.pauseOnLostFocus=previousPause;
-        panel=null; INPUT.reset(); middleDown=false; resetMouse=true; KeyBinding.unpressAll();
+        if(!open) return;
+        open=false;
+        panel=null;
+        INPUT.reset();
+        KeyBinding.unpressAll();
         var mc=MinecraftClient.getInstance();
-        mc.mouse.setResolutionChanged();
-        if(grab && mc.player!=null && mc.currentScreen==null && mc.getOverlay()==null && mc.isWindowFocused()) mc.mouse.lockCursor();
+        mc.options.pauseOnLostFocus=previousPause;
+        // FormaCraft: GLFW only on close as well.
+        updateCursor();
+        if(grab && mc.player!=null && mc.currentScreen==null && mc.getOverlay()==null && mc.isWindowFocused()) {
+            // If something previously unlocked the cursor, re-grab for vanilla look.
+            if(!mc.mouse.isCursorLocked()) mc.mouse.lockCursor();
+        }
     }
+
+    /** FormaCraft {@code FormacraftUIState.updateCursor}. */
+    private static void updateCursor() {
+        var mc=MinecraftClient.getInstance();
+        if(mc==null || mc.currentScreen!=null) return;
+        long win=mc.getWindow().getHandle();
+        if(open) GLFW.glfwSetInputMode(win,GLFW.GLFW_CURSOR,GLFW.GLFW_CURSOR_NORMAL);
+        else GLFW.glfwSetInputMode(win,GLFW.GLFW_CURSOR,GLFW.GLFW_CURSOR_DISABLED);
+    }
+
+    /** FormaCraft {@code FormacraftUIState.ensureCursorState}. */
+    public static void ensureCursorState() {
+        if(!open) return;
+        updateCursor();
+        MinecraftClient.getInstance().options.pauseOnLostFocus=false;
+    }
+
     private static void resize() {
+        if(panel==null) return;
         var mc=MinecraftClient.getInstance();
         var window=mc.getWindow();
-        if(panel!=null && (panel.width!=window.getScaledWidth() || panel.height!=window.getScaledHeight()))
-            panel.init(mc, window.getScaledWidth(), window.getScaledHeight());
+        if(panel.width!=window.getScaledWidth() || panel.height!=window.getScaledHeight())
+            panel.init(mc,window.getScaledWidth(),window.getScaledHeight());
+        else if(panel.width==0) panel.init(mc,window.getScaledWidth(),window.getScaledHeight());
     }
+
     public static void tick() {
-        if(panel==null) return;
+        if(!open) return;
         var mc=MinecraftClient.getInstance();
-        if(mc.player==null || mc.world==null || mc.currentScreen!=null || mc.getOverlay()!=null) { close(false); return; }
+        if(mc.player==null || mc.world==null || mc.currentScreen!=null || mc.getOverlay()!=null) {
+            close(false);
+            return;
+        }
+        ensureCursorState();
         if(!mc.isWindowFocused()) {
-            if(wasActive) { INPUT.reset(); KeyBinding.unpressAll(); middleDown=false; resetMouse=true; panel.blur(); }
-            wasActive=false; return;
+            if(wasActive) { INPUT.reset(); KeyBinding.unpressAll(); if(panel!=null) panel.blur(); }
+            wasActive=false;
+            return;
         }
-        if(!wasActive) { INPUT.reset(); middleDown=false; resetMouse=true; updatePointer(); }
+        if(!wasActive) INPUT.reset();
         wasActive=true;
-        resize(); updatePointer(); panel.tick();
-    }
-    public static void render(DrawContext g,float delta) {
-        if(!active()) return;
-        resize(); updatePointer();
-        if(collapsed) {
-            int x=0;
-            int h=MinecraftClient.getInstance().getWindow().getScaledHeight();
-            g.fill(x,0,x+12,h,0xED203B39);
-            g.drawText(MinecraftClient.getInstance().textRenderer,">",x+3,h/2,0xFF8DE2C5,false);
-        } else panel.render(g,(int)lastX,(int)lastY,delta);
-    }
-    private static void updatePointer() {
-        var mc=MinecraftClient.getInstance();
-        moved(mc.mouse.getScaledX(mc.getWindow()),mc.mouse.getScaledY(mc.getWindow()));
-    }
-    public static void moved(double x,double y) {
-        if(!active()) return;
         resize();
-        boolean nowInside=contains(x,y);
-        // Entering the panel releases game holds so WASD/attack cannot stick into the UI.
-        if(INPUT.move(nowInside)) {
-            KeyBinding.unpressAll();
-            middleDown=false;
-        }
-        if(INPUT.draggingUi(InputUtil.GLFW_MOUSE_BUTTON_LEFT))
-            panel.mouseDragged(new Click(x,y,new MouseInput(InputUtil.GLFW_MOUSE_BUTTON_LEFT,0)),x-lastX,y-lastY);
-        else if(!nowInside) panel.blur();
-        panel.mouseMoved(x,y); lastX=x; lastY=y;
-    }
-    public static boolean inside() { return active() && contains(lastX,lastY); }
-    public static boolean worldButton(int button) { return active() && !inside() && INPUT.worldButton(button); }
-    public static boolean consumeMouseReset() { boolean result=resetMouse; resetMouse=false; return result; }
-
-    public static void button(MouseInput info,int action) {
-        updatePointer();
-        int button=info.button(); boolean press=action==InputUtil.GLFW_PRESS;
-        boolean inUi=inside();
-
-        // Middle button: never pick-block; only starts look when pressed outside the panel.
-        if(button==InputUtil.GLFW_MOUSE_BUTTON_MIDDLE) {
-            if(press) middleDown=!inUi && !INPUT.capturesMouse();
-            else middleDown=false;
-            return;
-        }
-
-        boolean uiOwned=INPUT.button(button,press);
-        var event=new Click(lastX,lastY,info);
-        if(uiOwned && collapsed) {
-            if(press && button==InputUtil.GLFW_MOUSE_BUTTON_LEFT) expand();
-            return;
-        }
-        if(uiOwned) {
-            // Cursor was inside (or drag started inside): UI only.
-            if(press) panel.mouseClicked(event,false); else panel.mouseReleased(event);
-            return;
-        }
-        // Outside: drive game attack/use bindings. Release is always forwarded so holds cannot stick.
-        if(!inUi || !press) {
-            var key=InputUtil.Type.MOUSE.createFromCode(button);
-            KeyBinding.setKeyPressed(key,press);
-            if(press) KeyBinding.onKeyPressed(key);
-        }
+        if(panel!=null) panel.tick();
     }
 
-    public static boolean scroll(double horizontal,double vertical) {
-        updatePointer();
-        // UI scroll while pointer is inside, or while a UI drag still owns the mouse.
-        if(inside() || INPUT.capturesMouse()) {
-            if(!collapsed) panel.mouseScrolled(lastX,lastY,horizontal,vertical);
-            return true; // cancel vanilla (hotbar) while UI owns the wheel
+    public static void render(DrawContext g,float delta) {
+        if(!active() || panel==null) return;
+        resize();
+        if(collapsed) {
+            int h=mcHeight();
+            g.fill(0,0,12,h,0xED203B39);
+            g.drawText(MinecraftClient.getInstance().textRenderer,">",3,h/2,0xFF8DE2C5,false);
+        } else panel.render(g,(int)mouseX,(int)mouseY,delta);
+    }
+
+    private static int mcHeight() {
+        return MinecraftClient.getInstance().getWindow().getScaledHeight();
+    }
+
+    /**
+     * FormaCraft {@code InputRouter.onMouseClick}.
+     * Only press (action==1) can be consumed; releases return false and are handled by {@link #onMouseReleased}.
+     */
+    public static boolean onMouseClick(double x,double y,int button,int action) {
+        updateMouse(x,y);
+        if(!active() || panel==null) return false;
+
+        boolean inside=isMouseInsideUI(x,y);
+        if(INPUT.move(inside)) KeyBinding.unpressAll();
+
+        // FormaCraft: only handle presses here.
+        if(action!=1) return false;
+
+        if(collapsed) {
+            if(inside && button==0) { expand(); return true; }
+            return inside;
         }
-        return false; // outside → let vanilla handle (hotbar etc.)
+
+        if(!inside) {
+            INPUT.button(button,true); // world ownership
+            return false;
+        }
+
+        INPUT.button(button,true); // ui ownership (for drag)
+        panel.mouseClicked(new Click(x,y,new MouseInput(button,0)),false);
+        return true;
+    }
+
+    public static void onMouseReleased(double x,double y,int button) {
+        updateMouse(x,y);
+        boolean wasUi=INPUT.draggingUi(button);
+        INPUT.button(button,false);
+        if(panel==null || collapsed) return;
+        if(wasUi || isMouseInsideUI(x,y))
+            panel.mouseReleased(new Click(x,y,new MouseInput(button,0)));
+    }
+
+    /** @return true if a UI drag consumed this move (FormaCraft slider leave-panel behavior). */
+    public static boolean onMouseDragged(double x,double y) {
+        updateMouse(x,y);
+        if(!active() || panel==null || collapsed) return false;
+        if(!INPUT.draggingUi(InputUtil.GLFW_MOUSE_BUTTON_LEFT)) return false;
+        panel.mouseDragged(new Click(x,y,new MouseInput(InputUtil.GLFW_MOUSE_BUTTON_LEFT,0)),0,0);
+        return true;
+    }
+
+    public static void onMouseScroll(double x,double y,double horizontal,double vertical) {
+        updateMouse(x,y);
+        if(!active() || panel==null || collapsed) return;
+        panel.mouseScrolled(x,y,horizontal,vertical);
     }
 
     public static boolean key(KeyInput event,int action) {
@@ -151,7 +211,6 @@ public final class SyncPanelOverlay {
 
         if(!active()) {
             var mc=MinecraftClient.getInstance();
-            // Own the panel key in-world so GLFW REPEAT never reaches KeyBinding.
             if(SU2MCClient.isPanelKey(event) && mc.currentScreen==null && mc.getOverlay()==null && mc.player!=null) {
                 if(press) open();
                 return true;
@@ -161,49 +220,33 @@ public final class SyncPanelOverlay {
             return suppressed && !release;
         }
 
-        updatePointer();
-        boolean inUi=inside();
+        updateMouse(mouseX,mouseY);
 
-        // Esc / panel key always close the sidebar (both inside and outside).
         if(!release && (keyCode==InputUtil.GLFW_KEY_ESCAPE || SU2MCClient.isPanelKey(event))) {
             INPUT.suppressKey(keyCode);
             if(press) close(true);
             return true;
         }
 
-        if(inUi || INPUT.suppressed(keyCode)) {
-            // Inside (or key was pressed inside): UI only — never let the game see it.
+        if(isMouseInsideUI() || INPUT.suppressed(keyCode)) {
             boolean uiKey=INPUT.key(keyCode,release);
             if(release) {
-                if(!collapsed) panel.keyReleased(event);
+                if(!collapsed && panel!=null) panel.keyReleased(event);
                 return true;
             }
-            if(uiKey && !collapsed) panel.keyPressed(event);
+            if(uiKey && !collapsed && panel!=null) panel.keyPressed(event);
             return true;
         }
 
-        // Outside: game owns the keyboard. Do not cancel — vanilla KeyBinding path runs.
         INPUT.key(keyCode,release);
-        if(release && !collapsed) panel.keyReleased(event);
+        if(release && !collapsed && panel!=null) panel.keyReleased(event);
         return false;
     }
 
     public static boolean character(CharInput event) {
         if(!active()) return false;
-        updatePointer();
-        if(!inside()) return false; // outside → let chat/vanilla handle if any
-        if(!collapsed) panel.charTyped(event);
+        if(!isMouseInsideUI()) return false;
+        if(!collapsed && panel!=null) panel.charTyped(event);
         return true;
-    }
-
-    public static void look(double dx,double dy) {
-        var mc=MinecraftClient.getInstance();
-        // Camera only when pointer is outside and middle button is held.
-        if(!active() || !middleDown || inside() || INPUT.capturesMouse() || mc.player==null) return;
-        if(dx==0 && dy==0) return;
-        double f=mc.options.getMouseSensitivity().getValue()*0.6+0.2, sensitivity=f*f*f*8.0;
-        mc.player.changeLookDirection(
-            dx*sensitivity*(mc.options.getInvertMouseX().getValue()?-1:1),
-            dy*sensitivity*(mc.options.getInvertMouseY().getValue()?-1:1));
     }
 }

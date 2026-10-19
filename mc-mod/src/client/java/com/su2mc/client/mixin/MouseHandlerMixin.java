@@ -4,7 +4,7 @@ import com.su2mc.client.SyncPanelOverlay;
 import net.minecraft.client.MinecraftClient;
 import net.minecraft.client.Mouse;
 import net.minecraft.client.input.MouseInput;
-import net.minecraft.client.util.InputUtil;
+import org.spongepowered.asm.mixin.Final;
 import org.spongepowered.asm.mixin.Mixin;
 import org.spongepowered.asm.mixin.Shadow;
 import org.spongepowered.asm.mixin.Unique;
@@ -12,43 +12,107 @@ import org.spongepowered.asm.mixin.injection.At;
 import org.spongepowered.asm.mixin.injection.Inject;
 import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
 
+/**
+ * Port of FormaCraft {@code MouseMixin} for the SU2MC sidebar.
+ * Look gating and button cancel rules match that project line-for-line.
+ */
 @Mixin(Mouse.class)
-public abstract class MouseHandlerMixin {
-    @Shadow private double cursorDeltaX, cursorDeltaY;
-    @Shadow private boolean leftButtonClicked, middleButtonClicked, rightButtonClicked;
-    @Unique private boolean su2mc$currentWindow(long window) { return window!=0 && window==MinecraftClient.getInstance().getWindow().getHandle(); }
+public class MouseHandlerMixin {
+
+    @Shadow @Final private MinecraftClient client;
+    @Shadow private double cursorDeltaX;
+    @Shadow private double cursorDeltaY;
+
+    @Unique private boolean su2mc$middleDown;
+    @Unique private boolean su2mc$leftDown;
+
+    @Inject(method="onCursorPos",at=@At("HEAD"))
+    private void su2mc$onCursorPosHead(long window,double x,double y,CallbackInfo ci) {
+        if(!SyncPanelOverlay.isOpen()) return;
+        double scale=client.getWindow().getScaleFactor();
+        SyncPanelOverlay.updateMouse(x/scale,y/scale);
+    }
+
+    @Inject(method="onCursorPos",at=@At("RETURN"))
+    private void su2mc$onCursorPosReturn(long window,double x,double y,CallbackInfo ci) {
+        // FormaCraft: after vanilla filled cursorDelta*, decide look vs block.
+        // UI closed → do not touch deltas.
+        if(!SyncPanelOverlay.isOpen()) return;
+
+        double scale=client.getWindow().getScaleFactor();
+        double sx=x/scale;
+        double sy=y/scale;
+        boolean inside=SyncPanelOverlay.isMouseInsideUI(sx,sy);
+
+        // Slider drag: keep UI ownership even if cursor leaves the panel.
+        if(su2mc$leftDown) {
+            if(SyncPanelOverlay.onMouseDragged(sx,sy)) {
+                cursorDeltaX=0;
+                cursorDeltaY=0;
+                return;
+            }
+        }
+
+        if(inside) {
+            cursorDeltaX=0;
+            cursorDeltaY=0;
+        } else if(su2mc$middleDown) {
+            double sens=client.options.getMouseSensitivity().getValue()*0.6+0.2;
+            sens*=sens*sens*8.0;
+            if(client.player!=null)
+                client.player.changeLookDirection(cursorDeltaX*sens,cursorDeltaY*sens);
+            cursorDeltaX=0;
+            cursorDeltaY=0;
+        } else {
+            cursorDeltaX=0;
+            cursorDeltaY=0;
+        }
+    }
+
     @Inject(method="onMouseButton",at=@At("HEAD"),cancellable=true)
-    private void routeButton(long window,MouseInput info,int action,CallbackInfo ci) {
-        if(!su2mc$currentWindow(window) || !SyncPanelOverlay.active()) return;
-        SyncPanelOverlay.button(info,action);
-        leftButtonClicked=SyncPanelOverlay.worldButton(InputUtil.GLFW_MOUSE_BUTTON_LEFT);
-        rightButtonClicked=SyncPanelOverlay.worldButton(InputUtil.GLFW_MOUSE_BUTTON_RIGHT);
-        middleButtonClicked=false; // Reserved for looking, never triggers pick-block.
+    private void su2mc$onMouseButton(long window,MouseInput mouseInput,int action,CallbackInfo ci) {
+        if(!SyncPanelOverlay.isOpen()) {
+            su2mc$middleDown=false;
+            su2mc$leftDown=false;
+            return;
+        }
+
+        int button=mouseInput.button();
+        double scale=client.getWindow().getScaleFactor();
+        double mouseX=client.mouse.getX()/scale;
+        double mouseY=client.mouse.getY()/scale;
+        SyncPanelOverlay.updateMouse(mouseX,mouseY);
+
+        // Track buttons before UI routing (FormaCraft).
+        if(button==2) su2mc$middleDown=action==1;
+        else if(button==0) su2mc$leftDown=action==1;
+
+        boolean uiHandled=SyncPanelOverlay.onMouseClick(mouseX,mouseY,button,action);
+        if(uiHandled) {
+            if(action==0 && button==0) SyncPanelOverlay.onMouseReleased(mouseX,mouseY,button);
+            ci.cancel();
+            return;
+        }
+
+        // Middle press: look only, never pick-block. Release is left to vanilla.
+        if(button==2 && action==1) {
+            ci.cancel();
+            return;
+        }
+
+        // Outside UI: do not cancel — vanilla handles attack/use (FormaCraft).
+        if(action==0 && button==0) SyncPanelOverlay.onMouseReleased(mouseX,mouseY,button);
+    }
+
+    @Inject(method="onMouseScroll",at=@At("HEAD"),cancellable=true)
+    private void su2mc$onMouseScroll(long window,double horizontalAmount,double verticalAmount,CallbackInfo ci) {
+        if(!SyncPanelOverlay.isOpen()) return;
+
+        double mouseX=SyncPanelOverlay.getMouseX();
+        double mouseY=SyncPanelOverlay.getMouseY();
+        if(!SyncPanelOverlay.isMouseInsideUI(mouseX,mouseY)) return; // outside → vanilla
+
+        SyncPanelOverlay.onMouseScroll(mouseX,mouseY,horizontalAmount,verticalAmount);
         ci.cancel();
     }
-    @Inject(method="onMouseScroll",at=@At("HEAD"),cancellable=true)
-    private void routeScroll(long window,double horizontal,double vertical,CallbackInfo ci) {
-        if(su2mc$currentWindow(window) && SyncPanelOverlay.active() && SyncPanelOverlay.scroll(horizontal,vertical)) ci.cancel();
-    }
-    @Inject(method="onCursorPos",at=@At("RETURN"))
-    private void routeMove(long window,double x,double y,CallbackInfo ci) {
-        if(!su2mc$currentWindow(window) || !SyncPanelOverlay.active()) return;
-        var mc=MinecraftClient.getInstance();
-        SyncPanelOverlay.moved(Mouse.scaleX(mc.getWindow(),x),Mouse.scaleY(mc.getWindow(),y));
-    }
-    @Inject(method="tick",at=@At("HEAD"))
-    private void routeLook(CallbackInfo ci) {
-        if(SyncPanelOverlay.consumeMouseReset()) {
-            leftButtonClicked=false; middleButtonClicked=false; rightButtonClicked=false;
-            cursorDeltaX=0; cursorDeltaY=0;
-        }
-        if(!SyncPanelOverlay.active()) return;
-        SyncPanelOverlay.look(cursorDeltaX,cursorDeltaY);
-        cursorDeltaX=0; cursorDeltaY=0;
-        leftButtonClicked=SyncPanelOverlay.worldButton(InputUtil.GLFW_MOUSE_BUTTON_LEFT);
-        rightButtonClicked=SyncPanelOverlay.worldButton(InputUtil.GLFW_MOUSE_BUTTON_RIGHT);
-        middleButtonClicked=false;
-    }
-    @Inject(method="lockCursor",at=@At("HEAD"),cancellable=true)
-    private void keepCursorFree(CallbackInfo ci) { if(SyncPanelOverlay.active()) ci.cancel(); }
 }
