@@ -5,12 +5,15 @@ import com.su2mc.SyncTool;
 import net.fabricmc.api.ClientModInitializer;
 import net.fabricmc.fabric.api.client.event.lifecycle.v1.ClientTickEvents;
 import net.fabricmc.fabric.api.client.keybinding.v1.KeyBindingHelper;
+import net.fabricmc.fabric.api.client.rendering.v1.hud.HudElement;
 import net.fabricmc.fabric.api.client.rendering.v1.hud.HudElementRegistry;
+import net.fabricmc.fabric.api.client.rendering.v1.hud.VanillaHudElements;
 import net.minecraft.client.MinecraftClient;
 import net.minecraft.client.option.KeyBinding;
 import net.minecraft.client.util.InputUtil;
 import net.minecraft.client.input.KeyInput;
 import net.minecraft.text.Text;
+import net.minecraft.util.Identifier;
 
 public final class SU2MCClient implements ClientModInitializer {
     private static boolean openRequested;
@@ -34,6 +37,12 @@ public final class SU2MCClient implements ClientModInitializer {
         var open = KeyBindingHelper.registerKeyBinding(new KeyBinding("key.su2mc.open", InputUtil.Type.KEYSYM, InputUtil.GLFW_KEY_K, category));
         panelKey=open;
         HudElementRegistry.addLast(SU2MC.id("sync_panel"),(g,tickCounter)->SyncPanelOverlay.render(g,tickCounter.getTickProgress(false)));
+        // Hide the bottom hotbar stack while the sidebar owns the view; leave crosshair for aiming.
+        suppressHud(VanillaHudElements.HOTBAR);
+        suppressHud(VanillaHudElements.INFO_BAR);
+        suppressHud(VanillaHudElements.EXPERIENCE_LEVEL);
+        suppressHud(VanillaHudElements.HELD_ITEM_TOOLTIP);
+        suppressHud(VanillaHudElements.SPECTATOR_MENU);
         ClientTickEvents.END_CLIENT_TICK.register(client -> {
             SyncPanelOverlay.tick();
             if (client.player == null) { openRequested = false; return; }
@@ -43,6 +52,12 @@ public final class SU2MCClient implements ClientModInitializer {
                 openRequested = false;
                 if (!SyncPanelOverlay.isOpen()) SyncPanelOverlay.open();
             }
+        });
+    }
+
+    private static void suppressHud(Identifier layer) {
+        HudElementRegistry.replaceElement(layer, original -> (HudElement) (context, tickCounter) -> {
+            if (!SyncPanelOverlay.hidesVanillaHud()) original.render(context, tickCounter);
         });
     }
 }
