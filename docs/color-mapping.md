@@ -20,8 +20,20 @@
 
 SU 面正面显式材质 → 背面显式材质 → 最近组/组件继承材质 → 默认方块。共享组件几何保留面颜色，继承颜色放在实例上。面按 persistent_id 排序，一个体素命中多个面取第一个相交三角形；不同实例按稳定 ID 排序，后者覆盖。这不是面积加权的体素颜色混合。
 
-把 SU RGB 视为 sRGB，逆伽马转线性 RGB，再转换 XYZ 和 D65 CIELAB，使用 ΔE76 欧氏距离。颜色距离相同则优先稳定完整方块、完整形状、直接模型纹理，最后按 block_id 排序；例如石头与虫蚀石头同色时优先普通石头。公式参照 [W3C sRGB](https://www.w3.org/Graphics/Color/srgb)，SU 颜色取自 [Material.color](https://ruby.sketchup.com/Sketchup/Material.html#color-instance_method)。
+把 SU RGB 视为 sRGB，逆伽马转线性 RGB，再转换 XYZ 和 D65 CIELAB，使用 ΔE76 欧氏距离。颜色距离相同则优先稳定完整方块、完整形状、直接模型纹理，最后按 block_id 排序；例如石头与虫蚀石头同色时优先普通石头。公式参照 [W3C sRGB](https://www.w3.org/Graphics/Color/srgb)。
 
-只改面颜色发送 mesh_colors，只改继承颜色发送 instance；切换分类复用 cell→triangle 几何缓存。核心重新合成颜色，只提交与已确认世界状态不同的方块。高级设置显示 RGB、block_id、ΔE，状态包含候选数量与来源。
+SU 颜色提取：纯色材质用 [Material.color](https://ruby.sketchup.com/Sketchup/Material.html#color-instance_method)；带纹理材质优先 [Texture#average_color](https://ruby.sketchup.com/Sketchup/Texture.html#average_color-instance_method)，着色纹理再对 colorized `ImageRep` 做 UV 网格平均。此前若只用 Material#color，未着色纹理常为白色，会导致整模映射成同一种浅色方块。
 
-后续可增加组合类别 UI、自定义包含/排除、手工材质覆盖、资源包/模组 palette、真实世界染色采样、纹理 UV 采样和完整方块状态同步。
+颜色候选类别（互有重叠，面板一次选一类）：
+
+| id | 含义 |
+|---|---|
+| stable | 稳定完整方块（默认）：完整碰撞、非重力、非默认含水、无 random tick，并排除 TNT/刷怪笼/虫蚀等 |
+| full_cube | 一切完整立方体（可含透明、重力、树叶） |
+| all | 全部可见候选（约 1,279） |
+| concrete / wool / glazed_terracotta | 对应 16 色家族 |
+| stone / wood / earth / terracotta / glass / metal / plants / lighting / functional / partial / fluids | 按名称与方块事实标签归类 |
+
+只改面颜色发送 mesh_colors，只改继承颜色发送 instance；切换分类复用 cell→triangle 几何缓存。核心重新合成颜色，只提交与已确认世界状态不同的方块。高级设置显示 RGB、block_id、ΔE，状态包含候选数量与来源。切换输出模式或候选时会抬高 material_epoch，强制按当前算法重取颜色。
+
+后续可增加组合类别 UI、自定义包含/排除、手工材质覆盖、资源包/模组 palette、真实 UV 区域采样和完整方块状态同步。

@@ -20,6 +20,8 @@ module SU2MC
   end
 
   PALETTES = %w[all full_cube stable concrete wool glazed_terracotta stone wood earth terracotta glass metal plants lighting functional partial fluids].to_h { |id| [id, [id]] }.freeze
+  # Bump when material_rgb sampling changes so cached white texture colours are rebuilt.
+  COLOR_SOURCE_VERSION = 2
 
   class MaterialChanges < Sketchup::MaterialsObserver
     def onMaterialChange(_materials, _material); SU2MC.material_changed; end
@@ -142,9 +144,34 @@ module SU2MC
       @last_change = Time.now
     end
 
+    def apply_settings(scale, block, mode, palette, announce: true)
+      number = Float(scale) rescue 0
+      unless %w[single color].include?(mode) && PALETTES.key?(palette) && number.between?(0.01, 100) && block.to_s.match?(/\Aminecraft:[a-z_]+\z/)
+        report('比例必须为 0.01–100 方块/米；请检查输出模式与颜色候选。') if announce
+        return false
+      end
+      changed_settings = @scale != number || @block != block || @mode != mode || @palette != palette
+      @scale = number; @block = block; @mode = mode; @palette = palette
+      Sketchup.write_default('SU2MC', 'scale', @scale)
+      Sketchup.write_default('SU2MC', 'block', @block)
+      Sketchup.write_default('SU2MC', 'mode', @mode)
+      Sketchup.write_default('SU2MC', 'palette', @palette)
+      if changed_settings
+        # Force material_rgb re-sample (texture averages) and rebuild desired blocks.
+        @material_epoch = (@material_epoch || 0) + 1
+        changed
+        @status = mode == 'color' ? "已启用材质颜色映射（#{palette}）。" : '已启用单一方块输出。'
+      elsif announce
+        @status = '设置未变化。'
+      end
+      refresh if announce || changed_settings
+      true
+    end
+
     def confirm_update(action)
       point = @minecraft_anchor ? @minecraft_anchor.join(', ') : '尚未设置，连接后确定'
-      message = "#{action}？\n\n将向 Minecraft 世界生成方块。\n参考点：#{point}\n比例：#{@scale} 方块 / 米\n已有非空气方块会跳过；可在游戏中撤销最近一次新增。"
+      mode_label = @mode == 'color' ? "材质颜色映射 · #{@palette}" : "单一方块 · #{@block}"
+      message = "#{action}？\n\n将向 Minecraft 世界生成方块。\n参考点：#{point}\n比例：#{@scale} 方块 / 米\n输出：#{mode_label}\n已有非空气方块会跳过；可在游戏中撤销最近一次新增。"
       confirmed = UI.messagebox(message, MB_YESNO) == IDYES
       report('已取消更新。') unless confirmed
       confirmed
@@ -241,24 +268,22 @@ module SU2MC
         @pairing_path = chosen if chosen
         connect if chosen
       end
-      @dialog.add_action_callback('select') { |_ctx| manual_update(:selection) }
-      @dialog.add_action_callback('sync') { |_ctx| manual_update(:model) }
-      @dialog.add_action_callback('auto') { |_ctx| toggle_auto }
+      @dialog.add_action_callback('select') { |_ctx, scale, block, mode, palette|
+        apply_settings(scale, block, mode, palette, announce: false)
+        manual_update(:selection)
+      }
+      @dialog.add_action_callback('sync') { |_ctx, scale, block, mode, palette|
+        apply_settings(scale, block, mode, palette, announce: false)
+        manual_update(:model)
+      }
+      @dialog.add_action_callback('auto') { |_ctx, scale, block, mode, palette|
+        apply_settings(scale, block, mode, palette, announce: false)
+        toggle_auto
+      }
       @dialog.add_action_callback('scope') { |_ctx, scope| set_scope(scope) }
       @dialog.add_action_callback('settings') do |_ctx, scale, block, mode, palette|
         next report('正在处理，请稍候再修改设置。') if @busy || @exporting
-        number = Float(scale) rescue 0
-        if %w[single color].include?(mode) && PALETTES.key?(palette) && number.between?(0.01, 100) && block.match?(/\Aminecraft:[a-z_]+\z/)
-          @scale = number; @block = block; @mode = mode; @palette = palette; changed
-          Sketchup.write_default('SU2MC', 'scale', @scale)
-          Sketchup.write_default('SU2MC', 'block', @block)
-          Sketchup.write_default('SU2MC', 'mode', @mode)
-          Sketchup.write_default('SU2MC', 'palette', @palette)
-          @status = '设置已保存，点击立即同步应用。'
-        else
-          @status = '比例必须为 0.01–100 方块/米。'
-        end
-        refresh
+        apply_settings(scale, block, mode, palette, announce: true)
       end
       @dialog.show
     end
@@ -638,7 +663,11 @@ module SU2MC
       @export_metrics ||= { built: 0, reused: 0 }
       @used_cache_keys[key] = true
       if !meshes.key?(key) && (cached = @mesh_cache[key])
-        cached = recolor_cached(cached)
+        if cached[:color_source] != COLOR_SOURCE_VERSION
+          cached = recolor_cached(cached.merge(material_epoch: -1, color_source: COLOR_SOURCE_VERSION))
+        else
+          cached = recolor_cached(cached)
+        end
         @mesh_cache[key] = cached
         meshes[key] = cached[:mesh]
         @export_hashes[key] = cached
@@ -670,6 +699,7 @@ module SU2MC
         end
         meshes[key] = { 'vertices' => vertices, 'triangles' => triangles, 'colors' => colors }
         cached = { mesh: meshes[key], materials: materials, material_epoch: @material_epoch || 0, faces: @face_count - faces_before,
+                   color_source: COLOR_SOURCE_VERSION,
                    geometry_hash: Digest::SHA256.hexdigest(JSON.generate({ 'vertices' => vertices, 'triangles' => triangles })),
                    color_hash: Digest::SHA256.hexdigest(JSON.generate(colors)) }
         @mesh_cache[key] = cached
@@ -688,10 +718,60 @@ module SU2MC
       yield_export
     end
 
+    # Prefer the texture's average colour. SketchUp Material#color is often white
+    # for un-colorized textures, which made every painted face map to one block.
     def material_rgb(material)
       return nil unless material
-      color = material.color
-      [color.red, color.green, color.blue]
+      color = textured_material_color(material) || material.color
+      return nil unless color
+      [color.red.to_i.clamp(0, 255), color.green.to_i.clamp(0, 255), color.blue.to_i.clamp(0, 255)]
+    end
+
+    def textured_material_color(material)
+      texture = material.texture
+      return nil unless texture
+      colorized = begin
+        material.materialType == Sketchup::Material::MATERIAL_COLORIZED_TEXTURED
+      rescue StandardError
+        false
+      end
+      if colorized
+        begin
+          # image_rep(true) already includes tint/shift; average that bitmap.
+          rep = texture.image_rep(true)
+          avg = average_image_rep_color(rep)
+          return avg if avg
+        rescue StandardError
+          # Fall through to Texture#average_color / Material#color.
+        end
+      end
+      begin
+        texture.average_color
+      rescue StandardError
+        nil
+      end
+    end
+
+    def average_image_rep_color(rep)
+      return nil unless rep
+      # Prefer a coarse UV grid over ImageRep#colors to keep large textures cheap.
+      samples = []
+      steps = 8
+      steps.times do |y|
+        steps.times do |x|
+          color = rep.color_at_uv((x + 0.5) / steps, (y + 0.5) / steps, true) rescue nil
+          next unless color && color.alpha.to_i > 16
+          samples << color
+        end
+      end
+      return nil if samples.empty?
+      weight = samples.sum { |c| c.alpha.to_f }
+      return nil if weight <= 0
+      Sketchup::Color.new(
+        (samples.sum { |c| c.red.to_f * c.alpha } / weight).round,
+        (samples.sum { |c| c.green.to_f * c.alpha } / weight).round,
+        (samples.sum { |c| c.blue.to_f * c.alpha } / weight).round
+      )
     end
 
     def cached_hash(key, mesh, field)

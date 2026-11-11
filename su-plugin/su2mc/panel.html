@@ -8,18 +8,27 @@
 <div id="progress-box" hidden style="margin:8px 0"><label id="progress-label"></label><progress id="progress" style="width:100%;accent-color:#7ee2ba"></progress></div>
 <button class="primary action" onclick="sketchup.start()">启动并连接</button>
 <div class="reference"><strong id="anchor">模型参考点：等待游戏设点</strong><div class="hint">对应 SketchUp 全局原点 (0, 0, 0)</div></div>
-<button class="primary action" onclick="sketchup.select()">同步所选组 / 组件</button>
-<div class="row"><button class="action" onclick="sketchup.sync()">立即同步</button><button id="auto" class="action" onclick="sketchup.auto()">自动同步：关</button></div>
+<button class="primary action" onclick="applyThen('select')">同步所选组 / 组件</button>
+<div class="row"><button class="action" onclick="applyThen('sync')">立即同步</button><button id="auto" class="action" onclick="applyThen('auto')">自动同步：关</button></div>
 <div id="summary" class="summary">尚未绑定模型</div><label>同步范围<select id="scope" class="action" onchange="sketchup.scope(this.value)"><option value="model">整个模型 · 包含新建对象</option><option value="selection">所选组 / 组件</option></select></label>
 <div class="row"><label>比例 · 方块 / 米<input id="scale" type="number" min="0.01" max="100" step="0.25" value="1"></label>
 <label>单色 / 未着色回退方块<select id="block"><option value="minecraft:white_concrete">白色混凝土</option><option value="minecraft:light_gray_concrete">淡灰色混凝土</option><option value="minecraft:gray_concrete">灰色混凝土</option><option value="minecraft:stone">石头</option><option value="minecraft:bricks">红砖块</option><option value="minecraft:quartz_block">石英块</option><option value="minecraft:white_wool">白色羊毛</option></select></label></div>
-<div class="row"><label>输出模式<select id="mode"><option value="single">单一方块</option><option value="color">材质颜色映射</option></select></label><label>颜色候选<select id="palette"><option value="stable">稳定完整方块</option><option value="all">全部可见方块 · 含特殊</option><option value="full_cube">完整方块 · 含透明与重力</option><option value="concrete">混凝土 · 16 色</option><option value="wool">羊毛 · 16 色</option><option value="glazed_terracotta">带釉陶瓦 · 16 色</option><option value="stone">石材与矿石</option><option value="wood">木材与木制品</option><option value="earth">自然地表</option><option value="terracotta">陶瓦</option><option value="glass">玻璃与透明材质</option><option value="metal">金属与宝石</option><option value="plants">植物与树叶</option><option value="lighting">发光方块</option><option value="functional">功能与特殊方块</option><option value="partial">非完整形状</option><option value="fluids">液体与含水方块</option></select></label></div>
-<button class="action" style="width:100%" onclick="sketchup.settings(document.getElementById('scale').value,document.getElementById('block').value,document.getElementById('mode').value,document.getElementById('palette').value)">保存设置</button>
-<p class="hint">颜色模式：面正面材质优先，其次背面、组/组件继承材质。纹理使用基础色，透明度暂不参与匹配。全部候选包含植物、液体和非完整形状；可能需要支撑或随游戏变化。默认使用稳定完整方块。</p><details><summary>高级设置与说明</summary><p class="hint">正向提交：每次发送完整范围，仅补游戏中的空气位置；移动、删除或改色不会覆盖旧建筑。</p><p class="hint">反向导入：游戏 K 面板设置半径并点击“导入到 SketchUp”。退出组编辑后自动接收为独立组，可整次撤销。每次导入创建独立组；重复范围允许重叠。可见组也能完整提交回游戏，已有方块一律跳过。比例沿用方块 / 米，特殊形状按体素近似。</p><div id="matches" class="hint"></div><div class="row"><button class="action" onclick="sketchup.connect()">刷新连接</button><button class="action" onclick="sketchup.pairing()">配对文件</button></div><button class="action" style="width:100%" onclick="sketchup.python()">选择 Python 3.12</button>
+<div class="row"><label>输出模式<select id="mode" onchange="sketchup.settings(...settingsArgs())"><option value="single">单一方块</option><option value="color">材质颜色映射</option></select></label><label>颜色候选<select id="palette" onchange="sketchup.settings(...settingsArgs())"><option value="stable">稳定完整方块</option><option value="all">全部可见方块 · 含特殊</option><option value="full_cube">完整方块 · 含透明与重力</option><option value="concrete">混凝土 · 16 色</option><option value="wool">羊毛 · 16 色</option><option value="glazed_terracotta">带釉陶瓦 · 16 色</option><option value="stone">石材与矿石</option><option value="wood">木材与木制品</option><option value="earth">自然地表</option><option value="terracotta">陶瓦</option><option value="glass">玻璃与透明材质</option><option value="metal">金属与宝石</option><option value="plants">植物与树叶</option><option value="lighting">发光方块</option><option value="functional">功能与特殊方块</option><option value="partial">非完整形状</option><option value="fluids">液体与含水方块</option></select></label></div>
+<button class="action" style="width:100%" onclick="sketchup.settings(...settingsArgs())">保存设置</button>
+<p class="hint">颜色模式：面正面材质优先，其次背面、组/组件继承材质。带纹理材质取纹理平均色（含着色）；纯色取 Material 颜色。透明度暂不参与匹配。切换模式后点同步即可；自动同步开启时也会自动应用。全部候选含植物/液体/非完整形状，可能需要支撑或随游戏变化。</p><details><summary>高级设置与说明</summary><p class="hint">正向提交：每次发送完整范围，仅补游戏中的空气位置；移动、删除或改色不会覆盖旧建筑。</p><p class="hint">反向导入：游戏 K 面板设置半径并点击“导入到 SketchUp”。退出组编辑后自动接收为独立组，可整次撤销。每次导入创建独立组；重复范围允许重叠。可见组也能完整提交回游戏，已有方块一律跳过。比例沿用方块 / 米，特殊形状按体素近似。</p><div id="matches" class="hint"></div><div class="row"><button class="action" onclick="sketchup.connect()">刷新连接</button><button class="action" onclick="sketchup.pairing()">配对文件</button></div><button class="action" style="width:100%" onclick="sketchup.python()">选择 Python 3.12</button>
 <p class="hint">游戏中手持同步工具，右键方块直接设点；右键空气或 K 打开面板。模型保留相对原点的位置。SU +X → MC +X，SU +Z → MC +Y，SU +Y → MC -Z。修改显示坐标轴不改变全局原点。</p>
 <p class="hint">表面壳体 · 大模型分段上传并后台计算。完成绘制、推拉等操作后自动更新，支持组内编辑。启动问题日志：用户目录 .su2mc/core.log。旧服务将自动切换到匹配版本。</p></details>
 <script>
 let initialized=false,categorySignature="";
+function settingsArgs(){
+ return [
+  document.getElementById('scale').value,
+  document.getElementById('block').value,
+  document.getElementById('mode').value,
+  document.getElementById('palette').value
+ ];
+}
+function applyThen(action){ sketchup[action](...settingsArgs()); }
 window.update=function(s){
 document.getElementById('status').textContent=s.status;
 const p=s.progress, bar=document.getElementById('progress');
