@@ -39,6 +39,15 @@ def rgb(value):
     return tuple(value)
 
 
+def color_or_block(value, blocks):
+    """Accept null-checked RGB or an exact registered block id string."""
+    if isinstance(value, str):
+        if value not in blocks:
+            raise ValueError('Unknown block id in colors')
+        return value
+    return rgb(value)
+
+
 @lru_cache(maxsize=4096)
 def to_lab(value):
     channels = [v / 255 for v in rgb(value)]

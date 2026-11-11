@@ -19,7 +19,9 @@
 <label><input id="exclude-fluid" type="checkbox" checked onchange="sketchup.settings(...settingsArgs())">排除液体与含水方块（水 / 岩浆等）</label>
 </div>
 <button class="action" style="width:100%" onclick="sketchup.settings(...settingsArgs())">保存设置</button>
-<p class="hint">颜色模式：面正面材质优先，其次背面、组/组件继承材质。带纹理材质取纹理平均色（含着色）；纯色取 Material 颜色。排除勾选会从候选中去掉重力 / 液体方块（默认开启）。切换后点同步即可；自动同步开启时也会自动应用。</p><details><summary>高级设置与说明</summary><p class="hint">正向提交：每次发送完整范围，仅补游戏中的空气位置；移动、删除或改色不会覆盖旧建筑。</p><p class="hint">反向导入：游戏 K 面板设置半径并点击“导入到 SketchUp”。退出组编辑后自动接收为独立组，可整次撤销。每次导入创建独立组；重复范围允许重叠。可见组也能完整提交回游戏，已有方块一律跳过。比例沿用方块 / 米，特殊形状按体素近似。</p><div id="matches" class="hint"></div><div class="row"><button class="action" onclick="sketchup.connect()">刷新连接</button><button class="action" onclick="sketchup.pairing()">配对文件</button></div><button class="action" style="width:100%" onclick="sketchup.python()">选择 Python 3.12</button>
+<p class="hint">颜色模式：面正面材质优先，其次背面、组/组件继承材质。带纹理材质取纹理平均色（含着色）；纯色取 Material 颜色。材质浏览器中的「SU2MC / Stable」纯色色板按材质名精确对应方块；其它材质仍按颜色近似。排除勾选会从近似候选中去掉重力 / 液体方块（默认开启）。切换后点同步即可；自动同步开启时也会自动应用。</p>
+<p class="hint" id="materials-library"></p>
+<details><summary>高级设置与说明</summary><p class="hint">正向提交：每次发送完整范围，仅补游戏中的空气位置；移动、删除或改色不会覆盖旧建筑。</p><p class="hint">反向导入：游戏 K 面板设置半径并点击“导入到 SketchUp”。退出组编辑后自动接收为独立组，可整次撤销。每次导入创建独立组；重复范围允许重叠。可见组也能完整提交回游戏，已有方块一律跳过。比例沿用方块 / 米，特殊形状按体素近似。</p><div id="matches" class="hint"></div><div class="row"><button class="action" onclick="sketchup.connect()">刷新连接</button><button class="action" onclick="sketchup.pairing()">配对文件</button></div><button class="action" style="width:100%" onclick="sketchup.python()">选择 Python 3.12</button>
 <p class="hint">游戏中手持同步工具，右键方块直接设点；右键空气或 K 打开面板。模型保留相对原点的位置。SU +X → MC +X，SU +Z → MC +Y，SU +Y → MC -Z。修改显示坐标轴不改变全局原点。</p>
 <p class="hint">表面壳体 · 大模型分段上传并后台计算。完成绘制、推拉等操作后自动更新，支持组内编辑。启动问题日志：用户目录 .su2mc/core.log。旧服务将自动切换到匹配版本。</p></details>
 <script>
@@ -48,7 +50,8 @@ if((s.palette_categories||[]).length && signature!==categorySignature){
  select.replaceChildren(...s.palette_categories.map(c=>{const o=document.createElement('option');o.value=c.id;o.textContent=c.label+' · '+c.count+' 种';return o;}));
  select.value=selected||'stable';categorySignature=signature;
 }
-document.getElementById('matches').textContent=(s.color_matches||[]).slice(0,6).map(m=>'RGB '+m.rgb.join(',')+' → '+m.block+' (ΔE '+m.delta_e+')').join('；');
+document.getElementById('matches').textContent=(s.color_matches||[]).slice(0,6).map(m=>m.source==='material_id'?m.block+'（精确）':'RGB '+m.rgb.join(',')+' → '+m.block+' (ΔE '+m.delta_e+')').join('；');
+document.getElementById('materials-library').textContent=s.materials_library||'';
 document.getElementById('badge').textContent=!s.core_ready?'服务未连接':s.anchor?(s.minecraft_online?'游戏在线':'游戏离线'):'等待游戏设点';
 document.getElementById('badge').style.color=(!s.core_ready||!s.minecraft_online)?'#ff8a8a':'#a9ead6';
 document.getElementById('anchor').textContent=s.anchor?'模型参考点：('+s.anchor.join(', ')+')':'模型参考点：等待游戏设点';

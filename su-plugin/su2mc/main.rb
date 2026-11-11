@@ -3,6 +3,7 @@ require 'sketchup.rb'
 require 'json'
 require 'digest'
 require 'securerandom'
+require 'fileutils'
 require_relative 'service'
 require_relative 'reverse'
 
@@ -21,7 +22,8 @@ module SU2MC
 
   PALETTES = %w[all full_cube stable concrete wool glazed_terracotta stone wood earth terracotta glass metal plants lighting functional partial fluids].to_h { |id| [id, [id]] }.freeze
   # Bump when material_rgb sampling changes so cached white texture colours are rebuilt.
-  COLOR_SOURCE_VERSION = 2
+  COLOR_SOURCE_VERSION = 3
+  SWATCHES_PATH = File.join(__dir__, 'materials', 'stable_swatches.json').freeze
 
   class MaterialChanges < Sketchup::MaterialsObserver
     def onMaterialChange(_materials, _material); SU2MC.material_changed; end
@@ -119,6 +121,8 @@ module SU2MC
           sync_now
         end
       end
+      load_stable_swatches
+      install_stable_materials
     end
 
     def material_changed
@@ -334,7 +338,8 @@ module SU2MC
                exclude_falling: !!@exclude_falling, exclude_fluid: !!@exclude_fluid,
                roots: @roots.length, revision: @revision, busy: !!(@busy || @exporting || @starting),
                anchor: @minecraft_anchor, origin: @origin, core_ready: @core_ready, minecraft_online: @minecraft_online, scope: @scope,
-               color_matches: @color_matches, palette_categories: @palette_categories, candidate_count: @candidate_count, progress: @progress }
+               color_matches: @color_matches, palette_categories: @palette_categories, candidate_count: @candidate_count, progress: @progress,
+               materials_library: @materials_library_status }
       @dialog.execute_script("window.update(#{JSON.generate(data)})")
     end
 
@@ -662,7 +667,7 @@ module SU2MC
       return cached if cached[:material_epoch] == (@material_epoch || 0)
       colors = cached[:materials].each_with_index.map do |material, index|
         yield_export if (index % 256).zero?
-        material && material.valid? ? material_rgb(material) : nil
+        material && material.valid? ? material_paint(material) : nil
       end
       return { **cached, material_epoch: @material_epoch || 0 } if colors == cached[:mesh]['colors']
       { **cached, mesh: { **cached[:mesh], 'colors' => colors }, material_epoch: @material_epoch || 0,
@@ -674,7 +679,7 @@ module SU2MC
       definition = entity.definition
       transform = parent_transform * adjustment * entity.transformation
       path = path + [entity.persistent_id.to_s]
-      collect_definition(definition, transform, path, meshes, instances, material_rgb(entity.material) || inherited)
+      collect_definition(definition, transform, path, meshes, instances, material_paint(entity.material) || inherited)
     end
 
     def collect_definition(definition, transform, path, meshes, instances, inherited = nil)
@@ -716,7 +721,7 @@ module SU2MC
             triangles << polygon.map { |index| offset + index.abs - 1 }
             material = face.material || face.back_material
             materials << material
-            colors << material_rgb(material)
+            colors << material_paint(material)
             yield_export if (index % 256).zero?
           end
           @face_count += 1
@@ -741,6 +746,93 @@ module SU2MC
         collect(child, transform, path, meshes, instances, adjustment, inherited) if child.is_a?(Sketchup::Group) || child.is_a?(Sketchup::ComponentInstance)
       end
       yield_export
+    end
+
+    def load_stable_swatches
+      @stable_swatches = {}
+      @stable_block_ids = {}
+      return unless File.file?(SWATCHES_PATH)
+      data = JSON.parse(File.read(SWATCHES_PATH, encoding: 'UTF-8'))
+      blocks = data['blocks']
+      return unless blocks.is_a?(Hash)
+      @stable_swatches = data
+      @stable_block_ids = blocks.keys.each_with_object({}) { |id, map| map[id] = true }
+    rescue StandardError
+      @stable_swatches = {}
+      @stable_block_ids = {}
+    end
+
+    def materials_library_root
+      path = Sketchup.find_support_file('Materials')
+      return path if path && !path.empty? && File.directory?(path)
+      major = Sketchup.version.to_i
+      candidates = [
+        File.join(ENV.fetch('APPDATA', ''), 'SketchUp', "SketchUp #{major}", 'SketchUp', 'Materials'),
+        File.join(ENV.fetch('APPDATA', ''), 'SketchUp', "SketchUp 20#{major}", 'SketchUp', 'Materials')
+      ]
+      candidates.find { |candidate| File.directory?(candidate) }
+    end
+
+    def install_stable_materials
+      @materials_library_status = nil
+      blocks = (@stable_swatches || {})['blocks']
+      unless blocks.is_a?(Hash) && !blocks.empty?
+        @materials_library_status = '未找到 stable 色板数据。'
+        return
+      end
+      root = materials_library_root
+      unless root
+        @materials_library_status = '无法定位 SketchUp Materials 目录，跳过色板安装。'
+        return
+      end
+      target = File.join(root, 'SU2MC', 'Stable')
+      stamp = "#{VERSION}|#{@stable_swatches['palette_version']}|#{blocks.size}"
+      marker = File.join(target, '.su2mc-version')
+      if File.file?(marker) && File.read(marker, encoding: 'UTF-8').to_s.strip == stamp
+        @materials_library_status = "材质库已就绪：SU2MC / Stable（#{blocks.size}）"
+        return
+      end
+      FileUtils.mkdir_p(target)
+      model = Sketchup.active_model
+      return (@materials_library_status = '无活动模型，稍后再装色板。') unless model
+      materials = model.materials
+      created = []
+      blocks.each do |block, rgb|
+        existed = materials[block]
+        material = existed
+        unless material
+          material = materials.add(block)
+          created << material
+        end
+        next unless material && (material.name == block || material.display_name == block)
+        material.color = Sketchup::Color.new(rgb[0], rgb[1], rgb[2])
+        material.save_as(File.join(target, "#{block.sub(/\Aminecraft:/, '')}.skm"))
+      end
+      created.each do |material|
+        begin
+          materials.remove(material) if material.valid?
+        rescue StandardError
+        end
+      end
+      File.write(marker, stamp, encoding: 'UTF-8')
+      @materials_library_status = "已安装材质库到 SU2MC / Stable（#{blocks.size} 种纯色）"
+    rescue StandardError => error
+      @materials_library_status = "材质库安装失败：#{error.message}"
+    end
+
+    def material_block(material)
+      return nil unless material && @stable_block_ids && !@stable_block_ids.empty?
+      [material.name, material.display_name].each do |name|
+        return name if name && @stable_block_ids[name]
+      end
+      nil
+    end
+
+    def material_paint(material)
+      return nil unless material
+      block = material_block(material)
+      return block if block
+      material_rgb(material)
     end
 
     # Prefer the texture's average colour. SketchUp Material#color is often white

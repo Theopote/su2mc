@@ -10,7 +10,7 @@ import uuid
 import time
 
 from .geometry import validate_mesh, vector, voxelize
-from .colors import FAMILIES, DEFAULT_PALETTE, candidates, nearest, normalize_exclude, rgb
+from .colors import FAMILIES, DEFAULT_PALETTE, candidates, nearest, normalize_exclude, rgb, color_or_block
 from .palette import PALETTE, PALETTE_VERSION, CATALOG, CATEGORY_LABELS, CATEGORY_BLOCKS
 from .reverse import mesh_area
 
@@ -133,20 +133,20 @@ class Engine:
                 validate_mesh(mesh)
                 colors = mesh.get('colors', [None] * len(mesh['triangles']))
                 if not isinstance(colors, list) or len(colors) != len(mesh['triangles']):
-                    raise ValueError('One RGB or null required for each triangle')
+                    raise ValueError('One RGB, block id, or null required for each triangle')
                 for color in colors:
                     if color is not None:
-                        rgb(color)
+                        color_or_block(color, BLOCKS)
                 meshes[key] = mesh
             patches = data.get('mesh_colors', {})
             if not isinstance(patches, dict):
                 raise ValueError('Invalid mesh color collection')
             for key, colors in patches.items():
                 if key not in meshes or not isinstance(colors, list) or len(colors) != len(meshes[key]['triangles']):
-                    raise ValueError('Color patch requires an existing mesh and one RGB or null per triangle')
+                    raise ValueError('Color patch requires an existing mesh and one RGB, block id, or null per triangle')
                 for color in colors:
                     if color is not None:
-                        rgb(color)
+                        color_or_block(color, BLOCKS)
                 meshes[key] = {**meshes[key], 'colors': colors}
             for key in data.get("deleted", []):
                 instances.pop(key, None)
@@ -177,7 +177,7 @@ class Engine:
                 if mesh_id not in meshes:
                     raise ValueError("Instance references an unknown mesh")
                 if instance.get('color') is not None:
-                    rgb(instance['color'])
+                    color_or_block(instance['color'], BLOCKS)
                 old_instance = old_instances.get(key, {})
                 same_transform = instance['transform'] == old_instance.get('transform') and mesh_id == old_instance.get('mesh_id')
                 if settings == old_settings and key in previous and same_transform and geometry_hashes[mesh_id] == old_hashes.get(mesh_id):
@@ -200,6 +200,17 @@ class Engine:
                         if color is None:
                             triangle_blocks.append(block)
                             continue
+                        if isinstance(color, str):
+                            mapped = color_or_block(color, BLOCKS)
+                            if mapped not in matches:
+                                matches[mapped] = {
+                                    'rgb': list(PALETTE.get(mapped, (0, 0, 0))),
+                                    'block': mapped,
+                                    'delta_e': 0.0,
+                                    'source': 'material_id',
+                                }
+                            triangle_blocks.append(mapped)
+                            continue
                         source = rgb(color)
                         if source not in matches:
                             mapped, distance = nearest(source, families, exclude)
@@ -214,7 +225,8 @@ class Engine:
                 self.color_count = len(matches)
                 self.candidate_count = candidate_count
                 self.exclude = exclude
-                self.color_matches = [matches[color] for color in sorted(matches)[:32]]
+                self.color_matches = [matches[color] for color in sorted(
+                    matches, key=lambda key: (0, key) if isinstance(key, str) else (1, key))[:32]]
                 self.revision += 1
                 self.remaining = set(desired)
                 self.dispatch_order = deque(sorted(desired, key=lambda p:(p[0]//16,p[2]//16,p[1],p[0],p[2])))

@@ -117,3 +117,21 @@ class ColorEngineTests(unittest.TestCase):
         self.engine.scene(self.scene(mode='single', block='minecraft:oak_planks'))
         self.assertEqual(set(self.engine.desired.values()), {'minecraft:oak_planks'})
         self.assertEqual(self.engine.metrics['recomputed_instances'], count)
+
+    def test_exact_material_id_bypasses_nearest_and_exclude(self):
+        mesh = cube()
+        mesh['colors'] = ['minecraft:red_concrete'] * 12
+        self.engine.scene(self.scene(mode='color', palette=['wool'], exclude=['falling', 'fluid'],
+                                     meshes={'cube': mesh}, instances={'a': instance()}))
+        self.assertEqual(set(self.engine.desired.values()), {'minecraft:red_concrete'})
+        self.assertTrue(any(match['source'] == 'material_id' for match in self.engine.color_matches))
+        mixed = cube(3)
+        mixed['colors'] = ['minecraft:blue_concrete'] + [list(PALETTE['minecraft:white_wool'])] * 11
+        self.engine.scene(self.scene(mode='color', palette=['wool'], meshes={'cube': mixed},
+                                     instances={'a': instance()}))
+        placed = set(self.engine.desired.values())
+        self.assertIn('minecraft:blue_concrete', placed)
+        self.assertTrue(any(block.endswith('_wool') for block in placed))
+        with self.assertRaises(ValueError):
+            bad = cube(); bad['colors'] = ['minecraft:not_a_block'] * 12
+            self.engine.scene(self.scene(mode='color', meshes={'cube': bad}, instances={'a': instance()}))

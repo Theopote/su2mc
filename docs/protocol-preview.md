@@ -32,7 +32,7 @@ MC 按 tick 最多执行 256 项操作且预算约 2 ms，不包含批次日志�
 
 ## 颜色增量（0.5.1）
 
-scene 可增加 mode="single"|"color"（默认 single）、palette=["stable"]（默认稳定完整方块），可选 all/full_cube/stone/wood/earth/terracotta/glass/metal/plants/lighting/functional/partial/fluids/concrete/wool/glazed_terracotta；多个分类为并集。colors 是每个三角形对应的 RGB 整数三元组或 null，长度须等于 triangles；instance.color 为组/组件继承的 RGB 或 null。缺失/空材质回退至 block。
+scene 可增加 mode="single"|"color"（默认 single）、palette=["stable"]（默认稳定完整方块），可选 all/full_cube/stone/wood/earth/terracotta/glass/metal/plants/lighting/functional/partial/fluids/concrete/wool/glazed_terracotta；多个分类为并集。colors 是每个三角形对应的 RGB 整数三元组、精确 block id 字符串（如 `"minecraft:stone"`）或 null，长度须等于 triangles；instance.color 同理。block id 须为已注册非空气原版方块，精确项绕过 nearest 与 exclude。缺失/空材质回退至 block。
 
 mesh_colors={mesh_id:colors} 只替换已有网格的三角形颜色，不传几何。场景校验失败不提交颜色或 revision。几何、变换和比例不变时复用 cell→triangle 缓存，再计算方块差分。边界重叠采用第一个相交三角形；实例按 ID 排序，后者覆盖前者，删除后恢复剩余贡献。
 

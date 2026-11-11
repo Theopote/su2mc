@@ -174,5 +174,15 @@ def main():
     print(f'Registered {len(catalog)} blocks; {len(palette)} colored candidates; {len(catalog)-len(palette)} non-colorable records')
     print({category:sum(category in catalog[b]['categories'] for b in palette) for category in CATEGORY_LABELS})
     print('Fallbacks:', {source:sum(c['source']==source for c in catalog.values()) for source in {c['source'] for c in catalog.values()}})
+    swatches = {block: list(entry['rgb']) for block, entry in catalog.items()
+                if entry['rgb'] is not None and 'stable' in entry['categories']}
+    swatch_path = ROOT / 'su-plugin' / 'su2mc' / 'materials' / 'stable_swatches.json'
+    swatch_path.parent.mkdir(parents=True, exist_ok=True)
+    swatch_path.write_text(json.dumps({
+        'palette_version': 'vanilla-26.3-full-catalog-v1',
+        'category': 'stable',
+        'blocks': swatches,
+    }, ensure_ascii=False, separators=(',', ':')), encoding='utf-8')
+    print(f'Stable swatches: {len(swatches)} -> {swatch_path}')
 
 if __name__ == '__main__': main()

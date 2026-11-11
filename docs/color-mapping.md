@@ -10,6 +10,8 @@
 
 场景协议可选 `exclude: ["falling","fluid"]`：在类别并集之后按目录标志再过滤重力方块与液体/含水方块；缺省或 `[]` 不额外过滤。SU 面板默认勾选两项排除，宽类别（如 earth / full_cube / all）下也不会匹配沙子、沙砾、水、岩浆等。
 
+SketchUp 插件首次启用时，会把 **stable** 纯色色板安装到用户材质库目录 `Materials/SU2MC/Stable/`（约 380 种，材质名 = `minecraft:…` block id）。用这些库材质上色时，场景 `colors` 发送方块 id 字符串，核心 **精确放置**该方块（不经 CIELAB，也不受当前 palette/exclude 裁剪）。其它材质仍发 RGB 并做颜色近似。色板为纯色 swatch，不重分发官方纹理。
+
 ## 颜色来源
 
 构建步骤：在 mc-mod 执行 gradlew.bat exportBlockCatalog，然后运行 tools/generate_palette.py <本地26.3 client.jar>。catalog 源集为独立构建工具，既不是 JUnit 测试，也不打进模组主 JAR。导出器逐项核验接收器许可列表与注册表一致。生成的 palette.py 只包含 RGB/分类/特性和来源事实，不重分发纹理；构建时需要 Pillow，运行时核心只用标准库。
