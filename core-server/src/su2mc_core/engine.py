@@ -10,7 +10,7 @@ import uuid
 import time
 
 from .geometry import validate_mesh, vector, voxelize
-from .colors import FAMILIES, DEFAULT_PALETTE, candidates, nearest, rgb
+from .colors import FAMILIES, DEFAULT_PALETTE, candidates, nearest, normalize_exclude, rgb
 from .palette import PALETTE, PALETTE_VERSION, CATALOG, CATEGORY_LABELS, CATEGORY_BLOCKS
 from .reverse import mesh_area
 
@@ -62,6 +62,7 @@ class Engine:
         self.last_ack = None
         self.color_matches = []
         self.color_count = 0
+        self.exclude = ()
         self.candidate_count = len(candidates(DEFAULT_PALETTE))
         self.metrics = {"mesh_uploads": 0, "recomputed_instances": 0, "applied": 0}
 
@@ -98,6 +99,7 @@ class Engine:
             self.remaining, self.skipped = set(), 0
             self.dispatch_order.clear()
             self.color_matches, self.color_count = [], 0
+            self.exclude = ()
             return self.status()
 
     def check(self, session):
@@ -161,7 +163,8 @@ class Engine:
             if mode not in ('single', 'color') or not isinstance(families, list) or not families or any(f not in FAMILIES for f in families):
                 raise ValueError('Invalid color mode or palette families')
             families = tuple(sorted(set(families)))
-            candidate_count = len(candidates(families))
+            exclude = normalize_exclude(data.get('exclude', []))
+            candidate_count = len(candidates(families, exclude))
             geometry_hashes = {key: digest({'vertices':mesh['vertices'], 'triangles':mesh['triangles']}) for key,mesh in meshes.items()}
             old_hashes = {key: digest({'vertices':mesh['vertices'], 'triangles':mesh['triangles']}) for key,mesh in old_meshes.items()}
             settings = (scale, origin)
@@ -199,7 +202,7 @@ class Engine:
                             continue
                         source = rgb(color)
                         if source not in matches:
-                            mapped, distance = nearest(source, families)
+                            mapped, distance = nearest(source, families, exclude)
                             matches[source] = {'rgb':list(source), 'block':mapped, 'delta_e':round(distance, 3), 'source':CATALOG[mapped]['source']}
                         triangle_blocks.append(matches[source]['block'])
                     desired.update((p, triangle_blocks[triangle]) for p,triangle in cells.items())
@@ -210,6 +213,7 @@ class Engine:
                 self.settings, self.desired = settings, desired
                 self.color_count = len(matches)
                 self.candidate_count = candidate_count
+                self.exclude = exclude
                 self.color_matches = [matches[color] for color in sorted(matches)[:32]]
                 self.revision += 1
                 self.remaining = set(desired)
@@ -356,4 +360,5 @@ class Engine:
                     "target_blocks": len(self.desired), "owned_blocks": len(self.acknowledged),
                     "pending": pending, "skipped": self.skipped, "conflicts": len(self.conflicts), "metrics": dict(self.metrics),
                     "palette_version": PALETTE_VERSION, "candidate_count": self.candidate_count,
-                    "catalog_count": len(CATALOG), "palette_categories": [{"id":key, "label":label, "count":len(CATEGORY_BLOCKS[key])} for key,label in CATEGORY_LABELS.items()], "color_count": self.color_count, "color_matches": self.color_matches}
+                    "catalog_count": len(CATALOG), "palette_categories": [{"id":key, "label":label, "count":len(CATEGORY_BLOCKS[key])} for key,label in CATEGORY_LABELS.items()],
+                    "exclude": list(self.exclude), "color_count": self.color_count, "color_matches": self.color_matches}

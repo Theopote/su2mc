@@ -49,6 +49,18 @@ class ColorMathTests(unittest.TestCase):
         for color in ([True,0,0], [256,0,0], [1,2], [1.0,2,3]):
             with self.assertRaises(ValueError): rgb(color)
 
+    def test_exclude_falling_and_fluid(self):
+        without_falling = candidates(('all',), ('falling',))
+        self.assertNotIn('minecraft:sand', without_falling)
+        self.assertNotIn('minecraft:gravel', without_falling)
+        without_fluid = candidates(('all',), ('fluid',))
+        self.assertNotIn('minecraft:water', without_fluid)
+        self.assertNotIn('minecraft:lava', without_fluid)
+        self.assertTrue(candidates(('earth',), ('falling', 'fluid')))
+        self.assertTrue(candidates(('full_cube',), ('falling', 'fluid')))
+        with self.assertRaises(ValueError):
+            candidates(('all',), ('gravity',))
+
 class ColorEngineTests(unittest.TestCase):
     setUp = test_engine.EngineTests.setUp
     scene = test_engine.EngineTests.scene

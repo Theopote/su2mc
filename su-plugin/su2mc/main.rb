@@ -66,6 +66,8 @@ module SU2MC
       @palette = Sketchup.read_default('SU2MC', 'palette', 'stable')
       @mode = 'single' unless %w[single color].include?(@mode)
       @palette = 'stable' unless PALETTES.key?(@palette)
+      @exclude_falling = read_bool_default('exclude_falling', true)
+      @exclude_fluid = read_bool_default('exclude_fluid', true)
       @material_observer = MaterialChanges.new
       @color_matches = []
       @palette_categories = []
@@ -144,18 +146,40 @@ module SU2MC
       @last_change = Time.now
     end
 
-    def apply_settings(scale, block, mode, palette, announce: true)
+    def read_bool_default(key, default)
+      value = Sketchup.read_default('SU2MC', key, default)
+      value == true || value == 1 || value.to_s == '1' || value.to_s.downcase == 'true'
+    end
+
+    def coerce_bool(value)
+      value == true || value == 1 || value.to_s == '1' || value.to_s.downcase == 'true'
+    end
+
+    def exclude_flags
+      flags = []
+      flags << 'falling' if @exclude_falling
+      flags << 'fluid' if @exclude_fluid
+      flags
+    end
+
+    def apply_settings(scale, block, mode, palette, exclude_falling = @exclude_falling, exclude_fluid = @exclude_fluid, announce: true)
       number = Float(scale) rescue 0
+      falling = coerce_bool(exclude_falling)
+      fluid = coerce_bool(exclude_fluid)
       unless %w[single color].include?(mode) && PALETTES.key?(palette) && number.between?(0.01, 100) && block.to_s.match?(/\Aminecraft:[a-z_]+\z/)
         report('比例必须为 0.01–100 方块/米；请检查输出模式与颜色候选。') if announce
         return false
       end
-      changed_settings = @scale != number || @block != block || @mode != mode || @palette != palette
+      changed_settings = @scale != number || @block != block || @mode != mode || @palette != palette ||
+                         @exclude_falling != falling || @exclude_fluid != fluid
       @scale = number; @block = block; @mode = mode; @palette = palette
+      @exclude_falling = falling; @exclude_fluid = fluid
       Sketchup.write_default('SU2MC', 'scale', @scale)
       Sketchup.write_default('SU2MC', 'block', @block)
       Sketchup.write_default('SU2MC', 'mode', @mode)
       Sketchup.write_default('SU2MC', 'palette', @palette)
+      Sketchup.write_default('SU2MC', 'exclude_falling', @exclude_falling ? '1' : '0')
+      Sketchup.write_default('SU2MC', 'exclude_fluid', @exclude_fluid ? '1' : '0')
       if changed_settings
         # Force material_rgb re-sample (texture averages) and rebuild desired blocks.
         @material_epoch = (@material_epoch || 0) + 1
@@ -268,22 +292,22 @@ module SU2MC
         @pairing_path = chosen if chosen
         connect if chosen
       end
-      @dialog.add_action_callback('select') { |_ctx, scale, block, mode, palette|
-        apply_settings(scale, block, mode, palette, announce: false)
+      @dialog.add_action_callback('select') { |_ctx, scale, block, mode, palette, exclude_falling, exclude_fluid|
+        apply_settings(scale, block, mode, palette, exclude_falling, exclude_fluid, announce: false)
         manual_update(:selection)
       }
-      @dialog.add_action_callback('sync') { |_ctx, scale, block, mode, palette|
-        apply_settings(scale, block, mode, palette, announce: false)
+      @dialog.add_action_callback('sync') { |_ctx, scale, block, mode, palette, exclude_falling, exclude_fluid|
+        apply_settings(scale, block, mode, palette, exclude_falling, exclude_fluid, announce: false)
         manual_update(:model)
       }
-      @dialog.add_action_callback('auto') { |_ctx, scale, block, mode, palette|
-        apply_settings(scale, block, mode, palette, announce: false)
+      @dialog.add_action_callback('auto') { |_ctx, scale, block, mode, palette, exclude_falling, exclude_fluid|
+        apply_settings(scale, block, mode, palette, exclude_falling, exclude_fluid, announce: false)
         toggle_auto
       }
       @dialog.add_action_callback('scope') { |_ctx, scope| set_scope(scope) }
-      @dialog.add_action_callback('settings') do |_ctx, scale, block, mode, palette|
+      @dialog.add_action_callback('settings') do |_ctx, scale, block, mode, palette, exclude_falling, exclude_fluid|
         next report('正在处理，请稍候再修改设置。') if @busy || @exporting
-        apply_settings(scale, block, mode, palette, announce: true)
+        apply_settings(scale, block, mode, palette, exclude_falling, exclude_fluid, announce: true)
       end
       @dialog.show
     end
@@ -307,6 +331,7 @@ module SU2MC
       update_auto_command
       return unless @dialog && @dialog.visible?
       data = { status: @status, auto: @auto, scale: @scale, block: @block, mode: @mode, palette: @palette,
+               exclude_falling: !!@exclude_falling, exclude_fluid: !!@exclude_fluid,
                roots: @roots.length, revision: @revision, busy: !!(@busy || @exporting || @starting),
                anchor: @minecraft_anchor, origin: @origin, core_ready: @core_ready, minecraft_online: @minecraft_online, scope: @scope,
                color_matches: @color_matches, palette_categories: @palette_categories, candidate_count: @candidate_count, progress: @progress }
@@ -787,6 +812,7 @@ module SU2MC
                   'base_revision' => @revision, 'replace' => true,
                   'scale' => @scale, 'block' => @block, 'origin' => @origin,
                   'mode' => @mode || 'single', 'palette' => PALETTES.fetch(@palette || 'stable'),
+                  'exclude' => exclude_flags,
                   'meshes' => meshes, 'mesh_colors' => {},
                   'instances' => instances, 'deleted' => [] }
       @pending = [payload, mesh_hashes, instance_hashes, color_hashes]

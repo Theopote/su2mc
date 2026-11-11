@@ -1,7 +1,7 @@
 <!doctype html>
 <html lang="zh-CN"><head><meta charset="UTF-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <style>
-:root{font-family:"Microsoft YaHei",sans-serif;color:#e9eef5;background:#171e28;font-size:13px}*{box-sizing:border-box}body{margin:0;padding:16px}header{display:flex;align-items:center;justify-content:space-between;margin-bottom:12px}h1{font-size:20px;margin:0}.badge{font-size:11px;color:#94a5b8}.status{font-size:12px;line-height:1.6;color:#a9ead6;overflow-wrap:anywhere;min-height:38px}button{font:inherit;border:1px solid #425268;border-radius:6px;padding:8px 10px;background:#2b3a4d;color:#fff;cursor:pointer}button:hover{background:#354b63}button:disabled{opacity:.5;cursor:wait}.primary{background:#287b66;border-color:#429c83;width:100%;font-weight:bold}.row{display:flex;gap:8px;margin:8px 0}.row>*{flex:1;min-width:0}.reference{padding:10px 12px;background:#202c39;border:1px solid #354254;border-radius:7px;margin:10px 0}.reference strong{font-size:12px;color:#9be3cf}.hint{font-size:11px;color:#aab8c9;line-height:1.6}.summary{font-size:11px;color:#aab8c9;margin:6px 0 10px}label{font-size:12px;color:#b9c7d7;display:block}input,select{display:block;width:100%;margin-top:5px;padding:7px;border:1px solid #405166;border-radius:5px;color:#fff;background:#151e29;font:inherit}details{margin-top:12px;border-top:1px solid #354254;padding-top:8px}summary{cursor:pointer;color:#aab8c9;font-size:12px}#auto.active{border-color:#7ee2ba;color:#7ee2ba}p{margin:8px 0}a{color:#9be3cf}
+:root{font-family:"Microsoft YaHei",sans-serif;color:#e9eef5;background:#171e28;font-size:13px}*{box-sizing:border-box}body{margin:0;padding:16px}header{display:flex;align-items:center;justify-content:space-between;margin-bottom:12px}h1{font-size:20px;margin:0}.badge{font-size:11px;color:#94a5b8}.status{font-size:12px;line-height:1.6;color:#a9ead6;overflow-wrap:anywhere;min-height:38px}button{font:inherit;border:1px solid #425268;border-radius:6px;padding:8px 10px;background:#2b3a4d;color:#fff;cursor:pointer}button:hover{background:#354b63}button:disabled{opacity:.5;cursor:wait}.primary{background:#287b66;border-color:#429c83;width:100%;font-weight:bold}.row{display:flex;gap:8px;margin:8px 0}.row>*{flex:1;min-width:0}.reference{padding:10px 12px;background:#202c39;border:1px solid #354254;border-radius:7px;margin:10px 0}.reference strong{font-size:12px;color:#9be3cf}.hint{font-size:11px;color:#aab8c9;line-height:1.6}.summary{font-size:11px;color:#aab8c9;margin:6px 0 10px}label{font-size:12px;color:#b9c7d7;display:block}input,select{display:block;width:100%;margin-top:5px;padding:7px;border:1px solid #405166;border-radius:5px;color:#fff;background:#151e29;font:inherit}input[type=checkbox]{display:inline-block;width:auto;margin:0 6px 0 0;padding:0;vertical-align:middle}.checks{display:flex;flex-wrap:wrap;gap:10px 16px;margin:8px 0}.checks label{display:flex;align-items:center;gap:0;cursor:pointer;color:#c5d2e0}details{margin-top:12px;border-top:1px solid #354254;padding-top:8px}summary{cursor:pointer;color:#aab8c9;font-size:12px}#auto.active{border-color:#7ee2ba;color:#7ee2ba}p{margin:8px 0}a{color:#9be3cf}
 </style></head><body>
 <header><h1>SU2MC</h1><span class="badge" id="badge">尚未连接</span></header>
 <div id="status" class="status" role="status" aria-live="polite">正在加载…</div>
@@ -14,8 +14,12 @@
 <div class="row"><label>比例 · 方块 / 米<input id="scale" type="number" min="0.01" max="100" step="0.25" value="1"></label>
 <label>单色 / 未着色回退方块<select id="block"><option value="minecraft:white_concrete">白色混凝土</option><option value="minecraft:light_gray_concrete">淡灰色混凝土</option><option value="minecraft:gray_concrete">灰色混凝土</option><option value="minecraft:stone">石头</option><option value="minecraft:bricks">红砖块</option><option value="minecraft:quartz_block">石英块</option><option value="minecraft:white_wool">白色羊毛</option></select></label></div>
 <div class="row"><label>输出模式<select id="mode" onchange="sketchup.settings(...settingsArgs())"><option value="single">单一方块</option><option value="color">材质颜色映射</option></select></label><label>颜色候选<select id="palette" onchange="sketchup.settings(...settingsArgs())"><option value="stable">稳定完整方块</option><option value="all">全部可见方块 · 含特殊</option><option value="full_cube">完整方块 · 含透明与重力</option><option value="concrete">混凝土 · 16 色</option><option value="wool">羊毛 · 16 色</option><option value="glazed_terracotta">带釉陶瓦 · 16 色</option><option value="stone">石材与矿石</option><option value="wood">木材与木制品</option><option value="earth">自然地表</option><option value="terracotta">陶瓦</option><option value="glass">玻璃与透明材质</option><option value="metal">金属与宝石</option><option value="plants">植物与树叶</option><option value="lighting">发光方块</option><option value="functional">功能与特殊方块</option><option value="partial">非完整形状</option><option value="fluids">液体与含水方块</option></select></label></div>
+<div class="checks">
+<label><input id="exclude-falling" type="checkbox" checked onchange="sketchup.settings(...settingsArgs())">排除重力方块（沙 / 沙砾 / 粉末等）</label>
+<label><input id="exclude-fluid" type="checkbox" checked onchange="sketchup.settings(...settingsArgs())">排除液体与含水方块（水 / 岩浆等）</label>
+</div>
 <button class="action" style="width:100%" onclick="sketchup.settings(...settingsArgs())">保存设置</button>
-<p class="hint">颜色模式：面正面材质优先，其次背面、组/组件继承材质。带纹理材质取纹理平均色（含着色）；纯色取 Material 颜色。透明度暂不参与匹配。切换模式后点同步即可；自动同步开启时也会自动应用。全部候选含植物/液体/非完整形状，可能需要支撑或随游戏变化。</p><details><summary>高级设置与说明</summary><p class="hint">正向提交：每次发送完整范围，仅补游戏中的空气位置；移动、删除或改色不会覆盖旧建筑。</p><p class="hint">反向导入：游戏 K 面板设置半径并点击“导入到 SketchUp”。退出组编辑后自动接收为独立组，可整次撤销。每次导入创建独立组；重复范围允许重叠。可见组也能完整提交回游戏，已有方块一律跳过。比例沿用方块 / 米，特殊形状按体素近似。</p><div id="matches" class="hint"></div><div class="row"><button class="action" onclick="sketchup.connect()">刷新连接</button><button class="action" onclick="sketchup.pairing()">配对文件</button></div><button class="action" style="width:100%" onclick="sketchup.python()">选择 Python 3.12</button>
+<p class="hint">颜色模式：面正面材质优先，其次背面、组/组件继承材质。带纹理材质取纹理平均色（含着色）；纯色取 Material 颜色。排除勾选会从候选中去掉重力 / 液体方块（默认开启）。切换后点同步即可；自动同步开启时也会自动应用。</p><details><summary>高级设置与说明</summary><p class="hint">正向提交：每次发送完整范围，仅补游戏中的空气位置；移动、删除或改色不会覆盖旧建筑。</p><p class="hint">反向导入：游戏 K 面板设置半径并点击“导入到 SketchUp”。退出组编辑后自动接收为独立组，可整次撤销。每次导入创建独立组；重复范围允许重叠。可见组也能完整提交回游戏，已有方块一律跳过。比例沿用方块 / 米，特殊形状按体素近似。</p><div id="matches" class="hint"></div><div class="row"><button class="action" onclick="sketchup.connect()">刷新连接</button><button class="action" onclick="sketchup.pairing()">配对文件</button></div><button class="action" style="width:100%" onclick="sketchup.python()">选择 Python 3.12</button>
 <p class="hint">游戏中手持同步工具，右键方块直接设点；右键空气或 K 打开面板。模型保留相对原点的位置。SU +X → MC +X，SU +Z → MC +Y，SU +Y → MC -Z。修改显示坐标轴不改变全局原点。</p>
 <p class="hint">表面壳体 · 大模型分段上传并后台计算。完成绘制、推拉等操作后自动更新，支持组内编辑。启动问题日志：用户目录 .su2mc/core.log。旧服务将自动切换到匹配版本。</p></details>
 <script>
@@ -25,7 +29,9 @@ function settingsArgs(){
   document.getElementById('scale').value,
   document.getElementById('block').value,
   document.getElementById('mode').value,
-  document.getElementById('palette').value
+  document.getElementById('palette').value,
+  document.getElementById('exclude-falling').checked ? '1' : '0',
+  document.getElementById('exclude-fluid').checked ? '1' : '0'
  ];
 }
 function applyThen(action){ sketchup[action](...settingsArgs()); }
@@ -50,7 +56,15 @@ document.getElementById('auto').textContent='自动同步：'+(s.auto?'开':'关
 document.getElementById('auto').classList.toggle('active',s.auto);
 document.getElementById('summary').textContent=(s.scope==='model'?'整个模型':'已选 '+s.roots+' 个根对象')+' · 场景版本 '+s.revision+(s.candidate_count?' · 候选 '+s.candidate_count+' 种':''); document.getElementById('scope').value=s.scope || 'model';
 document.querySelectorAll('.action').forEach(b=>b.disabled=s.busy);
-if(!initialized){document.getElementById('scale').value=s.scale;document.getElementById('block').value=s.block;document.getElementById('mode').value=s.mode||'single';document.getElementById('palette').value=s.palette||'stable';initialized=true;}
+if(!initialized){
+ document.getElementById('scale').value=s.scale;
+ document.getElementById('block').value=s.block;
+ document.getElementById('mode').value=s.mode||'single';
+ document.getElementById('palette').value=s.palette||'stable';
+ document.getElementById('exclude-falling').checked=s.exclude_falling!==false;
+ document.getElementById('exclude-fluid').checked=s.exclude_fluid!==false;
+ initialized=true;
+}
 };
 document.addEventListener('DOMContentLoaded',()=>sketchup.ready());
 </script></body></html>

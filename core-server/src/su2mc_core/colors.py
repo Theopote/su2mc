@@ -5,13 +5,29 @@ from .palette import PALETTE, CATALOG, CATEGORY_BLOCKS, CATEGORY_LABELS
 
 FAMILIES = tuple(CATEGORY_LABELS)
 DEFAULT_PALETTE = ('stable',)
+EXCLUDE_FLAGS = ('falling', 'fluid')
 
 
-@lru_cache(maxsize=128)
-def candidates(families):
+def normalize_exclude(exclude):
+    if exclude is None:
+        return ()
+    if not isinstance(exclude, (list, tuple)):
+        raise ValueError('exclude must be a list of falling/fluid')
+    flags = tuple(sorted(set(exclude)))
+    if any(flag not in EXCLUDE_FLAGS for flag in flags):
+        raise ValueError('exclude only allows falling and fluid')
+    return flags
+
+
+@lru_cache(maxsize=256)
+def candidates(families, exclude=()):
     if not families or any(family not in FAMILIES for family in families):
         raise ValueError('Unknown or empty color palette')
-    blocks = tuple(sorted({block for family in families for block in CATEGORY_BLOCKS[family]}))
+    exclude = normalize_exclude(exclude)
+    blocks = {block for family in families for block in CATEGORY_BLOCKS[family]}
+    for flag in exclude:
+        blocks = {block for block in blocks if not CATALOG[block][flag]}
+    blocks = tuple(sorted(blocks))
     if not blocks:
         raise ValueError('Color palette has no visible candidates')
     return blocks
@@ -37,12 +53,12 @@ def to_lab(value):
 
 
 @lru_cache(maxsize=4096)
-def nearest(value, families=DEFAULT_PALETTE):
+def nearest(value, families=DEFAULT_PALETTE, exclude=()):
     lab = to_lab(value)
     distance = lambda block: sum((a-b)**2 for a,b in zip(lab, to_lab(PALETTE[block])))
     # Equal-color alternatives (e.g. stone / infested stone / stairs) should
     # favor an ordinary complete block without sacrificing color distance.
-    block = min(candidates(families), key=lambda candidate: (distance(candidate),
+    block = min(candidates(families, exclude), key=lambda candidate: (distance(candidate),
         'stable' not in CATALOG[candidate]['categories'], not CATALOG[candidate]['full_cube'],
         CATALOG[candidate]['source'] != 'model_textures', candidate))
     return block, sqrt(distance(block))
