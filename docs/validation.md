@@ -4,8 +4,8 @@
 - Ruby 现按几何/颜色/实例哈希发送增量；核心仅派发 acknowledged→desired 差集，无变化不会产生 MC 写入操作。
 - 增加 100,000 目标方块、1,000,000 累计贡献、2,000,000 体素工作、64 MiB/1024 段上传上限。
 - 生成候选与 MC 接收器统一为 280 项安全建筑方块白名单，排除 TNT、命令方块、基岩、液体、刷怪笼和功能/发光/重力类。
-- `.github/workflows/ci.yml` 运行 Python unittest、Ruby 语法、Fabric build、版本与 RBZ 打包烟测。
-- P0 复审尾项：MC Client GameTest 已修复 1.21.10 / Fabric API 4.2.13 的窗口焦点、输入和等待 API 迁移，并在 JDK 25 上实际通过；改色、release、owned 往返有生产 `SyncBridge` 回归覆盖。
+- `.github/workflows/ci.yml` 运行 Python unittest、Ruby 语法与增量过滤测试、Fabric build、MC Client GameTest、版本与 RBZ 打包烟测。
+- P0 复审尾项：MC Client GameTest 已修复 1.21.10 / Fabric API 0.138.4+1.21.10 的窗口焦点、输入和等待 API 迁移，并在 JDK 25 本地实际通过；GitHub Actions 结果以对应 workflow run 为准。改色、release、owned 往返有生产 `SyncBridge` 回归覆盖。
 - Palette 已按 Minecraft 1.21.10 客户端资源重生成：1,166 条目录、1,159 个可见颜色、280 个安全同步方块。
 
 以下为早期验证记录，不替代上面的当前行为。
@@ -54,7 +54,7 @@ Fabric build 和 runPanelGameTest 通过（临时单人世界，生产 SyncBridg
 - Ruby main.rb 语法检查通过；RBZ 提取后的核心后台启动、认证 HTTP、颜色和心跳测试通过。SketchUp 原生 EntitiesBuilder 双端联动本次未重跑。
 - 发布 0.7.0 JAR/RBZ/核心 ZIP。同步范围默认为全部可见模型，主动绑定选择集时完整提交选择集；反向导入的可见组也参与。每次新反向任务产生独立组，同任务重试仍去重。
 
-# 0.6.0 Minecraft 侧栏修订验证（2026-10-13）
+# 0.6.0 Minecraft 侧栏修订验证（2026-10-13，Minecraft 26.3 历史记录；当前 1.21.10 由最新 GameTest 覆盖）
 
 - 输入状态检查通过：UI/游戏归属、跨边界释放、拖动捕获、Esc 重复事件与关闭清理。
 - 原生 Minecraft 26.3 / Fabric 0.19.5 客户端加载生产鼠标/键盘 Mixin 成功；1280×720、640×360、320×240 GUI 坐标尺寸下四分之一宽度与控件边界及滚动检查通过。结果 .su2mc/panel-runtime/panel-runtime-result.json。
@@ -82,7 +82,7 @@ Fabric build 和 runPanelGameTest 通过（临时单人世界，生产 SyncBridg
 
 时间片是软预算；Face#mesh、排序/哈希/JSON编码和MC单次方块联动/日志I/O仍可能超时。未验证大场景TPS，未增加OKLab/ΔE2000，也未增加macOS支持。详见 [建议核查](review-v0.5-suggestions.md)。
 
-# 0.5.0 完整方块目录验证（2026-10-03）
+# 0.5.0 完整方块目录验证（2026-10-03，Minecraft 26.3 历史记录；当前 1.21.10 结果见最新状态）
 
 - Minecraft 26.3 实际注册表扫描 1,286 个方块；导出器逐项核验 MC 接收器支持所有非空气原版 ID，空气不接受为生成目标。解析默认模型状态和纹理后得到 1,279 个颜色候选、17 个重叠分类；7 个不可见记录保留但不匹配。
 - 35 项 Python 测试通过，新增完整目录覆盖、不可见过滤、自然/玻璃/植物/发光分类、稳定候选特性、扩大集合的色差不增、分类切换复用几何。重复 RGB 允许多个 ID，相同色差优先稳定完整方块；例如石头优于虫蚀石头。

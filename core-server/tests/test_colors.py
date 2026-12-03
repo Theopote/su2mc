@@ -1,4 +1,5 @@
 import json
+import hashlib
 import unittest
 from pathlib import Path
 from su2mc_core.colors import nearest, to_lab, rgb, candidates
@@ -53,6 +54,12 @@ class ColorMathTests(unittest.TestCase):
         for block in (
             'minecraft:reinforced_deepslate', 'minecraft:obsidian',
             'minecraft:netherite_block', 'minecraft:infested_stone',
+            'minecraft:infested_chiseled_stone_bricks',
+            'minecraft:infested_cobblestone',
+            'minecraft:infested_cracked_stone_bricks',
+            'minecraft:infested_deepslate',
+            'minecraft:infested_mossy_stone_bricks',
+            'minecraft:infested_stone_bricks',
         ):
             self.assertNotIn(block, BLOCK_ALLOWLIST)
         for block in dangerous:
@@ -65,6 +72,16 @@ class ColorMathTests(unittest.TestCase):
         swatches = json.loads((root/'su-plugin/su2mc/materials/stable_swatches.json').read_text('utf-8'))['blocks']
         self.assertEqual(java, set(BLOCK_ALLOWLIST))
         self.assertEqual(set(swatches), set(BLOCK_ALLOWLIST))
+
+    def test_allowlisted_rgb_snapshot_stays_stable(self):
+        encoded=json.dumps(
+            {block: PALETTE[block] for block in sorted(BLOCK_ALLOWLIST)},
+            separators=(',',':'),
+        ).encode()
+        self.assertEqual(
+            hashlib.sha256(encoded).hexdigest(),
+            '8a7a883b48cb7d399ad151c45ee277911c124d731aab9df40026b94883662004',
+        )
 
     def test_broader_palette_never_increases_color_distance(self):
         for color in ((38,76,91),(113,95,80),(230,161,14),(200,210,110)):

@@ -9,7 +9,7 @@ description = "Local SketchUp to Minecraft incremental voxel bridge"
 requires-python = ">=3.12"
 dependencies = []
 license = {text = "MIT"}
-readme = "../README.md"
+readme = { text = "Local Python core for the SU2MC SketchUp-to-Minecraft bridge.", content-type = "text/markdown" }
 
 [project.scripts]
 su2mc-core = "su2mc_core.server:main"

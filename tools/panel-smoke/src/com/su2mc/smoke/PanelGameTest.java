@@ -38,8 +38,11 @@ public final class PanelGameTest implements FabricClientGameTest {
                     var pos=server.getPlayerManager().getPlayerList().getFirst().getBlockPos().add(2,5,2);
                     level.setBlockState(pos,net.minecraft.block.Blocks.AIR.getDefaultState(),3);
                     var op=new com.google.gson.JsonObject(); var xyz=new com.google.gson.JsonArray(); xyz.add(pos.getX()); xyz.add(pos.getY()); xyz.add(pos.getZ());
-                    op.add("pos",xyz); op.addProperty("op","set"); op.addProperty("block","minecraft:stone");
+                    op.add("pos",xyz); op.addProperty("op","set"); op.addProperty("block","minecraft:white_concrete");
                     check((boolean)apply.invoke(bridge,op),"air position was not filled");
+                    op.addProperty("block","minecraft:stone");
+                    check((boolean)apply.invoke(bridge,op),"owned white concrete was not recolored to stone");
+                    check(level.getBlockState(pos).isOf(net.minecraft.block.Blocks.STONE),"white concrete did not become stone");
                     op.addProperty("block","minecraft:red_concrete");
                     check((boolean)apply.invoke(bridge,op),"previous SU block was not recolored");
                     check(level.getBlockState(pos).isOf(net.minecraft.registry.Registries.BLOCK.get(net.minecraft.util.Identifier.of("minecraft:red_concrete"))),"existing stone did not change");
@@ -197,8 +200,21 @@ public final class PanelGameTest implements FabricClientGameTest {
             input.holdKey(InputUtil.GLFW_KEY_W); c.waitTicks(2);
             c.runOnClient(mc->check(!mc.options.forwardKey.isPressed(),"UI keyboard leaked to movement"));
             input.releaseKey(InputUtil.GLFW_KEY_W);
+            input.setCursorPos(850,300); c.waitTick();
+            c.runOnClient(mc->check(!SyncPanelOverlay.isMouseInsideUI(),
+                "test cursor did not leave sidebar"));
+            c.runOnClient(mc->{
+                var event=new net.minecraft.client.input.KeyInput(InputUtil.GLFW_KEY_W,0,0);
+                check(!SyncPanelOverlay.key(event,InputUtil.GLFW_PRESS),
+                    "outside keyboard was consumed");
+                check(mc.options.forwardKey.isPressed(),
+                    "outside keyboard did not reach game");
+            });
             input.setCursorPos(40,120); c.waitTick();
-            c.runOnClient(mc->check(!mc.options.forwardKey.isPressed(),"movement stuck after using sidebar"));
+            c.runOnClient(mc->check(!mc.options.forwardKey.isPressed(),"movement stuck after entering sidebar"));
+            c.runOnClient(mc->SyncPanelOverlay.key(
+                new net.minecraft.client.input.KeyInput(InputUtil.GLFW_KEY_W,0,0),
+                InputUtil.GLFW_RELEASE));
             input.scroll(-6); c.waitTick();
             double[] slider=c.computeOnClient(mc->{
                 var field=SyncPanelOverlay.class.getDeclaredField("panel"); field.setAccessible(true);

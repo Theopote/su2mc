@@ -100,6 +100,34 @@ class ReliabilityTests(unittest.TestCase):
         finally:
             uploads.close()
 
+    def test_commit_without_segments_is_incomplete_after_long_uptime(self):
+        engine=Engine()
+        engine.bind({'session_id':'s','world_id':'w','dimension':'minecraft:overworld','anchor':[0,80,0]})
+        uploads=SceneUploads(engine)
+        try:
+            with patch('su2mc_core.uploads.time.monotonic',return_value=1000), \
+                    patch('su2mc_core.uploads.UPLOAD_TTL_SECONDS',1):
+                with self.assertRaisesRegex(Conflict,'incomplete'):
+                    uploads.commit({'session_id':'s','request_id':'missing','parts':1})
+        finally:
+            uploads.close()
+
+    def test_direct_scene_uses_shared_cancellation_signal(self):
+        engine=Engine()
+        engine.bind({'session_id':'s','world_id':'w','dimension':'minecraft:overworld','anchor':[0,80,0]})
+        uploads=SceneUploads(engine)
+        try:
+            event=threading.Event()
+            engine.direct_cancel_events['direct']=event
+            engine.scene_job={'session_id':'s','request_id':'direct','state':'computing'}
+            self.assertTrue(engine.cancel_scene({'request_id':'direct'}))
+            self.assertTrue(event.is_set())
+            self.assertTrue(uploads.cancel(
+                {'session_id':'s','request_id':'direct'}
+            )['scene_job']['state']=='computing')
+        finally:
+            uploads.close()
+
     def test_process_liveness(self):
         self.assertTrue(process_alive(os.getpid()))
         self.assertFalse(process_alive(-1))

@@ -78,17 +78,14 @@ class Engine:
         self.exclude = ()
         self.candidate_count = len(candidates(DEFAULT_PALETTE))
         self.metrics = {"mesh_uploads": 0, "recomputed_instances": 0, "applied": 0}
+        self.last_migration_warning = None
+        self.direct_cancel_events = {}
         self.state_path = Path(state_path) if state_path else None
         if self.state_path and self.state_path.exists():
             try:
                 self.restore()
             except (OSError, ValueError, TypeError, KeyError, json.JSONDecodeError) as error:
-                backup = self.state_path.with_name(self.state_path.name + ".corrupt")
-                shutil.copy2(self.state_path, backup)
-                self.state_path.unlink()
-                logging.error("Core state is invalid; backed up to %s and rebuilt: %s", backup, error)
-                clock, state_path = self.clock, self.state_path
-                self.__init__(clock=clock, state_path=state_path)
+                self._recover_invalid_snapshot(error)
 
     @staticmethod
     def _encode_positions(value):
@@ -134,6 +131,7 @@ class Engine:
             "candidate_count": self.candidate_count,
             "color_count": self.color_count,
             "color_matches": self.color_matches,
+            "migration_warning": self.last_migration_warning,
         }
         self.state_path.parent.mkdir(parents=True, exist_ok=True)
         temporary = self.state_path.with_suffix(self.state_path.suffix + ".tmp")
@@ -153,6 +151,40 @@ class Engine:
                 os.fsync(target.fileno())
             os.replace(backup_temporary, backup)
         os.replace(temporary, self.state_path)
+        if os.name != "nt":
+            directory = os.open(self.state_path.parent, os.O_RDONLY)
+            try:
+                os.fsync(directory)
+            finally:
+                os.close(directory)
+
+    def _recover_invalid_snapshot(self, error):
+        backup_path = self.state_path.with_suffix(
+            self.state_path.suffix + f".corrupt-{time.time_ns()}"
+        )
+        try:
+            shutil.copy2(self.state_path, backup_path)
+        except OSError as backup_error:
+            logging.error("Cannot back up invalid core state %s: %s", self.state_path, backup_error)
+        bak = self.state_path.with_name(self.state_path.name + ".bak")
+        if bak.exists():
+            try:
+                self.state_path = bak
+                self.restore()
+                self.state_path = bak.with_name("core-state.json")
+                logging.warning("Recovered core state from %s after invalid primary: %s", bak, error)
+                shutil.copy2(bak, self.state_path)
+                self.persist()
+                return
+            except (OSError, ValueError, TypeError, KeyError, json.JSONDecodeError) as backup_error:
+                logging.error("Core state backup is also invalid: %s", backup_error)
+                self.state_path = bak.with_name("core-state.json")
+        clock, state_path = self.clock, self.state_path
+        try:
+            state_path.unlink(missing_ok=True)
+        except OSError as unlink_error:
+            logging.error("Cannot remove invalid core state %s: %s", state_path, unlink_error)
+        self.__init__(clock=clock, state_path=state_path)
 
     def restore(self):
         value = json.loads(self.state_path.read_text("utf-8"))
@@ -176,11 +208,20 @@ class Engine:
         self.blocked = {position(item) for item in value.get("blocked", [])}
         self.revoked = {position(item) for item in value.get("revoked", [])}
         self.inflight = value.get("inflight")
+        if self.inflight is not None and not self._valid_batch(self.inflight):
+            raise ValueError("Invalid inflight batch in core snapshot")
         self.retired = {
             batch["batch_id"]: batch for batch in value.get("retired", [])
-            if isinstance(batch, dict) and isinstance(batch.get("batch_id"), str)
+            if self._valid_batch(batch)
         }
+        if len(self.retired) != len(value.get("retired", [])):
+            raise ValueError("Invalid retired batch in core snapshot")
         self.retired_acks = value.get("retired_acks", {})
+        if not isinstance(self.retired_acks, dict) or any(
+            not isinstance(key, str) or not isinstance(item, str)
+            for key, item in self.retired_acks.items()
+        ):
+            raise ValueError("Invalid retired ACK state in core snapshot")
         self.forced = {position(item) for item in value.get("forced", [])}
         self.sequence = int(value.get("sequence", 0))
         self.ready = bool(value.get("ready", False))
@@ -192,33 +233,78 @@ class Engine:
                 "error": "Core restarted during scene computation; submit the scene again",
             }
         self.reverse_job = value.get("reverse_job")
+        if self.reverse_job:
+            self.reverse_job = {
+                **self.reverse_job,
+                "recovered": True,
+            }
         self.reverse_receipt = value.get("reverse_receipt")
         self.skipped = int(value.get("skipped", 0))
         self.last_request = tuple(value["last_request"]) if value.get("last_request") else None
         self.last_ack = tuple(value["last_ack"]) if value.get("last_ack") else None
+        self.last_migration_warning = value.get("migration_warning")
         self.metrics = {**self.metrics, **value.get("metrics", {})}
         self.exclude = tuple(value.get("exclude", ()))
         self.candidate_count = int(value.get("candidate_count", self.candidate_count))
         self.color_count = int(value.get("color_count", 0))
         self.color_matches = value.get("color_matches", [])
-        self._validate_snapshot_blocks()
+        removed = self._sanitize_snapshot_blocks()
+        if removed:
+            self.last_migration_warning = (
+                f"Removed {removed} position(s) or batch operation(s) using blocks "
+                "not supported by the current palette"
+            )
+            logging.warning(self.last_migration_warning)
         self.requeue()
 
-    def _validate_snapshot_blocks(self):
-        invalid = {
-            block for block in list(self.desired.values()) + list(self.acknowledged.values())
-            if block not in BLOCKS
-        }
-        batches = [batch for batch in (
-            *self.retired.values(),
-            self.inflight,
-        ) if batch is not None]
-        for batch in batches:
-            for operation in batch.get("operations", []):
-                if operation.get("op") == "set" and operation.get("block") not in BLOCKS:
-                    invalid.add(operation.get("block"))
-        if invalid:
-            raise ValueError(f"Core snapshot contains unsupported blocks: {sorted(invalid)!r}")
+    @staticmethod
+    def _valid_batch(batch):
+        return (
+            isinstance(batch, dict)
+            and isinstance(batch.get("batch_id"), str)
+            and isinstance(batch.get("operations"), list)
+            and all(
+                isinstance(operation, dict)
+                and operation.get("op") in ("set", "release")
+                and isinstance(operation.get("pos"), list)
+                and len(operation["pos"]) == 3
+                and (
+                    operation["op"] == "release"
+                    or isinstance(operation.get("block"), str)
+                )
+                for operation in batch["operations"]
+            )
+        )
+
+    def _sanitize_snapshot_blocks(self):
+        removed = 0
+        for positions in (self.desired, self.acknowledged):
+            invalid = [item for item, block in positions.items() if block not in BLOCKS]
+            for item in invalid:
+                positions.pop(item, None)
+                self.blocked.discard(item)
+                self.forced.discard(item)
+            removed += len(invalid)
+        if self.inflight and self._sanitize_batch(self.inflight):
+            removed += 1
+            self.inflight = None
+        for batch_id, batch in list(self.retired.items()):
+            if self._sanitize_batch(batch):
+                removed += 1
+                self.retired.pop(batch_id, None)
+        return removed
+
+    @staticmethod
+    def _sanitize_batch(batch):
+        operations = batch.get("operations", [])
+        supported = [
+            operation for operation in operations
+            if operation.get("op") == "release"
+            or operation.get("block") in BLOCKS
+        ]
+        changed = len(supported) != len(operations)
+        batch["operations"] = supported
+        return changed or not supported
 
     def bind(self, data):
         anchor = position(data["anchor"])
@@ -229,10 +315,17 @@ class Engine:
             raise ValueError("Missing binding identity")
         owned = data.get("owned", [])
         states = {}
+        ignored_owned = 0
         for entry in owned:
             if entry["block"] not in BLOCKS:
-                raise ValueError("Unsupported owned block")
+                ignored_owned += 1
+                continue
             states[position(entry["pos"])] = entry["block"]
+        if ignored_owned:
+            self.last_migration_warning = (
+                f"Ignored {ignored_owned} owned block(s) not supported by the current palette"
+            )
+            logging.warning(self.last_migration_warning)
         with self.lock:
             if self.binding and self.binding["session_id"] == session:
                 if (world, dimension, list(anchor)) != (self.binding["world_id"], self.binding["dimension"], self.binding["anchor"]):
@@ -275,6 +368,43 @@ class Engine:
     def check(self, session):
         if not self.binding or session != self.binding["session_id"]:
             raise Conflict("Minecraft binding changed; reconnect and synchronize selection")
+
+    def scene_direct(self, data):
+        request_id = data["request_id"]
+        cancel = threading.Event()
+        with self.lock:
+            if self.computing.locked():
+                raise Conflict("Scene computing; retry shortly")
+            self.direct_cancel_events[request_id] = cancel
+            self.scene_job = {
+                "session_id": data["session_id"],
+                "request_id": request_id,
+                "state": "computing",
+            }
+        try:
+            self.scene(data, cancel=cancel)
+            state = {"state": "complete"}
+        except Exception as error:
+            state = {"state": "failed", "error": str(error)}
+            raise
+        finally:
+            with self.lock:
+                self.direct_cancel_events.pop(request_id, None)
+                self.scene_job = {
+                    "session_id": data["session_id"],
+                    "request_id": request_id,
+                    **state,
+                }
+                self.persist()
+        return self.status()
+
+    def cancel_scene(self, data):
+        with self.lock:
+            event = self.direct_cancel_events.get(data["request_id"])
+            if not event:
+                return False
+            event.set()
+            return True
 
     def scene(self, data, cancel=None):
         fingerprint = digest(data)
@@ -344,6 +474,8 @@ class Engine:
             recomputed = 0
             contribution_count = 0
             deadline = time.monotonic() + MAX_SCENE_SECONDS
+            estimated_cells = 0
+            estimate_limit = MAX_TARGET_BLOCKS + 1
             for key, instance in sorted(instances.items()):
                 mesh_id = instance["mesh_id"]
                 if mesh_id not in meshes:
@@ -354,9 +486,15 @@ class Engine:
                 same_transform = instance['transform'] == old_instance.get('transform') and mesh_id == old_instance.get('mesh_id')
                 if settings == old_settings and key in previous and same_transform and geometry_hashes[mesh_id] == old_hashes.get(mesh_id):
                     contributions[key] = previous[key]
+                    estimated_cells += len(previous[key])
                 else:
-                    estimate = estimate_voxel_work(meshes[mesh_id], instance["transform"], scale, origin, anchor)
-                    if len(instances) == 1 and estimate > MAX_TARGET_BLOCKS:
+                    remaining = max(0, estimate_limit - estimated_cells)
+                    estimate = estimate_voxel_work(
+                        meshes[mesh_id], instance["transform"], scale, origin, anchor,
+                        limit=remaining, cancel=cancel, deadline=deadline,
+                    )
+                    estimated_cells += estimate
+                    if estimated_cells > MAX_TARGET_BLOCKS:
                         raise ValueError(
                             f"Model likely exceeds {MAX_TARGET_BLOCKS:,} target blocks; reduce the model or scale"
                         )
@@ -367,7 +505,10 @@ class Engine:
                     recomputed += 1
                 contribution_count += len(contributions[key])
                 if contribution_count > MAX_CONTRIBUTION_CELLS:
-                    raise ValueError(f'Model contribution limit exceeded ({MAX_CONTRIBUTION_CELLS:,} cells)')
+                    raise ValueError(
+                        f'Model contribution limit exceeded ({MAX_CONTRIBUTION_CELLS:,} cells); '
+                        'reduce the model or scale'
+                    )
             desired = {}
             matches = {}
             for key, cells in contributions.items():
@@ -401,7 +542,10 @@ class Engine:
                     desired.update((p, triangle_blocks[triangle]) for p,triangle in cells.items())
             desired = {p: block for p, block in desired.items() if p not in self.revoked}
             if len(desired) > MAX_TARGET_BLOCKS:
-                raise ValueError(f'Model target limit exceeded ({MAX_TARGET_BLOCKS:,} blocks)')
+                raise ValueError(
+                    f'Model target limit exceeded ({MAX_TARGET_BLOCKS:,} blocks); '
+                    'reduce the model or scale'
+                )
             with self.lock:
                 self.check(data["session_id"])
                 self.meshes = {i["mesh_id"]: meshes[i["mesh_id"]] for i in instances.values()}
@@ -415,9 +559,6 @@ class Engine:
                 self.revision += 1
                 if self.inflight:
                     self.retired[self.inflight["batch_id"]] = self.inflight
-                    if len(self.retired) > 32:
-                        oldest = next(iter(self.retired))
-                        self.retired.pop(oldest, None)
                     self.inflight = None
                 self.skipped = 0
                 self.ready = True
@@ -511,7 +652,7 @@ class Engine:
                 raise ValueError("One ok/skipped/conflict result required for every operation")
             for op, result in zip(operations, results):
                 if stale:
-                    if result == "ok":
+                    if result == "ok" and op.get("op") == "set":
                         self.forced.add(tuple(op["pos"]))
                     continue
                 p = tuple(op["pos"])
@@ -533,9 +674,6 @@ class Engine:
             if stale:
                 self.retired.pop(data["batch_id"], None)
                 self.retired_acks[data["batch_id"]] = fingerprint
-                if len(self.retired_acks) > 64:
-                    oldest = next(iter(self.retired_acks))
-                    self.retired_acks.pop(oldest, None)
             else:
                 self.inflight = None
             self.requeue()
@@ -632,4 +770,5 @@ class Engine:
                     "pending": pending, "skipped": self.skipped, "conflicts": len(self.conflicts), "metrics": dict(self.metrics),
                     "palette_version": PALETTE_VERSION, "candidate_count": self.candidate_count,
                     "catalog_count": len(CATALOG), "palette_categories": [{"id":key, "label":label, "count":len(CATEGORY_BLOCKS[key])} for key,label in CATEGORY_LABELS.items()],
-                    "exclude": list(self.exclude), "color_count": self.color_count, "color_matches": self.color_matches}
+                    "exclude": list(self.exclude), "color_count": self.color_count,
+                    "color_matches": self.color_matches, "migration_warning": self.last_migration_warning}

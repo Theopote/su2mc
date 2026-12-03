@@ -32,6 +32,10 @@ ACK 为 `{session_id, batch_id, results:["ok","conflict",…]}`，每项按操�
 
 MC 将 owned、暂停状态、未完成批次与待发送撤销通知原子写入世界存档。Core 将绑定、场景缓存、desired、acknowledged、在途批次和撤销墓碑原子快照到 `core-state.json`。普通核心重启后可继续同一会话；MC 会话替换时由真实 owned 重新对账，SU 只需为新会话重提增量/全量快照。
 
+Core 无法在没有 MC 请求时独立验证世界方块状态；崩溃恢复后的 owned 对账发生在 `/v1/bind`。同一会话重新绑定会用 MC 发来的完整 owned 替换 acknowledged；未重新 bind 时，Core 不宣称已完成世界实物核验。恢复出的待处理反向任务带 `recovered: true`，仍可由 SketchUp 正常确认，不会静默重新生成。
+
+MC 重载 owned 时按方块 ID 判断是否仍属于玩家或本绑定；同一 block id 的属性变化（例如原木朝向）会保留记录，但默认状态精确匹配仍是自动覆写/释放的前提。
+
 后台场景计算最多运行 120 秒，可由 `/v1/scene/cancel` 取消；未提交的分段上传 300 秒后过期，续传需从 segment 0 重新开始。Core 快照写盘前 fsync，并保留上一份 `.bak`；损坏快照会备份为 `.corrupt` 后重建。
 
 MC 按 tick 最多执行 256 项操作且预算约 2 ms，不包含批次日志文件 I/O 耗时。操作和区块保存都不具备全批原子性。MC 当前没有多在途序列窗口；sequence 用于诊断，幂等依赖 batch_id 和保留 ACK。

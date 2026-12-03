@@ -42,6 +42,7 @@ jobs:
       - name: Run Minecraft client GameTest
         run: .\gradlew.bat runPanelGameTest --no-daemon -I ../tools/panel-smoke/smoke.gradle
         working-directory: mc-mod
+        timeout-minutes: 10
       - name: Verify package versions and RBZ
         run: |
           python tools/package.py

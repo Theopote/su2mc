@@ -21,6 +21,7 @@ Minecraft 界面现为左侧四分之一宽度的 HUD 面板，鼠标内外分�
 - 可使用指定的单一方块，或按 SU 材质的 RGB 在 CIELAB 中匹配最近方块。
 - Minecraft 端使用 Fabric；本地核心使用 Python 3.12；SketchUp 端使用 Ruby API。
 - 首版锁定 SketchUp 2026、Minecraft 1.21.10、Windows 本机单人世界；先实现一个同步绑定。
+- Minecraft 1.21.10 是当前兼容基线，用于保持现有玩家链路；计划在 1.21.10 稳定后回归 26.3，`minecraft-26.3` 分支作为未来升级路线的安全基线。
 
 ## 三端分工
 

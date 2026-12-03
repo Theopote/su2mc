@@ -234,6 +234,9 @@ public final class SyncPanelOverlay {
         }
 
         updateMouse(mouseX,mouseY);
+        if(!isMouseInsideUI() && press && INPUT.suppressed(keyCode)) {
+            INPUT.releaseSuppression(keyCode);
+        }
 
         if(!release && (keyCode==InputUtil.GLFW_KEY_ESCAPE || SU2MCClient.isPanelKey(event))) {
             INPUT.suppressKey(keyCode);
@@ -254,13 +257,17 @@ public final class SyncPanelOverlay {
         }
 
         INPUT.key(keyCode,release);
+        if(press) setKeyBinding(keyCode,true);
         if(release && !collapsed && panel!=null) panel.keyReleased(event);
         return false;
     }
 
+    private static void setKeyBinding(int keyCode,boolean pressed) {
+        KeyBinding.setKeyPressed(InputUtil.Type.KEYSYM.createFromCode(keyCode),pressed);
+    }
+
     private static void clearKeyBinding(int keyCode) {
-        var key=InputUtil.Type.KEYSYM.createFromCode(keyCode);
-        KeyBinding.setKeyPressed(key,false);
+        setKeyBinding(keyCode,false);
     }
 
     public static boolean character(CharInput event) {

@@ -22,6 +22,7 @@ public final class PanelInputState {
     }
     public void suppressKey(int key) { suppressedKeys.add(key); }
     public boolean suppressed(int key) { return suppressedKeys.contains(key); }
+    public void releaseSuppression(int key) { suppressedKeys.remove(key); }
     public boolean button(int button,boolean press) {
         if(press) {
             if(inside) { uiButtons.add(button); return true; }

@@ -117,7 +117,13 @@ public final class SyncBridge {
             undoStatus = status = "撤销完成：移除 " + undoRemoved + "，保留已变更 " + undoPreserved + "；生成保持暂停";
         }
         if(!undoRunning) releaseImportChunk();
-        try { flushUndoLog(); if(!undoRunning) save(null); } catch(IOException e) { undoRunning=false; undoIterator=null; undoStatus=status="撤销记录保存失败："+concise(e); }
+        try {
+            flushUndoLog();
+            if(undoNotice!=null || !undoRunning) save(null);
+        } catch(IOException e) {
+            undoRunning=false; undoIterator=null;
+            undoStatus=status="撤销记录保存失败："+concise(e);
+        }
     }
 
     private void recordUndo(BlockPos p,String id,JsonObject source) {
@@ -143,6 +149,7 @@ public final class SyncBridge {
     private boolean busy;
     private long nextPoll, nextHeartbeat;
     private long requestSerial, requestTicket;
+    private int ackFailures;
     private JsonObject batch, ack;
     private JsonArray results;
     private boolean worldLoaded;
@@ -252,7 +259,6 @@ public final class SyncBridge {
     public void connect(MinecraftServer target, UUID playerId) {
         if (connected && !reachable && !busy) { nextPoll=0; nextHeartbeat=0; status="正在重试连接，保留当前批次…"; return; }
         if (undoRunning || undoRequested) { status="请等待撤销完成"; return; }
-        if (ack != null) { status="正在确认上一批次，请稍候"; return; }
         if (connected || busy) { status = "已有连接，请使用暂停/继续"; return; }
         if (target.isDedicated()) { status = "预览版只支持本机单人世界"; return; }
         try {
@@ -269,16 +275,20 @@ public final class SyncBridge {
             session = UUID.randomUUID().toString();
             generation++;
             reverseScanning=false; reverseBlocks=null; reverseUpload=null; reverseSentId=null;
+            JsonObject unfinished=batch;
             batch = null; ack = null; cursor = 0;
             ownedCount = owned.size(); conflictCount = 0; pendingCount = 0;
-            save(null);
+            ackFailures=0;
+            save(unfinished);
             JsonObject hello = new JsonObject();
             hello.addProperty("world_id", worldId); hello.addProperty("dimension", dimension());
             hello.addProperty("session_id", session); hello.add("anchor", xyz(anchor)); hello.add("owned", ownedJson());
             status = "正在连接本机服务…";
             request("/v1/bind", hello, reply -> {
                 connected = true; automaticConnect = false;
-                status = paused ? "已连接 · 生成已暂停" : "已连接 · 等待模型";
+                try { save(null); }
+                catch(IOException e) { status="已连接但重连日志清理失败："+concise(e); return; }
+                status = paused ? "已连接 · 生成已暂停" : "已重新连接 · 等待 SketchUp 同步未完成场景";
             });
         } catch (Exception e) { status = "连接失败: " + concise(e); }
     }
@@ -302,7 +312,10 @@ public final class SyncBridge {
             if(saved.has("undo_notice")) undoNotice=saved.getAsJsonObject("undo_notice");
             for (JsonElement element:saved.getAsJsonArray("owned")) {
                 JsonObject entry=element.getAsJsonObject(); String id=entry.get("block").getAsString();
-                if (!ALLOWED.contains(id)) throw new IOException("存档包含不支持的方块");
+                if (!ALLOWED.contains(id)) {
+                    SU2MC.LOGGER.warn("Ignoring owned block removed from the safe allowlist: {}",id);
+                    continue;
+                }
                 owned.put(pos(entry.getAsJsonArray("pos")),id);
             }
             if(saved.has("undo")) {
@@ -317,14 +330,14 @@ public final class SyncBridge {
                             JsonObject row=JsonParser.parseString(line).getAsJsonObject();
                             if(row.has("stamp")) { undoStamp=row.get("stamp").getAsString(); undoBlocks.clear(); }
                             else if(row.has("remove")) undoBlocks.remove(pos(row.getAsJsonArray("remove")));
-                            else { String id=row.get("block").getAsString(); if(!ALLOWED.contains(id)) throw new IOException("撤销记录方块无效"); undoBlocks.put(pos(row.getAsJsonArray("pos")),id); }
+                            else { String id=row.get("block").getAsString(); if(!ALLOWED.contains(id)) continue; undoBlocks.put(pos(row.getAsJsonArray("pos")),id); }
                         }
                     }
                 } else {
                     resetUndoLog=true; JsonObject header=new JsonObject(); header.addProperty("stamp",undoStamp); undoLogPending.add(header);
                     for(var element:undo.getAsJsonArray("blocks")) {
                         var row=element.getAsJsonObject(); String id=row.get("block").getAsString();
-                        if(!ALLOWED.contains(id)) throw new IOException("撤销记录方块无效");
+                        if(!ALLOWED.contains(id)) continue;
                         undoBlocks.put(pos(row.getAsJsonArray("pos")),id); undoLogPending.add(row.deepCopy());
                     }
                 }
@@ -332,7 +345,8 @@ public final class SyncBridge {
             }
             if (saved.has("pending")) recover(saved.getAsJsonObject("pending"));
             owned.entrySet().removeIf(e -> hasLoadedChunk(e.getKey())
-                    && !level.getBlockState(e.getKey()).equals(state(e.getValue())));
+                    && !Registries.BLOCK.getId(level.getBlockState(e.getKey()).getBlock()).toString()
+                    .equals(e.getValue()));
         } else {
             worldId=UUID.randomUUID().toString();
             paused=false;
@@ -405,7 +419,7 @@ public final class SyncBridge {
         if (target != server) return;
         if(undoRunning || undoRequested) { undoTick(); keepAlive(); return; }
         if (reverseScanning) scanReverseTick();
-        if (connected && !busy && batch==null && ack==null && System.currentTimeMillis()>=nextPairingCheck) {
+        if (connected && !busy && System.currentTimeMillis()>=nextPairingCheck) {
             nextPairingCheck=System.currentTimeMillis()+3000;
             try {
                 String profile=System.getenv("USERPROFILE");
@@ -413,6 +427,7 @@ public final class SyncBridge {
                 JsonObject pairing=JsonParser.parseString(Files.readString(file)).getAsJsonObject();
                 if (pairing.get("port").getAsInt()!=port || !pairing.get("token").getAsString().equals(token)) {
                     connected=false; automaticConnect=true; generation++; nextConnect=0;
+                    ack=null;
                     status="核心服务已更新，正在自动重新连接…";
                 }
             } catch(Exception ignored) { /* Retry after atomic pairing publication finishes. */ }
@@ -422,8 +437,12 @@ public final class SyncBridge {
                 nextConnect=System.currentTimeMillis()+5000;
                 if (ack != null) {
                     request("/v1/ack-next", ack, reply -> {
-                        connected=true; automaticConnect=false; ack=null; batch=null;
-                        readCounts(reply); acceptBatch(reply.getAsJsonObject("next"));
+                        JsonObject next=reply.getAsJsonObject("next");
+                        if(next==null) throw new IllegalStateException("ack-next 响应缺少 next");
+                        if(!acceptBatch(next)) return;
+                        connected=true; automaticConnect=false; ack=null;
+                        if(next.get("type").getAsString().equals("idle")) batch=null;
+                        ackFailures=0; readCounts(reply);
                     });
                 } else connect(target,referencePlayer);
             }
@@ -452,7 +471,12 @@ public final class SyncBridge {
         }
         if (ack != null) {
             request("/v1/ack-next", ack, reply -> {
-                ack = null; batch = null; readCounts(reply); acceptBatch(reply.getAsJsonObject("next"));
+                JsonObject next=reply.getAsJsonObject("next");
+                if(next==null) throw new IllegalStateException("ack-next 响应缺少 next");
+                if(!acceptBatch(next)) return;
+                ack=null; ackFailures=0;
+                if(next.get("type").getAsString().equals("idle")) batch=null;
+                readCounts(reply);
             });
         } else if (batch == null && !paused) {
             request("/v1/batch?session=" + session, null, this::acceptBatch);
@@ -468,7 +492,7 @@ public final class SyncBridge {
         request("/v1/heartbeat",heartbeat,this::readCounts);
     }
 
-    private void acceptBatch(JsonObject reply) {
+    private boolean acceptBatch(JsonObject reply) {
         if (reply.get("type").getAsString().equals("batch")) {
             try {
                 validateBatch(reply);
@@ -480,13 +504,16 @@ public final class SyncBridge {
                 save(reply);
                 batch = reply; results = new JsonArray(); cursor = 0;
                 status = "正在生成…";
+                return true;
             } catch (Exception e) {
                 connected = false; automaticConnect=true; nextConnect=0;
                 status = "批次拒绝，正在自动重连: " + concise(e);
+                return false;
             }
         } else {
             status = paused ? "生成已暂停" : (reply.get("pending").getAsInt() == 0 ? "已连接 · 等待模型变化" : "正在同步…");
             readCounts(reply);
+            return true;
         }
     }
 
@@ -669,6 +696,12 @@ public final class SyncBridge {
                     status="旧批次会话已失效，正在用已保存所有权重新绑定…";
                     return;
                 }
+                if (path.equals("/v1/ack-next") && ++ackFailures>=3) {
+                    ack=null; batch=null;
+                    connected=false; automaticConnect=true; nextConnect=0;
+                    status="确认连续失败，已改用所有权重新绑定…";
+                    return;
+                }
                 if (path.equals("/v1/reverse") && (detail.startsWith("HTTP 400") || detail.startsWith("HTTP 413") || detail.startsWith("HTTP 409"))) {
                     reverseUpload=null; reverseStatus="导出被拒绝："+detail; reachable=true; return;
                 }
@@ -686,7 +719,12 @@ public final class SyncBridge {
                 if (ack!=null || (batch!=null && !paused)) nextPoll=0;
             } catch(Exception e) {
                 connected=false; automaticConnect=true; nextConnect=0;
-                status="响应无效，正在自动重连: "+concise(e);
+                if(path.equals("/v1/ack-next") && ++ackFailures>=3) {
+                    ack=null; batch=null;
+                    status="确认响应连续无效，已改用所有权重新绑定: "+concise(e);
+                } else {
+                    status="响应无效，正在自动重连: "+concise(e);
+                }
             }
         }));
     }

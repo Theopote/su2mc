@@ -69,7 +69,7 @@ def transformed_points(mesh, matrix, scale, origin, anchor):
     return points
 
 
-def estimate_voxel_work(mesh, matrix, scale, origin, anchor):
+def estimate_voxel_work(mesh, matrix, scale, origin, anchor, limit=None, cancel=None, deadline=None):
     points = transformed_points(mesh, matrix, scale, origin, anchor)
     if not points:
         return 0
@@ -90,12 +90,16 @@ def estimate_voxel_work(mesh, matrix, scale, origin, anchor):
         u,v = (axis+1)%3,(axis+2)%3
         constant = dot(normal,tri[0])
         for x,y in product(ranges[u],ranges[v]):
+            if cancel is not None and cancel.is_set():
+                raise ValueError("Voxel estimation cancelled")
+            if deadline is not None and time.monotonic() >= deadline:
+                raise TimeoutError("Voxel estimation timed out; reduce the model size or scale")
             heights = [(constant-normal[u]*xx-normal[v]*yy)/normal[axis]
                        for xx in (x,x+1) for yy in (y,y+1)]
             first = max(ranges[axis].start, floor(min(heights)-1e-9))
             last = min(ranges[axis].stop-1, floor(max(heights)+1e-9))
             total += max(0,last-first+1)
-            if total > 2_100_000:
+            if limit is not None and total > limit:
                 return total
     return total
 
@@ -136,7 +140,8 @@ def voxelize(mesh, matrix, scale, origin, anchor, budget=None, with_triangles=Fa
                     raise TimeoutError("Voxel computation timed out; reduce the model size or scale")
                 if budget is not None:
                     budget[0] -= 1
-                    if budget[0]<0: raise ValueError('Voxel work limit exceeded')
+                    if budget[0]<0:
+                        raise ValueError('Voxel work limit exceeded; reduce the model or scale')
                 cell = [0,0,0]; cell[u]=x; cell[v]=y; cell[axis]=z; cell=tuple(cell)
                 if cell not in occupied and intersects(tri,cell):
                     if with_triangles: occupied[cell]=triangle_index

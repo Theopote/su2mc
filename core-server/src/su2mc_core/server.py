@@ -61,7 +61,7 @@ def handler_factory(engine, token):
                         self.reply(413, {"error": "Request exceeds 8 MiB or is empty"})
                         return
                     data = json.loads(self.rfile.read(size))
-                    routes = {"/v1/scene/part": uploads.part, "/v1/scene/commit": uploads.commit, "/v1/bind": engine.bind, "/v1/scene": engine.scene, "/v1/ack": engine.ack, "/v1/ack-next": engine.ack_next, "/v1/heartbeat": engine.heartbeat,
+                    routes = {"/v1/scene/part": uploads.part, "/v1/scene/commit": uploads.commit, "/v1/bind": engine.bind, "/v1/scene": engine.scene_direct, "/v1/ack": engine.ack, "/v1/ack-next": engine.ack_next, "/v1/heartbeat": engine.heartbeat,
                                   "/v1/reverse": engine.reverse_upload, "/v1/reverse/ack": engine.reverse_ack,
                                   "/v1/undo": engine.undo, "/v1/scene/cancel": uploads.cancel}
                     if route.path not in routes:
@@ -80,9 +80,11 @@ def handler_factory(engine, token):
                 self.reply(200, result)
             except Conflict as exc:
                 self.reply(409, {"error": str(exc)})
-            except (ValueError, KeyError, TypeError, IndexError, AttributeError, TimeoutError) as exc:
+            except TimeoutError as exc:
+                self.reply(504, {"error": str(exc)})
+            except (ValueError, KeyError, TypeError, IndexError, AttributeError) as exc:
                 self.reply(400, {"error": str(exc)})
-            except (BrokenPipeError, ConnectionResetError, TimeoutError):
+            except (BrokenPipeError, ConnectionResetError):
                 pass
             except Exception:
                 logging.exception("Request failed")

@@ -2,6 +2,7 @@ import copy
 import json
 import math
 import tempfile
+import time
 import threading
 import unittest
 import urllib.error
@@ -173,6 +174,27 @@ class EngineTests(unittest.TestCase):
         bad=cube(); bad["triangles"][0][0]=9999
         with self.assertRaises(ValueError): self.engine.scene(self.scene(meshes={"cube":bad},instances={"a":instance()}))
         self.assertEqual(self.engine.revision,0)
+
+    def test_multiple_instances_are_preflighted_before_voxelization(self):
+        with patch('su2mc_core.engine.MAX_TARGET_BLOCKS', 10), \
+                patch('su2mc_core.engine.voxelize', side_effect=AssertionError("voxelized")):
+            with self.assertRaisesRegex(ValueError,'target blocks'):
+                self.engine.scene(self.scene(
+                    meshes={"cube":cube(4)},
+                    instances={"a":instance(),"b":instance(10)},
+                ))
+        self.assertEqual(self.engine.revision,0)
+
+    def test_stale_release_ack_does_not_force_an_empty_release(self):
+        self.initial()
+        self.drain()
+        self.engine.scene(self.scene(deleted=["a"]))
+        release=self.engine.batch("session")
+        self.engine.scene(self.scene(meshes={"cube":cube()},instances={"a":instance()}))
+        self.engine.ack({
+            "session_id":"session","batch_id":release["batch_id"],"results":["ok"]
+        })
+        self.assertFalse(any(item in self.engine.forced for item in [(0,80,-1)]))
         self.assertFalse(self.engine.computing.locked())
 
     def test_engine_applies_voxel_and_target_limits_atomically(self):
@@ -195,6 +217,40 @@ class EngineTests(unittest.TestCase):
             with self.assertRaisesRegex(TimeoutError,'timed out'):
                 self.engine.scene(self.scene(meshes={"cube":cube(4)},instances={"a":instance()}))
         self.assertEqual(self.engine.revision,0)
+
+    def test_direct_scene_cancels_while_running(self):
+        errors=[]
+        started=threading.Event()
+        def pause_estimate(*args, **kwargs):
+            started.set()
+            while not kwargs["cancel"].is_set():
+                time.sleep(.01)
+            return 0
+        with patch('su2mc_core.engine.estimate_voxel_work', side_effect=pause_estimate):
+            thread=threading.Thread(
+                target=lambda: self._capture_error(
+                    errors,
+                    lambda: self.engine.scene_direct(self.scene(
+                        meshes={"cube":cube(10)},instances={"a":instance()}
+                    )),
+                )
+            )
+            thread.start()
+            self.assertTrue(started.wait(5))
+            request_id=self.engine.scene_job["request_id"]
+            self.assertTrue(self.engine.cancel_scene({"request_id":request_id}))
+            thread.join(5)
+        self.assertFalse(thread.is_alive())
+        self.assertTrue(errors)
+        self.assertEqual(self.engine.revision,0)
+        self.assertEqual(self.engine.scene_job["state"],"failed")
+
+    @staticmethod
+    def _capture_error(errors, action):
+        try:
+            action()
+        except Exception as error:
+            errors.append(error)
 
     def test_outdated_session_and_revision_rejected(self):
         self.initial()
@@ -244,19 +300,76 @@ class EngineTests(unittest.TestCase):
             path.write_text("{not-json", encoding="utf-8")
             engine = Engine(state_path=path)
             self.assertIsNone(engine.binding)
-            self.assertEqual(Path(str(path)+".corrupt").read_text("utf-8"), "{not-json")
+            self.assertEqual(
+                next(Path(directory).glob("core-state.json.corrupt-*")).read_text("utf-8"),
+                "{not-json",
+            )
             engine.bind(self.binding)
             self.assertTrue(path.exists())
             engine.persist()
             self.assertTrue(Path(str(path)+".bak").exists())
 
-    def test_snapshot_rejects_unapproved_blocks(self):
+    def test_snapshot_drops_only_unapproved_positions(self):
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "core-state.json"
-            path.write_text('{"format":1,"desired":[[[0,80,0],"minecraft:tnt"]]}', encoding="utf-8")
+            path.write_text(
+                '{"format":1,"desired":[[[0,80,0],"minecraft:tnt"],'
+                '[[1,80,0],"minecraft:stone"]],'
+                '"acknowledged":[[[2,80,0],"minecraft:stone"]]}',
+                encoding="utf-8",
+            )
             engine = Engine(state_path=path)
-            self.assertEqual(engine.desired,{})
-            self.assertTrue(Path(str(path)+".corrupt").exists())
+            self.assertEqual(engine.desired,{(1,80,0):"minecraft:stone"})
+            self.assertEqual(engine.acknowledged,{(2,80,0):"minecraft:stone"})
+            self.assertIn("Removed 1",engine.last_migration_warning)
+            self.assertFalse(list(Path(directory).glob("*.corrupt-*")))
+
+    def test_snapshot_rejects_malformed_batch_and_ack_indexes(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path=Path(directory)/"core-state.json"
+            path.write_text(
+                '{"format":1,"retired_acks":[],"inflight":{"batch_id":"x","operations":{}}}',
+                encoding="utf-8",
+            )
+            engine=Engine(state_path=path)
+            self.assertIsNone(engine.inflight)
+            self.assertEqual(engine.retired_acks,{})
+            self.assertTrue(list(Path(directory).glob("core-state.json.corrupt-*")))
+
+    def test_scene_job_restores_as_failed_after_restart(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path=Path(directory)/"core-state.json"
+            first=Engine(state_path=path)
+            first.bind(self.binding)
+            first.scene_job={
+                "session_id":"session","request_id":"working","state":"computing"
+            }
+            first.persist()
+            restored=Engine(state_path=path)
+            self.assertEqual(restored.scene_job["state"],"failed")
+            self.assertIn("restarted",restored.scene_job["error"])
+
+    def test_corrupt_primary_snapshot_falls_back_to_backup(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "core-state.json"
+            backup = Path(directory) / "core-state.json.bak"
+            backup.write_text(
+                '{"format":1,"desired":[[[0,80,0],"minecraft:stone"]]}',
+                encoding="utf-8",
+            )
+            path.write_text("{broken", encoding="utf-8")
+            engine = Engine(state_path=path)
+            self.assertEqual(engine.desired,{(0,80,0):"minecraft:stone"})
+            self.assertTrue(path.exists())
+
+    def test_bind_ignores_unsupported_owned_without_rejecting(self):
+        status=self.engine.bind({**self.binding,"owned":[
+            {"pos":[0,80,0],"block":"minecraft:tnt"},
+            {"pos":[1,80,0],"block":"minecraft:stone"},
+        ]})
+        self.assertEqual(self.engine.acknowledged,{(1,80,0):"minecraft:stone"})
+        self.assertIn("Ignored 1",self.engine.last_migration_warning)
+        self.assertEqual(status["owned_blocks"],1)
 
     def test_same_session_bind_reconciles_owned_from_minecraft(self):
         self.initial()

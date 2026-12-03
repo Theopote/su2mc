@@ -29,6 +29,22 @@ check(result[0].keys == ['geometry'], 'geometry mesh filter failed')
 check(result[1] == { 'color' => [[7, 8, 9]] }, 'color patch filter failed')
 check(result[2].keys == ['changed'], 'instance filter failed')
 check(result[3] == ['deleted'], 'deleted instance filter failed')
+check(!result[0].key?('deleted-mesh') && !result[1].key?('deleted-mesh'),
+      'deleted mesh leaked into incremental payload')
+
+both = SU2MC::Incremental.changes(
+  { 'changed' => { 'colors' => [[9, 9, 9]] } },
+  {},
+  { 'changed' => 'geometry-2' },
+  { 'changed' => 'colors-2' },
+  {},
+  { 'changed' => 'geometry-1' },
+  { 'changed' => 'colors-1' },
+  {},
+  replace: false
+)
+check(both[0].key?('changed'), 'geometry change missing')
+check(!both[1].key?('changed'), 'geometry change was duplicated as a color patch')
 
 replacement = SU2MC::Incremental.changes(
   meshes, instances, {}, {}, {}, {}, {}, {}, replace: true
