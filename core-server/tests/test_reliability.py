@@ -10,12 +10,13 @@ import time
 import unittest
 import urllib.error
 import urllib.request
+from io import StringIO
 from pathlib import Path
 from http.server import ThreadingHTTPServer
 from unittest.mock import patch
 from su2mc_core.engine import Engine, Conflict
 from su2mc_core.server import handler_factory
-from su2mc_core.uploads import cleanup_abandoned
+from su2mc_core.uploads import SceneUploads, cleanup_abandoned, load_scene
 from su2mc_core.lifecycle import process_alive
 
 
@@ -67,6 +68,20 @@ class ReliabilityTests(unittest.TestCase):
             with patch('su2mc_core.uploads.process_alive',side_effect=lambda pid:pid==123):cleanup_abandoned(root)
             self.assertFalse((Path(root)/'su2mc-upload-dead').exists())
             for name in ('live','recent','unknown'):self.assertTrue((Path(root)/('su2mc-upload-'+name)).exists())
+
+    def test_segmented_upload_total_is_bounded_and_scene_json_streams(self):
+        engine=Engine()
+        engine.bind({'session_id':'s','world_id':'w','dimension':'minecraft:overworld','anchor':[0,80,0]})
+        uploads=SceneUploads(engine)
+        try:
+            with patch('su2mc_core.uploads.MAX_UPLOAD_BYTES', 3):
+                with self.assertRaisesRegex(ValueError,'upload exceeds'):
+                    uploads.part({'session_id':'s','request_id':'one','index':0,'text':'1234'})
+            value={'session_id':'s','meshes':{'cube':{'vertices':[[0,0,0]],'triangles':[]}},
+                   'instances':{'a':{'mesh_id':'cube'}},'mesh_colors':{'cube':[None]},'scale':1}
+            self.assertEqual(load_scene(StringIO(json.dumps(value))),value)
+        finally:
+            uploads.close()
 
     def test_process_liveness(self):
         self.assertTrue(process_alive(os.getpid()))

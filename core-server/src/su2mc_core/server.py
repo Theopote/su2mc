@@ -62,7 +62,7 @@ def handler_factory(engine, token):
                         return
                     data = json.loads(self.rfile.read(size))
                     routes = {"/v1/scene/part": uploads.part, "/v1/scene/commit": uploads.commit, "/v1/bind": engine.bind, "/v1/scene": engine.scene, "/v1/ack": engine.ack, "/v1/ack-next": engine.ack_next, "/v1/heartbeat": engine.heartbeat,
-                              "/v1/reverse": engine.reverse_upload, "/v1/reverse/ack": engine.reverse_ack}
+                                  "/v1/reverse": engine.reverse_upload, "/v1/reverse/ack": engine.reverse_ack, "/v1/undo": engine.undo}
                     if route.path not in routes:
                         self.reply(404, {"error": "Unknown endpoint"})
                         return
@@ -108,8 +108,9 @@ def main():
     token = json.loads(config_file.read_text("utf-8"))["token"] if config_file.exists() else secrets.token_hex(24)
     if not 1 <= args.port <= 65535:
         parser.error('--port must be between 1 and 65535')
+    engine = Engine(state_path=args.data_dir / "core-state.json")
     try:
-        server = ThreadingHTTPServer(("127.0.0.1", args.port), handler_factory(Engine(), token))
+        server = ThreadingHTTPServer(("127.0.0.1", args.port), handler_factory(engine, token))
     except OSError:
         parser.exit(1, f'Cannot listen on 127.0.0.1:{args.port}. Run check-connection.cmd; another core may already be running.\n')
     # Publish only after binding succeeds; a failed second launch must not

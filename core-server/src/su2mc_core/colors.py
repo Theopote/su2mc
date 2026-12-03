@@ -1,7 +1,7 @@
 """sRGB / D65 -> CIELAB; deterministic nearest Euclidean distance (Delta E 76)."""
 from functools import lru_cache
 from math import sqrt
-from .palette import PALETTE, CATALOG, CATEGORY_BLOCKS, CATEGORY_LABELS
+from .palette import PALETTE, CATALOG, CATEGORY_BLOCKS, CATEGORY_LABELS, BLOCK_ALLOWLIST
 
 FAMILIES = tuple(CATEGORY_LABELS)
 DEFAULT_PALETTE = ('stable',)
@@ -24,7 +24,10 @@ def candidates(families, exclude=()):
     if not families or any(family not in FAMILIES for family in families):
         raise ValueError('Unknown or empty color palette')
     exclude = normalize_exclude(exclude)
-    blocks = {block for family in families for block in CATEGORY_BLOCKS[family]}
+    blocks = {
+        block for family in families for block in CATEGORY_BLOCKS[family]
+        if block in BLOCK_ALLOWLIST
+    }
     for flag in exclude:
         blocks = {block for block in blocks if not CATALOG[block][flag]}
     blocks = tuple(sorted(blocks))

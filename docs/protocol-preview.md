@@ -2,7 +2,7 @@
 
 本文件描述已实现接口。`protocol.md` 为后续完整方案，不是本次预览版的准确接口表。
 
-全部请求需 `Authorization: Bearer <token>`。服务仅绑定 loopback；带 Origin 的请求须同时携带 X-SU2MC-Client: sketchup 及有效 Bearer 配对认证；其他 Origin 请求被拒绝，不开放 CORS 和 OPTIONS 预检。JSON UTF-8，单请求上限 8 MiB，不支持分片、压缩或 chunked request。
+全部请求需 `Authorization: Bearer <token>`。服务仅绑定 loopback；带 Origin 的请求须同时携带 X-SU2MC-Client: sketchup 及有效 Bearer 配对认证；其他 Origin 请求被拒绝，不开放 CORS 和 OPTIONS 预检。JSON UTF-8，单请求上限 8 MiB，不支持压缩或 chunked request；场景可按段上传，整次上传最多 64 MiB、1024 段。
 
 | 方法与路径 | 行为 |
 | --- | --- |
@@ -12,6 +12,7 @@
 | POST /v1/scene | SU 提交场景增量或 replace 快照 |
 | GET /v1/batch?session=… | MC 每约 250 ms 拉取最多 512 项操作；只有一个在途批次 |
 | POST /v1/ack | MC 执行完批次后提交每项 ok/conflict；收到确认才拉取下一批 |
+| POST /v1/undo | MC 撤销完成后提交需要从核心永久抑制的位置 |
 
 `/v1/scene` 字段：`session_id`、`request_id`、`base_revision`、`replace`、`meshes`、`instances`、`deleted`、`scale`、`origin`、`block`。
 
@@ -20,23 +21,25 @@
 - deleted 是待移除 instance_id 列表。replace 为 true 时替换场景，在完整计算校验成功后才提交。
 - scale 是方块/米；origin 为固定 SU 米制原点；block 为许可的完整建筑方块 ID。
 - 0.5.1 SU 插件固定 origin=[0,0,0]，MC anchor 由工具拾取确认。映射为 anchor + scale × [SU.x, SU.z, -SU.y]，不按包围盒重新居中。
-- 最近一次 request_id 的相同内容重传幂等；内容不同或 base_revision 失配返回 409。
+- 最近一次 request_id 的相同内容重传幂等；内容不同或 base_revision 失配返回 409。SU 首次同步发送 replace 快照，之后仅发送几何哈希变化的网格、颜色补丁、变化实例和 deleted。
 
 批次结构为 `{type:"batch", batch_id, sequence, session_id, revision, operations}`。每项是 `{op:"set", pos:[x,y,z], block:"minecraft:white_concrete"}` 或 `{op:"release", pos:[x,y,z]}`。空队列返回 `{type:"idle", …status}`。
 
 ACK 为 `{session_id, batch_id, results:["ok","conflict",…]}`，每项按操作下标对应。MC 保留已执行 ACK，网络失败只重试确认，不再次执行世界修改。Core 在 ACK 前保持批次不可变。新场景计算与在途批次并存，ACK 后从实际应用状态追赶最新目标。
 
-冲突位置不自动热循环重试，新场景提交会清除冲突抑制并再尝试。MC 正常断网保留批次；核心重启导致会话失效，游戏端提示重新连接，然后 SU 提交完整选定场景。Core 当前为内存状态，不具备 SQLite 持久恢复。
+冲突位置不自动热循环重试，新场景提交会清除冲突抑制并再尝试。Core 只把 acknowledged/desired 差集排入队列；旧在途批次确认实际状态后会立即为最新目标重新计算差分。删除最后一个贡献时生成 `release`，MC 仅在位置仍等于本绑定最后写入状态时清为空气。
+
+MC 将 owned、暂停状态、未完成批次与待发送撤销通知原子写入世界存档。Core 将绑定、场景缓存、desired、acknowledged、在途批次和撤销墓碑原子快照到 `core-state.json`。普通核心重启后可继续同一会话；MC 会话替换时由真实 owned 重新对账，SU 只需为新会话重提增量/全量快照。
 
 MC 按 tick 最多执行 256 项操作且预算约 2 ms，不包含批次日志文件 I/O 耗时。操作和区块保存都不具备全批原子性。MC 当前没有多在途序列窗口；sequence 用于诊断，幂等依赖 batch_id 和保留 ACK。
 
 ## 颜色增量（0.5.1）
 
-scene 可增加 mode="single"|"color"（默认 single）、palette=["stable"]（默认稳定完整方块），可选 all/full_cube/stone/wood/earth/terracotta/glass/metal/plants/lighting/functional/partial/fluids/concrete/wool/glazed_terracotta；多个分类为并集。colors 是每个三角形对应的 RGB 整数三元组、精确 block id 字符串（如 `"minecraft:stone"`）或 null，长度须等于 triangles；instance.color 同理。block id 须为已注册非空气原版方块，精确项绕过 nearest 与 exclude。缺失/空材质回退至 block。
+scene 可增加 mode="single"|"color"（默认 single）、palette=["stable"]（默认稳定建筑方块），可选 all/full_cube/stone/wood/earth/terracotta/glass/metal/concrete/wool/glazed_terracotta；多个分类为并集。colors 是每个三角形对应的 RGB 整数三元组、精确 block id 字符串（如 `"minecraft:stone"`）或 null，长度须等于 triangles；instance.color 同理。block id 须在共享建筑方块白名单中，精确项绕过 nearest 与 exclude。缺失/空材质回退至 block。
 
 mesh_colors={mesh_id:colors} 只替换已有网格的三角形颜色，不传几何。场景校验失败不提交颜色或 revision。几何、变换和比例不变时复用 cell→triangle 缓存，再计算方块差分。边界重叠采用第一个相交三角形；实例按 ID 排序，后者覆盖前者，删除后恢复剩余贡献。
 
-status 包含 palette_version、color_count、最多 32 条 color_matches（rgb、block、delta_e）。MC 接收器校验实际注册表的所有非空气原版方块，使用默认方块状态；放置前检查 canSurvive，放置后确认实际状态，不可放置的位置报告冲突。所有者仍保存 block_id，邻接连接形状变化可能产生冲突，尚未保存任意方块状态属性。
+status 包含 palette_version、color_count、最多 32 条 color_matches（rgb、block、delta_e）。MC 接收器用与核心相同的 297 项建筑方块白名单校验，排除 TNT、命令方块、基岩、液体、刷怪笼、功能/发光/随机刻/重力方块。放置前检查 canSurvive，放置后确认实际状态，不可放置的位置报告冲突。所有者仍保存 block_id，邻接连接形状变化可能产生冲突，尚未保存任意方块状态属性。
 
 status 新增 catalog_count（完整目录数量）、candidate_count（当前选择候选数）、palette_categories（id/label/count）。color_matches 新增 source，区分模型纹理、特殊纹理近似、生物群系染色近似和地图色近似。目录记录包含没有可见颜色的空气、屏障等，但 all 匹配集合只包含有代表色的条目。
 

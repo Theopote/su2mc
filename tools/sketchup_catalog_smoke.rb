@@ -108,9 +108,9 @@ module SU2MCCatalogSmoke
     elsif @stage == 2 && SU2MC.instance_variable_get(:@revision) >= 2
       @stage = 3
       checked_request('/v1/status') do |data|
-        raise 'Full catalog count differs' unless data['candidate_count'] == 1279 && data['catalog_count'] == 1286
+        raise 'Full catalog count differs' unless data['candidate_count'] == 297 && data['catalog_count'] == 1286
         raise 'Material edit recomputed geometry' unless data['metrics']['recomputed_instances'] == @recomputed
-        @checks << 'All-catalog selection: 1279 candidates across 1286 registry records'
+        @checks << 'Safe catalog selection: 297 candidates across 1286 registry records'
         @checks << 'MaterialsObserver automatically detected RGB edit; geometry reused'
       end
     elsif @stage == 3

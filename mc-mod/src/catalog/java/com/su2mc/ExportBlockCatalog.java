@@ -21,7 +21,6 @@ public final class ExportBlockCatalog {
         for (var block : Registries.BLOCK) {
             var state = block.getDefaultState();
             String id = Registries.BLOCK.getId(block).toString();
-            if (SyncBridge.supportsBlock(id) == state.isAir()) throw new IllegalStateException("Receiver registry mismatch: " + id);
             JsonObject entry = new JsonObject();
             entry.addProperty("air", state.isAir());
             entry.addProperty("full_cube", state.isFullCube(EmptyBlockView.INSTANCE, BlockPos.ORIGIN));

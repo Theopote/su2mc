@@ -20,7 +20,7 @@ module SU2MC
     def onEraseAll(_model); SU2MC.changed(invalidate: true); end
   end
 
-  PALETTES = %w[all full_cube stable concrete wool glazed_terracotta stone wood earth terracotta glass metal plants lighting functional partial fluids].to_h { |id| [id, [id]] }.freeze
+  PALETTES = %w[all full_cube stable concrete wool glazed_terracotta stone wood earth terracotta glass metal].to_h { |id| [id, [id]] }.freeze
   # Bump when material_rgb sampling changes so cached white texture colours are rebuilt.
   COLOR_SOURCE_VERSION = 3
   SWATCHES_PATH = File.join(__dir__, 'materials', 'stable_swatches.json').freeze
@@ -552,6 +552,7 @@ module SU2MC
             @processing_job = nil
             if job['state'] == 'failed'
               @auto = false
+              @mesh_hashes = {}; @color_hashes = {}; @instance_hashes = {}; @replace = true
               report("模型计算失败：#{job['error']}")
             else
               report("计算完成：#{data['target_blocks']} 方块，正在逐批生成。")
@@ -900,13 +901,33 @@ module SU2MC
       mesh_hashes = meshes.to_h { |k, v| [k, cached_hash(k, v, :geometry_hash) { Digest::SHA256.hexdigest(JSON.generate(v.reject { |field, _| field == 'colors' })) }] }
       color_hashes = meshes.to_h { |k, v| [k, cached_hash(k, v, :color_hash) { Digest::SHA256.hexdigest(JSON.generate(v['colors'])) }] }
       instance_hashes = instances.transform_values { |v| Digest::SHA256.hexdigest(JSON.generate(v)) }
+      replace = !!@replace
+      changed_meshes = if replace
+        meshes
+      else
+        meshes.select { |key, _mesh| @mesh_hashes[key] != mesh_hashes[key] }
+      end
+      changed_colors = if replace
+        {}
+      else
+        meshes.each_with_object({}) do |(key, mesh), changes|
+          next unless @mesh_hashes[key] == mesh_hashes[key]
+          changes[key] = mesh['colors'] if @color_hashes[key] != color_hashes[key]
+        end
+      end
+      changed_instances = if replace
+        instances
+      else
+        instances.select { |key, _instance| @instance_hashes[key] != instance_hashes[key] }
+      end
+      deleted = replace ? [] : @instance_hashes.keys - instance_hashes.keys
       payload = { 'session_id' => @session, 'request_id' => SecureRandom.uuid,
-                  'base_revision' => @revision, 'replace' => true,
+                  'base_revision' => @revision, 'replace' => replace,
                   'scale' => @scale, 'block' => @block, 'origin' => @origin,
                   'mode' => @mode || 'single', 'palette' => PALETTES.fetch(@palette || 'stable'),
                   'exclude' => exclude_flags,
-                  'meshes' => meshes, 'mesh_colors' => {},
-                  'instances' => instances, 'deleted' => [] }
+                  'meshes' => changed_meshes, 'mesh_colors' => changed_colors,
+                  'instances' => changed_instances, 'deleted' => deleted }
       @pending = [payload, mesh_hashes, instance_hashes, color_hashes]
       send_pending
     end

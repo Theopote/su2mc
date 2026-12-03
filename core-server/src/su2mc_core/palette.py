@@ -1290,4 +1290,29 @@ CATALOG = {
     'minecraft:zombie_wall_head': {'rgb': (81, 62, 51), 'categories': ['all', 'functional', 'partial'], 'source': 'special_texture_approx', 'full_cube': False, 'falling': False, 'fluid': False, 'light': 0, 'air': False, 'random_ticks': False},
 }
 PALETTE = {block: entry['rgb'] for block, entry in CATALOG.items() if entry['rgb'] is not None}
-CATEGORY_BLOCKS = {category: tuple(block for block in PALETTE if category in CATALOG[block]['categories']) for category in CATEGORY_LABELS}
+SAFE_BUILDING_CATEGORIES = frozenset(('concrete', 'wool', 'glazed_terracotta', 'stone', 'wood', 'earth', 'terracotta', 'glass', 'metal'))
+UNSAFE_BLOCKS = frozenset((
+    'minecraft:barrier', 'minecraft:bedrock', 'minecraft:command_block',
+    'minecraft:chain_command_block', 'minecraft:repeating_command_block',
+    'minecraft:jigsaw', 'minecraft:lava', 'minecraft:moving_piston',
+    'minecraft:spawner', 'minecraft:structure_block', 'minecraft:structure_void',
+    'minecraft:tnt', 'minecraft:water',
+))
+BLOCK_ALLOWLIST = frozenset(
+    block for block, entry in CATALOG.items()
+    if block in PALETTE
+    and not entry['air']
+    and entry['full_cube']
+    and not entry['falling']
+    and not entry['fluid']
+    and not entry['random_ticks']
+    and entry['light'] == 0
+    and not {'functional', 'lighting', 'partial', 'fluids'}.intersection(entry['categories'])
+    and SAFE_BUILDING_CATEGORIES.intersection(entry['categories'])
+    and block not in UNSAFE_BLOCKS
+)
+CATEGORY_BLOCKS = {
+    category: tuple(block for block in PALETTE
+                    if block in BLOCK_ALLOWLIST and category in CATALOG[block]['categories'])
+    for category in CATEGORY_LABELS
+}

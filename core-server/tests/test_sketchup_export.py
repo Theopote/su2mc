@@ -30,11 +30,11 @@ class SketchUpExportTests(unittest.TestCase):
 
     def test_real_cube_move_overlap_and_delete(self):
         self.assertEqual(len(self.apply('initial')),26)
-        self.assertEqual(len(self.apply('moved')),26)
+        self.assertEqual(len(self.apply('moved')),52)
         self.assertEqual(self.engine.metrics['mesh_uploads'],1)
-        self.assertEqual(len(self.apply('overlap')),26)
-        self.assertEqual(len(self.apply('remaining')),26)
-        self.assertEqual(len(self.engine.acknowledged),52)
+        self.assertEqual(self.apply('overlap'),[])
+        self.assertEqual(self.apply('remaining'),[])
+        self.assertEqual(len(self.engine.acknowledged),26)
 
     def test_global_origin_maps_to_picked_anchor_without_recentering(self):
         self.apply('initial')

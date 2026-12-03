@@ -16,18 +16,12 @@ class LargeModels(unittest.TestCase):
         self.engine=Engine(); self.engine.bind({'world_id':'large','session_id':'s','dimension':'minecraft:overworld','anchor':[0,80,0]})
     def scene(self,**updates):
         return {'session_id':'s','request_id':'large','base_revision':0,'replace':True,'scale':1,'origin':[0,0,0], 'block':'minecraft:stone','meshes':{'cube':cube()},'instances':{'one':instance(600)},**updates}
-    def test_more_than_100000_voxels_and_outside_old_anchor_box(self):
+    def test_more_than_100000_voxels_is_rejected_atomically(self):
         mesh={'vertices':[[0,0,0],[400,0,0],[400,300,0],[0,300,0]],'triangles':[[0,1,2],[0,2,3]]}
-        self.engine.scene(self.scene(meshes={'cube':mesh}))
-        self.assertEqual(self.engine.status()['target_blocks'],120000)
-        self.assertEqual(max(p[0] for p in self.engine.desired),999)
-        batches=0
-        while (batch:=self.engine.batch('s'))['type']=='batch':
-            self.assertLessEqual(len(batch['operations']),512)
-            self.engine.ack({'session_id':'s','batch_id':batch['batch_id'],'results':['skipped']*len(batch['operations'])})
-            batches+=1
-        self.assertEqual(batches,235)
-        self.assertEqual(self.engine.status()['skipped'],120000)
+        with self.assertRaisesRegex(ValueError,'target limit'):
+            self.engine.scene(self.scene(meshes={'cube':mesh}))
+        self.assertEqual(self.engine.status()['target_blocks'],0)
+        self.assertEqual(self.engine.revision,0)
     def test_mesh_and_instance_totals_no_longer_have_preview_caps(self):
         validate_mesh({'vertices':[[0,0,0]]*150001,'triangles':[[0,1,2]]*50001})
         self.engine.scene(self.scene(instances={str(i):instance() for i in range(1001)}))

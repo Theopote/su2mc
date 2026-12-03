@@ -168,14 +168,54 @@ def main():
              'PALETTE_VERSION = "vanilla-26.3-full-catalog-v1"',
              f'CATEGORY_LABELS = {CATEGORY_LABELS!r}', 'CATALOG = {']
     lines.extend(f'    {block!r}: {entry!r},' for block,entry in catalog.items())
-    lines.extend(['}', "PALETTE = {block: entry['rgb'] for block, entry in CATALOG.items() if entry['rgb'] is not None}",
-                  "CATEGORY_BLOCKS = {category: tuple(block for block in PALETTE if category in CATALOG[block]['categories']) for category in CATEGORY_LABELS}", ''])
+    safe_categories = {'concrete', 'wool', 'glazed_terracotta', 'stone', 'wood', 'earth', 'terracotta', 'glass', 'metal'}
+    unsafe_blocks = {
+        'minecraft:barrier', 'minecraft:bedrock', 'minecraft:command_block',
+        'minecraft:chain_command_block', 'minecraft:repeating_command_block',
+        'minecraft:jigsaw', 'minecraft:lava', 'minecraft:moving_piston',
+        'minecraft:spawner', 'minecraft:structure_block', 'minecraft:structure_void',
+        'minecraft:tnt', 'minecraft:water',
+    }
+    allowlist = {
+        block for block, entry in catalog.items()
+        if entry['rgb'] is not None
+        and entry['full_cube'] and not entry['air'] and not entry['falling']
+        and not entry['fluid'] and not entry['random_ticks'] and entry['light'] == 0
+        and not {'functional', 'lighting', 'partial', 'fluids'}.intersection(entry['categories'])
+        and safe_categories.intersection(entry['categories'])
+        and block not in unsafe_blocks
+    }
+    lines.extend([
+        '}',
+        "PALETTE = {block: entry['rgb'] for block, entry in CATALOG.items() if entry['rgb'] is not None}",
+        f"SAFE_BUILDING_CATEGORIES = frozenset({tuple(sorted(safe_categories))!r})",
+        f"UNSAFE_BLOCKS = frozenset({tuple(sorted(unsafe_blocks))!r})",
+        "BLOCK_ALLOWLIST = frozenset(",
+        "    block for block, entry in CATALOG.items()",
+        "    if block in PALETTE",
+        "    and not entry['air']",
+        "    and entry['full_cube']",
+        "    and not entry['falling']",
+        "    and not entry['fluid']",
+        "    and not entry['random_ticks']",
+        "    and entry['light'] == 0",
+        "    and not {'functional', 'lighting', 'partial', 'fluids'}.intersection(entry['categories'])",
+        "    and SAFE_BUILDING_CATEGORIES.intersection(entry['categories'])",
+        "    and block not in UNSAFE_BLOCKS",
+        ")",
+        "CATEGORY_BLOCKS = {",
+        "    category: tuple(block for block in PALETTE",
+        "                    if block in BLOCK_ALLOWLIST and category in CATALOG[block]['categories'])",
+        "    for category in CATEGORY_LABELS",
+        "}",
+        '',
+    ])
     output.write_text('\n'.join(lines), encoding='utf-8')
     print(f'Registered {len(catalog)} blocks; {len(palette)} colored candidates; {len(catalog)-len(palette)} non-colorable records')
     print({category:sum(category in catalog[b]['categories'] for b in palette) for category in CATEGORY_LABELS})
     print('Fallbacks:', {source:sum(c['source']==source for c in catalog.values()) for source in {c['source'] for c in catalog.values()}})
     swatches = {block: list(entry['rgb']) for block, entry in catalog.items()
-                if entry['rgb'] is not None and 'stable' in entry['categories']}
+                if block in allowlist}
     swatch_path = ROOT / 'su-plugin' / 'su2mc' / 'materials' / 'stable_swatches.json'
     swatch_path.parent.mkdir(parents=True, exist_ok=True)
     swatch_path.write_text(json.dumps({
@@ -184,5 +224,8 @@ def main():
         'blocks': swatches,
     }, ensure_ascii=False, separators=(',', ':')), encoding='utf-8')
     print(f'Stable swatches: {len(swatches)} -> {swatch_path}')
+    java_allowlist = ROOT/'mc-mod/src/main/resources/su2mc-safe-blocks.txt'
+    java_allowlist.parent.mkdir(parents=True, exist_ok=True)
+    java_allowlist.write_text('\n'.join(sorted(allowlist))+'\n', encoding='utf-8')
 
 if __name__ == '__main__': main()

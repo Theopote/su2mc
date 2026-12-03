@@ -1,11 +1,14 @@
 import copy
 import json
 import math
+import tempfile
 import threading
 import unittest
 import urllib.error
 import urllib.request
 from http.server import ThreadingHTTPServer
+from pathlib import Path
+from unittest.mock import patch
 
 from su2mc_core.engine import BLOCKS, Conflict, Engine, IDENTITY
 from su2mc_core.geometry import intersects, voxelize
@@ -92,18 +95,19 @@ class EngineTests(unittest.TestCase):
         self.initial(); self.drain()
         self.engine.scene(self.scene(instances={"a":instance(5)}))
         ops=self.drain()
-        self.assertEqual({(o["op"],tuple(o["pos"])) for o in ops},{("set",(5,80,-1))})
+        self.assertEqual({(o["op"],tuple(o["pos"])) for o in ops},
+                         {("set",(5,80,-1)),("release",(0,80,-1))})
         self.assertEqual(self.engine.metrics["mesh_uploads"],1)
 
     def test_overlapping_instance_delete_preserves_other(self):
         self.engine.scene(self.scene(meshes={"cube":cube()},instances={"a":instance(),"b":instance()}))
         self.drain()
         self.engine.scene(self.scene(deleted=["a"]))
-        self.assertEqual(len(self.drain()),1)
-        self.assertEqual(len(self.engine.acknowledged),1)
-        self.engine.scene(self.scene(deleted=["b"]))
         self.assertEqual(self.drain(),[])
         self.assertEqual(len(self.engine.acknowledged),1)
+        self.engine.scene(self.scene(deleted=["b"]))
+        self.assertEqual(self.drain(),[{"pos":[0,80,-1],"op":"release"}])
+        self.assertEqual(self.engine.acknowledged,{})
 
     def test_duplicate_request_and_batch_ack_are_idempotent(self):
         payload=self.initial(); self.engine.scene(payload)
@@ -122,7 +126,7 @@ class EngineTests(unittest.TestCase):
         self.assertEqual(self.engine.batch("session"),batch)
         self.engine.ack({"session_id":"session","batch_id":batch["batch_id"],"results":["ok"]})
         self.drain()
-        self.assertEqual(set(self.engine.acknowledged),{(0,80,-1),(2,80,-1)})
+        self.assertEqual(self.engine.acknowledged,{(2,80,-1):"minecraft:white_concrete"})
 
     def test_conflict_is_not_retried_in_hot_loop(self):
         self.initial(); batch=self.engine.batch("session")
@@ -150,15 +154,26 @@ class EngineTests(unittest.TestCase):
         self.assertEqual(self.engine.revision,0)
         self.assertFalse(self.engine.computing.locked())
 
+    def test_engine_applies_voxel_and_target_limits_atomically(self):
+        with patch('su2mc_core.engine.MAX_VOXEL_WORK', 10):
+            with self.assertRaisesRegex(ValueError, 'work limit'):
+                self.engine.scene(self.scene(meshes={"cube":cube(100)},instances={"a":instance()}))
+        self.assertEqual(self.engine.revision,0)
+        self.assertFalse(self.engine.computing.locked())
+        with patch('su2mc_core.engine.MAX_TARGET_BLOCKS', 0):
+            with self.assertRaisesRegex(ValueError, 'target limit'):
+                self.engine.scene(self.scene(meshes={"cube":cube()},instances={"a":instance()}))
+        self.assertEqual(self.engine.revision,0)
+
     def test_outdated_session_and_revision_rejected(self):
         self.initial()
         with self.assertRaises(Conflict): self.engine.scene(self.scene(base_revision=0))
         with self.assertRaises(Conflict): self.engine.batch("old-session")
 
-    def test_repeated_stamp_requeues_without_recomputing(self):
+    def test_repeated_stamp_is_idle_without_recomputing(self):
         self.initial(); self.drain(); before=dict(self.engine.metrics)
         self.engine.scene(self.scene())
-        self.assertEqual(len(self.drain()),1)
+        self.assertEqual(self.drain(),[])
         self.assertEqual(self.engine.metrics["recomputed_instances"],before["recomputed_instances"])
 
     def test_changing_block_reuses_geometry(self):
@@ -167,6 +182,47 @@ class EngineTests(unittest.TestCase):
         self.engine.scene(self.scene(block='minecraft:stone'))
         self.assertEqual(self.drain()[0]['block'],'minecraft:stone')
         self.assertEqual(self.engine.metrics['recomputed_instances'],before)
+
+    def test_failed_position_is_retried_only_by_new_scene_submission(self):
+        self.initial()
+        batch=self.engine.batch("session")
+        self.engine.ack({"session_id":"session","batch_id":batch["batch_id"],"results":["conflict"]})
+        self.assertEqual(self.engine.batch("session")["type"],"idle")
+        self.engine.scene(self.scene())
+        self.assertEqual(len(self.engine.batch("session")["operations"]),1)
+
+    def test_core_state_and_inflight_batch_survive_restart(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "core-state.json"
+            first = Engine(state_path=path)
+            first.bind(self.binding)
+            data = self.scene(meshes={"cube":cube()},instances={"a":instance()})
+            data["session_id"] = "session"
+            first.scene(data)
+            batch = first.batch("session")
+
+            restored = Engine(state_path=path)
+            self.assertEqual(restored.desired, {(0,80,-1):"minecraft:white_concrete"})
+            self.assertEqual(restored.batch("session"), batch)
+            restored.ack({"session_id":"session","batch_id":batch["batch_id"],"results":["ok"]})
+            self.assertEqual(restored.acknowledged, restored.desired)
+
+    def test_undo_is_not_recreated_by_scene_or_reconnect(self):
+        self.initial()
+        self.drain()
+        self.engine.undo({"session_id":"session","positions":[[0,80,-1]]})
+        self.assertEqual(self.engine.desired,{})
+        self.engine.scene(self.scene())
+        self.assertEqual(self.drain(),[])
+        self.engine.bind({**self.binding,"session_id":"replacement"})
+        self.engine.scene({
+            **self.scene(meshes={"cube":cube()},instances={"a":instance()}),
+            "session_id":"replacement",
+            "base_revision":0,
+            "replace":True,
+        })
+        self.assertEqual(self.engine.desired,{})
+        self.assertEqual(self.engine.batch("replacement")["type"],"idle")
 
     def test_incremental_matches_fresh_for_rotation_scaling_and_delete(self):
         self.initial(); self.drain()

@@ -11,6 +11,138 @@ from pathlib import Path
 from .engine import Conflict
 from .lifecycle import process_alive
 
+MAX_UPLOAD_BYTES = 64 * 1024 * 1024
+MAX_UPLOAD_PARTS = 1024
+
+
+class StreamJsonReader:
+    def __init__(self, stream):
+        self.stream = stream
+        self.buffer = ""
+        self.offset = 0
+
+    def _fill(self):
+        if self.offset < len(self.buffer):
+            return True
+        self.buffer = self.stream.read(65536)
+        self.offset = 0
+        return bool(self.buffer)
+
+    def peek(self):
+        return self.buffer[self.offset] if self._fill() else ""
+
+    def take(self):
+        value = self.peek()
+        if value:
+            self.offset += 1
+        return value
+
+    def whitespace(self):
+        while self.peek() and self.peek().isspace():
+            self.take()
+
+    def expect(self, expected):
+        self.whitespace()
+        if self.take() != expected:
+            raise ValueError(f"Expected {expected!r} in scene JSON")
+
+    def value(self):
+        self.whitespace()
+        first = self.peek()
+        if not first:
+            raise ValueError("Incomplete scene JSON")
+        if first in ("{", "["):
+            opener = self.take()
+            depth = 1
+            pieces = [opener]
+            quoted = False
+            escaped = False
+            while depth:
+                char = self.take()
+                if not char:
+                    raise ValueError("Incomplete scene JSON")
+                pieces.append(char)
+                if quoted:
+                    if escaped:
+                        escaped = False
+                    elif char == "\\":
+                        escaped = True
+                    elif char == '"':
+                        quoted = False
+                elif char == '"':
+                    quoted = True
+                elif char in ("{", "["):
+                    depth += 1
+                elif char in ("}", "]"):
+                    depth -= 1
+            return json.loads("".join(pieces))
+        if first == '"':
+            pieces = [self.take()]
+            escaped = False
+            while True:
+                char = self.take()
+                if not char:
+                    raise ValueError("Incomplete JSON string")
+                pieces.append(char)
+                if escaped:
+                    escaped = False
+                elif char == "\\":
+                    escaped = True
+                elif char == '"':
+                    break
+            return json.loads("".join(pieces))
+        pieces = []
+        while self.peek() and self.peek() not in ",]} \t\r\n":
+            pieces.append(self.take())
+        return json.loads("".join(pieces))
+
+    def object_values(self):
+        self.expect("{")
+        result = {}
+        self.whitespace()
+        if self.peek() == "}":
+            self.take()
+            return result
+        while True:
+            key = self.value()
+            if not isinstance(key, str):
+                raise ValueError("JSON object key must be a string")
+            self.expect(":")
+            result[key] = self.value()
+            self.whitespace()
+            delimiter = self.take()
+            if delimiter == "}":
+                return result
+            if delimiter != ",":
+                raise ValueError("Invalid scene JSON object")
+
+    def scene(self):
+        self.expect("{")
+        result = {}
+        self.whitespace()
+        if self.peek() == "}":
+            self.take()
+            return result
+        while True:
+            key = self.value()
+            if not isinstance(key, str):
+                raise ValueError("Scene field name must be a string")
+            self.expect(":")
+            result[key] = self.object_values() if key in ("meshes", "instances", "mesh_colors") else self.value()
+            self.whitespace()
+            delimiter = self.take()
+            if delimiter == "}":
+                self.whitespace()
+                if self.peek():
+                    raise ValueError("Trailing scene JSON data")
+                return result
+            if delimiter != ",":
+                raise ValueError("Invalid scene JSON object")
+
+
+def load_scene(stream):
+    return StreamJsonReader(stream).scene()
+
 
 def cleanup_abandoned(root):
     # Only remove directories bearing our marker, older than a day, whose
@@ -40,6 +172,7 @@ class SceneUploads:
         self.path=self.directory/'scene.json'
         self.identity=None
         self.hashes=[]
+        self.total_bytes=0
         self.started=False
 
     def close(self):
@@ -57,13 +190,20 @@ class SceneUploads:
                     raise Conflict('Scene computing; retry shortly')
                 if index!=0: raise Conflict('Upload restarted; resend from segment zero')
                 self.identity=identity; self.hashes=[]; self.started=False
+                self.total_bytes=0
                 self.path.write_bytes(b'')
             fingerprint=hashlib.sha256(text.encode('utf-8')).hexdigest()
             if index<len(self.hashes):
                 if fingerprint!=self.hashes[index]: raise Conflict('Scene segment changed')
             elif index==len(self.hashes) and not self.started:
-                with self.path.open('ab') as stream: stream.write(text.encode('utf-8'))
+                encoded=text.encode('utf-8')
+                if self.total_bytes+len(encoded)>MAX_UPLOAD_BYTES:
+                    raise ValueError(f'Scene upload exceeds {MAX_UPLOAD_BYTES//1024//1024} MiB')
+                if len(self.hashes)>=MAX_UPLOAD_PARTS:
+                    raise ValueError(f'Scene upload exceeds {MAX_UPLOAD_PARTS} parts')
+                with self.path.open('ab') as stream: stream.write(encoded)
                 self.hashes.append(fingerprint)
+                self.total_bytes+=len(encoded)
             else: raise Conflict('Scene segments must arrive in order')
             return {'received':index}
 
@@ -73,7 +213,12 @@ class SceneUploads:
         with self.lock:
             if identity!=self.identity or type(data['parts']) is not int or data['parts']!=len(self.hashes) or not self.hashes:
                 raise Conflict('Scene upload incomplete')
-            if not self.started:
+            job=self.engine.scene_job
+            if not self.started or (
+                job and job.get('state')=='failed'
+                and job.get('session_id')==identity[0]
+                and job.get('request_id')==identity[1]
+            ):
                 self.started=True
                 self.engine.scene_job={'session_id':identity[0],'request_id':identity[1],'state':'computing'}
                 threading.Thread(target=self.compute,args=(identity,),name='su2mc-voxelize',daemon=True).start()
@@ -81,7 +226,7 @@ class SceneUploads:
 
     def compute(self,identity):
         try:
-            with self.path.open(encoding='utf-8') as stream: data=json.load(stream)
+            with self.path.open(encoding='utf-8') as stream: data=load_scene(stream)
             if (data['session_id'],data['request_id'])!=identity: raise ValueError('Scene identity mismatch')
             self.engine.scene(data)
             state={'state':'complete'}

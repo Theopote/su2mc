@@ -5,17 +5,22 @@ from itertools import islice
 import copy
 import hashlib
 import json
+import os
 import threading
 import uuid
 import time
+from pathlib import Path
 
 from .geometry import validate_mesh, vector, voxelize
 from .colors import FAMILIES, DEFAULT_PALETTE, candidates, nearest, normalize_exclude, rgb, color_or_block
-from .palette import PALETTE, PALETTE_VERSION, CATALOG, CATEGORY_LABELS, CATEGORY_BLOCKS
+from .palette import PALETTE, PALETTE_VERSION, CATALOG, CATEGORY_LABELS, CATEGORY_BLOCKS, BLOCK_ALLOWLIST
 from .reverse import mesh_area
 
 IDENTITY = [1,0,0,0, 0,1,0,0, 0,0,1,0, 0,0,0,1]
-BLOCKS = {block for block, entry in CATALOG.items() if not entry['air']}
+BLOCKS = set(BLOCK_ALLOWLIST)
+MAX_VOXEL_WORK = 2_000_000
+MAX_CONTRIBUTION_CELLS = 1_000_000
+MAX_TARGET_BLOCKS = 100_000
 
 
 class Conflict(ValueError):
@@ -34,7 +39,7 @@ def position(value):
 
 
 class Engine:
-    def __init__(self, clock=None):
+    def __init__(self, clock=None, state_path=None):
         self.clock = clock or time.monotonic
         self.last_mc_seen = None
         self.reverse_job = None
@@ -54,6 +59,8 @@ class Engine:
         self.dispatch_order = deque()
         self.scene_job = None
         self.remaining = set()
+        self.blocked = set()
+        self.revoked = set()
         self.skipped = 0
         self.inflight = None
         self.sequence = 0
@@ -65,6 +72,87 @@ class Engine:
         self.exclude = ()
         self.candidate_count = len(candidates(DEFAULT_PALETTE))
         self.metrics = {"mesh_uploads": 0, "recomputed_instances": 0, "applied": 0}
+        self.state_path = Path(state_path) if state_path else None
+        if self.state_path and self.state_path.exists():
+            self.restore()
+
+    @staticmethod
+    def _encode_positions(value):
+        return [[list(position), item] for position, item in value.items()]
+
+    @staticmethod
+    def _decode_positions(value):
+        return {position(item[0]): item[1] for item in value}
+
+    def persist(self):
+        if not self.state_path:
+            return
+        value = {
+            "format": 1,
+            "binding": self.binding,
+            "revision": self.revision,
+            "meshes": self.meshes,
+            "instances": self.instances,
+            "contributions": {
+                key: self._encode_positions(cells)
+                for key, cells in self.contributions.items()
+            },
+            "settings": list(self.settings) if self.settings else None,
+            "desired": self._encode_positions(self.desired),
+            "acknowledged": self._encode_positions(self.acknowledged),
+            "conflicts": self._encode_positions(self.conflicts),
+            "blocked": [list(item) for item in self.blocked],
+            "revoked": [list(item) for item in self.revoked],
+            "inflight": self.inflight,
+            "sequence": self.sequence,
+            "ready": self.ready,
+            "last_request": self.last_request,
+            "last_ack": self.last_ack,
+            "metrics": self.metrics,
+            "exclude": list(self.exclude),
+            "candidate_count": self.candidate_count,
+            "color_count": self.color_count,
+            "color_matches": self.color_matches,
+        }
+        self.state_path.parent.mkdir(parents=True, exist_ok=True)
+        temporary = self.state_path.with_suffix(self.state_path.suffix + ".tmp")
+        temporary.write_text(json.dumps(
+            value, ensure_ascii=False, allow_nan=False, separators=(",", ":")
+        ), encoding="utf-8")
+        os.replace(temporary, self.state_path)
+
+    def restore(self):
+        value = json.loads(self.state_path.read_text("utf-8"))
+        if value.get("format") != 1:
+            raise ValueError("Unsupported core state format")
+        self.binding = value.get("binding")
+        if self.binding:
+            self.binding["anchor"] = [int(item) for item in self.binding["anchor"]]
+        self.revision = int(value.get("revision", 0))
+        self.meshes = value.get("meshes", {})
+        self.instances = value.get("instances", {})
+        self.contributions = {
+            key: self._decode_positions(cells)
+            for key, cells in value.get("contributions", {}).items()
+        }
+        settings = value.get("settings")
+        self.settings = tuple(settings) if settings is not None else None
+        self.desired = self._decode_positions(value.get("desired", []))
+        self.acknowledged = self._decode_positions(value.get("acknowledged", []))
+        self.conflicts = self._decode_positions(value.get("conflicts", []))
+        self.blocked = {position(item) for item in value.get("blocked", [])}
+        self.revoked = {position(item) for item in value.get("revoked", [])}
+        self.inflight = value.get("inflight")
+        self.sequence = int(value.get("sequence", 0))
+        self.ready = bool(value.get("ready", False))
+        self.last_request = tuple(value["last_request"]) if value.get("last_request") else None
+        self.last_ack = tuple(value["last_ack"]) if value.get("last_ack") else None
+        self.metrics = {**self.metrics, **value.get("metrics", {})}
+        self.exclude = tuple(value.get("exclude", ()))
+        self.candidate_count = int(value.get("candidate_count", self.candidate_count))
+        self.color_count = int(value.get("color_count", 0))
+        self.color_matches = value.get("color_matches", [])
+        self.requeue()
 
     def bind(self, data):
         anchor = position(data["anchor"])
@@ -87,6 +175,11 @@ class Engine:
                 return self.status()
             if self.computing.locked():
                 raise Conflict("Scene computing; retry binding shortly")
+            previous = self.binding
+            revoked = set(self.revoked)
+            same_target = previous and (
+                previous["world_id"], previous["dimension"], previous["anchor"]
+            ) == (world, dimension, list(anchor))
             self.last_mc_seen = self.clock()
             self.binding = {"session_id": session, "world_id": world, "dimension": dimension, "anchor": list(anchor)}
             self.reverse_job = None
@@ -97,9 +190,12 @@ class Engine:
             self.desired, self.acknowledged, self.conflicts = {}, states, {}
             self.inflight, self.sequence, self.ready = None, 0, False
             self.remaining, self.skipped = set(), 0
+            self.blocked.clear()
+            self.revoked = revoked if same_target else set()
             self.dispatch_order.clear()
             self.color_matches, self.color_count = [], 0
             self.exclude = ()
+            self.persist()
             return self.status()
 
     def check(self, session):
@@ -113,6 +209,7 @@ class Engine:
             if self.last_request and data["request_id"] == self.last_request[0]:
                 if fingerprint != self.last_request[1]:
                     raise Conflict("Request ID reused with different content")
+                self.persist()
                 return self.status()
             if type(data["base_revision"]) is not int or data["base_revision"] != self.revision:
                 raise Conflict("Scene revision mismatch; synchronize selection again")
@@ -169,7 +266,7 @@ class Engine:
             old_hashes = {key: digest({'vertices':mesh['vertices'], 'triangles':mesh['triangles']}) for key,mesh in old_meshes.items()}
             settings = (scale, origin)
             contributions = {}
-            budget = None
+            budget = [MAX_VOXEL_WORK]
             recomputed = 0
             contribution_count = 0
             for key, instance in sorted(instances.items()):
@@ -186,6 +283,8 @@ class Engine:
                     contributions[key] = voxelize(meshes[mesh_id], instance["transform"], scale, origin, anchor, budget, with_triangles=True)
                     recomputed += 1
                 contribution_count += len(contributions[key])
+                if contribution_count > MAX_CONTRIBUTION_CELLS:
+                    raise ValueError(f'Model contribution limit exceeded ({MAX_CONTRIBUTION_CELLS:,} cells)')
             desired = {}
             matches = {}
             for key, cells in contributions.items():
@@ -217,6 +316,9 @@ class Engine:
                             matches[source] = {'rgb':list(source), 'block':mapped, 'delta_e':round(distance, 3), 'source':CATALOG[mapped]['source']}
                         triangle_blocks.append(matches[source]['block'])
                     desired.update((p, triangle_blocks[triangle]) for p,triangle in cells.items())
+            desired = {p: block for p, block in desired.items() if p not in self.revoked}
+            if len(desired) > MAX_TARGET_BLOCKS:
+                raise ValueError(f'Model target limit exceeded ({MAX_TARGET_BLOCKS:,} blocks)')
             with self.lock:
                 self.check(data["session_id"])
                 self.meshes = {i["mesh_id"]: meshes[i["mesh_id"]] for i in instances.values()}
@@ -228,15 +330,16 @@ class Engine:
                 self.color_matches = [matches[color] for color in sorted(
                     matches, key=lambda key: (0, key) if isinstance(key, str) else (1, key))[:32]]
                 self.revision += 1
-                self.remaining = set(desired)
-                self.dispatch_order = deque(sorted(desired, key=lambda p:(p[0]//16,p[2]//16,p[1],p[0],p[2])))
                 self.skipped = 0
                 self.ready = True
                 # Retry conflicts on an explicit new scene revision, never in a hot loop.
                 self.conflicts.clear()
+                self.blocked.clear()
+                self.requeue()
                 self.last_request = (data["request_id"], fingerprint)
                 self.metrics["mesh_uploads"] += len(uploads)
                 self.metrics["recomputed_instances"] += recomputed
+                self.persist()
                 return self.status()
         finally:
             self.computing.release()
@@ -245,6 +348,24 @@ class Engine:
         with self.lock:
             self.check(data['session_id'])
             self.last_mc_seen = self.clock()
+            return self.status()
+
+    def undo(self, data):
+        with self.lock:
+            self.check(data["session_id"])
+            positions = data.get("positions")
+            if not isinstance(positions, list) or not positions:
+                raise ValueError("Undo positions must be a non-empty list")
+            revoked = {position(item) for item in positions}
+            self.revoked.update(revoked)
+            for item in revoked:
+                self.desired.pop(item, None)
+                self.acknowledged.pop(item, None)
+                self.conflicts.pop(item, None)
+                self.blocked.discard(item)
+            self.requeue()
+            self.last_mc_seen = self.clock()
+            self.persist()
             return self.status()
 
     def batch(self, session):
@@ -256,7 +377,11 @@ class Engine:
             operations = []
             if self.ready:
                 for p in list(islice(self.dispatch_order,512)):
-                    operation = {"pos": list(p), "op": "set", "block": self.desired[p]}
+                    operation = {"pos": list(p)}
+                    if p in self.desired:
+                        operation.update(op="set", block=self.desired[p])
+                    else:
+                        operation["op"] = "release"
                     operations.append(operation)
                     if len(operations) == 512:
                         break
@@ -266,6 +391,7 @@ class Engine:
             self.sequence += 1
             self.inflight = {"type": "batch", "batch_id": str(uuid.uuid4()), "sequence": self.sequence,
                              "session_id": session, "revision": self.revision, "operations": operations}
+            self.persist()
             return copy.deepcopy(self.inflight)
 
     def ack(self, data):
@@ -276,6 +402,7 @@ class Engine:
             if self.last_ack and data["batch_id"] == self.last_ack[0]:
                 if fingerprint != self.last_ack[1]:
                     raise Conflict("ACK changed")
+                self.persist()
                 return self.status()
             if not self.inflight or self.inflight["batch_id"] != data["batch_id"]:
                 raise Conflict("Unknown batch")
@@ -285,21 +412,23 @@ class Engine:
                 raise ValueError("One ok/skipped/conflict result required for every operation")
             for op, result in zip(operations, results):
                 p = tuple(op["pos"])
-                current = self.inflight["revision"] == self.revision
-                if current:
-                    self.remaining.discard(p)
                 if result == "ok":
                     if op["op"] == "release":
                         self.acknowledged.pop(p, None)
                     else:
                         self.acknowledged[p] = op["block"]
                     self.metrics["applied"] += 1
-                elif current and result == "skipped":
+                    self.blocked.discard(p)
+                elif result == "skipped":
                     self.skipped += 1
-                elif current:
+                    self.blocked.add(p)
+                else:
                     self.conflicts[p] = "Location unavailable or block placement failed"
+                    self.blocked.add(p)
             self.last_ack = (data["batch_id"], fingerprint)
             self.inflight = None
+            self.requeue()
+            self.persist()
             return self.status()
 
     def ack_next(self, data):
@@ -308,6 +437,22 @@ class Engine:
         with self.lock:
             status = self.ack(data)
             return {**status, 'next': self.batch(data['session_id'])}
+
+    def requeue(self):
+        inflight_positions = set()
+        if self.inflight:
+            inflight_positions = {tuple(op["pos"]) for op in self.inflight["operations"]}
+        changed = {
+            p for p, block in self.desired.items()
+            if self.acknowledged.get(p) != block
+        }
+        changed.update(p for p in self.acknowledged if p not in self.desired)
+        changed.difference_update(self.blocked)
+        changed.difference_update(inflight_positions)
+        self.remaining = changed
+        self.dispatch_order = deque(sorted(
+            changed,
+            key=lambda p:(p[0]//16,p[2]//16,p[1],p[0],p[2])))
 
     def reverse_upload(self, data):
         session = data['session_id']

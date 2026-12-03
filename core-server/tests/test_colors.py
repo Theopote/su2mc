@@ -1,6 +1,9 @@
+import json
 import unittest
+from pathlib import Path
 from su2mc_core.colors import nearest, to_lab, rgb, candidates
-from su2mc_core.palette import PALETTE, CATALOG, CATEGORY_BLOCKS
+from su2mc_core.colors import color_or_block
+from su2mc_core.palette import PALETTE, CATALOG, CATEGORY_BLOCKS, BLOCK_ALLOWLIST
 import test_engine
 from test_engine import cube, instance
 
@@ -16,19 +19,21 @@ class ColorMathTests(unittest.TestCase):
         self.assertEqual(len(CATALOG), 1286)
         self.assertEqual(len(PALETTE), 1279)
         for block, color in PALETTE.items():
+            if block not in BLOCK_ALLOWLIST:
+                continue
             mapped, distance = nearest(color, ('all',))
             self.assertEqual(PALETTE[mapped], color)
             self.assertAlmostEqual(distance, 0)
         self.assertTrue(nearest((255,0,0), ('wool',))[0].endswith('_wool'))
 
     def test_categories_cover_all_and_exclude_invisible(self):
-        self.assertEqual(set(candidates(('all',))), set(PALETTE))
+        self.assertEqual(set(candidates(('all',))), set(BLOCK_ALLOWLIST))
         self.assertIn('minecraft:oak_planks', CATEGORY_BLOCKS['wood'])
         self.assertIn('minecraft:stone', CATEGORY_BLOCKS['stone'])
         self.assertIn('minecraft:glass', CATEGORY_BLOCKS['glass'])
-        self.assertIn('minecraft:water', CATEGORY_BLOCKS['fluids'])
-        self.assertIn('minecraft:oak_leaves', CATEGORY_BLOCKS['plants'])
-        self.assertIn('minecraft:sea_lantern', CATEGORY_BLOCKS['lighting'])
+        self.assertNotIn('minecraft:water', candidates(('all',)))
+        self.assertNotIn('minecraft:oak_leaves', candidates(('all',)))
+        self.assertNotIn('minecraft:sea_lantern', candidates(('all',)))
         for block in candidates(('stable',)):
             entry=CATALOG[block]
             self.assertTrue(entry['full_cube'])
@@ -36,6 +41,25 @@ class ColorMathTests(unittest.TestCase):
         self.assertNotIn('minecraft:air', PALETTE)
         self.assertNotIn('minecraft:barrier', PALETTE)
         self.assertIsNone(CATALOG['minecraft:barrier']['rgb'])
+
+    def test_allowlist_excludes_dangerous_blocks_and_exact_colors(self):
+        dangerous = {
+            'minecraft:tnt', 'minecraft:command_block', 'minecraft:bedrock',
+            'minecraft:lava', 'minecraft:water', 'minecraft:spawner',
+            'minecraft:structure_block',
+        }
+        self.assertTrue(dangerous.isdisjoint(BLOCK_ALLOWLIST))
+        self.assertTrue(dangerous.isdisjoint(candidates(('all',))))
+        for block in dangerous:
+            with self.subTest(block=block), self.assertRaises(ValueError):
+                color_or_block(block, set(BLOCK_ALLOWLIST))
+
+    def test_java_allowlist_and_sketchup_swatches_match_python(self):
+        root = Path(__file__).resolve().parents[2]
+        java = set((root/'mc-mod/src/main/resources/su2mc-safe-blocks.txt').read_text('utf-8').splitlines())
+        swatches = json.loads((root/'su-plugin/su2mc/materials/stable_swatches.json').read_text('utf-8'))['blocks']
+        self.assertEqual(java, set(BLOCK_ALLOWLIST))
+        self.assertEqual(set(swatches), set(BLOCK_ALLOWLIST))
 
     def test_broader_palette_never_increases_color_distance(self):
         for color in ((38,76,91),(113,95,80),(230,161,14),(200,210,110)):
@@ -66,7 +90,7 @@ class ColorEngineTests(unittest.TestCase):
     scene = test_engine.EngineTests.scene
     initial = test_engine.EngineTests.initial
     drain = test_engine.EngineTests.drain
-    def test_color_patch_reuses_geometry_and_resubmits_full_stamp(self):
+    def test_color_patch_reuses_geometry_and_only_resubmits_changed_blocks(self):
         mesh = cube(3); mesh['colors'] = [[207,213,214]] * 12
         self.engine.scene(self.scene(mode='color', meshes={'cube':mesh}, instances={'a':instance()}))
         self.drain(); old = dict(self.engine.desired)
@@ -77,7 +101,7 @@ class ColorEngineTests(unittest.TestCase):
         changed = {p for p in old if old[p] != self.engine.desired[p]}
         self.assertTrue(changed)
         self.assertLess(len(changed), 26)
-        self.assertEqual({tuple(op['pos']) for op in ops}, set(self.engine.desired))
+        self.assertEqual({tuple(op['pos']) for op in ops}, changed)
         self.assertIn('minecraft:red_concrete', {op['block'] for op in ops})
         self.assertEqual(self.engine.metrics['recomputed_instances'], count)
         self.assertEqual(self.engine.metrics['mesh_uploads'], 1)
