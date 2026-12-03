@@ -5,13 +5,15 @@ from itertools import islice
 import copy
 import hashlib
 import json
+import logging
 import os
+import shutil
 import threading
 import uuid
 import time
 from pathlib import Path
 
-from .geometry import validate_mesh, vector, voxelize
+from .geometry import estimate_voxel_work, validate_mesh, vector, voxelize
 from .colors import FAMILIES, DEFAULT_PALETTE, candidates, nearest, normalize_exclude, rgb, color_or_block
 from .palette import PALETTE, PALETTE_VERSION, CATALOG, CATEGORY_LABELS, CATEGORY_BLOCKS, BLOCK_ALLOWLIST
 from .reverse import mesh_area
@@ -21,6 +23,7 @@ BLOCKS = set(BLOCK_ALLOWLIST)
 MAX_VOXEL_WORK = 2_000_000
 MAX_CONTRIBUTION_CELLS = 1_000_000
 MAX_TARGET_BLOCKS = 100_000
+MAX_SCENE_SECONDS = 120
 
 
 class Conflict(ValueError):
@@ -63,6 +66,9 @@ class Engine:
         self.revoked = set()
         self.skipped = 0
         self.inflight = None
+        self.retired = {}
+        self.retired_acks = {}
+        self.forced = set()
         self.sequence = 0
         self.ready = False
         self.last_request = None
@@ -74,7 +80,15 @@ class Engine:
         self.metrics = {"mesh_uploads": 0, "recomputed_instances": 0, "applied": 0}
         self.state_path = Path(state_path) if state_path else None
         if self.state_path and self.state_path.exists():
-            self.restore()
+            try:
+                self.restore()
+            except (OSError, ValueError, TypeError, KeyError, json.JSONDecodeError) as error:
+                backup = self.state_path.with_name(self.state_path.name + ".corrupt")
+                shutil.copy2(self.state_path, backup)
+                self.state_path.unlink()
+                logging.error("Core state is invalid; backed up to %s and rebuilt: %s", backup, error)
+                clock, state_path = self.clock, self.state_path
+                self.__init__(clock=clock, state_path=state_path)
 
     @staticmethod
     def _encode_positions(value):
@@ -104,6 +118,13 @@ class Engine:
             "blocked": [list(item) for item in self.blocked],
             "revoked": [list(item) for item in self.revoked],
             "inflight": self.inflight,
+            "retired": list(self.retired.values()),
+            "retired_acks": self.retired_acks,
+            "forced": [list(item) for item in self.forced],
+            "scene_job": self.scene_job,
+            "reverse_job": self.reverse_job,
+            "reverse_receipt": self.reverse_receipt,
+            "skipped": self.skipped,
             "sequence": self.sequence,
             "ready": self.ready,
             "last_request": self.last_request,
@@ -116,9 +137,21 @@ class Engine:
         }
         self.state_path.parent.mkdir(parents=True, exist_ok=True)
         temporary = self.state_path.with_suffix(self.state_path.suffix + ".tmp")
-        temporary.write_text(json.dumps(
+        payload = json.dumps(
             value, ensure_ascii=False, allow_nan=False, separators=(",", ":")
-        ), encoding="utf-8")
+        )
+        with temporary.open("w", encoding="utf-8") as stream:
+            stream.write(payload)
+            stream.flush()
+            os.fsync(stream.fileno())
+        backup = self.state_path.with_name(self.state_path.name + ".bak")
+        backup_temporary = backup.with_suffix(backup.suffix + ".tmp")
+        if self.state_path.exists():
+            with self.state_path.open("rb") as source, backup_temporary.open("wb") as target:
+                shutil.copyfileobj(source, target)
+                target.flush()
+                os.fsync(target.fileno())
+            os.replace(backup_temporary, backup)
         os.replace(temporary, self.state_path)
 
     def restore(self):
@@ -143,8 +176,24 @@ class Engine:
         self.blocked = {position(item) for item in value.get("blocked", [])}
         self.revoked = {position(item) for item in value.get("revoked", [])}
         self.inflight = value.get("inflight")
+        self.retired = {
+            batch["batch_id"]: batch for batch in value.get("retired", [])
+            if isinstance(batch, dict) and isinstance(batch.get("batch_id"), str)
+        }
+        self.retired_acks = value.get("retired_acks", {})
+        self.forced = {position(item) for item in value.get("forced", [])}
         self.sequence = int(value.get("sequence", 0))
         self.ready = bool(value.get("ready", False))
+        self.scene_job = value.get("scene_job")
+        if self.scene_job and self.scene_job.get("state") == "computing":
+            self.scene_job = {
+                **self.scene_job,
+                "state": "failed",
+                "error": "Core restarted during scene computation; submit the scene again",
+            }
+        self.reverse_job = value.get("reverse_job")
+        self.reverse_receipt = value.get("reverse_receipt")
+        self.skipped = int(value.get("skipped", 0))
         self.last_request = tuple(value["last_request"]) if value.get("last_request") else None
         self.last_ack = tuple(value["last_ack"]) if value.get("last_ack") else None
         self.metrics = {**self.metrics, **value.get("metrics", {})}
@@ -152,7 +201,24 @@ class Engine:
         self.candidate_count = int(value.get("candidate_count", self.candidate_count))
         self.color_count = int(value.get("color_count", 0))
         self.color_matches = value.get("color_matches", [])
+        self._validate_snapshot_blocks()
         self.requeue()
+
+    def _validate_snapshot_blocks(self):
+        invalid = {
+            block for block in list(self.desired.values()) + list(self.acknowledged.values())
+            if block not in BLOCKS
+        }
+        batches = [batch for batch in (
+            *self.retired.values(),
+            self.inflight,
+        ) if batch is not None]
+        for batch in batches:
+            for operation in batch.get("operations", []):
+                if operation.get("op") == "set" and operation.get("block") not in BLOCKS:
+                    invalid.add(operation.get("block"))
+        if invalid:
+            raise ValueError(f"Core snapshot contains unsupported blocks: {sorted(invalid)!r}")
 
     def bind(self, data):
         anchor = position(data["anchor"])
@@ -172,6 +238,11 @@ class Engine:
                 if (world, dimension, list(anchor)) != (self.binding["world_id"], self.binding["dimension"], self.binding["anchor"]):
                     raise Conflict("Session cannot change world or anchor")
                 self.last_mc_seen = self.clock()
+                self.acknowledged = states
+                self.conflicts.clear()
+                self.blocked.clear()
+                self.requeue()
+                self.persist()
                 return self.status()
             if self.computing.locked():
                 raise Conflict("Scene computing; retry binding shortly")
@@ -189,6 +260,9 @@ class Engine:
             self.settings, self.last_request, self.last_ack = None, None, None
             self.desired, self.acknowledged, self.conflicts = {}, states, {}
             self.inflight, self.sequence, self.ready = None, 0, False
+            self.retired.clear()
+            self.retired_acks.clear()
+            self.forced.clear()
             self.remaining, self.skipped = set(), 0
             self.blocked.clear()
             self.revoked = revoked if same_target else set()
@@ -202,7 +276,7 @@ class Engine:
         if not self.binding or session != self.binding["session_id"]:
             raise Conflict("Minecraft binding changed; reconnect and synchronize selection")
 
-    def scene(self, data):
+    def scene(self, data, cancel=None):
         fingerprint = digest(data)
         with self.lock:
             self.check(data["session_id"])
@@ -269,6 +343,7 @@ class Engine:
             budget = [MAX_VOXEL_WORK]
             recomputed = 0
             contribution_count = 0
+            deadline = time.monotonic() + MAX_SCENE_SECONDS
             for key, instance in sorted(instances.items()):
                 mesh_id = instance["mesh_id"]
                 if mesh_id not in meshes:
@@ -280,7 +355,15 @@ class Engine:
                 if settings == old_settings and key in previous and same_transform and geometry_hashes[mesh_id] == old_hashes.get(mesh_id):
                     contributions[key] = previous[key]
                 else:
-                    contributions[key] = voxelize(meshes[mesh_id], instance["transform"], scale, origin, anchor, budget, with_triangles=True)
+                    estimate = estimate_voxel_work(meshes[mesh_id], instance["transform"], scale, origin, anchor)
+                    if len(instances) == 1 and estimate > MAX_TARGET_BLOCKS:
+                        raise ValueError(
+                            f"Model likely exceeds {MAX_TARGET_BLOCKS:,} target blocks; reduce the model or scale"
+                        )
+                    contributions[key] = voxelize(
+                        meshes[mesh_id], instance["transform"], scale, origin, anchor,
+                        budget, with_triangles=True, cancel=cancel, deadline=deadline
+                    )
                     recomputed += 1
                 contribution_count += len(contributions[key])
                 if contribution_count > MAX_CONTRIBUTION_CELLS:
@@ -330,6 +413,12 @@ class Engine:
                 self.color_matches = [matches[color] for color in sorted(
                     matches, key=lambda key: (0, key) if isinstance(key, str) else (1, key))[:32]]
                 self.revision += 1
+                if self.inflight:
+                    self.retired[self.inflight["batch_id"]] = self.inflight
+                    if len(self.retired) > 32:
+                        oldest = next(iter(self.retired))
+                        self.retired.pop(oldest, None)
+                    self.inflight = None
                 self.skipped = 0
                 self.ready = True
                 # Retry conflicts on an explicit new scene revision, never in a hot loop.
@@ -404,13 +493,27 @@ class Engine:
                     raise Conflict("ACK changed")
                 self.persist()
                 return self.status()
-            if not self.inflight or self.inflight["batch_id"] != data["batch_id"]:
+            retired_ack = self.retired_acks.get(data["batch_id"])
+            if retired_ack is not None:
+                if fingerprint != retired_ack:
+                    raise Conflict("ACK changed")
+                return self.status()
+            batch = self.inflight
+            stale = False
+            if not batch or batch["batch_id"] != data["batch_id"]:
+                batch = self.retired.get(data["batch_id"])
+                stale = batch is not None
+            if not batch:
                 raise Conflict("Unknown batch")
             results = data["results"]
-            operations = self.inflight["operations"]
+            operations = batch["operations"]
             if len(results) != len(operations) or any(r not in ("ok", "skipped", "conflict") for r in results):
                 raise ValueError("One ok/skipped/conflict result required for every operation")
             for op, result in zip(operations, results):
+                if stale:
+                    if result == "ok":
+                        self.forced.add(tuple(op["pos"]))
+                    continue
                 p = tuple(op["pos"])
                 if result == "ok":
                     if op["op"] == "release":
@@ -419,6 +522,7 @@ class Engine:
                         self.acknowledged[p] = op["block"]
                     self.metrics["applied"] += 1
                     self.blocked.discard(p)
+                    self.forced.discard(p)
                 elif result == "skipped":
                     self.skipped += 1
                     self.blocked.add(p)
@@ -426,7 +530,14 @@ class Engine:
                     self.conflicts[p] = "Location unavailable or block placement failed"
                     self.blocked.add(p)
             self.last_ack = (data["batch_id"], fingerprint)
-            self.inflight = None
+            if stale:
+                self.retired.pop(data["batch_id"], None)
+                self.retired_acks[data["batch_id"]] = fingerprint
+                if len(self.retired_acks) > 64:
+                    oldest = next(iter(self.retired_acks))
+                    self.retired_acks.pop(oldest, None)
+            else:
+                self.inflight = None
             self.requeue()
             self.persist()
             return self.status()
@@ -447,6 +558,7 @@ class Engine:
             if self.acknowledged.get(p) != block
         }
         changed.update(p for p in self.acknowledged if p not in self.desired)
+        changed.update(self.forced)
         changed.difference_update(self.blocked)
         changed.difference_update(inflight_positions)
         self.remaining = changed
@@ -489,6 +601,7 @@ class Engine:
                                     'anchor': binding['anchor'], 'dimension': binding['dimension']}
                 self.reverse_receipt = {'job_id': job_id, 'session_id': session, 'digest': fingerprint, 'stats': result['stats']}
                 self.last_mc_seen = self.clock()
+                self.persist()
             return {'job_id': job_id, 'stats': result['stats']}
         finally:
             self.reverse_computing.release()
@@ -505,6 +618,7 @@ class Engine:
             if self.reverse_job and self.reverse_job['job_id'] != data['job_id']:
                 raise Conflict('Reverse job changed')
             self.reverse_job = None
+            self.persist()
             return {'received': True}
 
     def status(self):

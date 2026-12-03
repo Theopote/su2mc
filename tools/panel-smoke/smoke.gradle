@@ -1,6 +1,6 @@
 allprojects {
     afterEvaluate { p ->
-        if (p.plugins.hasPlugin('net.fabricmc.fabric-loom')) {
+        if (p.extensions.findByName('loom') != null) {
             p.sourceSets.create('panelSmoke') {
                 java.srcDir p.file('../tools/panel-smoke/src')
                 resources.srcDir p.file('../tools/panel-smoke/resources')

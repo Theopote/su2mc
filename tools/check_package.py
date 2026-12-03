@@ -75,7 +75,7 @@ def main():
                     'origin':[0,0,0], 'block':'minecraft:stone',
                     'mesh_colors':{'triangle':[[126,126,126]]}})
                 allowlisted = len((ROOT/'mc-mod/src/main/resources/su2mc-safe-blocks.txt').read_text('utf-8').splitlines())
-                assert result['candidate_count'] == allowlisted and result['catalog_count'] == 1286
+                assert result['candidate_count'] == allowlisted and result['catalog_count'] == 1166
                 assert result['color_matches'][0]['block'] == 'minecraft:stone'
                 assert result['metrics']['recomputed_instances'] == 1
                 assert len(result['palette_categories']) == 17

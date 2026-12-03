@@ -10,6 +10,7 @@
 | GET /v1/status | 返回当前世界绑定、场景 revision、目标/已管理/待应用/冲突计数 |
 | POST /v1/bind | MC 提交 session_id、world_id、dimension、anchor、owned 列表 |
 | POST /v1/scene | SU 提交场景增量或 replace 快照 |
+| POST /v1/scene/cancel | 取消正在后台计算的同一 request_id |
 | GET /v1/batch?session=… | MC 每约 250 ms 拉取最多 512 项操作；只有一个在途批次 |
 | POST /v1/ack | MC 执行完批次后提交每项 ok/conflict；收到确认才拉取下一批 |
 | POST /v1/undo | MC 撤销完成后提交需要从核心永久抑制的位置 |
@@ -27,9 +28,11 @@
 
 ACK 为 `{session_id, batch_id, results:["ok","conflict",…]}`，每项按操作下标对应。MC 保留已执行 ACK，网络失败只重试确认，不再次执行世界修改。Core 在 ACK 前保持批次不可变。新场景计算与在途批次并存，ACK 后从实际应用状态追赶最新目标。
 
-冲突位置不自动热循环重试，新场景提交会清除冲突抑制并再尝试。Core 只把 acknowledged/desired 差集排入队列；旧在途批次确认实际状态后会立即为最新目标重新计算差分。删除最后一个贡献时生成 `release`，MC 仅在位置仍等于本绑定最后写入状态时清为空气。
+冲突位置不自动热循环重试，新场景提交会清除冲突抑制并再尝试。Core 只把 acknowledged/desired 差集排入队列；新场景提交后旧批次被标为 retired，仍可幂等确认，但确认结果不会直接写入新场景的 acknowledged，而是标记受影响位置让最新场景重新收敛。删除最后一个贡献时生成 `release`，MC 仅在位置仍等于本绑定最后写入状态时清为空气。
 
 MC 将 owned、暂停状态、未完成批次与待发送撤销通知原子写入世界存档。Core 将绑定、场景缓存、desired、acknowledged、在途批次和撤销墓碑原子快照到 `core-state.json`。普通核心重启后可继续同一会话；MC 会话替换时由真实 owned 重新对账，SU 只需为新会话重提增量/全量快照。
+
+后台场景计算最多运行 120 秒，可由 `/v1/scene/cancel` 取消；未提交的分段上传 300 秒后过期，续传需从 segment 0 重新开始。Core 快照写盘前 fsync，并保留上一份 `.bak`；损坏快照会备份为 `.corrupt` 后重建。
 
 MC 按 tick 最多执行 256 项操作且预算约 2 ms，不包含批次日志文件 I/O 耗时。操作和区块保存都不具备全批原子性。MC 当前没有多在途序列窗口；sequence 用于诊断，幂等依赖 batch_id 和保留 ACK。
 
@@ -39,7 +42,7 @@ scene 可增加 mode="single"|"color"（默认 single）、palette=["stable"]（
 
 mesh_colors={mesh_id:colors} 只替换已有网格的三角形颜色，不传几何。场景校验失败不提交颜色或 revision。几何、变换和比例不变时复用 cell→triangle 缓存，再计算方块差分。边界重叠采用第一个相交三角形；实例按 ID 排序，后者覆盖前者，删除后恢复剩余贡献。
 
-status 包含 palette_version、color_count、最多 32 条 color_matches（rgb、block、delta_e）。MC 接收器用与核心相同的 297 项建筑方块白名单校验，排除 TNT、命令方块、基岩、液体、刷怪笼、功能/发光/随机刻/重力方块。放置前检查 canSurvive，放置后确认实际状态，不可放置的位置报告冲突。所有者仍保存 block_id，邻接连接形状变化可能产生冲突，尚未保存任意方块状态属性。
+status 包含 palette_version、color_count、最多 32 条 color_matches（rgb、block、delta_e）。MC 接收器用与核心相同的 280 项建筑方块白名单校验，排除 TNT、命令方块、基岩、液体、刷怪笼、功能/发光/随机刻/重力方块。放置前检查 canSurvive，放置后确认实际状态，不可放置的位置报告冲突。所有者仍保存 block_id，邻接连接形状变化可能产生冲突，尚未保存任意方块状态属性。
 
 status 新增 catalog_count（完整目录数量）、candidate_count（当前选择候选数）、palette_categories（id/label/count）。color_matches 新增 source，区分模型纹理、特殊纹理近似、生物群系染色近似和地图色近似。目录记录包含没有可见颜色的空气、屏障等，但 all 匹配集合只包含有代表色的条目。
 

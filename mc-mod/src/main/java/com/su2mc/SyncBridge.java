@@ -87,14 +87,7 @@ public final class SyncBridge {
             if(busy) return;
             undoRequested=false;
             if(batch!=null || ack!=null || pendingCount>0) { undoStatus=status="有新的生成任务，请完成后再撤销"; return; }
-            JsonArray undoPositions=new JsonArray();
-            for(BlockPos p:undoBlocks.keySet()) undoPositions.add(xyz(p));
-            undoNotice=new JsonObject(); undoNotice.add("positions",undoPositions);
-            try { save(null); }
-            catch(IOException e) {
-                undoNotice=null; undoStatus=status="撤销通知保存失败："+concise(e);
-                undoRequested=false; return;
-            }
+            undoNotice=null;
             undoIterator=undoBlocks.entrySet().iterator(); undoCurrent=null; undoRunning=true; undoRemoved=undoPreserved=0;
         }
         if(!undoRunning) return;
@@ -109,6 +102,10 @@ public final class SyncBridge {
             if(level.getBlockEntity(p)==null && level.getBlockState(p).equals(state(entry.getValue()))) {
                 if(!level.setBlockState(p,Blocks.AIR.getDefaultState(),3)) { undoRunning=false; undoIterator=null; undoStatus=status="方块移除失败，请重试撤销"; break; }
                 owned.remove(p); undoRemoved++;
+                if(undoNotice==null) {
+                    undoNotice=new JsonObject(); undoNotice.add("positions",new JsonArray());
+                }
+                undoNotice.getAsJsonArray("positions").add(xyz(p));
             } else undoPreserved++;
             JsonObject removed=new JsonObject(); removed.add("remove",xyz(p)); undoLogPending.add(removed);
             undoIterator.remove(); undoCurrent=null;
@@ -145,6 +142,7 @@ public final class SyncBridge {
     private int port, generation, cursor;
     private boolean busy;
     private long nextPoll, nextHeartbeat;
+    private long requestSerial, requestTicket;
     private JsonObject batch, ack;
     private JsonArray results;
     private boolean worldLoaded;
@@ -254,6 +252,7 @@ public final class SyncBridge {
     public void connect(MinecraftServer target, UUID playerId) {
         if (connected && !reachable && !busy) { nextPoll=0; nextHeartbeat=0; status="正在重试连接，保留当前批次…"; return; }
         if (undoRunning || undoRequested) { status="请等待撤销完成"; return; }
+        if (ack != null) { status="正在确认上一批次，请稍候"; return; }
         if (connected || busy) { status = "已有连接，请使用暂停/继续"; return; }
         if (target.isDedicated()) { status = "预览版只支持本机单人世界"; return; }
         try {
@@ -332,7 +331,8 @@ public final class SyncBridge {
                 undoCount=undoBlocks.size();
             }
             if (saved.has("pending")) recover(saved.getAsJsonObject("pending"));
-            owned.entrySet().removeIf(e->hasLoadedChunk(e.getKey()) && level.getBlockState(e.getKey()).isAir());
+            owned.entrySet().removeIf(e -> hasLoadedChunk(e.getKey())
+                    && !level.getBlockState(e.getKey()).equals(state(e.getValue())));
         } else {
             worldId=UUID.randomUUID().toString();
             paused=false;
@@ -420,7 +420,12 @@ public final class SyncBridge {
         if (!connected) {
             if (automaticConnect && !busy && System.currentTimeMillis()>=nextConnect) {
                 nextConnect=System.currentTimeMillis()+5000;
-                connect(target,referencePlayer);
+                if (ack != null) {
+                    request("/v1/ack-next", ack, reply -> {
+                        connected=true; automaticConnect=false; ack=null; batch=null;
+                        readCounts(reply); acceptBatch(reply.getAsJsonObject("next"));
+                    });
+                } else connect(target,referencePlayer);
             }
             return;
         }
@@ -633,6 +638,8 @@ public final class SyncBridge {
     }
     private void request(String path, JsonObject body, Consumer<JsonObject> success) {
         busy = true;
+        long ticket=++requestSerial;
+        requestTicket=ticket;
         int requestGeneration = generation;
         MinecraftServer executor = server;
         String requestToken = token;
@@ -646,11 +653,22 @@ public final class SyncBridge {
                 return JsonParser.parseString(response.body()).getAsJsonObject();
             } catch(Exception e) { throw new CompletionException(e); }
         }, io).whenComplete((reply,error) -> executor.execute(() -> {
-            if(requestGeneration!=generation || executor!=server) return;
-            busy=false; nextPoll=System.currentTimeMillis()+(error==null?250:2000);
+            if(ticket != requestTicket) return;
+            busy=false;
+            if(requestGeneration!=generation || executor!=server) {
+                nextPoll=0;
+                return;
+            }
+            nextPoll=System.currentTimeMillis()+(error==null?250:2000);
             if(error!=null) {
                 reachable=false;
                 String detail=concise(error);
+                if (path.equals("/v1/ack-next") && (detail.startsWith("HTTP 409") || detail.startsWith("HTTP 401"))) {
+                    ack=null; batch=null;
+                    connected=false; automaticConnect=true; nextConnect=0;
+                    status="旧批次会话已失效，正在用已保存所有权重新绑定…";
+                    return;
+                }
                 if (path.equals("/v1/reverse") && (detail.startsWith("HTTP 400") || detail.startsWith("HTTP 413") || detail.startsWith("HTTP 409"))) {
                     reverseUpload=null; reverseStatus="导出被拒绝："+detail; reachable=true; return;
                 }

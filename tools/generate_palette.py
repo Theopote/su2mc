@@ -14,8 +14,8 @@ from PIL import Image
 ROOT = Path(__file__).resolve().parents[1]
 INVISIBLE = {'air', 'cave_air', 'void_air', 'barrier', 'structure_void', 'light', 'moving_piston'}
 CATEGORY_LABELS = {
-    'all':'全部可见方块（含特殊形状/液体）', 'full_cube':'完整方块（含透明/重力方块）',
-    'stable':'稳定完整方块', 'concrete':'混凝土', 'wool':'羊毛', 'glazed_terracotta':'带釉陶瓦',
+    'all':'全部安全建筑方块', 'full_cube':'完整安全建筑方块',
+    'stable':'稳定完整建筑方块', 'concrete':'混凝土', 'wool':'羊毛', 'glazed_terracotta':'带釉陶瓦',
     'stone':'石材与矿石', 'wood':'木材与木制品', 'earth':'泥土、沙与自然地表',
     'terracotta':'陶瓦', 'glass':'玻璃与透明材质', 'metal':'金属、宝石与储存方块',
     'plants':'植物、树叶与农作物', 'lighting':'发光方块', 'functional':'功能、红石与特殊方块',
@@ -73,11 +73,20 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument('client_jar', type=Path)
     parser.add_argument('--registry', type=Path, default=ROOT/'.su2mc/block-registry.json')
+    parser.add_argument('--palette-version', default='vanilla-1.21.10-full-catalog-v1')
     args = parser.parse_args()
     registry = json.loads(args.registry.read_text(encoding='utf-8'))
     catalog = {}
     with zipfile.ZipFile(args.client_jar) as archive:
         assets = set(archive.namelist())
+        supported_blocks = {
+            'minecraft:' + Path(name).stem
+            for name in assets
+            if name.startswith('assets/minecraft/blockstates/') and name.endswith('.json')
+        }
+        missing_blocks = set(registry)-supported_blocks
+        if missing_blocks:
+            print(f'Ignoring {len(missing_blocks)} registry blocks absent from client assets')
         reference_grass = Image.open(io.BytesIO(archive.read('assets/minecraft/textures/colormap/grass.png'))).convert('RGB').getpixel((127,191))
         @lru_cache(None)
         def model(resource):
@@ -99,6 +108,8 @@ def main():
             return tuple(sum(p[i]*p[3] for p in pixels)/weight*tint[i]/255 for i in range(3))
 
         for block, facts in sorted(registry.items()):
+            if block not in supported_blocks:
+                continue
             name = block.split(':', 1)[1]
             map_color = facts['map_color']
             fallback = tuple((map_color >> shift) & 255 for shift in (16,8,0))
@@ -164,8 +175,8 @@ def main():
                               'fluid':facts['fluid'], 'light':facts['light'], 'air':facts['air'], 'random_ticks':facts['random_ticks']}
     palette = {block:entry['rgb'] for block,entry in catalog.items() if entry['rgb'] is not None}
     output = ROOT/'core-server/src/su2mc_core/palette.py'
-    lines = ['"""Minecraft 26.3 full vanilla registry; generated RGB/metadata, no PNGs."""',
-             'PALETTE_VERSION = "vanilla-26.3-full-catalog-v1"',
+    lines = ['"""Minecraft 1.21.10 vanilla registry; generated RGB/metadata, no PNGs."""',
+             f'PALETTE_VERSION = "{args.palette_version}"',
              f'CATEGORY_LABELS = {CATEGORY_LABELS!r}', 'CATALOG = {']
     lines.extend(f'    {block!r}: {entry!r},' for block,entry in catalog.items())
     safe_categories = {'concrete', 'wool', 'glazed_terracotta', 'stone', 'wood', 'earth', 'terracotta', 'glass', 'metal'}
@@ -174,7 +185,12 @@ def main():
         'minecraft:chain_command_block', 'minecraft:repeating_command_block',
         'minecraft:jigsaw', 'minecraft:lava', 'minecraft:moving_piston',
         'minecraft:spawner', 'minecraft:structure_block', 'minecraft:structure_void',
-        'minecraft:tnt', 'minecraft:water',
+        'minecraft:tnt', 'minecraft:water', 'minecraft:reinforced_deepslate',
+        'minecraft:obsidian', 'minecraft:netherite_block',
+        'minecraft:infested_chiseled_stone_bricks', 'minecraft:infested_cobblestone',
+        'minecraft:infested_cracked_stone_bricks', 'minecraft:infested_deepslate',
+        'minecraft:infested_mossy_stone_bricks', 'minecraft:infested_stone',
+        'minecraft:infested_stone_bricks',
     }
     allowlist = {
         block for block, entry in catalog.items()
@@ -219,7 +235,7 @@ def main():
     swatch_path = ROOT / 'su-plugin' / 'su2mc' / 'materials' / 'stable_swatches.json'
     swatch_path.parent.mkdir(parents=True, exist_ok=True)
     swatch_path.write_text(json.dumps({
-        'palette_version': 'vanilla-26.3-full-catalog-v1',
+        'palette_version': args.palette_version,
         'category': 'stable',
         'blocks': swatches,
     }, ensure_ascii=False, separators=(',', ':')), encoding='utf-8')

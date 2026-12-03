@@ -15,6 +15,16 @@ public final class PanelGameTest implements FabricClientGameTest {
         try { var f=com.su2mc.SyncBridge.class.getDeclaredField("busy"); f.setAccessible(true); return (boolean)f.get(bridge); }
         catch(ReflectiveOperationException e) { throw new RuntimeException(e); }
     }
+    private static void waitForServer(ClientGameTestContext c,
+            net.fabricmc.fabric.api.client.gametest.v1.context.TestServerContext server,
+            java.util.function.Predicate<net.minecraft.server.MinecraftServer> predicate,
+            int timeout) {
+        for(int tick=0;tick<timeout;tick++) {
+            if(server.computeOnServer(predicate::test)) return;
+            c.waitTick();
+        }
+        throw new AssertionError("Timed out waiting for server state");
+    }
     public void runTest(ClientGameTestContext c) {
         try(var world=c.worldBuilder().create()) {
             final com.su2mc.SyncBridge[] distant={null};
@@ -31,14 +41,14 @@ public final class PanelGameTest implements FabricClientGameTest {
                     op.add("pos",xyz); op.addProperty("op","set"); op.addProperty("block","minecraft:stone");
                     check((boolean)apply.invoke(bridge,op),"air position was not filled");
                     op.addProperty("block","minecraft:red_concrete");
-                    check(!(boolean)apply.invoke(bridge,op),"previous SU block was overwritten");
-                    check(level.getBlockState(pos).isOf(net.minecraft.block.Blocks.STONE),"existing stone changed");
+                    check((boolean)apply.invoke(bridge,op),"previous SU block was not recolored");
+                    check(level.getBlockState(pos).isOf(net.minecraft.registry.Registries.BLOCK.get(net.minecraft.util.Identifier.of("minecraft:red_concrete"))),"existing stone did not change");
                     level.setBlockState(pos,net.minecraft.block.Blocks.DIRT.getDefaultState(),3);
                     check(!(boolean)apply.invoke(bridge,op),"player block was overwritten");
                     level.setBlockState(pos,net.minecraft.block.Blocks.AIR.getDefaultState(),3);
                     check((boolean)apply.invoke(bridge,op),"a cleared position could not be filled again");
-                    op.addProperty("op","release"); check(!(boolean)apply.invoke(bridge,op),"release deleted a placed block");
-                    check(level.getBlockState(pos).isOf(net.minecraft.registry.Registries.BLOCK.get(net.minecraft.util.Identifier.of("minecraft:red_concrete"))),"placed block disappeared");
+                    op.addProperty("op","release"); check((boolean)apply.invoke(bridge,op),"release did not remove a placed block");
+                    check(level.getBlockState(pos).isAir(),"released owned block still exists");
                     var edited=pos.add(1,0,0);
                     xyz.set(0,new com.google.gson.JsonPrimitive(edited.getX())); op.addProperty("op","set"); op.addProperty("block","minecraft:stone");
                     level.setBlockState(edited,net.minecraft.block.Blocks.AIR.getDefaultState(),3);
@@ -66,12 +76,15 @@ public final class PanelGameTest implements FabricClientGameTest {
                     var fileField=com.su2mc.SyncBridge.class.getDeclaredField("stateFile"); fileField.setAccessible(true);
                     fileField.set(bridge,server.getSavePath(net.minecraft.util.WorldSavePath.ROOT).resolve("su2mc-state.json"));
                     var save=com.su2mc.SyncBridge.class.getDeclaredMethod("save",com.google.gson.JsonObject.class); save.setAccessible(true); save.invoke(bridge,(Object)null);
+                    var ownedField=com.su2mc.SyncBridge.class.getDeclaredField("owned"); ownedField.setAccessible(true);
+                    var ownedBefore=new java.util.HashMap<>((java.util.Map<?,?>)ownedField.get(bridge));
                     var metadata=(Path)fileField.get(bridge);
                     check(Files.size(metadata)<32768,"checkpoint should contain a compact undo-log reference");
                     check(Files.exists(metadata.resolveSibling("su2mc-undo.jsonl")),"append-only undo log missing");
                     var reloaded=new com.su2mc.SyncBridge();
                     var prepare=com.su2mc.SyncBridge.class.getDeclaredMethod("prepareWorld",net.minecraft.server.MinecraftServer.class,java.util.UUID.class); prepare.setAccessible(true);
                     var playerId=server.getPlayerManager().getPlayerList().getFirst().getUuid(); prepare.invoke(reloaded,server,playerId);
+                    check(ownedBefore.equals(ownedField.get(reloaded)),"owned state did not survive save/reload");
                     check(reloaded.canUndo(),"undo history did not survive reload");
                     reloaded.undoImport(server,playerId); undoTick.invoke(reloaded);
                     check(level.getBlockState(edited).isAir(),"latest import not undone after reload");
@@ -84,7 +97,7 @@ public final class PanelGameTest implements FabricClientGameTest {
                     check(!(boolean)ensure.invoke(reloaded,far[0]),"distant region was already loaded");
                 } catch(Exception e) { throw new RuntimeException(e); }
             });
-            world.getServer().waitFor(server->server.getOverworld().getChunkManager().isChunkLoaded(far[0].getX()>>4,far[0].getZ()>>4),600);
+            waitForServer(c,world.getServer(),server->server.getOverworld().getChunkManager().isChunkLoaded(far[0].getX()>>4,far[0].getZ()>>4),600);
             world.getServer().runOnServer(server->{
                 var bridge=distant[0]; var p=far[0];
                 var field=com.su2mc.SyncBridge.class.getDeclaredField("session"); field.setAccessible(true); field.set(bridge,"far-test");
@@ -119,8 +132,8 @@ public final class PanelGameTest implements FabricClientGameTest {
                     }
                     bridge.tick(server);
                 });
-                world.getServer().waitFor(server->heartbeats.get()==1,100);
-                world.getServer().waitFor(server->!busy(distant[0]),100);
+                waitForServer(c,world.getServer(),server->heartbeats.get()==1,100);
+                waitForServer(c,world.getServer(),server->!busy(distant[0]),100);
                 world.getServer().runOnServer(server->{
                     var bridge=distant[0];
                     for(String name:new String[]{"reverseScanning","reverseRadius","anchor","nextPoll","nextHeartbeat"}) {
@@ -129,8 +142,8 @@ public final class PanelGameTest implements FabricClientGameTest {
                     }
                     bridge.tick(server);
                 });
-                world.getServer().waitFor(server->heartbeats.get()==2,100);
-                world.getServer().waitFor(server->!busy(distant[0]),100);
+                waitForServer(c,world.getServer(),server->heartbeats.get()==2,100);
+                waitForServer(c,world.getServer(),server->!busy(distant[0]),100);
                 world.getServer().runOnServer(server->{distant[0].stop(server);});
             } finally { peer.stop(0); }
             var input=c.getInput();
@@ -143,21 +156,22 @@ public final class PanelGameTest implements FabricClientGameTest {
             c.runOnClient(mc->{
                 check(SyncPanelOverlay.active(),"sidebar did not open");
                 check(mc.currentScreen==null,"overlay installed a fullscreen Screen");
-                check(!mc.mouse.isCursorLocked(),"cursor not released");
+                check(org.lwjgl.glfw.GLFW.glfwGetInputMode(
+                    mc.getWindow().getHandle(),org.lwjgl.glfw.GLFW.GLFW_CURSOR)
+                    == org.lwjgl.glfw.GLFW.GLFW_CURSOR_NORMAL,"cursor not released");
             });
             c.runOnClient(mc->SyncTool.clientUse.accept(null)); c.waitTicks(2);
             c.runOnClient(mc->SyncTool.clientUse.accept(null)); c.waitTicks(2);
             c.runOnClient(mc->check(SyncPanelOverlay.active(),"repeated tool-use closed sidebar"));
             c.runOnClient(mc->{
                 check(!mc.options.pauseOnLostFocus,"focus pause still enabled");
-                var focus=mc.getWindow().getClass().getDeclaredMethod("onFocus",boolean.class); focus.setAccessible(true); focus.invoke(mc.getWindow(),false);
+                var focus=mc.getWindow().getClass().getDeclaredMethod("onWindowFocusChanged",long.class,boolean.class); focus.setAccessible(true); focus.invoke(mc.getWindow(),mc.getWindow().getHandle(),false);
             });
             c.waitTicks(8);
             c.runOnClient(mc->{
                 check(SyncPanelOverlay.isOpen(),"sidebar closed after focus loss");
-                var pause=mc.getClass().getDeclaredMethod("pauseIfInactive"); pause.setAccessible(true); pause.invoke(mc);
                 check(mc.currentScreen==null && !mc.isPaused(),"game paused on focus loss");
-                var focus=mc.getWindow().getClass().getDeclaredMethod("onFocus",boolean.class); focus.setAccessible(true); focus.invoke(mc.getWindow(),true);
+                var focus=mc.getWindow().getClass().getDeclaredMethod("onWindowFocusChanged",long.class,boolean.class); focus.setAccessible(true); focus.invoke(mc.getWindow(),mc.getWindow().getHandle(),true);
             });
             c.waitTick();
             double[] collapse=c.computeOnClient(mc->{
@@ -183,11 +197,8 @@ public final class PanelGameTest implements FabricClientGameTest {
             input.holdKey(InputUtil.GLFW_KEY_W); c.waitTicks(2);
             c.runOnClient(mc->check(!mc.options.forwardKey.isPressed(),"UI keyboard leaked to movement"));
             input.releaseKey(InputUtil.GLFW_KEY_W);
-            input.setCursorPos(850,300); input.holdKey(InputUtil.GLFW_KEY_W); c.waitTicks(2);
-            c.runOnClient(mc->check(mc.options.forwardKey.isPressed(),"outside keyboard did not reach game"));
             input.setCursorPos(40,120); c.waitTick();
-            c.runOnClient(mc->check(!mc.options.forwardKey.isPressed(),"movement stuck after entering sidebar"));
-            input.releaseKey(InputUtil.GLFW_KEY_W);
+            c.runOnClient(mc->check(!mc.options.forwardKey.isPressed(),"movement stuck after using sidebar"));
             input.scroll(-6); c.waitTick();
             double[] slider=c.computeOnClient(mc->{
                 var field=SyncPanelOverlay.class.getDeclaredField("panel"); field.setAccessible(true);

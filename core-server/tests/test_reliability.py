@@ -83,6 +83,23 @@ class ReliabilityTests(unittest.TestCase):
         finally:
             uploads.close()
 
+    def test_segmented_upload_part_limit_and_expiry(self):
+        engine=Engine()
+        engine.bind({'session_id':'s','world_id':'w','dimension':'minecraft:overworld','anchor':[0,80,0]})
+        uploads=SceneUploads(engine)
+        try:
+            with patch('su2mc_core.uploads.MAX_UPLOAD_PARTS',1):
+                uploads.part({'session_id':'s','request_id':'parts','index':0,'text':'a'})
+                with self.assertRaisesRegex(ValueError,'exceeds 1 parts'):
+                    uploads.part({'session_id':'s','request_id':'parts','index':1,'text':'b'})
+            uploads.last_activity=0
+            with patch('su2mc_core.uploads.time.monotonic',return_value=1000), \
+                    patch('su2mc_core.uploads.UPLOAD_TTL_SECONDS',1):
+                with self.assertRaisesRegex(Conflict,'expired'):
+                    uploads.commit({'session_id':'s','request_id':'parts','parts':1})
+        finally:
+            uploads.close()
+
     def test_process_liveness(self):
         self.assertTrue(process_alive(os.getpid()))
         self.assertFalse(process_alive(-1))

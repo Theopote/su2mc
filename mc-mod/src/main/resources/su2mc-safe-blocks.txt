@@ -42,7 +42,6 @@ minecraft:chiseled_sandstone
 minecraft:chiseled_stone_bricks
 minecraft:chiseled_tuff
 minecraft:chiseled_tuff_bricks
-minecraft:cinnabar_bricks
 minecraft:clay
 minecraft:coal_block
 minecraft:coal_ore
@@ -105,13 +104,6 @@ minecraft:green_glazed_terracotta
 minecraft:green_stained_glass
 minecraft:green_terracotta
 minecraft:green_wool
-minecraft:infested_chiseled_stone_bricks
-minecraft:infested_cobblestone
-minecraft:infested_cracked_stone_bricks
-minecraft:infested_deepslate
-minecraft:infested_mossy_stone_bricks
-minecraft:infested_stone
-minecraft:infested_stone_bricks
 minecraft:iron_block
 minecraft:iron_ore
 minecraft:jungle_log
@@ -153,11 +145,9 @@ minecraft:mushroom_stem
 minecraft:nether_bricks
 minecraft:nether_gold_ore
 minecraft:nether_quartz_ore
-minecraft:netherite_block
 minecraft:oak_log
 minecraft:oak_planks
 minecraft:oak_wood
-minecraft:obsidian
 minecraft:orange_concrete
 minecraft:orange_glazed_terracotta
 minecraft:orange_stained_glass
@@ -188,9 +178,6 @@ minecraft:polished_deepslate
 minecraft:polished_diorite
 minecraft:polished_granite
 minecraft:polished_tuff
-minecraft:poplar_log
-minecraft:poplar_planks
-minecraft:poplar_wood
 minecraft:prismarine
 minecraft:prismarine_bricks
 minecraft:purple_concrete
@@ -214,7 +201,6 @@ minecraft:red_wool
 minecraft:redstone_block
 minecraft:redstone_lamp
 minecraft:redstone_ore
-minecraft:reinforced_deepslate
 minecraft:resin_bricks
 minecraft:rooted_dirt
 minecraft:sandstone
@@ -248,13 +234,10 @@ minecraft:stripped_oak_log
 minecraft:stripped_oak_wood
 minecraft:stripped_pale_oak_log
 minecraft:stripped_pale_oak_wood
-minecraft:stripped_poplar_log
-minecraft:stripped_poplar_wood
 minecraft:stripped_spruce_log
 minecraft:stripped_spruce_wood
 minecraft:stripped_warped_hyphae
 minecraft:stripped_warped_stem
-minecraft:sulfur_bricks
 minecraft:suspicious_gravel
 minecraft:suspicious_sand
 minecraft:terracotta

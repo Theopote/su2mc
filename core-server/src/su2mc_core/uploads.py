@@ -13,6 +13,7 @@ from .lifecycle import process_alive
 
 MAX_UPLOAD_BYTES = 64 * 1024 * 1024
 MAX_UPLOAD_PARTS = 1024
+UPLOAD_TTL_SECONDS = 300
 
 
 class StreamJsonReader:
@@ -174,6 +175,8 @@ class SceneUploads:
         self.hashes=[]
         self.total_bytes=0
         self.started=False
+        self.last_activity=0
+        self.cancel_event=threading.Event()
 
     def close(self):
         self._cleanup()
@@ -185,6 +188,9 @@ class SceneUploads:
             raise ValueError('Invalid scene segment')
         self.engine.check(identity[0])
         with self.lock:
+            if self.identity and time.monotonic()-self.last_activity > UPLOAD_TTL_SECONDS:
+                self.identity=None; self.hashes=[]; self.started=False; self.total_bytes=0
+                self.path.write_bytes(b'')
             if identity!=self.identity:
                 if self.engine.scene_job and self.engine.scene_job['state']=='computing':
                     raise Conflict('Scene computing; retry shortly')
@@ -192,6 +198,7 @@ class SceneUploads:
                 self.identity=identity; self.hashes=[]; self.started=False
                 self.total_bytes=0
                 self.path.write_bytes(b'')
+            self.last_activity=time.monotonic()
             fingerprint=hashlib.sha256(text.encode('utf-8')).hexdigest()
             if index<len(self.hashes):
                 if fingerprint!=self.hashes[index]: raise Conflict('Scene segment changed')
@@ -211,6 +218,8 @@ class SceneUploads:
         identity=(data['session_id'],data['request_id'])
         self.engine.check(identity[0])
         with self.lock:
+            if time.monotonic()-self.last_activity > UPLOAD_TTL_SECONDS:
+                raise Conflict('Scene upload expired; resend from segment zero')
             if identity!=self.identity or type(data['parts']) is not int or data['parts']!=len(self.hashes) or not self.hashes:
                 raise Conflict('Scene upload incomplete')
             job=self.engine.scene_job
@@ -220,17 +229,30 @@ class SceneUploads:
                 and job.get('request_id')==identity[1]
             ):
                 self.started=True
+                self.cancel_event=threading.Event()
                 self.engine.scene_job={'session_id':identity[0],'request_id':identity[1],'state':'computing'}
-                threading.Thread(target=self.compute,args=(identity,),name='su2mc-voxelize',daemon=True).start()
+                self.engine.persist()
+                threading.Thread(target=self.compute,args=(identity,self.cancel_event),name='su2mc-voxelize',daemon=True).start()
             return self.engine.status()
 
-    def compute(self,identity):
+    def cancel(self,data):
+        identity=(data['session_id'],data['request_id'])
+        self.engine.check(identity[0])
+        with self.lock:
+            job=self.engine.scene_job
+            if identity!=self.identity or not job or job.get('state')!='computing':
+                raise Conflict('No matching scene computation is running')
+            self.cancel_event.set()
+            return self.engine.status()
+
+    def compute(self,identity,cancel):
         try:
             with self.path.open(encoding='utf-8') as stream: data=load_scene(stream)
             if (data['session_id'],data['request_id'])!=identity: raise ValueError('Scene identity mismatch')
-            self.engine.scene(data)
+            self.engine.scene(data,cancel=cancel)
             state={'state':'complete'}
         except Exception as error:
             state={'state':'failed','error':str(error)}
         with self.engine.lock:
             self.engine.scene_job={'session_id':identity[0],'request_id':identity[1],**state}
+            self.engine.persist()

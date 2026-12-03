@@ -3,8 +3,10 @@
 - 修复 owned 材质改色、真实 ownership 持久化、release、核心状态快照、旧批次 ACK 收敛、撤销墓碑与自动重连。
 - Ruby 现按几何/颜色/实例哈希发送增量；核心仅派发 acknowledged→desired 差集，无变化不会产生 MC 写入操作。
 - 增加 100,000 目标方块、1,000,000 累计贡献、2,000,000 体素工作、64 MiB/1024 段上传上限。
-- 生成候选与 MC 接收器统一为 297 项安全建筑方块白名单，排除 TNT、命令方块、基岩、液体、刷怪笼和功能/发光/重力类。
+- 生成候选与 MC 接收器统一为 280 项安全建筑方块白名单，排除 TNT、命令方块、基岩、液体、刷怪笼和功能/发光/重力类。
 - `.github/workflows/ci.yml` 运行 Python unittest、Ruby 语法、Fabric build、版本与 RBZ 打包烟测。
+- P0 复审尾项：MC Client GameTest 已修复 1.21.10 / Fabric API 4.2.13 的窗口焦点、输入和等待 API 迁移，并在 JDK 25 上实际通过；改色、release、owned 往返有生产 `SyncBridge` 回归覆盖。
+- Palette 已按 Minecraft 1.21.10 客户端资源重生成：1,166 条目录、1,159 个可见颜色、280 个安全同步方块。
 
 以下为早期验证记录，不替代上面的当前行为。
 

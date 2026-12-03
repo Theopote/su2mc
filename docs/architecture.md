@@ -1,6 +1,6 @@
 # SU2MC 架构设计
 
-状态：设计草案，2026-09-27。用户已确认 SketchUp 2026、Minecraft 26.3、Windows 本机单人世界；实现前在这些版本上验证具体 API。
+状态：设计草案，2026-09-27。当前目标为 SketchUp 2026、Minecraft 1.21.10、Windows 本机单人世界；实现前在这些版本上验证具体 API。
 
 0.1.0 实现已开始，实际接口及限制见 [预览协议](protocol-preview.md) 与 [使用说明](quickstart.md)。本文中的 WebSocket、SQLite、精确脏网格跟踪和完整恢复仍是后续设计。
 
@@ -171,4 +171,4 @@ palette 至少记录 block_id、properties、代表色、MC 版本、资源包�
 - Windows EXE 与 macOS App/DMG 分平台构建与测试，再处理签名、macOS 公证和升级；DMG 是分发容器。先试 PyInstaller 的目录模式，便于诊断，再决定是否单文件。[PyInstaller 打包说明](https://pyinstaller.org/en/stable/operating-mode.html)
 - JAR 放到目标实例 mods 目录，并安装匹配的 Fabric Loader / Fabric API。
 
-首版兼容矩阵锁定 SketchUp 2026 / Minecraft 26.3 / Windows，发布前补充测试通过的具体补丁版本。当前模板的 26.3 依赖需要独立验证；已查询的 Fabric 文档说明 26.1 使用 JDK 25，不能据此推断当前 26.3 模板已验证成功。[Fabric 版本迁移说明](https://www.fabricmc.net/2026/03/14/261.html)
+首版兼容矩阵锁定 SketchUp 2026 / Minecraft 1.21.10 / Windows。当前仓库以 Java 21 编译，开发环境使用 JDK 25 运行 Loom；发布前以 CI 的 `build` 与 Client GameTest 作为兼容门槛。

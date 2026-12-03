@@ -123,10 +123,26 @@ class EngineTests(unittest.TestCase):
         self.initial()
         batch=self.engine.batch("session")
         self.engine.scene(self.scene(instances={"a":instance(2)}))
-        self.assertEqual(self.engine.batch("session"),batch)
+        current=self.engine.batch("session")
+        self.assertNotEqual(current["batch_id"],batch["batch_id"])
         self.engine.ack({"session_id":"session","batch_id":batch["batch_id"],"results":["ok"]})
+        self.assertEqual(self.engine.acknowledged,{})
+        self.assertEqual(self.engine.batch("session"),current)
         self.drain()
         self.assertEqual(self.engine.acknowledged,{(2,80,-1):"minecraft:white_concrete"})
+
+    def test_stale_ack_is_idempotent_and_does_not_block_current_batch(self):
+        self.initial()
+        stale=self.engine.batch("session")
+        self.engine.scene(self.scene(block="minecraft:stone"))
+        current=self.engine.batch("session")
+        stale_ack={"session_id":"session","batch_id":stale["batch_id"],"results":["ok"]}
+        self.engine.ack(stale_ack)
+        self.engine.ack(stale_ack)
+        self.assertEqual(self.engine.acknowledged,{})
+        self.assertEqual(self.engine.batch("session"),current)
+        self.engine.ack({"session_id":"session","batch_id":current["batch_id"],"results":["ok"]})
+        self.assertEqual(self.engine.acknowledged,{(0,80,-1):"minecraft:stone"})
 
     def test_conflict_is_not_retried_in_hot_loop(self):
         self.initial(); batch=self.engine.batch("session")
@@ -136,17 +152,22 @@ class EngineTests(unittest.TestCase):
         self.engine.scene(self.scene())
         self.assertEqual(self.engine.batch("session")["type"],"batch")
 
-    def test_occupied_skip_is_normal_and_next_click_retries_every_position(self):
-        payload=self.initial(); batch=self.engine.batch('session')
-        ack={'session_id':'session','batch_id':batch['batch_id'],'results':['skipped']}
+    def test_unchanged_scene_retries_only_skipped_position(self):
+        self.engine.scene(self.scene(meshes={"cube":cube()},instances={
+            "a":instance(), "b":instance(5)
+        }))
+        batch=self.engine.batch('session')
+        ack={'session_id':'session','batch_id':batch['batch_id'],'results':['ok','skipped']}
         self.engine.ack(ack); self.engine.ack(ack)
         self.assertEqual(self.engine.status()['skipped'],1)
         self.assertEqual(self.engine.status()['conflicts'],0)
         self.assertEqual(self.engine.status()['pending'],0)
-        self.engine.scene(payload)  # A transport retry must not enqueue a new stamp.
-        self.assertEqual(self.engine.status()['pending'],0)
         self.engine.scene(self.scene())
         self.assertEqual(self.engine.status()['pending'],1)
+        self.assertEqual(
+            self.engine.batch("session")["operations"],
+            [{"pos":[5,80,-1],"op":"set","block":"minecraft:white_concrete"}],
+        )
 
     def test_invalid_geometry_does_not_advance_revision(self):
         bad=cube(); bad["triangles"][0][0]=9999
@@ -155,14 +176,24 @@ class EngineTests(unittest.TestCase):
         self.assertFalse(self.engine.computing.locked())
 
     def test_engine_applies_voxel_and_target_limits_atomically(self):
-        with patch('su2mc_core.engine.MAX_VOXEL_WORK', 10):
+        with patch('su2mc_core.engine.MAX_VOXEL_WORK', 10), \
+                patch('su2mc_core.engine.MAX_TARGET_BLOCKS', 1_000_000):
             with self.assertRaisesRegex(ValueError, 'work limit'):
                 self.engine.scene(self.scene(meshes={"cube":cube(100)},instances={"a":instance()}))
         self.assertEqual(self.engine.revision,0)
         self.assertFalse(self.engine.computing.locked())
         with patch('su2mc_core.engine.MAX_TARGET_BLOCKS', 0):
-            with self.assertRaisesRegex(ValueError, 'target limit'):
+            with self.assertRaisesRegex(ValueError, 'target blocks'):
                 self.engine.scene(self.scene(meshes={"cube":cube()},instances={"a":instance()}))
+        self.assertEqual(self.engine.revision,0)
+
+    def test_scene_can_be_cancelled_or_timed_out(self):
+        cancel=threading.Event(); cancel.set()
+        with self.assertRaisesRegex(ValueError,'cancelled'):
+            self.engine.scene(self.scene(meshes={"cube":cube(4)},instances={"a":instance()}),cancel=cancel)
+        with patch('su2mc_core.engine.MAX_SCENE_SECONDS',0):
+            with self.assertRaisesRegex(TimeoutError,'timed out'):
+                self.engine.scene(self.scene(meshes={"cube":cube(4)},instances={"a":instance()}))
         self.assertEqual(self.engine.revision,0)
 
     def test_outdated_session_and_revision_rejected(self):
@@ -206,6 +237,35 @@ class EngineTests(unittest.TestCase):
             self.assertEqual(restored.batch("session"), batch)
             restored.ack({"session_id":"session","batch_id":batch["batch_id"],"results":["ok"]})
             self.assertEqual(restored.acknowledged, restored.desired)
+
+    def test_corrupt_snapshot_is_backed_up_and_rebuilt(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "core-state.json"
+            path.write_text("{not-json", encoding="utf-8")
+            engine = Engine(state_path=path)
+            self.assertIsNone(engine.binding)
+            self.assertEqual(Path(str(path)+".corrupt").read_text("utf-8"), "{not-json")
+            engine.bind(self.binding)
+            self.assertTrue(path.exists())
+            engine.persist()
+            self.assertTrue(Path(str(path)+".bak").exists())
+
+    def test_snapshot_rejects_unapproved_blocks(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "core-state.json"
+            path.write_text('{"format":1,"desired":[[[0,80,0],"minecraft:tnt"]]}', encoding="utf-8")
+            engine = Engine(state_path=path)
+            self.assertEqual(engine.desired,{})
+            self.assertTrue(Path(str(path)+".corrupt").exists())
+
+    def test_same_session_bind_reconciles_owned_from_minecraft(self):
+        self.initial()
+        self.drain()
+        owned = [{"pos":[9,80,-1],"block":"minecraft:stone"}]
+        status = self.engine.bind({**self.binding, "owned":owned})
+        self.assertEqual(self.engine.acknowledged,{(9,80,-1):"minecraft:stone"})
+        self.assertEqual(status["owned_blocks"],1)
+        self.assertTrue(self.engine.remaining)
 
     def test_undo_is_not_recreated_by_scene_or_reconnect(self):
         self.initial()

@@ -16,8 +16,8 @@ class ColorMathTests(unittest.TestCase):
             self.assertAlmostEqual(actual, expected, places=3)
 
     def test_palette_round_trip_and_family_filter(self):
-        self.assertEqual(len(CATALOG), 1286)
-        self.assertEqual(len(PALETTE), 1279)
+        self.assertEqual(len(CATALOG), 1166)
+        self.assertEqual(len(PALETTE), 1159)
         for block, color in PALETTE.items():
             if block not in BLOCK_ALLOWLIST:
                 continue
@@ -50,6 +50,11 @@ class ColorMathTests(unittest.TestCase):
         }
         self.assertTrue(dangerous.isdisjoint(BLOCK_ALLOWLIST))
         self.assertTrue(dangerous.isdisjoint(candidates(('all',))))
+        for block in (
+            'minecraft:reinforced_deepslate', 'minecraft:obsidian',
+            'minecraft:netherite_block', 'minecraft:infested_stone',
+        ):
+            self.assertNotIn(block, BLOCK_ALLOWLIST)
         for block in dangerous:
             with self.subTest(block=block), self.assertRaises(ValueError):
                 color_or_block(block, set(BLOCK_ALLOWLIST))

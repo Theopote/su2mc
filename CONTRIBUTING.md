@@ -25,7 +25,7 @@
 ### 开发环境
 - Python 3.12+
 - SketchUp 2026 Ruby API
-- Minecraft 26.3 + Fabric Loader 0.19.5
+- Minecraft 1.21.10 + Fabric Loader 0.19.5
 - JDK 25.0.2+ (用于 mc-mod 构建)
 
 ## 许可证

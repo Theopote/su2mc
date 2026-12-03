@@ -6,6 +6,7 @@ require 'securerandom'
 require 'fileutils'
 require_relative 'service'
 require_relative 'reverse'
+require_relative 'incremental'
 
 module SU2MC
   METERS = 0.0254
@@ -79,6 +80,7 @@ module SU2MC
       @starting = false
       @core_ready = false
       @revision = 0
+      @replace = true
       @color_hashes = {}; @mesh_hashes = {}
       @instance_hashes = {}
       @roots = []
@@ -902,25 +904,10 @@ module SU2MC
       color_hashes = meshes.to_h { |k, v| [k, cached_hash(k, v, :color_hash) { Digest::SHA256.hexdigest(JSON.generate(v['colors'])) }] }
       instance_hashes = instances.transform_values { |v| Digest::SHA256.hexdigest(JSON.generate(v)) }
       replace = !!@replace
-      changed_meshes = if replace
-        meshes
-      else
-        meshes.select { |key, _mesh| @mesh_hashes[key] != mesh_hashes[key] }
-      end
-      changed_colors = if replace
-        {}
-      else
-        meshes.each_with_object({}) do |(key, mesh), changes|
-          next unless @mesh_hashes[key] == mesh_hashes[key]
-          changes[key] = mesh['colors'] if @color_hashes[key] != color_hashes[key]
-        end
-      end
-      changed_instances = if replace
-        instances
-      else
-        instances.select { |key, _instance| @instance_hashes[key] != instance_hashes[key] }
-      end
-      deleted = replace ? [] : @instance_hashes.keys - instance_hashes.keys
+      changed_meshes, changed_colors, changed_instances, deleted = Incremental.changes(
+        meshes, instances, mesh_hashes, color_hashes, instance_hashes,
+        @mesh_hashes, @color_hashes, @instance_hashes, replace: replace
+      )
       payload = { 'session_id' => @session, 'request_id' => SecureRandom.uuid,
                   'base_revision' => @revision, 'replace' => replace,
                   'scale' => @scale, 'block' => @block, 'origin' => @origin,

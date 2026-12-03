@@ -11,7 +11,7 @@
 - 鼠标移入面板会释放游戏按下状态。此前按住的键直到释放都不再发送游戏动作，移出后需重新按键，避免粘住移动/攻击。
 - 打开背包、聊天等原版界面或离开世界时关闭侧栏。失去窗口焦点时保留面板并暂停接收游戏输入，游戏不因失焦暂停；关闭时恢复原来的失焦暂停设置。其他原版 Screen 优先。
 
-交互参考 F:/development/formacraft-1.21.10 的 HUD InputRouter 和 MouseMixin 思路，按 Minecraft 26.3 的输入 API 独立实现。26.3 使用 SDL 的按钮/键码，未复制旧 GLFW 编号。布局沿 GUI 缩放坐标计算，在整除时四分之一、其余仅有像素取整误差。
+交互参考 HUD InputRouter 和 MouseMixin 思路，按 Minecraft 1.21.10 的输入 API 独立实现。布局沿 GUI 缩放坐标计算，在整除时四分之一、其余仅有像素取整误差。
 
 实现文件：SyncPanelOverlay.java 管理生命周期和事件路由；PanelInputState.java 跟踪按下/释放归属；SyncScreen.java 仅作为控件容器，不传给 gui.setScreen；两个客户端 Mixin 拦截鼠标和键盘输入。客户端 Mixin 配置不加载至专用服务器。
 

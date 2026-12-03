@@ -2,6 +2,7 @@
 
 from itertools import product
 from math import ceil, floor, isfinite
+import time
 
 
 def vector(value, length):
@@ -54,16 +55,54 @@ def intersects(triangle, cell):
     return True
 
 
-def voxelize(mesh, matrix, scale, origin, anchor, budget=None, with_triangles=False):
+def transformed_points(mesh, matrix, scale, origin, anchor):
     vector(matrix, 16)
     if matrix[12:] != [0, 0, 0, 1]:
         raise ValueError("Only affine transforms are supported")
     points = []
     for v in mesh["vertices"]:
         p = [sum(matrix[r*4+i] * v[i] for i in range(3)) + matrix[r*4+3] - origin[r] for r in range(3)]
-        points.append((anchor[0]+scale*p[0], anchor[1]+scale*p[2], anchor[2]-scale*p[1]))
-        if any(not isfinite(points[-1][i]) or abs(points[-1][i]) > 30_000_000 for i in range(3)):
+        point = (anchor[0]+scale*p[0], anchor[1]+scale*p[2], anchor[2]-scale*p[1])
+        if any(not isfinite(point[i]) or abs(point[i]) > 30_000_000 for i in range(3)):
             raise ValueError("Model extends beyond Minecraft world coordinates")
+        points.append(point)
+    return points
+
+
+def estimate_voxel_work(mesh, matrix, scale, origin, anchor):
+    points = transformed_points(mesh, matrix, scale, origin, anchor)
+    if not points:
+        return 0
+    low = [floor(min(p[i] for p in points) + 1e-9) for i in range(3)]
+    high = [max(low[i], ceil(max(p[i] for p in points) - 1e-9)-1) for i in range(3)]
+    total = 0
+    for indices in mesh["triangles"]:
+        tri = [points[i] for i in indices]
+        normal = cross(sub(tri[1], tri[0]), sub(tri[2], tri[0]))
+        if dot(normal, normal) < 1e-20:
+            continue
+        ranges = []
+        for i in range(3):
+            first = min(high[i], max(low[i], floor(min(p[i] for p in tri) + 1e-9)))
+            last = min(high[i], max(first, ceil(max(p[i] for p in tri) - 1e-9)-1))
+            ranges.append(range(first, last+1))
+        axis = max(range(3), key=lambda i: abs(normal[i]))
+        u,v = (axis+1)%3,(axis+2)%3
+        constant = dot(normal,tri[0])
+        for x,y in product(ranges[u],ranges[v]):
+            heights = [(constant-normal[u]*xx-normal[v]*yy)/normal[axis]
+                       for xx in (x,x+1) for yy in (y,y+1)]
+            first = max(ranges[axis].start, floor(min(heights)-1e-9))
+            last = min(ranges[axis].stop-1, floor(max(heights)+1e-9))
+            total += max(0,last-first+1)
+            if total > 2_100_000:
+                return total
+    return total
+
+
+def voxelize(mesh, matrix, scale, origin, anchor, budget=None, with_triangles=False,
+             cancel=None, deadline=None):
+    points = transformed_points(mesh, matrix, scale, origin, anchor)
     if not points:
         return {} if with_triangles else set()
     # Outer bounds are half-open; a perfectly planar mesh still occupies one layer.
@@ -91,6 +130,10 @@ def voxelize(mesh, matrix, scale, origin, anchor, budget=None, with_triangles=Fa
             first = max(ranges[axis].start, floor(min(heights)-1e-9))
             last = min(ranges[axis].stop-1, floor(max(heights)+1e-9))
             for z in range(first,last+1):
+                if cancel is not None and cancel.is_set():
+                    raise ValueError("Voxel computation cancelled")
+                if deadline is not None and time.monotonic() >= deadline:
+                    raise TimeoutError("Voxel computation timed out; reduce the model size or scale")
                 if budget is not None:
                     budget[0] -= 1
                     if budget[0]<0: raise ValueError('Voxel work limit exceeded')

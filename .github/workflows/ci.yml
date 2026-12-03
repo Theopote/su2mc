@@ -20,7 +20,9 @@ jobs:
       - name: Test core
         run: python -m unittest discover -s core-server/tests -p "test_*.py"
       - name: Check Ruby syntax
-        run: ruby -c su-plugin/su2mc/main.rb
+        run: find su-plugin tools -type f -name '*.rb' -print0 | xargs -0 -n1 ruby -c
+      - name: Test Ruby incremental filtering
+        run: ruby tools/ruby_incremental_test.rb
 
   package:
     runs-on: windows-latest
@@ -36,6 +38,9 @@ jobs:
       - uses: gradle/actions/setup-gradle@v4
       - name: Build Fabric mod
         run: .\gradlew.bat build --no-daemon
+        working-directory: mc-mod
+      - name: Run Minecraft client GameTest
+        run: .\gradlew.bat runPanelGameTest --no-daemon -I ../tools/panel-smoke/smoke.gradle
         working-directory: mc-mod
       - name: Verify package versions and RBZ
         run: |
