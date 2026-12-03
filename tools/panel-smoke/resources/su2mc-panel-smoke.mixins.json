@@ -1,0 +1,6 @@
+{
+  "required": true,
+  "package": "com.su2mc.smoke.mixin",
+  "compatibilityLevel": "JAVA_21",
+  "client": ["WorldLoadTimeoutMixin"]
+}
