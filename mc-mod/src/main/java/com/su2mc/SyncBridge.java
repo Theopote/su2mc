@@ -153,14 +153,14 @@ public final class SyncBridge {
     private String worldId, session, token;
     private int port, generation, cursor;
     private boolean busy;
-    private long nextPoll, nextHeartbeat;
+    private long nextPoll, nextHeartbeat, nextBindCleanup;
     private long requestSerial, requestTicket;
     private int ackFailures;
     private JsonObject batch, ack, pendingBatch;
     private JsonArray results;
     private boolean worldLoaded;
     private boolean automaticConnect;
-    private boolean bindCleanupPending;
+    private boolean bindCleanupPending, pendingRecovered;
     private long nextConnect;
     private long nextPairingCheck;
     private UUID referencePlayer;
@@ -283,6 +283,7 @@ public final class SyncBridge {
             generation++;
             reverseScanning=false; reverseBlocks=null; reverseUpload=null; reverseSentId=null;
             JsonObject unfinished=batch!=null?batch:pendingBatch;
+            if(batch!=null) pendingRecovered=false;
             pendingBatch=unfinished==null?null:unfinished.deepCopy();
             batch = null; ack = null; cursor = 0;
             ownedCount = owned.size(); conflictCount = 0; pendingCount = 0;
@@ -310,7 +311,7 @@ public final class SyncBridge {
         }
         server=target; level=player.getEntityWorld();
         stateFile=target.getSavePath(WorldSavePath.ROOT).resolve("su2mc-state.json");
-        owned.clear(); undoBlocks.clear(); undoLogPending.clear(); resetUndoLog=false; undoStamp=null; undoCount=0; anchor=null; undoNotice=null; undoNoticePersistedCount=0; pendingBatch=null;
+        owned.clear(); undoBlocks.clear(); undoLogPending.clear(); resetUndoLog=false; undoStamp=null; undoCount=0; anchor=null; undoNotice=null; undoNoticePersistedCount=0; pendingBatch=null; pendingRecovered=false;
         if (Files.exists(stateFile)) {
             JsonObject saved=JsonParser.parseString(Files.readString(stateFile)).getAsJsonObject();
             if (!saved.get("dimension").getAsString().equals(dimension())) throw new IOException("请回到首次绑定的维度");
@@ -351,7 +352,8 @@ public final class SyncBridge {
             loadUndoNotice();
             if (saved.has("pending")) {
                 pendingBatch=saved.getAsJsonObject("pending").deepCopy();
-                recover(pendingBatch);
+                pendingRecovered=saved.has("pending_recovered") && saved.get("pending_recovered").getAsBoolean();
+                if(!pendingRecovered) pendingRecovered=recover(pendingBatch);
             }
             owned.entrySet().removeIf(e -> hasLoadedChunk(e.getKey())
                     && !Registries.BLOCK.getId(level.getBlockState(e.getKey()).getBlock()).toString()
@@ -414,7 +416,7 @@ public final class SyncBridge {
         if (target != server) return;
         releaseImportChunk();
         reverseScanning=false; reverseBlocks=null; reverseUpload=null; reverseSentId=null;
-        generation++; connected = false; reachable = false; busy = false; paused = false; bindCleanupPending=false;
+        generation++; connected = false; reachable = false; busy = false; paused = false; bindCleanupPending=false; pendingRecovered=false;
         // The write-ahead journal already describes an unfinished batch.
         server = null; level = null; batch = null; ack = null; pendingBatch=null;
         worldLoaded=false; anchor=null; updateAnchorDescription();
@@ -427,7 +429,9 @@ public final class SyncBridge {
     public void tick(MinecraftServer target) {
         if (target != server) return;
         if(connected && bindCleanupPending) {
-            if(System.currentTimeMillis()>=nextPoll) finishBindCleanup();
+            if(System.currentTimeMillis()>=nextBindCleanup) finishBindCleanup();
+            if(undoRunning || undoRequested) undoTick();
+            keepAlive();
             return;
         }
         if(undoRunning || undoRequested) { undoTick(); keepAlive(); return; }
@@ -617,20 +621,26 @@ public final class SyncBridge {
         return true;
     }
 
-    private void recover(JsonObject pending) {
+    private boolean recover(JsonObject pending) {
         JsonArray ops = pending.getAsJsonArray("operations"), checks = pending.getAsJsonArray("eligible");
+        boolean complete=true;
         for (int i = 0; i < ops.size(); i++) {
             if (!checks.get(i).getAsBoolean()) continue;
             JsonObject op = ops.get(i).getAsJsonObject(); BlockPos p = pos(op.getAsJsonArray("pos"));
-            if (!hasLoadedChunk(p)) continue; // Never claim uncertain blocks in unloaded chunks after a crash.
+            if (!hasLoadedChunk(p)) { complete=false; continue; }
             BlockState current = level.getBlockState(p);
             if (op.get("op").getAsString().equals("release")) {
-                if (current.isAir()) owned.remove(p);
+                if (current.isAir()) owned.remove(p); else complete=false;
             } else if (current.equals(state(op.get("block").getAsString()))) {
-                owned.put(p, op.get("block").getAsString());
-                if(pending.has("undo_tracking")) recordUndo(p,op.get("block").getAsString(),pending);
-            }
+                String block=op.get("block").getAsString();
+                owned.put(p,block);
+                if(pending.has("undo_tracking")) {
+                    String stamp=pending.get("session_id").getAsString()+":"+pending.get("revision").getAsInt();
+                    if(!stamp.equals(undoStamp) || !block.equals(undoBlocks.get(p))) recordUndo(p,block,pending);
+                }
+            } else complete=false;
         }
+        return complete;
     }
 
     private BlockState state(String id) { return Registries.BLOCK.get(Identifier.of(id)).getDefaultState(); }
@@ -643,9 +653,19 @@ public final class SyncBridge {
     }
     private static JsonArray xyz(BlockPos p) { JsonArray a=new JsonArray(); a.add(p.getX()); a.add(p.getY()); a.add(p.getZ()); return a; }
     private void flushUndoLog() throws IOException {
+        Path log=stateFile.resolveSibling("su2mc-undo.jsonl");
+        if(undoStamp!=null && !resetUndoLog && Files.notExists(log)) {
+            SU2MC.LOGGER.warn("Missing undo journal {}; rebuilding from in-memory history",log);
+            List<JsonObject> rebuilt=new ArrayList<>();
+            JsonObject header=new JsonObject(); header.addProperty("stamp",undoStamp); rebuilt.add(header);
+            for(var entry:undoBlocks.entrySet()) {
+                JsonObject row=new JsonObject(); row.add("pos",xyz(entry.getKey())); row.addProperty("block",entry.getValue()); rebuilt.add(row);
+            }
+            rebuilt.addAll(undoLogPending);
+            undoLogPending.clear(); undoLogPending.addAll(rebuilt); resetUndoLog=true;
+        }
         if(undoLogPending.isEmpty()) return;
         StringBuilder text=new StringBuilder(); for(var row:undoLogPending) text.append(row.toString()).append('\n');
-        Path log=stateFile.resolveSibling("su2mc-undo.jsonl");
         if(resetUndoLog) Files.writeString(log,text,StandardCharsets.UTF_8,StandardOpenOption.CREATE,StandardOpenOption.TRUNCATE_EXISTING);
         else Files.writeString(log,text,StandardCharsets.UTF_8,StandardOpenOption.CREATE,StandardOpenOption.APPEND);
         try(var channel=FileChannel.open(log,StandardOpenOption.WRITE)) { channel.force(true); }
@@ -710,10 +730,10 @@ public final class SyncBridge {
     private void finishBindCleanup() {
         try {
             save(null);
-            pendingBatch=null; bindCleanupPending=false;
+            pendingBatch=null; bindCleanupPending=false; pendingRecovered=false;
             status=paused ? "已连接 · 生成已暂停" : "已重新连接 · 等待 SketchUp 同步未完成场景";
         } catch(IOException e) {
-            nextPoll=System.currentTimeMillis()+2000;
+            nextBindCleanup=System.currentTimeMillis()+2000;
             status="已连接但重连日志清理失败，将重试："+concise(e);
         }
     }
@@ -736,12 +756,19 @@ public final class SyncBridge {
     private void save(JsonObject pending) throws IOException {
         JsonObject value = new JsonObject(); value.addProperty("world_id", worldId); value.addProperty("dimension", dimension());
         value.add("anchor", xyz(anchor)); value.add("owned", ownedJson()); value.addProperty("paused",paused);
-        if(pending!=null) value.add("pending",pending);
+        if(pending!=null) {
+            value.add("pending",pending);
+            if(pendingRecovered && pending==pendingBatch) value.addProperty("pending_recovered",true);
+        }
         if(undoNotice!=null) value.add("undo_notice",undoNotice);
         flushUndoLog();
         if(undoStamp!=null) {
             JsonObject undo=new JsonObject(); undo.addProperty("stamp",undoStamp); undo.addProperty("log","su2mc-undo.jsonl");
-            undo.addProperty("checkpoint",Files.size(stateFile.resolveSibling("su2mc-undo.jsonl"))); value.add("undo",undo);
+            Path log=stateFile.resolveSibling("su2mc-undo.jsonl");
+            long checkpoint;
+            try { checkpoint=Files.size(log); }
+            catch(NoSuchFileException e) { flushUndoLog(); checkpoint=Files.size(log); }
+            undo.addProperty("checkpoint",checkpoint); value.add("undo",undo);
         }
         Path temp = stateFile.resolveSibling("su2mc-state.json.tmp");
         Files.writeString(temp, JSON.toJson(value), StandardCharsets.UTF_8);

@@ -1,15 +1,18 @@
 import json
+import gc
 import random
 import threading
 import time
+import tracemalloc
 import unittest
 from http.server import ThreadingHTTPServer
+from io import StringIO
 from urllib.request import Request, urlopen
 from unittest.mock import patch
 from su2mc_core.engine import Engine, IDENTITY, Conflict
 from su2mc_core.geometry import validate_mesh, voxelize, intersects
 from su2mc_core.server import handler_factory
-from su2mc_core.uploads import SceneUploads
+from su2mc_core.uploads import SceneUploads, StagedScene, load_scene
 from test_engine import cube, instance
 
 class LargeModels(unittest.TestCase):
@@ -28,6 +31,80 @@ class LargeModels(unittest.TestCase):
         self.engine.scene(self.scene(instances={str(i):instance() for i in range(1001)}))
         self.assertEqual(len(self.engine.instances),1001)
         self.assertEqual(self.engine.status()['target_blocks'],1)
+    def test_staged_scenes_match_direct_incremental_and_retry(self):
+        direct=Engine()
+        direct.bind({'world_id':'large','session_id':'s','dimension':'minecraft:overworld','anchor':[0,80,0]})
+        scenes=[
+            self.scene(),
+            self.scene(request_id='delta',base_revision=1,replace=False,meshes={},
+                       instances={'two':instance(10)},deleted=['one'],
+                       mode='color',mesh_colors={'cube':[[255,0,0]]*12}),
+        ]
+        for data in scenes:
+            direct.scene(data)
+            with StagedScene(StringIO(json.dumps(data))) as staged:
+                self.engine.scene(staged,fingerprint=staged.fingerprint())
+            self.assertEqual(self.engine.desired,direct.desired)
+            self.assertEqual(self.engine.meshes,direct.meshes)
+            self.assertEqual(self.engine.instances,direct.instances)
+            self.assertEqual(self.engine.last_request,direct.last_request)
+            self.engine.scene(data)
+            self.assertEqual(self.engine.revision,direct.revision)
+            with StagedScene(StringIO(json.dumps(data))) as staged:
+                direct.scene(staged,fingerprint=staged.fingerprint())
+            self.assertEqual(self.engine.revision,direct.revision)
+        changed={**scenes[-1],'scale':2}
+        with StagedScene(StringIO(json.dumps(changed))) as staged:
+            with self.assertRaises(Conflict):
+                self.engine.scene(staged,fingerprint=staged.fingerprint())
+
+    def test_staged_scene_bounds_python_heap_for_large_mesh_sets(self):
+        meshes={'cube':cube()}
+        for i in range(150):
+            meshes[str(i)]={'vertices':[[j,0,0] for j in range(800)],'triangles':[]}
+        for all_referenced in (False,True):
+            instances={key:{**instance(),'mesh_id':key} for key in meshes} if all_referenced else {'one':instance()}
+            text=json.dumps(self.scene(meshes=meshes,instances=instances))
+            peaks=[]
+            for staged in (False,True):
+                gc.collect()
+                engine=Engine()
+                engine.bind({'world_id':'large','session_id':'s','dimension':'minecraft:overworld','anchor':[0,80,0]})
+                tracemalloc.start()
+                try:
+                    if staged:
+                        with StagedScene(StringIO(text)) as scene:
+                            engine.scene(scene,fingerprint=scene.fingerprint())
+                    else:
+                        scene=load_scene(StringIO(text))
+                        engine.scene(scene)
+                    peaks.append(tracemalloc.get_traced_memory()[1])
+                finally:
+                    tracemalloc.stop()
+                self.assertEqual(len(engine.meshes),len(instances))
+            limit=0.8 if all_referenced else 0.55
+            self.assertLess(peaks[1],peaks[0]*limit,(all_referenced,len(text),peaks))
+
+    def test_cancelled_staging_and_final_commit_leave_scene_unchanged(self):
+        cancelled=threading.Event()
+        cancelled.set()
+        with self.assertRaisesRegex(ValueError,'cancelled'):
+            StagedScene(StringIO(json.dumps(self.scene())),cancelled)
+        cancelled.clear()
+        with StagedScene(StringIO(json.dumps(self.scene())),cancelled) as staged:
+            meshes=staged['meshes']
+            cancelled.set()
+            with self.assertRaisesRegex(ValueError,'cancelled'):
+                next(iter(meshes))
+        cancelled.clear()
+        def cancel_voxel(*args,**kwargs):
+            cancelled.set()
+            return {}
+        with patch('su2mc_core.engine.voxelize',side_effect=cancel_voxel):
+            with self.assertRaisesRegex(ValueError,'cancelled'):
+                self.engine.scene(self.scene(),cancel=cancelled)
+        self.assertEqual(self.engine.revision,0)
+        self.assertEqual(self.engine.desired,{})
     def test_projection_matches_brute_sat_for_sloped_triangles(self):
         rng=random.Random(42)
         for _ in range(25):
@@ -59,7 +136,26 @@ class LargeModels(unittest.TestCase):
             while self.engine.scene_job['state']=='computing' and time.monotonic()<deadline: time.sleep(.01)
             self.assertEqual(self.engine.scene_job['state'],'failed')
             self.assertEqual(self.engine.revision,1)
+            malformed=json.dumps(self.scene(request_id='malformed',base_revision=1))+' trailing'
+            upload.part({'session_id':'s','request_id':'malformed','index':0,'text':malformed})
+            upload.commit({'session_id':'s','request_id':'malformed','parts':1})
+            deadline=time.monotonic()+5
+            while self.engine.scene_job['state']=='computing' and time.monotonic()<deadline: time.sleep(.01)
+            self.assertEqual(self.engine.scene_job['state'],'failed')
+            self.assertIn('Trailing',self.engine.scene_job['error'])
+            self.assertEqual(self.engine.revision,1)
         finally: upload.close()
+    def test_staging_disk_failure_is_reported_without_committing(self):
+        upload=SceneUploads(self.engine)
+        try:
+            upload.part({'session_id':'s','request_id':'large','index':0,'text':json.dumps(self.scene())})
+            with patch('su2mc_core.uploads.sqlite3.connect',side_effect=OSError('temporary storage full')):
+                upload.compute(('s','large'),threading.Event())
+            self.assertEqual(self.engine.scene_job['state'],'failed')
+            self.assertIn('temporary storage full',self.engine.scene_job['error'])
+            self.assertEqual(self.engine.revision,0)
+        finally:
+            upload.close()
     def test_segment_commit_does_not_replace_reserved_direct_job(self):
         upload=SceneUploads(self.engine)
         started=threading.Event()

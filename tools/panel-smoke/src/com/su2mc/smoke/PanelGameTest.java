@@ -136,14 +136,38 @@ public final class PanelGameTest implements FabricClientGameTest {
                     stateField.set(bridge,invalidTarget); cleanup.invoke(bridge);
                     check((boolean)cleanupPending.get(bridge) && pending.get(bridge)!=null,"failed bind cleanup discarded pending recovery");
                     check(com.google.gson.JsonParser.parseString(Files.readString(undoState)).getAsJsonObject().has("pending"),"failed bind cleanup cleared the journal");
-                    stateField.set(bridge,undoState);
+                    var record=com.su2mc.SyncBridge.class.getDeclaredMethod("recordUndo",net.minecraft.util.math.BlockPos.class,String.class,com.google.gson.JsonObject.class); record.setAccessible(true);
+                    var undoDuringRetry=pos.add(2,0,0);
+                    level.setBlockState(undoDuringRetry,net.minecraft.block.Blocks.STONE.getDefaultState(),3);
+                    record.invoke(bridge,undoDuringRetry,"minecraft:stone",null);
+                    var requestedUndo=com.su2mc.SyncBridge.class.getDeclaredField("undoRequested"); requestedUndo.setAccessible(true); requestedUndo.set(bridge,true);
                     var connectedField=com.su2mc.SyncBridge.class.getDeclaredField("connected"); connectedField.setAccessible(true); connectedField.set(bridge,true);
-                    var nextPoll=com.su2mc.SyncBridge.class.getDeclaredField("nextPoll"); nextPoll.setAccessible(true); nextPoll.set(bridge,0L);
+                    var nextHeartbeat=com.su2mc.SyncBridge.class.getDeclaredField("nextHeartbeat"); nextHeartbeat.setAccessible(true); nextHeartbeat.set(bridge,Long.MAX_VALUE);
+                    bridge.tick(server);
+                    check(level.getBlockState(undoDuringRetry).isAir(),"failed bind cleanup blocked running undo");
+                    check((boolean)cleanupPending.get(bridge) && pending.get(bridge)!=null,"undo discarded failed bind cleanup");
+                    stateField.set(bridge,undoState);
+                    var nextCleanup=com.su2mc.SyncBridge.class.getDeclaredField("nextBindCleanup"); nextCleanup.setAccessible(true); nextCleanup.set(bridge,0L);
                     bridge.tick(server); connectedField.set(bridge,false);
                     check(!(boolean)cleanupPending.get(bridge) && pending.get(bridge)==null,"bind cleanup did not retry successfully");
                     check(!com.google.gson.JsonParser.parseString(Files.readString(undoState)).getAsJsonObject().has("pending"),"bind cleanup left pending on disk");
+                    var recordSource=new com.google.gson.JsonObject(); recordSource.addProperty("session_id","rebuild"); recordSource.addProperty("revision",1);
+                    record.invoke(bridge,pos,"minecraft:stone",recordSource);
+                    saveRecovery.invoke(bridge,(Object)null);
+                    var missingLog=undoDir.resolve("su2mc-undo.jsonl");
+                    Files.delete(missingLog);
+                    saveRecovery.invoke(bridge,(Object)null);
+                    var rebuilt=Files.readAllLines(missingLog);
+                    check(rebuilt.size()==2 && rebuilt.get(0).contains("rebuild:1") && rebuilt.get(1).contains("minecraft:stone"),"missing undo journal did not restore in-memory history");
+                    check(com.google.gson.JsonParser.parseString(Files.readString(undoState)).getAsJsonObject().getAsJsonObject("undo").get("checkpoint").getAsLong()==Files.size(missingLog),"rebuilt journal checkpoint is invalid");
+                    Files.delete(missingLog);
+                    record.invoke(bridge,edited,"minecraft:dirt",recordSource);
+                    saveRecovery.invoke(bridge,(Object)null);
+                    rebuilt=Files.readAllLines(missingLog);
+                    check(rebuilt.get(0).contains("rebuild:1") && rebuilt.stream().anyMatch(row->row.contains("minecraft:dirt")),"missing journal with pending entries was rebuilt without history");
                     Files.deleteIfExists(undoDir.resolve("invalid-target.tmp"));
                     Files.delete(invalidTarget);
+                    Files.deleteIfExists(journal);
                     Files.deleteIfExists(undoDir.resolve("su2mc-undo.jsonl"));
                     Files.deleteIfExists(undoState);
                     Files.delete(undoDir);
@@ -193,6 +217,52 @@ public final class PanelGameTest implements FabricClientGameTest {
                     var changedReload=new com.su2mc.SyncBridge(); prepare.invoke(changedReload,server,playerId);
                     check(((java.util.Map<?,?>)ownedField.get(changedReload)).containsKey(staleOwned),"checkpoint was applied to a different undo log");
                     Files.writeString(undoLog,originalLog);
+                    var recoveredPos=pos.add(3,0,0);
+                    level.setBlockState(recoveredPos,net.minecraft.block.Blocks.STONE.getDefaultState(),3);
+                    var recoveredOp=new com.google.gson.JsonObject();
+                    var recoveredCoords=new com.google.gson.JsonArray(); recoveredCoords.add(recoveredPos.getX()); recoveredCoords.add(recoveredPos.getY()); recoveredCoords.add(recoveredPos.getZ());
+                    recoveredOp.add("pos",recoveredCoords); recoveredOp.addProperty("op","set"); recoveredOp.addProperty("block","minecraft:stone");
+                    var recoveredOps=new com.google.gson.JsonArray(); recoveredOps.add(recoveredOp);
+                    var eligible=new com.google.gson.JsonArray(); eligible.add(true);
+                    var recoveredBatch=new com.google.gson.JsonObject();
+                    recoveredBatch.addProperty("session_id","undo-session"); recoveredBatch.addProperty("revision",2);
+                    recoveredBatch.addProperty("undo_tracking",true); recoveredBatch.add("operations",recoveredOps); recoveredBatch.add("eligible",eligible);
+                    var pendingState=com.google.gson.JsonParser.parseString(originalState).getAsJsonObject(); pendingState.add("pending",recoveredBatch);
+                    Files.writeString(metadata,pendingState.toString());
+                    var firstRecovery=new com.su2mc.SyncBridge(); prepare.invoke(firstRecovery,server,playerId);
+                    var recoveryPending=com.su2mc.SyncBridge.class.getDeclaredField("pendingBatch"); recoveryPending.setAccessible(true);
+                    save.invoke(firstRecovery,recoveryPending.get(firstRecovery));
+                    var checkpointState=com.google.gson.JsonParser.parseString(Files.readString(metadata)).getAsJsonObject();
+                    check(checkpointState.get("pending_recovered").getAsBoolean(),"complete pending recovery was not checkpointed");
+                    String checkpointLog=Files.readString(undoLog);
+                    var blockedState=Files.createDirectory(metadata.resolveSibling("recovery-state-blocked"));
+                    fileField.set(firstRecovery,blockedState); cleanupPending.set(firstRecovery,true); cleanup.invoke(firstRecovery);
+                    check((boolean)cleanupPending.get(firstRecovery) && recoveryPending.get(firstRecovery)!=null,"failed cleanup discarded checkpointed pending");
+                    check(com.google.gson.JsonParser.parseString(Files.readString(metadata)).equals(checkpointState),"failed cleanup altered the checkpoint");
+                    Files.deleteIfExists(metadata.resolveSibling("su2mc-state.json.tmp")); Files.delete(blockedState);
+                    var secondRecovery=new com.su2mc.SyncBridge(); prepare.invoke(secondRecovery,server,playerId);
+                    check(((java.util.Map<?,?>)ownedField.get(secondRecovery)).containsKey(recoveredPos),"checkpointed recovery lost ownership");
+                    var undoPending=com.su2mc.SyncBridge.class.getDeclaredField("undoLogPending"); undoPending.setAccessible(true);
+                    check(((java.util.List<?>)undoPending.get(secondRecovery)).isEmpty() && Files.readString(undoLog).equals(checkpointLog),"checkpointed pending recovery was repeated");
+                    checkpointState.remove("pending_recovered");
+                    Files.writeString(metadata,checkpointState.toString());
+                    var replayRecovery=new com.su2mc.SyncBridge(); prepare.invoke(replayRecovery,server,playerId);
+                    check(((java.util.List<?>)undoPending.get(replayRecovery)).isEmpty(),"recovery duplicated an already recorded undo");
+                    var unloadedOp=recoveredOp.deepCopy();
+                    var unloadedCoords=new com.google.gson.JsonArray(); unloadedCoords.add(staleOwned.getX()); unloadedCoords.add(staleOwned.getY()); unloadedCoords.add(staleOwned.getZ());
+                    unloadedOp.add("pos",unloadedCoords); recoveredOps.add(unloadedOp); eligible.add(true);
+                    pendingState.add("pending",recoveredBatch); Files.writeString(metadata,pendingState.toString());
+                    var incompleteRecovery=new com.su2mc.SyncBridge(); prepare.invoke(incompleteRecovery,server,playerId);
+                    save.invoke(incompleteRecovery,recoveryPending.get(incompleteRecovery));
+                    check(!com.google.gson.JsonParser.parseString(Files.readString(metadata)).getAsJsonObject().has("pending_recovered"),"unloaded pending operation was marked recovered");
+                    recoveredOps.remove(1); eligible.remove(1);
+                    level.setBlockState(recoveredPos,net.minecraft.block.Blocks.DIRT.getDefaultState(),3);
+                    pendingState.add("pending",recoveredBatch); Files.writeString(metadata,pendingState.toString());
+                    var mismatchedRecovery=new com.su2mc.SyncBridge(); prepare.invoke(mismatchedRecovery,server,playerId);
+                    save.invoke(mismatchedRecovery,recoveryPending.get(mismatchedRecovery));
+                    check(!com.google.gson.JsonParser.parseString(Files.readString(metadata)).getAsJsonObject().has("pending_recovered"),"unapplied pending operation was marked recovered");
+                    Files.writeString(metadata,originalState); Files.writeString(undoLog,originalLog);
+                    level.setBlockState(recoveredPos,net.minecraft.block.Blocks.AIR.getDefaultState(),3);
                     check(reloaded.canUndo(),"undo history did not survive reload");
                     reloaded.undoImport(server,playerId); undoTick.invoke(reloaded);
                     check(level.getBlockState(edited).isAir(),"latest import not undone after reload");
@@ -252,6 +322,26 @@ public final class PanelGameTest implements FabricClientGameTest {
                 });
                 waitForServer(c,world.getServer(),server->heartbeats.get()==2,100);
                 waitForServer(c,world.getServer(),server->!busy(distant[0]),100);
+                world.getServer().runOnServer(server->{
+                    var bridge=distant[0];
+                    for(String name:new String[]{"reverseScanning","bindCleanupPending","nextBindCleanup","nextPoll","nextHeartbeat","undoRequested","pendingCount"}) {
+                        var f=com.su2mc.SyncBridge.class.getDeclaredField(name); f.setAccessible(true);
+                        f.set(bridge,switch(name) {
+                            case "reverseScanning" -> false;
+                            case "bindCleanupPending","undoRequested" -> true;
+                            case "nextBindCleanup" -> Long.MAX_VALUE;
+                            case "pendingCount" -> 1;
+                            default -> 0L;
+                        });
+                    }
+                    bridge.tick(server);
+                    var requested=com.su2mc.SyncBridge.class.getDeclaredField("undoRequested"); requested.setAccessible(true);
+                    check(!(boolean)requested.get(bridge),"pending cleanup blocked undo tick");
+                    var pending=com.su2mc.SyncBridge.class.getDeclaredField("bindCleanupPending"); pending.setAccessible(true);
+                    check((boolean)pending.get(bridge),"pending cleanup was cleared prematurely");
+                });
+                waitForServer(c,world.getServer(),server->heartbeats.get()==3,100);
+                waitForServer(c,world.getServer(),server->!busy(distant[0]),100);
                 world.getServer().runOnServer(server->{distant[0].stop(server);});
             } finally { peer.stop(0); }
             var input=c.getInput();
@@ -259,7 +349,7 @@ public final class PanelGameTest implements FabricClientGameTest {
             c.waitTicks(5);
             input.setCursorPos(850,300);
             c.runOnClient(mc->mc.options.pauseOnLostFocus=true);
-            input.pressKey(InputUtil.GLFW_KEY_K);
+            input.holdKey(InputUtil.GLFW_KEY_K);
             c.waitTicks(2);
             c.runOnClient(mc->{
                 check(SyncPanelOverlay.active(),"sidebar did not open");
@@ -268,6 +358,8 @@ public final class PanelGameTest implements FabricClientGameTest {
                     mc.getWindow().getHandle(),org.lwjgl.glfw.GLFW.GLFW_CURSOR)
                     == org.lwjgl.glfw.GLFW.GLFW_CURSOR_NORMAL,"cursor not released");
             });
+            input.releaseKey(InputUtil.GLFW_KEY_K); c.waitTick();
+            c.runOnClient(mc->check(SyncPanelOverlay.active(),"sidebar closed on key release"));
             c.runOnClient(mc->SyncTool.clientUse.accept(null)); c.waitTicks(2);
             c.runOnClient(mc->SyncTool.clientUse.accept(null)); c.waitTicks(2);
             c.runOnClient(mc->check(SyncPanelOverlay.active(),"repeated tool-use closed sidebar"));
@@ -309,18 +401,15 @@ public final class PanelGameTest implements FabricClientGameTest {
             input.setCursorPos(850,300); c.waitTick();
             c.runOnClient(mc->check(!SyncPanelOverlay.isMouseInsideUI(),
                 "test cursor did not leave sidebar"));
-            c.runOnClient(mc->{
-                var event=new net.minecraft.client.input.KeyInput(InputUtil.GLFW_KEY_W,0,0);
-                check(!SyncPanelOverlay.key(event,InputUtil.GLFW_PRESS),
-                    "outside keyboard was consumed");
-                check(mc.options.forwardKey.isPressed(),
-                    "outside keyboard did not reach game");
-            });
+            input.holdKey(InputUtil.GLFW_KEY_W);
+            c.runOnClient(mc->check(mc.options.forwardKey.isPressed(),
+                "outside key press not delivered: active="+SyncPanelOverlay.active()+", inside="+SyncPanelOverlay.isMouseInsideUI()+", focus="+mc.isWindowFocused()));
+            c.waitTicks(2);
+            c.runOnClient(mc->check(mc.options.forwardKey.isPressed(),
+                "outside keyboard did not reach game"));
             input.setCursorPos(40,120); c.waitTick();
             c.runOnClient(mc->check(!mc.options.forwardKey.isPressed(),"movement stuck after entering sidebar"));
-            c.runOnClient(mc->SyncPanelOverlay.key(
-                new net.minecraft.client.input.KeyInput(InputUtil.GLFW_KEY_W,0,0),
-                InputUtil.GLFW_RELEASE));
+            input.releaseKey(InputUtil.GLFW_KEY_W);
             input.scroll(-6); c.waitTick();
             double[] slider=c.computeOnClient(mc->{
                 var field=SyncPanelOverlay.class.getDeclaredField("panel"); field.setAccessible(true);
@@ -357,8 +446,10 @@ public final class PanelGameTest implements FabricClientGameTest {
             c.waitTicks(2); c.takeScreenshot("su2mc-undo-tooltip");
             input.setCursorPos(40,120); input.scroll(30); c.waitTicks(2);
             c.takeScreenshot("su2mc-left-sidebar");
-            input.pressKey(InputUtil.GLFW_KEY_ESCAPE); c.waitTick();
+            input.holdKey(InputUtil.GLFW_KEY_ESCAPE); c.waitTick();
             c.runOnClient(mc->{check(!SyncPanelOverlay.isOpen(),"escape did not close sidebar"); check(mc.options.pauseOnLostFocus,"focus pause setting not restored"); check(mc.mouse.isCursorLocked(),"cursor not restored");check(mc.currentScreen==null,"escape leaked to pause menu");});
+            input.releaseKey(InputUtil.GLFW_KEY_ESCAPE); c.waitTick();
+            c.runOnClient(mc->check(mc.currentScreen==null,"escape release opened pause menu"));
             try { Files.writeString(Path.of("panel-gametest-result.json"),"{\"ok\":true,\"checks\":[\"512-block distant chunk load and placement; compact undo-log reload; undo and air-only placement protection\",\"HUD-only sidebar and free cursor\",\"middle-only camera movement\",\"UI/game keyboard routing and held-key release\",\"slider capture outside sidebar without world attack\",\"escape close and cursor restoration\"]}"); } catch(Exception e) { throw new RuntimeException(e); }
         } catch(ReflectiveOperationException e) { throw new RuntimeException(e); }
     }

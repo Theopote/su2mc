@@ -13,14 +13,40 @@ import urllib.request
 from io import StringIO
 from pathlib import Path
 from http.server import ThreadingHTTPServer
-from unittest.mock import patch
-from su2mc_core.engine import Engine, Conflict
+from unittest.mock import Mock, patch
+from su2mc_core.engine import Engine, Conflict, _replace_snapshot_file, digest
 from su2mc_core.server import handler_factory
-from su2mc_core.uploads import SceneUploads, cleanup_abandoned, load_scene
+from su2mc_core.uploads import SceneUploads, StagedScene, cleanup_abandoned, load_scene
 from su2mc_core.lifecycle import process_alive
 
 
 class ReliabilityTests(unittest.TestCase):
+    @unittest.skipUnless(os.name == 'nt', 'requires Windows')
+    def test_windows_snapshot_replaces_existing_file(self):
+        with tempfile.TemporaryDirectory() as directory:
+            source=Path(directory)/'source.tmp'
+            destination=Path(directory)/'snapshot.json'
+            source.write_text('new',encoding='utf-8')
+            destination.write_text('old',encoding='utf-8')
+            _replace_snapshot_file(source,destination)
+            self.assertEqual(destination.read_text(encoding='utf-8'),'new')
+            self.assertFalse(source.exists())
+
+    def test_windows_snapshot_replacement_and_failure(self):
+        move=Mock(return_value=1)
+        kernel=Mock(MoveFileExW=move)
+        with patch('su2mc_core.engine.os.name','nt'), \
+                patch('ctypes.WinDLL',return_value=kernel,create=True) as load:
+            _replace_snapshot_file('old.tmp','snapshot.json')
+            load.assert_called_once_with('kernel32',use_last_error=True)
+            move.assert_called_once_with('old.tmp','snapshot.json',9)
+            move.return_value=0
+            with patch('ctypes.get_last_error',return_value=5,create=True):
+                with self.assertRaises(OSError) as raised:
+                    _replace_snapshot_file('old.tmp','snapshot.json')
+            self.assertEqual(raised.exception.errno,5)
+            self.assertEqual(raised.exception.filename,'snapshot.json')
+
     def test_ack_next_retry_keeps_next_batch_and_rejects_changed_ack(self):
         engine=Engine()
         engine.bind({'session_id':'s','world_id':'w','dimension':'minecraft:overworld','anchor':[0,80,0]})
@@ -82,6 +108,21 @@ class ReliabilityTests(unittest.TestCase):
             self.assertEqual(load_scene(StringIO(json.dumps(value))),value)
         finally:
             uploads.close()
+
+    def test_staged_scene_fingerprint_preserves_json_semantics(self):
+        text = (
+            r'{"z":[1,{"n":1.5}],"meshes":{"old":{}},"unknown":0,'
+            r'"meshes":{"\ud800":{"vertices":[],"triangles":[]},'
+            r'"x":{"vertices":[],"triangles":[]},"x":{"vertices":[[1,2,3]],"triangles":[]}},'
+            r'"unknown":{"a":true},"instances":{},"mesh_colors":{}}'
+        )
+        expected=json.loads(text)
+        with StagedScene(StringIO(text)) as staged:
+            self.assertEqual(staged.fingerprint(),digest(expected))
+            self.assertEqual(dict(staged['meshes']),expected['meshes'])
+            self.assertEqual(staged['unknown'],expected['unknown'])
+        with self.assertRaisesRegex(ValueError,'Trailing'):
+            StagedScene(StringIO('{} trailing'))
 
     def test_new_upload_checks_for_abandoned_directories(self):
         engine=Engine()

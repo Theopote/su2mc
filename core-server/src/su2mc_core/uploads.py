@@ -3,10 +3,13 @@ import hashlib
 import os
 import time
 import json
+import sqlite3
 import tempfile
 import shutil
 import weakref
 import threading
+from collections.abc import Mapping
+from io import StringIO
 from pathlib import Path
 from .engine import Conflict
 from .lifecycle import process_alive
@@ -16,15 +19,22 @@ MAX_UPLOAD_PARTS = 1024
 UPLOAD_TTL_SECONDS = 300
 
 
+def _check_cancel(cancel):
+    if cancel is not None and cancel.is_set():
+        raise ValueError("Voxel computation cancelled")
+
+
 class StreamJsonReader:
-    def __init__(self, stream):
+    def __init__(self, stream, cancel=None):
         self.stream = stream
         self.buffer = ""
         self.offset = 0
+        self.cancel = cancel
 
     def _fill(self):
         if self.offset < len(self.buffer):
             return True
+        _check_cancel(self.cancel)
         self.buffer = self.stream.read(65536)
         self.offset = 0
         return bool(self.buffer)
@@ -55,14 +65,15 @@ class StreamJsonReader:
         if first in ("{", "["):
             opener = self.take()
             depth = 1
-            pieces = [opener]
+            pieces = StringIO()
+            pieces.write(opener)
             quoted = False
             escaped = False
             while depth:
                 char = self.take()
                 if not char:
                     raise ValueError("Incomplete scene JSON")
-                pieces.append(char)
+                pieces.write(char)
                 if quoted:
                     if escaped:
                         escaped = False
@@ -76,73 +87,217 @@ class StreamJsonReader:
                     depth += 1
                 elif char in ("}", "]"):
                     depth -= 1
-            return json.loads("".join(pieces))
+            return json.loads(pieces.getvalue())
         if first == '"':
-            pieces = [self.take()]
+            pieces = StringIO()
+            pieces.write(self.take())
             escaped = False
             while True:
                 char = self.take()
                 if not char:
                     raise ValueError("Incomplete JSON string")
-                pieces.append(char)
+                pieces.write(char)
                 if escaped:
                     escaped = False
                 elif char == "\\":
                     escaped = True
                 elif char == '"':
                     break
-            return json.loads("".join(pieces))
+            return json.loads(pieces.getvalue())
         pieces = []
         while self.peek() and self.peek() not in ",]} \t\r\n":
             pieces.append(self.take())
         return json.loads("".join(pieces))
 
-    def object_values(self):
+    def object_items(self):
         self.expect("{")
-        result = {}
         self.whitespace()
         if self.peek() == "}":
             self.take()
-            return result
+            return
         while True:
             key = self.value()
             if not isinstance(key, str):
                 raise ValueError("JSON object key must be a string")
             self.expect(":")
-            result[key] = self.value()
+            yield key, self.value()
             self.whitespace()
             delimiter = self.take()
             if delimiter == "}":
-                return result
+                return
             if delimiter != ",":
                 raise ValueError("Invalid scene JSON object")
 
-    def scene(self):
+    def scene_items(self):
         self.expect("{")
-        result = {}
         self.whitespace()
         if self.peek() == "}":
             self.take()
-            return result
+            self.whitespace()
+            if self.peek():
+                raise ValueError("Trailing scene JSON data")
+            return
         while True:
             key = self.value()
             if not isinstance(key, str):
                 raise ValueError("Scene field name must be a string")
             self.expect(":")
-            result[key] = self.object_values() if key in ("meshes", "instances", "mesh_colors") else self.value()
+            yield key, self.object_items() if key in ("meshes", "instances", "mesh_colors") else self.value()
             self.whitespace()
             delimiter = self.take()
             if delimiter == "}":
                 self.whitespace()
                 if self.peek():
                     raise ValueError("Trailing scene JSON data")
-                return result
+                return
             if delimiter != ",":
                 raise ValueError("Invalid scene JSON object")
 
 
 def load_scene(stream):
-    return StreamJsonReader(stream).scene()
+    return {
+        key: dict(value) if key in ("meshes", "instances", "mesh_colors") else value
+        for key, value in StreamJsonReader(stream).scene_items()
+    }
+
+
+def _json_text(value):
+    return json.dumps(value, sort_keys=True, separators=(",", ":"), allow_nan=False)
+
+
+def _key_bytes(value):
+    return value.encode("utf-8", "surrogatepass")
+
+
+class _StagedSection(Mapping):
+    def __init__(self, connection, section, cancel):
+        self.connection = connection
+        self.section = section
+        self.cancel = cancel
+
+    def __getitem__(self, key):
+        _check_cancel(self.cancel)
+        if not isinstance(key, str):
+            raise KeyError(key)
+        row = self.connection.execute(
+            "SELECT value FROM entries WHERE section=? AND key=?",
+            (self.section, _key_bytes(key)),
+        ).fetchone()
+        if row is None:
+            raise KeyError(key)
+        return json.loads(row[0])
+
+    def __iter__(self):
+        rows = self.connection.execute(
+            "SELECT key FROM entries WHERE section=? ORDER BY ordinal", (self.section,)
+        )
+        for (key,) in rows:
+            _check_cancel(self.cancel)
+            yield key.decode("utf-8", "surrogatepass")
+
+    def __contains__(self, key):
+        _check_cancel(self.cancel)
+        return isinstance(key, str) and self.connection.execute(
+            "SELECT 1 FROM entries WHERE section=? AND key=?",
+            (self.section, _key_bytes(key)),
+        ).fetchone() is not None
+
+    def __len__(self):
+        _check_cancel(self.cancel)
+        return self.connection.execute(
+            "SELECT COUNT(*) FROM entries WHERE section=?", (self.section,)
+        ).fetchone()[0]
+
+
+class StagedScene(Mapping):
+    """Disk-backed scene input; only one JSON member is decoded at a time."""
+
+    def __init__(self, stream, cancel=None):
+        self.connection = sqlite3.connect("")
+        self.cancel = cancel
+        ready = False
+        try:
+            self.connection.executescript("""
+                CREATE TABLE fields (key BLOB PRIMARY KEY, ordinal INTEGER NOT NULL,
+                                     section INTEGER NOT NULL, value TEXT);
+                CREATE TABLE entries (section BLOB NOT NULL, key BLOB NOT NULL,
+                                      ordinal INTEGER NOT NULL, value TEXT NOT NULL,
+                                      PRIMARY KEY (section, key));
+            """)
+            for ordinal, (key, value) in enumerate(StreamJsonReader(stream, cancel).scene_items()):
+                field = _key_bytes(key)
+                section = key in ("meshes", "instances", "mesh_colors")
+                if section:
+                    self.connection.execute("DELETE FROM entries WHERE section=?", (field,))
+                    for index, (member, item) in enumerate(value):
+                        _check_cancel(self.cancel)
+                        self.connection.execute(
+                            "INSERT INTO entries VALUES (?,?,?,?) "
+                            "ON CONFLICT(section,key) DO UPDATE SET value=excluded.value",
+                            (field, _key_bytes(member), index, _json_text(item)),
+                        )
+                self.connection.execute(
+                    "INSERT INTO fields VALUES (?,?,?,?) "
+                    "ON CONFLICT(key) DO UPDATE SET section=excluded.section,value=excluded.value",
+                    (field, ordinal, int(section), None if section else _json_text(value)),
+                )
+            ready = True
+        finally:
+            if not ready:
+                self.connection.close()
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_):
+        self.connection.close()
+
+    def __getitem__(self, key):
+        _check_cancel(self.cancel)
+        if not isinstance(key, str):
+            raise KeyError(key)
+        field = _key_bytes(key)
+        row = self.connection.execute(
+            "SELECT section,value FROM fields WHERE key=?", (field,)
+        ).fetchone()
+        if row is None:
+            raise KeyError(key)
+        return _StagedSection(self.connection, field, self.cancel) if row[0] else json.loads(row[1])
+
+    def __iter__(self):
+        for (key,) in self.connection.execute("SELECT key FROM fields ORDER BY ordinal"):
+            yield key.decode("utf-8", "surrogatepass")
+
+    def __len__(self):
+        return self.connection.execute("SELECT COUNT(*) FROM fields").fetchone()[0]
+
+    def fingerprint(self):
+        digest = hashlib.sha256()
+        digest.update(b"{")
+        for index, (key, section, value) in enumerate(
+            self.connection.execute("SELECT key,section,value FROM fields ORDER BY key")
+        ):
+            _check_cancel(self.cancel)
+            if index:
+                digest.update(b",")
+            digest.update(_json_text(key.decode("utf-8", "surrogatepass")).encode())
+            digest.update(b":")
+            if section:
+                digest.update(b"{")
+                for member_index, (member, item) in enumerate(self.connection.execute(
+                    "SELECT key,value FROM entries WHERE section=? ORDER BY key", (key,)
+                )):
+                    _check_cancel(self.cancel)
+                    if member_index:
+                        digest.update(b",")
+                    digest.update(_json_text(member.decode("utf-8", "surrogatepass")).encode())
+                    digest.update(b":")
+                    digest.update(item.encode())
+                digest.update(b"}")
+            else:
+                digest.update(value.encode())
+        digest.update(b"}")
+        return digest.hexdigest()
 
 
 def cleanup_abandoned(root):
@@ -252,9 +407,9 @@ class SceneUploads:
 
     def compute(self,identity,cancel):
         try:
-            with self.path.open(encoding='utf-8') as stream: data=load_scene(stream)
-            if (data['session_id'],data['request_id'])!=identity: raise ValueError('Scene identity mismatch')
-            self.engine.scene(data,cancel=cancel)
+            with self.path.open(encoding='utf-8') as stream, StagedScene(stream,cancel) as data:
+                if (data['session_id'],data['request_id'])!=identity: raise ValueError('Scene identity mismatch')
+                self.engine.scene(data,cancel=cancel,fingerprint=data.fingerprint())
             state={'state':'complete'}
         except Exception as error:
             state={'state':'failed','error':str(error)}

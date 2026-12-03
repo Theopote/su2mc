@@ -219,8 +219,8 @@ public final class SyncPanelOverlay {
 
     public static boolean key(KeyInput event,int action) {
         int keyCode=event.key();
-        boolean release=action==InputUtil.GLFW_RELEASE;
-        boolean press=action==InputUtil.GLFW_PRESS;
+        boolean release=action==GLFW.GLFW_RELEASE;
+        boolean press=action==GLFW.GLFW_PRESS;
 
         if(!active()) {
             var mc=MinecraftClient.getInstance();
@@ -257,7 +257,6 @@ public final class SyncPanelOverlay {
         }
 
         INPUT.key(keyCode,release);
-        if(press) setKeyBinding(keyCode,true);
         if(release && !collapsed && panel!=null) panel.keyReleased(event);
         return false;
     }

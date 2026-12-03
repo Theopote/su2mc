@@ -1,6 +1,7 @@
 """One world binding, repeatable air-only stamps and incremental geometry cache."""
 
-from collections import deque
+from collections import ChainMap, deque
+from collections.abc import Mapping
 from itertools import islice
 import copy
 import hashlib
@@ -477,10 +478,13 @@ class Engine:
             event.set()
             return True
 
-    def scene(self, data, cancel=None):
-        fingerprint = digest(data)
+    def scene(self, data, cancel=None, fingerprint=None):
+        if fingerprint is None:
+            fingerprint = digest(data)
         with self.lock:
             self.check(data["session_id"])
+            if cancel is not None and cancel.is_set():
+                raise ValueError("Voxel computation cancelled")
             if self.last_request and data["request_id"] == self.last_request[0]:
                 if fingerprint != self.last_request[1]:
                     raise Conflict("Request ID reused with different content")
@@ -499,7 +503,7 @@ class Engine:
             anchor = self.binding["anchor"]
         try:
             uploads = data.get("meshes", {})
-            if not isinstance(uploads, dict):
+            if not isinstance(uploads, Mapping):
                 raise ValueError("Invalid mesh collection")
             for key, mesh in uploads.items():
                 validate_mesh(mesh)
@@ -509,9 +513,9 @@ class Engine:
                 for color in colors:
                     if color is not None:
                         color_or_block(color, BLOCKS)
-                meshes[key] = mesh
+            meshes = ChainMap(uploads, meshes)
             patches = data.get('mesh_colors', {})
-            if not isinstance(patches, dict):
+            if not isinstance(patches, Mapping):
                 raise ValueError('Invalid mesh color collection')
             for key, colors in patches.items():
                 if key not in meshes or not isinstance(colors, list) or len(colors) != len(meshes[key]['triangles']):
@@ -519,7 +523,6 @@ class Engine:
                 for color in colors:
                     if color is not None:
                         color_or_block(color, BLOCKS)
-                meshes[key] = {**meshes[key], 'colors': colors}
             for key in data.get("deleted", []):
                 instances.pop(key, None)
             instances.update(data.get("instances", {}))
@@ -537,7 +540,8 @@ class Engine:
             families = tuple(sorted(set(families)))
             exclude = normalize_exclude(data.get('exclude', []))
             candidate_count = len(candidates(families, exclude))
-            geometry_hashes = {key: digest({'vertices':mesh['vertices'], 'triangles':mesh['triangles']}) for key,mesh in meshes.items()}
+            used_meshes = {}
+            geometry_hashes = {}
             old_hashes = {key: digest({'vertices':mesh['vertices'], 'triangles':mesh['triangles']}) for key,mesh in old_meshes.items()}
             settings = (scale, origin)
             contributions = {}
@@ -548,8 +552,13 @@ class Engine:
 
             for key, instance in sorted(instances.items()):
                 mesh_id = instance["mesh_id"]
-                if mesh_id not in meshes:
-                    raise ValueError("Instance references an unknown mesh")
+                if mesh_id not in used_meshes:
+                    if mesh_id not in meshes:
+                        raise ValueError("Instance references an unknown mesh")
+                    mesh = meshes[mesh_id]
+                    mesh = {**mesh, 'colors': patches[mesh_id]} if mesh_id in patches else mesh
+                    used_meshes[mesh_id] = mesh
+                    geometry_hashes[mesh_id] = digest({'vertices':mesh['vertices'], 'triangles':mesh['triangles']})
                 if instance.get('color') is not None:
                     color_or_block(instance['color'], BLOCKS)
                 old_instance = old_instances.get(key, {})
@@ -558,7 +567,7 @@ class Engine:
                     contributions[key] = previous[key]
                 else:
                     contributions[key] = voxelize(
-                        meshes[mesh_id], instance["transform"], scale, origin, anchor,
+                        used_meshes[mesh_id], instance["transform"], scale, origin, anchor,
                         budget, with_triangles=True, cancel=cancel, deadline=deadline
                     )
                     recomputed += 1
@@ -568,6 +577,7 @@ class Engine:
                         f'Model contribution limit exceeded ({MAX_CONTRIBUTION_CELLS:,} cells); '
                         'reduce the model or scale'
                     )
+            meshes = used_meshes
             desired = {}
             matches = {}
             for key, cells in contributions.items():
@@ -607,6 +617,8 @@ class Engine:
                 )
             with self.lock:
                 self.check(data["session_id"])
+                if cancel is not None and cancel.is_set():
+                    raise ValueError("Voxel computation cancelled")
                 self.meshes = {i["mesh_id"]: meshes[i["mesh_id"]] for i in instances.values()}
                 self.instances, self.contributions = instances, contributions
                 self.settings, self.desired = settings, desired
