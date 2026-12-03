@@ -12,6 +12,7 @@ import urllib.error
 import urllib.request
 from io import StringIO
 from pathlib import Path
+from types import SimpleNamespace
 from http.server import ThreadingHTTPServer
 from unittest.mock import Mock, patch
 from su2mc_core.engine import Engine, Conflict, _replace_snapshot_file, digest
@@ -35,8 +36,11 @@ class ReliabilityTests(unittest.TestCase):
     def test_windows_snapshot_replacement_and_failure(self):
         move=Mock(return_value=1)
         kernel=Mock(MoveFileExW=move)
-        with patch('su2mc_core.engine.os.name','nt'), \
+        platform=os.name
+        windows_os=SimpleNamespace(name='nt',strerror=os.strerror)
+        with patch('su2mc_core.engine.os',windows_os), \
                 patch('ctypes.WinDLL',return_value=kernel,create=True) as load:
+            self.assertEqual(os.name,platform)
             _replace_snapshot_file('old.tmp','snapshot.json')
             load.assert_called_once_with('kernel32',use_last_error=True)
             move.assert_called_once_with('old.tmp','snapshot.json',9)
