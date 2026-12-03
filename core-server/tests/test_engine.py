@@ -245,12 +245,50 @@ class EngineTests(unittest.TestCase):
             thread.start()
             self.assertTrue(started.wait(5))
             request_id=self.engine.scene_job["request_id"]
-            self.assertTrue(self.engine.cancel_scene({"request_id":request_id}))
+            self.assertFalse(self.engine.cancel_scene({"session_id":"other","request_id":request_id}))
+            self.assertTrue(self.engine.cancel_scene({"session_id":"session","request_id":request_id}))
             thread.join(5)
         self.assertFalse(thread.is_alive())
         self.assertTrue(errors)
         self.assertEqual(self.engine.revision,0)
         self.assertEqual(self.engine.scene_job["state"],"failed")
+
+    def test_direct_scene_reserves_job_before_computation(self):
+        started=threading.Event()
+        release=threading.Event()
+        errors=[]
+        original_scene=self.engine.scene
+        data=self.scene(meshes={"cube":cube()},instances={"a":instance()})
+        def delayed_scene(*args, **kwargs):
+            started.set()
+            if not release.wait(5):
+                raise TimeoutError("test timed out")
+            return original_scene(*args, **kwargs)
+        with patch.object(self.engine,"scene",side_effect=delayed_scene):
+            thread=threading.Thread(target=lambda: self._capture_error(
+                errors,lambda: self.engine.scene_direct(data)))
+            thread.start()
+            try:
+                self.assertTrue(started.wait(5))
+                with self.assertRaises(Conflict):
+                    self.engine.scene_direct(self.scene())
+                with self.assertRaises(Conflict):
+                    self.engine.bind({**self.binding,"session_id":"other"})
+                self.assertEqual(self.engine.scene_job["request_id"],data["request_id"])
+                self.assertEqual(self.engine.scene_job["state"],"computing")
+            finally:
+                release.set()
+                thread.join(5)
+        self.assertFalse(thread.is_alive())
+        self.assertEqual(errors,[])
+        self.assertEqual(self.engine.scene_job["state"],"complete")
+
+    def test_failed_direct_scene_preserves_original_error_when_persist_fails(self):
+        with patch.object(self.engine,"scene",side_effect=ValueError("invalid scene")), \
+                patch.object(self.engine,"persist",side_effect=OSError("disk unavailable")), \
+                self.assertLogs(level="ERROR"):
+            with self.assertRaisesRegex(ValueError,"invalid scene"):
+                self.engine.scene_direct(self.scene())
 
     @staticmethod
     def _capture_error(errors, action):
@@ -343,13 +381,16 @@ class EngineTests(unittest.TestCase):
             self.assertEqual(engine.retired_acks,{})
             self.assertFalse(list(Path(directory).glob("core-state.json.corrupt-*")))
 
-    def test_snapshot_discards_only_malformed_batches_and_keeps_valid_operations(self):
+    def test_snapshot_invalidates_changed_batches_and_requeues_valid_positions(self):
         with tempfile.TemporaryDirectory() as directory:
             path=Path(directory)/"core-state.json"
             valid={"op":"set","pos":[0,80,0],"block":"minecraft:stone"}
             invalid={"op":"set","pos":[1,80,0],"block":"minecraft:tnt"}
             path.write_text(json.dumps({
                 "format":1,
+                "binding":self.binding,
+                "ready":True,
+                "desired":[[[0,80,0],"minecraft:stone"],[[1,80,0],"minecraft:tnt"]],
                 "inflight":{"batch_id":"active","operations":[valid,invalid]},
                 "retired":[
                     {"batch_id":"old","operations":[valid,invalid]},
@@ -357,9 +398,19 @@ class EngineTests(unittest.TestCase):
                 ],
             }),encoding="utf-8")
             engine=Engine(state_path=path)
-            self.assertEqual(engine.inflight["operations"],[valid])
+            self.assertIsNone(engine.inflight)
+            self.assertEqual(engine.batch("session")["operations"],[valid])
+            self.assertNotEqual(engine.inflight["batch_id"],"active")
+            with self.assertRaisesRegex(Conflict,"Unknown batch"):
+                engine.ack({"session_id":"session","batch_id":"active","results":["ok","ok"]})
             self.assertEqual(engine.retired["old"]["operations"],[valid])
             self.assertNotIn("broken",engine.retired)
+            with self.assertRaisesRegex(Conflict,"invalidated"):
+                engine.ack({"session_id":"session","batch_id":"old","results":["ok","ok"]})
+            engine.persist()
+            restored=Engine(state_path=path)
+            with self.assertRaisesRegex(Conflict,"invalidated"):
+                restored.ack({"session_id":"session","batch_id":"old","results":["ok","ok"]})
 
     def test_non_object_snapshot_is_backed_up_and_rebuilt(self):
         for content in ("[]","null"):
@@ -437,6 +488,17 @@ class EngineTests(unittest.TestCase):
         self.assertEqual(self.engine.acknowledged,{(9,80,-1):"minecraft:stone"})
         self.assertEqual(status["owned_blocks"],1)
         self.assertTrue(self.engine.remaining)
+
+    def test_new_session_resubmission_requeues_only_unapplied_positions(self):
+        scene=self.scene(meshes={"cube":cube()},instances={"a":instance(),"b":instance(1)})
+        self.engine.scene(scene)
+        old_batch=self.engine.batch("session")
+        owned=[{"pos":old_batch["operations"][0]["pos"],"block":"minecraft:white_concrete"}]
+        self.engine.bind({**self.binding,"session_id":"replacement","owned":owned})
+        self.assertEqual(self.engine.batch("replacement")["type"],"idle")
+        self.engine.scene({**scene,"session_id":"replacement","request_id":"replacement",
+                           "base_revision":0,"replace":True})
+        self.assertEqual(self.engine.batch("replacement")["operations"],old_batch["operations"][1:])
 
     def test_undo_is_not_recreated_by_scene_or_reconnect(self):
         self.initial()

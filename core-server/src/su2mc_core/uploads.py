@@ -195,6 +195,7 @@ class SceneUploads:
                 if self.engine.scene_job and self.engine.scene_job['state']=='computing':
                     raise Conflict('Scene computing; retry shortly')
                 if index!=0: raise Conflict('Upload restarted; resend from segment zero')
+                cleanup_abandoned(tempfile.gettempdir())
                 self.identity=identity; self.hashes=[]; self.started=False
                 self.total_bytes=0
                 self.path.write_bytes(b'')
@@ -216,8 +217,8 @@ class SceneUploads:
 
     def commit(self,data):
         identity=(data['session_id'],data['request_id'])
-        self.engine.check(identity[0])
-        with self.lock:
+        with self.lock, self.engine.lock:
+            self.engine.check(identity[0])
             if self.identity is not None and time.monotonic()-self.last_activity > UPLOAD_TTL_SECONDS:
                 raise Conflict('Scene upload expired; resend from segment zero')
             if identity!=self.identity or type(data['parts']) is not int or data['parts']!=len(self.hashes) or not self.hashes:
@@ -228,6 +229,8 @@ class SceneUploads:
                 and job.get('session_id')==identity[0]
                 and job.get('request_id')==identity[1]
             ):
+                if self.engine.computing.locked() or (job and job.get('state')=='computing'):
+                    raise Conflict('Scene computing; retry shortly')
                 self.started=True
                 self.cancel_event=threading.Event()
                 self.engine.scene_job={'session_id':identity[0],'request_id':identity[1],'state':'computing'}
@@ -237,10 +240,10 @@ class SceneUploads:
 
     def cancel(self,data):
         identity=(data['session_id'],data['request_id'])
-        self.engine.check(identity[0])
-        with self.lock:
+        with self.lock, self.engine.lock:
+            self.engine.check(identity[0])
             job=self.engine.scene_job
-            if identity!=self.identity and self.engine.cancel_scene(data):
+            if self.engine.cancel_scene(data):
                 return self.engine.status()
             if identity!=self.identity or not job or job.get('state')!='computing':
                 raise Conflict('No matching scene computation is running')

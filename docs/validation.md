@@ -7,6 +7,7 @@
 - `.github/workflows/ci.yml` 运行 Python unittest、Ruby 语法与增量过滤测试、Fabric build、MC Client GameTest、版本与 RBZ 打包烟测。
 - P0 复审尾项：MC Client GameTest 已修复 1.21.10 / Fabric API 0.138.4+1.21.10 的窗口焦点、输入和等待 API 迁移，并在 JDK 25 本地实际通过；[GitHub Actions run 47073141299](https://github.com/Theopote/su2mc/actions/runs/47073141299) 的 core、package、game-test 均通过。客户端 GameTest 当前在 Ubuntu/Xvfb 执行，Windows 客户端行为仍需手动验收。改色、release、owned 往返有生产 `SyncBridge` 回归覆盖；改色 GameTest 直接调用 `apply()`，尚非 SU→Core→MC 全链路验证（T6c 部分关闭）。
 - 客户端 GameTest 的测试模组将 Fabric 世界加载等待上限从 1,200 提高到 6,000 tick，以适应 CI 虚拟显示环境；其他测试断言与发布模组不受影响。
+- 第三轮尾项：Windows 本机 Python 97 项、Fabric build 和隔离 Client GameTest 通过，覆盖撤销通知去重、日志检查点与旧状态迁移、损坏日志报错保留、pending 清理失败重试、旧批次迁移以及核心直连/分段场景互斥。新会话补发已验证核心差分，尚未完成三端断线重连实测；损坏日志仍需备份后人工修复。
 - Palette 已按 Minecraft 1.21.10 客户端资源重生成：1,166 条目录、1,159 个可见颜色、280 个安全同步方块。
 
 以下为早期验证记录，不替代上面的当前行为。

@@ -69,41 +69,6 @@ def transformed_points(mesh, matrix, scale, origin, anchor):
     return points
 
 
-def estimate_voxel_work(mesh, matrix, scale, origin, anchor, limit=None, cancel=None, deadline=None):
-    points = transformed_points(mesh, matrix, scale, origin, anchor)
-    if not points:
-        return 0
-    low = [floor(min(p[i] for p in points) + 1e-9) for i in range(3)]
-    high = [max(low[i], ceil(max(p[i] for p in points) - 1e-9)-1) for i in range(3)]
-    total = 0
-    for indices in mesh["triangles"]:
-        tri = [points[i] for i in indices]
-        normal = cross(sub(tri[1], tri[0]), sub(tri[2], tri[0]))
-        if dot(normal, normal) < 1e-20:
-            continue
-        ranges = []
-        for i in range(3):
-            first = min(high[i], max(low[i], floor(min(p[i] for p in tri) + 1e-9)))
-            last = min(high[i], max(first, ceil(max(p[i] for p in tri) - 1e-9)-1))
-            ranges.append(range(first, last+1))
-        axis = max(range(3), key=lambda i: abs(normal[i]))
-        u,v = (axis+1)%3,(axis+2)%3
-        constant = dot(normal,tri[0])
-        for x,y in product(ranges[u],ranges[v]):
-            if cancel is not None and cancel.is_set():
-                raise ValueError("Voxel estimation cancelled")
-            if deadline is not None and time.monotonic() >= deadline:
-                raise TimeoutError("Voxel estimation timed out; reduce the model size or scale")
-            heights = [(constant-normal[u]*xx-normal[v]*yy)/normal[axis]
-                       for xx in (x,x+1) for yy in (y,y+1)]
-            first = max(ranges[axis].start, floor(min(heights)-1e-9))
-            last = min(ranges[axis].stop-1, floor(max(heights)+1e-9))
-            total += max(0,last-first+1)
-            if limit is not None and total > limit:
-                return total
-    return total
-
-
 def voxelize(mesh, matrix, scale, origin, anchor, budget=None, with_triangles=False,
              cancel=None, deadline=None):
     points = transformed_points(mesh, matrix, scale, origin, anchor)

@@ -24,6 +24,7 @@ import java.io.InputStream;
 import java.io.InputStreamReader;
 import java.net.URI;
 import java.net.http.*;
+import java.nio.channels.Channels;
 import java.nio.channels.FileChannel;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.*;
@@ -100,15 +101,18 @@ public final class SyncBridge {
                 if(chunkLoadFailed) { undoRunning=false; undoIterator=null; undoCurrent=null; undoStatus=status="撤销区块加载失败，可重试"; }
                 break;
             }
+            boolean removedOwned=false;
             if(level.getBlockEntity(p)==null && level.getBlockState(p).equals(state(entry.getValue()))) {
                 if(!level.setBlockState(p,Blocks.AIR.getDefaultState(),3)) { undoRunning=false; undoIterator=null; undoStatus=status="方块移除失败，请重试撤销"; break; }
                 owned.remove(p); undoRemoved++;
+                removedOwned=true;
                 if(undoNotice==null) {
                     undoNotice=new JsonObject(); undoNotice.add("positions",new JsonArray());
                 }
                 undoNotice.getAsJsonArray("positions").add(xyz(p));
             } else undoPreserved++;
             JsonObject removed=new JsonObject(); removed.add("remove",xyz(p)); undoLogPending.add(removed);
+            if(removedOwned) removed.addProperty("owned_removed",true);
             undoIterator.remove(); undoCurrent=null;
         }
         undoCount=undoBlocks.size(); ownedCount=owned.size();
@@ -156,6 +160,7 @@ public final class SyncBridge {
     private JsonArray results;
     private boolean worldLoaded;
     private boolean automaticConnect;
+    private boolean bindCleanupPending;
     private long nextConnect;
     private long nextPairingCheck;
     private UUID referencePlayer;
@@ -289,9 +294,8 @@ public final class SyncBridge {
             status = "正在连接本机服务…";
             request("/v1/bind", hello, reply -> {
                 connected = true; automaticConnect = false;
-                try { save(null); pendingBatch=null; }
-                catch(IOException e) { status="已连接但重连日志清理失败："+concise(e); return; }
-                status = paused ? "已连接 · 生成已暂停" : "已重新连接 · 等待 SketchUp 同步未完成场景";
+                bindCleanupPending=true;
+                finishBindCleanup();
             });
         } catch (Exception e) { status = "连接失败: " + concise(e); }
     }
@@ -323,19 +327,17 @@ public final class SyncBridge {
             }
             if(saved.has("undo")) {
                 JsonObject undo=saved.getAsJsonObject("undo"); undoStamp=undo.get("stamp").getAsString();
+                String savedStamp=undoStamp;
                 if(undo.has("log")) {
                     Path log=stateFile.resolveSibling("su2mc-undo.jsonl");
                     if(!Files.isRegularFile(log)) throw new IOException("撤销记录文件缺失");
-                    try(var lines=Files.lines(log,StandardCharsets.UTF_8)) {
-                        var iterator=lines.iterator();
-                        while(iterator.hasNext()) {
-                            String line=iterator.next(); if(line.isBlank()) continue;
-                            JsonObject row=JsonParser.parseString(line).getAsJsonObject();
-                            if(row.has("stamp")) { undoStamp=row.get("stamp").getAsString(); undoBlocks.clear(); }
-                            else if(row.has("remove")) undoBlocks.remove(pos(row.getAsJsonArray("remove")));
-                            else { String id=row.get("block").getAsString(); if(!ALLOWED.contains(id)) continue; undoBlocks.put(pos(row.getAsJsonArray("pos")),id); }
-                        }
-                    }
+                    readJournal(log,row->{
+                        if(row.has("stamp")) { undoStamp=row.get("stamp").getAsString(); undoBlocks.clear(); }
+                        else if(row.has("remove")) undoBlocks.remove(pos(row.getAsJsonArray("remove")));
+                        else { String id=row.get("block").getAsString(); if(ALLOWED.contains(id)) undoBlocks.put(pos(row.getAsJsonArray("pos")),id); }
+                    });
+                    if(savedStamp.equals(undoStamp) && undo.has("checkpoint"))
+                        reconcileUndoOwnership(log,undo.get("checkpoint").getAsLong());
                 } else {
                     resetUndoLog=true; JsonObject header=new JsonObject(); header.addProperty("stamp",undoStamp); undoLogPending.add(header);
                     for(var element:undo.getAsJsonArray("blocks")) {
@@ -346,22 +348,7 @@ public final class SyncBridge {
                 }
                 undoCount=undoBlocks.size();
             }
-            Path undoNoticeFile=undoNoticeFile();
-            if(Files.isRegularFile(undoNoticeFile)) {
-                JsonArray positions=undoNotice==null?new JsonArray():undoNotice.getAsJsonArray("positions");
-                Set<BlockPos> seen=new HashSet<>();
-                for(JsonElement element:positions) seen.add(pos(element.getAsJsonArray()));
-                try(var lines=Files.lines(undoNoticeFile,StandardCharsets.UTF_8)) {
-                    lines.filter(line->!line.isBlank()).forEach(line->{
-                        var row=JsonParser.parseString(line).getAsJsonObject();
-                        var entry=row.getAsJsonArray("pos");
-                        if(seen.add(pos(entry))) positions.add(entry);
-                    });
-                }
-                undoNotice=new JsonObject(); undoNotice.add("positions",positions);
-                // Rewriting the merged entries on the next undo is safe: undo is idempotent.
-                undoNoticePersistedCount=0;
-            }
+            loadUndoNotice();
             if (saved.has("pending")) {
                 pendingBatch=saved.getAsJsonObject("pending").deepCopy();
                 recover(pendingBatch);
@@ -427,7 +414,7 @@ public final class SyncBridge {
         if (target != server) return;
         releaseImportChunk();
         reverseScanning=false; reverseBlocks=null; reverseUpload=null; reverseSentId=null;
-        generation++; connected = false; reachable = false; busy = false; paused = false;
+        generation++; connected = false; reachable = false; busy = false; paused = false; bindCleanupPending=false;
         // The write-ahead journal already describes an unfinished batch.
         server = null; level = null; batch = null; ack = null; pendingBatch=null;
         worldLoaded=false; anchor=null; updateAnchorDescription();
@@ -439,6 +426,10 @@ public final class SyncBridge {
 
     public void tick(MinecraftServer target) {
         if (target != server) return;
+        if(connected && bindCleanupPending) {
+            if(System.currentTimeMillis()>=nextPoll) finishBindCleanup();
+            return;
+        }
         if(undoRunning || undoRequested) { undoTick(); keepAlive(); return; }
         if (reverseScanning) scanReverseTick();
         if (connected && !busy && System.currentTimeMillis()>=nextPairingCheck) {
@@ -665,6 +656,68 @@ public final class SyncBridge {
         return stateFile.resolveSibling("su2mc-undo-notice.jsonl");
     }
 
+    private void readJournal(Path journal, Consumer<JsonObject> read) throws IOException {
+        readJournal(journal,0,read);
+    }
+
+    private void readJournal(Path journal, long offset, Consumer<JsonObject> read) throws IOException {
+        try(var channel=FileChannel.open(journal,StandardOpenOption.READ)) {
+            channel.position(offset);
+            var lines=new BufferedReader(Channels.newReader(channel,StandardCharsets.UTF_8));
+            String line; int number=0;
+            while((line=lines.readLine())!=null) {
+                number++;
+                if(line.isBlank()) continue;
+                try { read.accept(JsonParser.parseString(line).getAsJsonObject()); }
+                catch(RuntimeException e) {
+                    SU2MC.LOGGER.warn("Invalid SU2MC journal {} at line {}; original retained",journal,number,e);
+                    throw new IOException("撤销日志 "+journal.getFileName()+" 第 "+number+" 行损坏，原文件已保留；请备份后修复");
+                }
+            }
+        }
+    }
+
+    private void reconcileUndoOwnership(Path journal, long checkpoint) throws IOException {
+        if(checkpoint<0 || checkpoint>Files.size(journal)) {
+            SU2MC.LOGGER.warn("Undo journal checkpoint no longer matches {}; preserving ownership",journal);
+            return;
+        }
+        readJournal(journal,checkpoint,row->{
+            if(row.has("remove") && row.has("owned_removed") && row.get("owned_removed").getAsBoolean())
+                owned.remove(pos(row.getAsJsonArray("remove")));
+        });
+    }
+
+    private void loadUndoNotice() throws IOException {
+        Path journal=undoNoticeFile();
+        if(!Files.isRegularFile(journal)) return;
+        JsonArray saved=undoNotice==null?new JsonArray():undoNotice.getAsJsonArray("positions");
+        JsonArray positions=new JsonArray();
+        Set<BlockPos> seen=new HashSet<>();
+        readJournal(journal,row->{
+            JsonArray entry=row.getAsJsonArray("pos");
+            if(seen.add(pos(entry))) positions.add(entry);
+        });
+        undoNoticePersistedCount=positions.size();
+        for(JsonElement element:saved) {
+            JsonArray entry=element.getAsJsonArray();
+            if(seen.add(pos(entry))) positions.add(entry);
+        }
+        undoNotice=positions.isEmpty()?null:new JsonObject();
+        if(undoNotice!=null) undoNotice.add("positions",positions);
+    }
+
+    private void finishBindCleanup() {
+        try {
+            save(null);
+            pendingBatch=null; bindCleanupPending=false;
+            status=paused ? "已连接 · 生成已暂停" : "已重新连接 · 等待 SketchUp 同步未完成场景";
+        } catch(IOException e) {
+            nextPoll=System.currentTimeMillis()+2000;
+            status="已连接但重连日志清理失败，将重试："+concise(e);
+        }
+    }
+
     private void persistUndoNoticeDelta() throws IOException {
         if(undoNotice==null) return;
         JsonArray positions=undoNotice.getAsJsonArray("positions");
@@ -687,7 +740,8 @@ public final class SyncBridge {
         if(undoNotice!=null) value.add("undo_notice",undoNotice);
         flushUndoLog();
         if(undoStamp!=null) {
-            JsonObject undo=new JsonObject(); undo.addProperty("stamp",undoStamp); undo.addProperty("log","su2mc-undo.jsonl"); value.add("undo",undo);
+            JsonObject undo=new JsonObject(); undo.addProperty("stamp",undoStamp); undo.addProperty("log","su2mc-undo.jsonl");
+            undo.addProperty("checkpoint",Files.size(stateFile.resolveSibling("su2mc-undo.jsonl"))); value.add("undo",undo);
         }
         Path temp = stateFile.resolveSibling("su2mc-state.json.tmp");
         Files.writeString(temp, JSON.toJson(value), StandardCharsets.UTF_8);

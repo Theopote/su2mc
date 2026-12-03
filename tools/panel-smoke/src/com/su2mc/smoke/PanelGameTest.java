@@ -97,7 +97,53 @@ public final class PanelGameTest implements FabricClientGameTest {
                     check(!bridge.canUndo() && bridge.paused(),"undo did not consume history and pause generation");
                     check(Files.readString(undoState).contains("undo-test"),"undo state not saved");
                     check(Files.readString(undoDir.resolve("su2mc-undo-notice.jsonl")).contains("\"pos\""),"undo notice journal not saved");
-                    Files.deleteIfExists(undoDir.resolve("su2mc-undo-notice.jsonl"));
+                    check(Files.readString(undoDir.resolve("su2mc-undo.jsonl")).contains("\"owned_removed\":true"),"undo ownership removal was not journaled");
+                    var journal=undoDir.resolve("su2mc-undo-notice.jsonl");
+                    Files.writeString(journal,"{\"pos\":[1,2,3]}\n{\"pos\":[1,2,3]}\n");
+                    var mergeBridge=new com.su2mc.SyncBridge();
+                    var stateField=com.su2mc.SyncBridge.class.getDeclaredField("stateFile"); stateField.setAccessible(true); stateField.set(mergeBridge,undoState);
+                    var noticeField=com.su2mc.SyncBridge.class.getDeclaredField("undoNotice"); noticeField.setAccessible(true);
+                    var legacy=new com.google.gson.JsonObject();
+                    var legacyPositions=new com.google.gson.JsonArray(); legacyPositions.add(com.google.gson.JsonParser.parseString("[4,5,6]")); legacy.add("positions",legacyPositions);
+                    noticeField.set(mergeBridge,legacy);
+                    var loadNotice=com.su2mc.SyncBridge.class.getDeclaredMethod("loadUndoNotice"); loadNotice.setAccessible(true); loadNotice.invoke(mergeBridge);
+                    var merged=((com.google.gson.JsonObject)noticeField.get(mergeBridge)).getAsJsonArray("positions");
+                    check(merged.size()==2 && merged.get(0).toString().equals("[1,2,3]") && merged.get(1).toString().equals("[4,5,6]"),"notice merge lost or reordered unpersisted entries");
+                    merged.add(com.google.gson.JsonParser.parseString("[7,8,9]"));
+                    var persistNotice=com.su2mc.SyncBridge.class.getDeclaredMethod("persistUndoNoticeDelta"); persistNotice.setAccessible(true); persistNotice.invoke(mergeBridge);
+                    var journalLines=Files.readAllLines(journal);
+                    check(journalLines.size()==4 && journalLines.get(2).contains("[4,5,6]") && journalLines.get(3).contains("[7,8,9]"),"notice migration duplicated persisted positions or lost legacy entries");
+                    var reloadedNotice=new com.su2mc.SyncBridge(); stateField.set(reloadedNotice,undoState);
+                    loadNotice.invoke(reloadedNotice); persistNotice.invoke(reloadedNotice);
+                    check(Files.readAllLines(journal).equals(journalLines),"notice reload duplicated journal entries");
+                    for(String broken:new String[]{"{\"pos\":","{}","{\"pos\":[1,2,30000001]}"}) {
+                        String corrupt="{\"pos\":[1,2,3]}\n"+broken;
+                        Files.writeString(journal,corrupt);
+                        try {
+                            loadNotice.invoke(reloadedNotice);
+                            throw new AssertionError("corrupt notice journal was accepted");
+                        } catch(java.lang.reflect.InvocationTargetException e) {
+                            check(e.getCause() instanceof java.io.IOException && e.getCause().getMessage().contains("第 2 行"),"corrupt journal did not report its line");
+                        }
+                        check(Files.readString(journal).equals(corrupt),"corrupt journal was changed");
+                    }
+                    Files.delete(journal);
+                    var cleanup=com.su2mc.SyncBridge.class.getDeclaredMethod("finishBindCleanup"); cleanup.setAccessible(true);
+                    var cleanupPending=com.su2mc.SyncBridge.class.getDeclaredField("bindCleanupPending"); cleanupPending.setAccessible(true); cleanupPending.set(bridge,true);
+                    var pending=com.su2mc.SyncBridge.class.getDeclaredField("pendingBatch"); pending.setAccessible(true); pending.set(bridge,new com.google.gson.JsonObject());
+                    var saveRecovery=com.su2mc.SyncBridge.class.getDeclaredMethod("save",com.google.gson.JsonObject.class); saveRecovery.setAccessible(true); saveRecovery.invoke(bridge,pending.get(bridge));
+                    var invalidTarget=Files.createDirectory(undoDir.resolve("invalid-target"));
+                    stateField.set(bridge,invalidTarget); cleanup.invoke(bridge);
+                    check((boolean)cleanupPending.get(bridge) && pending.get(bridge)!=null,"failed bind cleanup discarded pending recovery");
+                    check(com.google.gson.JsonParser.parseString(Files.readString(undoState)).getAsJsonObject().has("pending"),"failed bind cleanup cleared the journal");
+                    stateField.set(bridge,undoState);
+                    var connectedField=com.su2mc.SyncBridge.class.getDeclaredField("connected"); connectedField.setAccessible(true); connectedField.set(bridge,true);
+                    var nextPoll=com.su2mc.SyncBridge.class.getDeclaredField("nextPoll"); nextPoll.setAccessible(true); nextPoll.set(bridge,0L);
+                    bridge.tick(server); connectedField.set(bridge,false);
+                    check(!(boolean)cleanupPending.get(bridge) && pending.get(bridge)==null,"bind cleanup did not retry successfully");
+                    check(!com.google.gson.JsonParser.parseString(Files.readString(undoState)).getAsJsonObject().has("pending"),"bind cleanup left pending on disk");
+                    Files.deleteIfExists(undoDir.resolve("invalid-target.tmp"));
+                    Files.delete(invalidTarget);
                     Files.deleteIfExists(undoDir.resolve("su2mc-undo.jsonl"));
                     Files.deleteIfExists(undoState);
                     Files.delete(undoDir);
@@ -112,16 +158,41 @@ public final class PanelGameTest implements FabricClientGameTest {
                     batchField.set(bridge,null);
                     var fileField=com.su2mc.SyncBridge.class.getDeclaredField("stateFile"); fileField.setAccessible(true);
                     fileField.set(bridge,server.getSavePath(net.minecraft.util.WorldSavePath.ROOT).resolve("su2mc-state.json"));
-                    var save=com.su2mc.SyncBridge.class.getDeclaredMethod("save",com.google.gson.JsonObject.class); save.setAccessible(true); save.invoke(bridge,(Object)null);
                     var ownedField=com.su2mc.SyncBridge.class.getDeclaredField("owned"); ownedField.setAccessible(true);
+                    @SuppressWarnings("unchecked")
+                    var ownedMap=(java.util.Map<net.minecraft.util.math.BlockPos,String>)ownedField.get(bridge);
+                    var staleOwned=pos.add(10000,0,10000); var preservedOwned=staleOwned.add(1,0,0);
+                    check(!level.getChunkManager().isChunkLoaded(staleOwned.getX()>>4,staleOwned.getZ()>>4),"recovery test chunk unexpectedly loaded");
+                    ownedMap.put(staleOwned,"minecraft:stone"); ownedMap.put(preservedOwned,"minecraft:stone");
+                    var save=com.su2mc.SyncBridge.class.getDeclaredMethod("save",com.google.gson.JsonObject.class); save.setAccessible(true); save.invoke(bridge,(Object)null);
                     var ownedBefore=new java.util.HashMap<>((java.util.Map<?,?>)ownedField.get(bridge));
                     var metadata=(Path)fileField.get(bridge);
                     check(Files.size(metadata)<32768,"checkpoint should contain a compact undo-log reference");
-                    check(Files.exists(metadata.resolveSibling("su2mc-undo.jsonl")),"append-only undo log missing");
+                    var undoLog=metadata.resolveSibling("su2mc-undo.jsonl");
+                    check(Files.exists(undoLog),"append-only undo log missing");
+                    Files.writeString(undoLog,"{\"remove\":["+staleOwned.getX()+","+staleOwned.getY()+","+staleOwned.getZ()+"],\"owned_removed\":true}\n"
+                            +"{\"remove\":["+preservedOwned.getX()+","+preservedOwned.getY()+","+preservedOwned.getZ()+"]}\n",
+                            java.nio.file.StandardOpenOption.APPEND);
                     var reloaded=new com.su2mc.SyncBridge();
                     var prepare=com.su2mc.SyncBridge.class.getDeclaredMethod("prepareWorld",net.minecraft.server.MinecraftServer.class,java.util.UUID.class); prepare.setAccessible(true);
                     var playerId=server.getPlayerManager().getPlayerList().getFirst().getUuid(); prepare.invoke(reloaded,server,playerId);
+                    ownedBefore.remove(staleOwned);
                     check(ownedBefore.equals(ownedField.get(reloaded)),"owned state did not survive save/reload");
+                    check(((java.util.Map<?,?>)ownedField.get(reloaded)).containsKey(preservedOwned),"undo recovery removed preserved ownership");
+                    String originalState=Files.readString(metadata);
+                    var legacyState=com.google.gson.JsonParser.parseString(originalState).getAsJsonObject();
+                    legacyState.getAsJsonObject("undo").remove("checkpoint");
+                    Files.writeString(metadata,legacyState.toString());
+                    var legacyReload=new com.su2mc.SyncBridge(); prepare.invoke(legacyReload,server,playerId);
+                    check(((java.util.Map<?,?>)ownedField.get(legacyReload)).containsKey(staleOwned),"legacy journal inferred an ownership removal");
+                    Files.writeString(metadata,originalState);
+                    String originalLog=Files.readString(undoLog);
+                    String changedStamp=originalLog.replace("\"stamp\":\"undo-session:2\"","\"stamp\":\"newer-session:3\"");
+                    check(!originalLog.equals(changedStamp),"undo test could not change journal stamp");
+                    Files.writeString(undoLog,changedStamp);
+                    var changedReload=new com.su2mc.SyncBridge(); prepare.invoke(changedReload,server,playerId);
+                    check(((java.util.Map<?,?>)ownedField.get(changedReload)).containsKey(staleOwned),"checkpoint was applied to a different undo log");
+                    Files.writeString(undoLog,originalLog);
                     check(reloaded.canUndo(),"undo history did not survive reload");
                     reloaded.undoImport(server,playerId); undoTick.invoke(reloaded);
                     check(level.getBlockState(edited).isAir(),"latest import not undone after reload");

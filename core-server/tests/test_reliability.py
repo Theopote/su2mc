@@ -83,6 +83,22 @@ class ReliabilityTests(unittest.TestCase):
         finally:
             uploads.close()
 
+    def test_new_upload_checks_for_abandoned_directories(self):
+        engine=Engine()
+        engine.bind({'session_id':'s','world_id':'w','dimension':'minecraft:overworld','anchor':[0,80,0]})
+        uploads=SceneUploads(engine)
+        try:
+            with patch('su2mc_core.uploads.cleanup_abandoned') as cleanup:
+                first={'session_id':'s','request_id':'one','index':0,'text':'a'}
+                uploads.part(first)
+                uploads.part(first)
+                uploads.part({**first,'index':1,'text':'b'})
+                self.assertEqual(cleanup.call_count,1)
+                uploads.part({**first,'request_id':'two'})
+                self.assertEqual(cleanup.call_count,2)
+        finally:
+            uploads.close()
+
     def test_segmented_upload_part_limit_and_expiry(self):
         engine=Engine()
         engine.bind({'session_id':'s','world_id':'w','dimension':'minecraft:overworld','anchor':[0,80,0]})
@@ -118,13 +134,16 @@ class ReliabilityTests(unittest.TestCase):
         uploads=SceneUploads(engine)
         try:
             event=threading.Event()
-            engine.direct_cancel_events['direct']=event
+            engine.direct_cancel_events[('s','direct')]=event
             engine.scene_job={'session_id':'s','request_id':'direct','state':'computing'}
-            self.assertTrue(engine.cancel_scene({'request_id':'direct'}))
+            self.assertTrue(engine.cancel_scene({'session_id':'s','request_id':'direct'}))
             self.assertTrue(event.is_set())
+            event.clear()
+            uploads.identity=('s','direct')
             self.assertTrue(uploads.cancel(
                 {'session_id':'s','request_id':'direct'}
             )['scene_job']['state']=='computing')
+            self.assertTrue(event.is_set())
         finally:
             uploads.close()
 

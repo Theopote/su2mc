@@ -5,6 +5,7 @@ import time
 import unittest
 from http.server import ThreadingHTTPServer
 from urllib.request import Request, urlopen
+from unittest.mock import patch
 from su2mc_core.engine import Engine, IDENTITY, Conflict
 from su2mc_core.geometry import validate_mesh, voxelize, intersects
 from su2mc_core.server import handler_factory
@@ -59,6 +60,41 @@ class LargeModels(unittest.TestCase):
             self.assertEqual(self.engine.scene_job['state'],'failed')
             self.assertEqual(self.engine.revision,1)
         finally: upload.close()
+    def test_segment_commit_does_not_replace_reserved_direct_job(self):
+        upload=SceneUploads(self.engine)
+        started=threading.Event()
+        release=threading.Event()
+        errors=[]
+        original_scene=self.engine.scene
+        def delayed_scene(*args, **kwargs):
+            started.set()
+            if not release.wait(5):
+                raise TimeoutError("test timed out")
+            return original_scene(*args, **kwargs)
+        def run_direct():
+            try:
+                self.engine.scene_direct(self.scene(request_id="direct"))
+            except Exception as error:
+                errors.append(error)
+        try:
+            upload.part({'session_id':'s','request_id':'large','index':0,'text':json.dumps(self.scene())})
+            with patch.object(self.engine,"scene",side_effect=delayed_scene):
+                thread=threading.Thread(target=run_direct)
+                thread.start()
+                try:
+                    self.assertTrue(started.wait(5))
+                    with self.assertRaises(Conflict):
+                        upload.commit({'session_id':'s','request_id':'large','parts':1})
+                    self.assertEqual(self.engine.scene_job["request_id"],"direct")
+                    self.assertEqual(self.engine.scene_job["state"],"computing")
+                finally:
+                    release.set()
+                    thread.join(5)
+            self.assertFalse(thread.is_alive())
+            self.assertEqual(errors,[])
+            self.assertEqual(self.engine.scene_job["state"],"complete")
+        finally:
+            upload.close()
     def test_authenticated_segmented_http_scene_larger_than_8mib(self):
         server=ThreadingHTTPServer(('127.0.0.1',0),handler_factory(self.engine,'large-token'))
         thread=threading.Thread(target=server.serve_forever,daemon=True); thread.start()

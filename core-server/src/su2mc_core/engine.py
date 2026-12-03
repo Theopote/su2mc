@@ -332,13 +332,17 @@ class Engine:
         if self.inflight:
             invalid = self._sanitize_batch(self.inflight)
             removed += invalid
-            if not self.inflight["operations"]:
+            if invalid:
+                # The receiver may still ACK the original immutable batch.
+                # Requeue supported desired positions under a fresh batch ID.
                 self.inflight = None
         for batch_id, batch in list(self.retired.items()):
             invalid = self._sanitize_batch(batch)
             removed += invalid
             if not batch["operations"]:
                 self.retired.pop(batch_id, None)
+            elif invalid:
+                batch["_invalidated"] = True
         return removed
 
     @staticmethod
@@ -395,7 +399,7 @@ class Engine:
                 self.requeue()
                 self.persist()
                 return self.status()
-            if self.computing.locked():
+            if self.computing.locked() or (self.scene_job and self.scene_job["state"] == "computing"):
                 raise Conflict("Scene computing; retry binding shortly")
             previous = self.binding
             revoked = set(self.revoked)
@@ -431,15 +435,16 @@ class Engine:
             raise Conflict("Minecraft binding changed; reconnect and synchronize selection")
 
     def scene_direct(self, data):
-        request_id = data["request_id"]
+        identity = (data["session_id"], data["request_id"])
         cancel = threading.Event()
         with self.lock:
-            if self.computing.locked():
+            self.check(identity[0])
+            if self.computing.locked() or (self.scene_job and self.scene_job["state"] == "computing"):
                 raise Conflict("Scene computing; retry shortly")
-            self.direct_cancel_events[request_id] = cancel
+            self.direct_cancel_events[identity] = cancel
             self.scene_job = {
-                "session_id": data["session_id"],
-                "request_id": request_id,
+                "session_id": identity[0],
+                "request_id": identity[1],
                 "state": "computing",
             }
         try:
@@ -450,18 +455,23 @@ class Engine:
             raise
         finally:
             with self.lock:
-                self.direct_cancel_events.pop(request_id, None)
+                self.direct_cancel_events.pop(identity, None)
                 self.scene_job = {
-                    "session_id": data["session_id"],
-                    "request_id": request_id,
+                    "session_id": identity[0],
+                    "request_id": identity[1],
                     **state,
                 }
-                self.persist()
+                try:
+                    self.persist()
+                except Exception:
+                    if state["state"] != "failed":
+                        raise
+                    logging.exception("Could not persist failed scene job")
         return self.status()
 
     def cancel_scene(self, data):
         with self.lock:
-            event = self.direct_cancel_events.get(data["request_id"])
+            event = self.direct_cancel_events.get((data["session_id"], data["request_id"]))
             if not event:
                 return False
             event.set()
@@ -696,6 +706,8 @@ class Engine:
                 stale = batch is not None
             if not batch:
                 raise Conflict("Unknown batch")
+            if batch.get("_invalidated"):
+                raise Conflict("Batch invalidated by palette migration; reconnect")
             results = data["results"]
             operations = batch["operations"]
             if len(results) != len(operations) or any(r not in ("ok", "skipped", "conflict") for r in results):
