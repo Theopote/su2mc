@@ -5,7 +5,7 @@
 - 增加 100,000 目标方块、1,000,000 累计贡献、2,000,000 体素工作、64 MiB/1024 段上传上限。
 - 生成候选与 MC 接收器统一为 280 项安全建筑方块白名单，排除 TNT、命令方块、基岩、液体、刷怪笼和功能/发光/重力类。
 - `.github/workflows/ci.yml` 运行 Python unittest、Ruby 语法与增量过滤测试、Fabric build、MC Client GameTest、版本与 RBZ 打包烟测。
-- P0 复审尾项：MC Client GameTest 已修复 1.21.10 / Fabric API 0.138.4+1.21.10 的窗口焦点、输入和等待 API 迁移，并在 JDK 25 本地实际通过；GitHub Actions 结果以对应 workflow run 为准。改色、release、owned 往返有生产 `SyncBridge` 回归覆盖。
+- P0 复审尾项：MC Client GameTest 已修复 1.21.10 / Fabric API 0.138.4+1.21.10 的窗口焦点、输入和等待 API 迁移，并在 JDK 25 本地实际通过；[GitHub Actions run 47073141299](https://github.com/Theopote/su2mc/actions/runs/47073141299) 的 core、package、game-test 均通过。客户端 GameTest 当前在 Ubuntu/Xvfb 执行，Windows 客户端行为仍需手动验收。改色、release、owned 往返有生产 `SyncBridge` 回归覆盖；改色 GameTest 直接调用 `apply()`，尚非 SU→Core→MC 全链路验证（T6c 部分关闭）。
 - Palette 已按 Minecraft 1.21.10 客户端资源重生成：1,166 条目录、1,159 个可见颜色、280 个安全同步方块。
 
 以下为早期验证记录，不替代上面的当前行为。
@@ -104,7 +104,7 @@ Fabric build 和 runPanelGameTest 通过（临时单人世界，生产 SyncBridg
 
 26 项 Python 测试通过；新增原生 SketchUp Origin + 配对认证及拒绝网页预检测试。0.3.0 Fabric build 通过。RBZ 解压后的独立核心通过 pythonw 后台启动与认证 HTTP 检查，不依赖项目核心目录。真实 SketchUp 26.2.243 / Ruby 3.2.2 新版加载与原生 HTTP 五次场景更新通过（模拟 MC 最终 26 方块、待处理 0）；实际 Ruby Process.spawn 启动 pythonw 并完成原生认证请求通过。隔离测试未向游戏世界写入。实际游戏内右键提示、自动连接和布局仍待验收；后续历史记录不代表本版全部交互已通过。
 
-# 0.2.0 验证记录
+# 0.2.0 验证记录（Minecraft 26.3 历史记录）
 
 日期：2026-09-27。
 
@@ -117,8 +117,8 @@ Fabric build 和 runPanelGameTest 通过（临时单人世界，生产 SyncBridg
 - 实例变换增量、共享占据删除、重复请求与 ACK、新场景追赶在途批次、冲突抑制、会话/版本错误、无变化零写入、改方块不重算几何。
 - 旋转/缩放的增量结果与独立全量重算一致。
 - HTTP 认证、拒绝跨源浏览器请求、模拟 SU→Core→模拟 MC 的完整请求/确认链路。
-- Java 25 / Minecraft 26.3 / Fabric Loader 0.19.5 / Fabric API 0.161.0+26.3 / Loom 1.18.2：Gradle build 成功，包含 main 和 client 源集。
-- `runClient` 日志：SU2MC 0.1.0 被 Fabric 加载，Minecraft 26.3 集成服务端启动，玩家进入单人世界。系统性能计数器相关警告未阻止启动。
+- 历史验证环境：Java 25 / Minecraft 26.3 / Fabric Loader 0.19.5 / Fabric API 0.161.0+26.3 / Loom 1.18.2；Gradle build 成功，包含 main 和 client 源集。
+- 历史 `runClient` 日志：SU2MC 0.1.0 被 Fabric 加载，Minecraft 26.3 集成服务端启动，玩家进入单人世界。系统性能计数器相关警告未阻止启动。
 
 ## 尚未通过真实应用验收
 

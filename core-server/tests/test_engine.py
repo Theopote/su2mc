@@ -175,13 +175,20 @@ class EngineTests(unittest.TestCase):
         with self.assertRaises(ValueError): self.engine.scene(self.scene(meshes={"cube":bad},instances={"a":instance()}))
         self.assertEqual(self.engine.revision,0)
 
-    def test_multiple_instances_are_preflighted_before_voxelization(self):
-        with patch('su2mc_core.engine.MAX_TARGET_BLOCKS', 10), \
-                patch('su2mc_core.engine.voxelize', side_effect=AssertionError("voxelized")):
-            with self.assertRaisesRegex(ValueError,'target blocks'):
+    def test_overlapping_instances_do_not_inflate_target_limit(self):
+        with patch('su2mc_core.engine.MAX_TARGET_BLOCKS', 1):
+            self.engine.scene(self.scene(
+                meshes={"cube":cube()},
+                instances={"a":instance(),"b":instance()},
+            ))
+        self.assertEqual(len(self.engine.desired),1)
+
+    def test_multiple_instances_enforce_exact_target_limit_after_voxelizing(self):
+        with patch('su2mc_core.engine.MAX_TARGET_BLOCKS', 1):
+            with self.assertRaisesRegex(ValueError,'target limit exceeded'):
                 self.engine.scene(self.scene(
-                    meshes={"cube":cube(4)},
-                    instances={"a":instance(),"b":instance(10)},
+                    meshes={"cube":cube()},
+                    instances={"a":instance(),"b":instance(5)},
                 ))
         self.assertEqual(self.engine.revision,0)
 
@@ -205,7 +212,7 @@ class EngineTests(unittest.TestCase):
         self.assertEqual(self.engine.revision,0)
         self.assertFalse(self.engine.computing.locked())
         with patch('su2mc_core.engine.MAX_TARGET_BLOCKS', 0):
-            with self.assertRaisesRegex(ValueError, 'target blocks'):
+            with self.assertRaisesRegex(ValueError, 'target limit exceeded'):
                 self.engine.scene(self.scene(meshes={"cube":cube()},instances={"a":instance()}))
         self.assertEqual(self.engine.revision,0)
 
@@ -221,12 +228,12 @@ class EngineTests(unittest.TestCase):
     def test_direct_scene_cancels_while_running(self):
         errors=[]
         started=threading.Event()
-        def pause_estimate(*args, **kwargs):
+        def pause_voxelize(*args, **kwargs):
             started.set()
             while not kwargs["cancel"].is_set():
                 time.sleep(.01)
-            return 0
-        with patch('su2mc_core.engine.estimate_voxel_work', side_effect=pause_estimate):
+            raise ValueError("Voxel computation cancelled")
+        with patch('su2mc_core.engine.voxelize', side_effect=pause_voxelize):
             thread=threading.Thread(
                 target=lambda: self._capture_error(
                     errors,
@@ -334,7 +341,34 @@ class EngineTests(unittest.TestCase):
             engine=Engine(state_path=path)
             self.assertIsNone(engine.inflight)
             self.assertEqual(engine.retired_acks,{})
-            self.assertTrue(list(Path(directory).glob("core-state.json.corrupt-*")))
+            self.assertFalse(list(Path(directory).glob("core-state.json.corrupt-*")))
+
+    def test_snapshot_discards_only_malformed_batches_and_keeps_valid_operations(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path=Path(directory)/"core-state.json"
+            valid={"op":"set","pos":[0,80,0],"block":"minecraft:stone"}
+            invalid={"op":"set","pos":[1,80,0],"block":"minecraft:tnt"}
+            path.write_text(json.dumps({
+                "format":1,
+                "inflight":{"batch_id":"active","operations":[valid,invalid]},
+                "retired":[
+                    {"batch_id":"old","operations":[valid,invalid]},
+                    {"batch_id":"broken","operations":[{"op":"set","pos":[1,"bad",0],"block":"minecraft:stone"}]},
+                ],
+            }),encoding="utf-8")
+            engine=Engine(state_path=path)
+            self.assertEqual(engine.inflight["operations"],[valid])
+            self.assertEqual(engine.retired["old"]["operations"],[valid])
+            self.assertNotIn("broken",engine.retired)
+
+    def test_non_object_snapshot_is_backed_up_and_rebuilt(self):
+        for content in ("[]","null"):
+            with self.subTest(content=content), tempfile.TemporaryDirectory() as directory:
+                path=Path(directory)/"core-state.json"
+                path.write_text(content,encoding="utf-8")
+                engine=Engine(state_path=path)
+                self.assertIsNone(engine.binding)
+                self.assertTrue(list(Path(directory).glob("core-state.json.corrupt-*")))
 
     def test_scene_job_restores_as_failed_after_restart(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -362,6 +396,19 @@ class EngineTests(unittest.TestCase):
             self.assertEqual(engine.desired,{(0,80,0):"minecraft:stone"})
             self.assertTrue(path.exists())
 
+    def test_backup_recovery_survives_failure_to_repair_primary(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path=Path(directory)/"core-state.json"
+            backup=Path(directory)/"core-state.json.bak"
+            backup.write_text(
+                '{"format":1,"desired":[[[0,80,0],"minecraft:stone"]]}',
+                encoding="utf-8",
+            )
+            path.write_text("{broken",encoding="utf-8")
+            with patch("su2mc_core.engine.shutil.copy2",side_effect=OSError("read-only")):
+                engine=Engine(state_path=path)
+            self.assertEqual(engine.desired,{(0,80,0):"minecraft:stone"})
+
     def test_bind_ignores_unsupported_owned_without_rejecting(self):
         status=self.engine.bind({**self.binding,"owned":[
             {"pos":[0,80,0],"block":"minecraft:tnt"},
@@ -370,6 +417,17 @@ class EngineTests(unittest.TestCase):
         self.assertEqual(self.engine.acknowledged,{(1,80,0):"minecraft:stone"})
         self.assertIn("Ignored 1",self.engine.last_migration_warning)
         self.assertEqual(status["owned_blocks"],1)
+        self.engine.bind(self.binding)
+        self.assertIsNone(self.engine.last_migration_warning)
+
+    def test_retired_batch_and_ack_indexes_are_bounded(self):
+        with patch("su2mc_core.engine.MAX_RETIRED_BATCHES",2), \
+                patch("su2mc_core.engine.MAX_RETIRED_ACKS",2):
+            self.engine.retired={str(i):{"batch_id":str(i),"operations":[]} for i in range(3)}
+            self.engine.retired_acks={str(i):"fingerprint" for i in range(3)}
+            self.engine._trim_retired()
+        self.assertEqual(list(self.engine.retired),["1","2"])
+        self.assertEqual(list(self.engine.retired_acks),["1","2"])
 
     def test_same_session_bind_reconciles_owned_from_minecraft(self):
         self.initial()

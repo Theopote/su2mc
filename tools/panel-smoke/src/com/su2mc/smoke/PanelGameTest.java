@@ -31,6 +31,31 @@ public final class PanelGameTest implements FabricClientGameTest {
             final net.minecraft.util.math.BlockPos[] far={null};
             world.getServer().runOnServer(server -> {
                 try {
+                    var rejectedBridge=new com.su2mc.SyncBridge();
+                    for(String name:new String[]{"session","ack","batch","connected","ackFailures"}) {
+                        var f=com.su2mc.SyncBridge.class.getDeclaredField(name); f.setAccessible(true);
+                        f.set(rejectedBridge,switch(name) {
+                            case "session" -> "current";
+                            case "ack","batch" -> new com.google.gson.JsonObject();
+                            case "connected" -> true;
+                            default -> 2;
+                        });
+                    }
+                    var invalidBatch=new com.google.gson.JsonObject(); invalidBatch.addProperty("type","batch");
+                    invalidBatch.addProperty("session_id","expired");
+                    var acceptBatch=com.su2mc.SyncBridge.class.getDeclaredMethod("acceptBatch",com.google.gson.JsonObject.class); acceptBatch.setAccessible(true);
+                    check(!(boolean)acceptBatch.invoke(rejectedBridge,invalidBatch),"expired batch was accepted");
+                    for(String name:new String[]{"ack","batch","connected","automaticConnect","ackFailures","nextConnect"}) {
+                        var f=com.su2mc.SyncBridge.class.getDeclaredField(name); f.setAccessible(true);
+                        Object value=f.get(rejectedBridge);
+                        switch(name) {
+                            case "ack","batch" -> check(value==null,name+" was not cleared after rejection");
+                            case "connected" -> check(!(boolean)value,"connection stayed active after rejection");
+                            case "automaticConnect" -> check((boolean)value,"rejection did not schedule reconnect");
+                            case "ackFailures" -> check((int)value==0,"rejection leaked ACK failures");
+                            case "nextConnect" -> check((long)value>System.currentTimeMillis(),"rejection retry was not backed off");
+                        }
+                    }
                     var level=server.getOverworld();
                     var bridge=new com.su2mc.SyncBridge();
                     var field=com.su2mc.SyncBridge.class.getDeclaredField("level"); field.setAccessible(true); field.set(bridge,level);
@@ -57,16 +82,25 @@ public final class PanelGameTest implements FabricClientGameTest {
                     level.setBlockState(edited,net.minecraft.block.Blocks.AIR.getDefaultState(),3);
                     check((boolean)apply.invoke(bridge,op),"second placement failed");
                     level.setBlockState(edited,net.minecraft.block.Blocks.DIRT.getDefaultState(),3);
+                    xyz.set(0,new com.google.gson.JsonPrimitive(pos.getX()));
+                    check((boolean)apply.invoke(bridge,op),"placement for undo notice failed");
+                    Path undoDir=Files.createTempDirectory("su2mc-undo-test-");
+                    Path undoState=undoDir.resolve("undo-test.json");
                     for(String name:new String[]{"server","anchor","stateFile","worldId","worldLoaded"}) {
                         var f=com.su2mc.SyncBridge.class.getDeclaredField(name); f.setAccessible(true);
-                        f.set(bridge,switch(name) { case "server" -> server; case "anchor" -> pos; case "stateFile" -> Path.of("undo-test.json"); case "worldId" -> "undo-test"; default -> true; });
+                        f.set(bridge,switch(name) { case "server" -> server; case "anchor" -> pos; case "stateFile" -> undoState; case "worldId" -> "undo-test"; default -> true; });
                     }
                     bridge.undoImport(server,server.getPlayerManager().getPlayerList().getFirst().getUuid());
                     var undoTick=com.su2mc.SyncBridge.class.getDeclaredMethod("undoTick"); undoTick.setAccessible(true); undoTick.invoke(bridge);
                     check(level.getBlockState(pos).isAir(),"undo did not remove imported block");
                     check(level.getBlockState(edited).isOf(net.minecraft.block.Blocks.DIRT),"undo deleted player edit");
                     check(!bridge.canUndo() && bridge.paused(),"undo did not consume history and pause generation");
-                    check(Files.readString(Path.of("undo-test.json")).contains("undo-test"),"undo state not saved");
+                    check(Files.readString(undoState).contains("undo-test"),"undo state not saved");
+                    check(Files.readString(undoDir.resolve("su2mc-undo-notice.jsonl")).contains("\"pos\""),"undo notice journal not saved");
+                    Files.deleteIfExists(undoDir.resolve("su2mc-undo-notice.jsonl"));
+                    Files.deleteIfExists(undoDir.resolve("su2mc-undo.jsonl"));
+                    Files.deleteIfExists(undoState);
+                    Files.delete(undoDir);
                     level.setBlockState(edited,net.minecraft.block.Blocks.AIR.getDefaultState(),3);
                     var batchField=com.su2mc.SyncBridge.class.getDeclaredField("batch"); batchField.setAccessible(true);
                     var stamp=new com.google.gson.JsonObject(); stamp.addProperty("session_id","undo-session"); stamp.addProperty("revision",1); batchField.set(bridge,stamp);
@@ -166,6 +200,7 @@ public final class PanelGameTest implements FabricClientGameTest {
             c.runOnClient(mc->SyncTool.clientUse.accept(null)); c.waitTicks(2);
             c.runOnClient(mc->SyncTool.clientUse.accept(null)); c.waitTicks(2);
             c.runOnClient(mc->check(SyncPanelOverlay.active(),"repeated tool-use closed sidebar"));
+            // The replacement for the removed pauseIfInactive API is verified through this focus callback.
             c.runOnClient(mc->{
                 check(!mc.options.pauseOnLostFocus,"focus pause still enabled");
                 var focus=mc.getWindow().getClass().getDeclaredMethod("onWindowFocusChanged",long.class,boolean.class); focus.setAccessible(true); focus.invoke(mc.getWindow(),mc.getWindow().getHandle(),false);

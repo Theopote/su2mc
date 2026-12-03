@@ -24,6 +24,7 @@ import java.io.InputStream;
 import java.io.InputStreamReader;
 import java.net.URI;
 import java.net.http.*;
+import java.nio.channels.FileChannel;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.*;
 import java.time.Duration;
@@ -62,6 +63,7 @@ public final class SyncBridge {
     private volatile int undoCount;
     private volatile boolean undoRunning, undoRequested;
     private JsonObject undoNotice;
+    private int undoNoticePersistedCount;
     private Iterator<Map.Entry<BlockPos,String>> undoIterator;
     private Map.Entry<BlockPos,String> undoCurrent;
     private int undoRemoved, undoPreserved;
@@ -87,7 +89,6 @@ public final class SyncBridge {
             if(busy) return;
             undoRequested=false;
             if(batch!=null || ack!=null || pendingCount>0) { undoStatus=status="有新的生成任务，请完成后再撤销"; return; }
-            undoNotice=null;
             undoIterator=undoBlocks.entrySet().iterator(); undoCurrent=null; undoRunning=true; undoRemoved=undoPreserved=0;
         }
         if(!undoRunning) return;
@@ -118,8 +119,9 @@ public final class SyncBridge {
         }
         if(!undoRunning) releaseImportChunk();
         try {
+            persistUndoNoticeDelta();
             flushUndoLog();
-            if(undoNotice!=null || !undoRunning) save(null);
+            if(!undoRunning) save(null);
         } catch(IOException e) {
             undoRunning=false; undoIterator=null;
             undoStatus=status="撤销记录保存失败："+concise(e);
@@ -150,7 +152,7 @@ public final class SyncBridge {
     private long nextPoll, nextHeartbeat;
     private long requestSerial, requestTicket;
     private int ackFailures;
-    private JsonObject batch, ack;
+    private JsonObject batch, ack, pendingBatch;
     private JsonArray results;
     private boolean worldLoaded;
     private boolean automaticConnect;
@@ -275,18 +277,19 @@ public final class SyncBridge {
             session = UUID.randomUUID().toString();
             generation++;
             reverseScanning=false; reverseBlocks=null; reverseUpload=null; reverseSentId=null;
-            JsonObject unfinished=batch;
+            JsonObject unfinished=batch!=null?batch:pendingBatch;
+            pendingBatch=unfinished==null?null:unfinished.deepCopy();
             batch = null; ack = null; cursor = 0;
             ownedCount = owned.size(); conflictCount = 0; pendingCount = 0;
             ackFailures=0;
-            save(unfinished);
+            save(pendingBatch);
             JsonObject hello = new JsonObject();
             hello.addProperty("world_id", worldId); hello.addProperty("dimension", dimension());
             hello.addProperty("session_id", session); hello.add("anchor", xyz(anchor)); hello.add("owned", ownedJson());
             status = "正在连接本机服务…";
             request("/v1/bind", hello, reply -> {
                 connected = true; automaticConnect = false;
-                try { save(null); }
+                try { save(null); pendingBatch=null; }
                 catch(IOException e) { status="已连接但重连日志清理失败："+concise(e); return; }
                 status = paused ? "已连接 · 生成已暂停" : "已重新连接 · 等待 SketchUp 同步未完成场景";
             });
@@ -303,7 +306,7 @@ public final class SyncBridge {
         }
         server=target; level=player.getEntityWorld();
         stateFile=target.getSavePath(WorldSavePath.ROOT).resolve("su2mc-state.json");
-        owned.clear(); undoBlocks.clear(); undoLogPending.clear(); resetUndoLog=false; undoStamp=null; undoCount=0; anchor=null; undoNotice=null;
+        owned.clear(); undoBlocks.clear(); undoLogPending.clear(); resetUndoLog=false; undoStamp=null; undoCount=0; anchor=null; undoNotice=null; undoNoticePersistedCount=0; pendingBatch=null;
         if (Files.exists(stateFile)) {
             JsonObject saved=JsonParser.parseString(Files.readString(stateFile)).getAsJsonObject();
             if (!saved.get("dimension").getAsString().equals(dimension())) throw new IOException("请回到首次绑定的维度");
@@ -343,7 +346,26 @@ public final class SyncBridge {
                 }
                 undoCount=undoBlocks.size();
             }
-            if (saved.has("pending")) recover(saved.getAsJsonObject("pending"));
+            Path undoNoticeFile=undoNoticeFile();
+            if(Files.isRegularFile(undoNoticeFile)) {
+                JsonArray positions=undoNotice==null?new JsonArray():undoNotice.getAsJsonArray("positions");
+                Set<BlockPos> seen=new HashSet<>();
+                for(JsonElement element:positions) seen.add(pos(element.getAsJsonArray()));
+                try(var lines=Files.lines(undoNoticeFile,StandardCharsets.UTF_8)) {
+                    lines.filter(line->!line.isBlank()).forEach(line->{
+                        var row=JsonParser.parseString(line).getAsJsonObject();
+                        var entry=row.getAsJsonArray("pos");
+                        if(seen.add(pos(entry))) positions.add(entry);
+                    });
+                }
+                undoNotice=new JsonObject(); undoNotice.add("positions",positions);
+                // Rewriting the merged entries on the next undo is safe: undo is idempotent.
+                undoNoticePersistedCount=0;
+            }
+            if (saved.has("pending")) {
+                pendingBatch=saved.getAsJsonObject("pending").deepCopy();
+                recover(pendingBatch);
+            }
             owned.entrySet().removeIf(e -> hasLoadedChunk(e.getKey())
                     && !Registries.BLOCK.getId(level.getBlockState(e.getKey()).getBlock()).toString()
                     .equals(e.getValue()));
@@ -407,7 +429,7 @@ public final class SyncBridge {
         reverseScanning=false; reverseBlocks=null; reverseUpload=null; reverseSentId=null;
         generation++; connected = false; reachable = false; busy = false; paused = false;
         // The write-ahead journal already describes an unfinished batch.
-        server = null; level = null; batch = null; ack = null;
+        server = null; level = null; batch = null; ack = null; pendingBatch=null;
         worldLoaded=false; anchor=null; updateAnchorDescription();
         automaticConnect=false; referencePlayer=null;
         owned.clear(); ownedCount = 0; undoLogPending.clear(); resetUndoLog=false;
@@ -427,7 +449,7 @@ public final class SyncBridge {
                 JsonObject pairing=JsonParser.parseString(Files.readString(file)).getAsJsonObject();
                 if (pairing.get("port").getAsInt()!=port || !pairing.get("token").getAsString().equals(token)) {
                     connected=false; automaticConnect=true; generation++; nextConnect=0;
-                    ack=null;
+                    ack=null; ackFailures=0;
                     status="核心服务已更新，正在自动重新连接…";
                 }
             } catch(Exception ignored) { /* Retry after atomic pairing publication finishes. */ }
@@ -465,7 +487,9 @@ public final class SyncBridge {
             request("/v1/undo",notice,reply->{
                 undoNotice=null; readCounts(reply);
                 try { save(null); }
-                catch(IOException e) { status="撤销已确认但状态保存失败："+concise(e); }
+                catch(IOException e) { undoNotice=notice; status="撤销已确认但状态保存失败："+concise(e); return; }
+                try { Files.deleteIfExists(undoNoticeFile()); undoNoticePersistedCount=0; }
+                catch(IOException e) { undoNotice=notice; status="撤销已确认但通知日志清理失败："+concise(e); }
             });
             return;
         }
@@ -506,8 +530,10 @@ public final class SyncBridge {
                 status = "正在生成…";
                 return true;
             } catch (Exception e) {
-                connected = false; automaticConnect=true; nextConnect=0;
-                status = "批次拒绝，正在自动重连: " + concise(e);
+                ack=null; batch=null; ackFailures=0;
+                connected = false; automaticConnect=true;
+                nextConnect=System.currentTimeMillis()+1000;
+                status = "批次拒绝，正在重新绑定: " + concise(e);
                 return false;
             }
         } else {
@@ -631,7 +657,27 @@ public final class SyncBridge {
         Path log=stateFile.resolveSibling("su2mc-undo.jsonl");
         if(resetUndoLog) Files.writeString(log,text,StandardCharsets.UTF_8,StandardOpenOption.CREATE,StandardOpenOption.TRUNCATE_EXISTING);
         else Files.writeString(log,text,StandardCharsets.UTF_8,StandardOpenOption.CREATE,StandardOpenOption.APPEND);
+        try(var channel=FileChannel.open(log,StandardOpenOption.WRITE)) { channel.force(true); }
         undoLogPending.clear(); resetUndoLog=false;
+    }
+
+    private Path undoNoticeFile() {
+        return stateFile.resolveSibling("su2mc-undo-notice.jsonl");
+    }
+
+    private void persistUndoNoticeDelta() throws IOException {
+        if(undoNotice==null) return;
+        JsonArray positions=undoNotice.getAsJsonArray("positions");
+        if(positions.size()<=undoNoticePersistedCount) return;
+        StringBuilder text=new StringBuilder();
+        for(int i=undoNoticePersistedCount;i<positions.size();i++) {
+            JsonObject row=new JsonObject(); row.add("pos",positions.get(i));
+            text.append(row).append('\n');
+        }
+        Path journal=undoNoticeFile();
+        Files.writeString(journal,text,StandardCharsets.UTF_8,StandardOpenOption.CREATE,StandardOpenOption.APPEND);
+        try(var channel=FileChannel.open(journal,StandardOpenOption.WRITE)) { channel.force(true); }
+        undoNoticePersistedCount=positions.size();
     }
 
     private void save(JsonObject pending) throws IOException {
@@ -691,13 +737,13 @@ public final class SyncBridge {
                 reachable=false;
                 String detail=concise(error);
                 if (path.equals("/v1/ack-next") && (detail.startsWith("HTTP 409") || detail.startsWith("HTTP 401"))) {
-                    ack=null; batch=null;
+                    ack=null; batch=null; ackFailures=0;
                     connected=false; automaticConnect=true; nextConnect=0;
                     status="旧批次会话已失效，正在用已保存所有权重新绑定…";
                     return;
                 }
                 if (path.equals("/v1/ack-next") && ++ackFailures>=3) {
-                    ack=null; batch=null;
+                    ack=null; batch=null; ackFailures=0;
                     connected=false; automaticConnect=true; nextConnect=0;
                     status="确认连续失败，已改用所有权重新绑定…";
                     return;
@@ -720,7 +766,7 @@ public final class SyncBridge {
             } catch(Exception e) {
                 connected=false; automaticConnect=true; nextConnect=0;
                 if(path.equals("/v1/ack-next") && ++ackFailures>=3) {
-                    ack=null; batch=null;
+                    ack=null; batch=null; ackFailures=0;
                     status="确认响应连续无效，已改用所有权重新绑定: "+concise(e);
                 } else {
                     status="响应无效，正在自动重连: "+concise(e);

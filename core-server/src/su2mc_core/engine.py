@@ -13,7 +13,7 @@ import uuid
 import time
 from pathlib import Path
 
-from .geometry import estimate_voxel_work, validate_mesh, vector, voxelize
+from .geometry import validate_mesh, vector, voxelize
 from .colors import FAMILIES, DEFAULT_PALETTE, candidates, nearest, normalize_exclude, rgb, color_or_block
 from .palette import PALETTE, PALETTE_VERSION, CATALOG, CATEGORY_LABELS, CATEGORY_BLOCKS, BLOCK_ALLOWLIST
 from .reverse import mesh_area
@@ -24,6 +24,10 @@ MAX_VOXEL_WORK = 2_000_000
 MAX_CONTRIBUTION_CELLS = 1_000_000
 MAX_TARGET_BLOCKS = 100_000
 MAX_SCENE_SECONDS = 120
+MAX_RETIRED_BATCHES = 32
+MAX_RETIRED_ACKS = 64
+_MOVEFILE_REPLACE_EXISTING = 0x1
+_MOVEFILE_WRITE_THROUGH = 0x8
 
 
 class Conflict(ValueError):
@@ -39,6 +43,21 @@ def position(value):
     if any(type(v) is not int or abs(v) > 30_000_000 for v in value):
         raise ValueError("Invalid block position")
     return tuple(value)
+
+
+def _replace_snapshot_file(source, destination):
+    if os.name != "nt":
+        os.replace(source, destination)
+        return
+    import ctypes
+
+    move_file = ctypes.WinDLL("kernel32", use_last_error=True).MoveFileExW
+    move_file.argtypes = (ctypes.c_wchar_p, ctypes.c_wchar_p, ctypes.c_uint32)
+    move_file.restype = ctypes.c_int
+    flags = _MOVEFILE_REPLACE_EXISTING | _MOVEFILE_WRITE_THROUGH
+    if not move_file(str(source), str(destination), flags):
+        error = ctypes.get_last_error()
+        raise OSError(error, os.strerror(error), str(destination))
 
 
 class Engine:
@@ -84,7 +103,7 @@ class Engine:
         if self.state_path and self.state_path.exists():
             try:
                 self.restore()
-            except (OSError, ValueError, TypeError, KeyError, json.JSONDecodeError) as error:
+            except (OSError, ValueError, TypeError, KeyError, AttributeError, json.JSONDecodeError) as error:
                 self._recover_invalid_snapshot(error)
 
     @staticmethod
@@ -149,8 +168,8 @@ class Engine:
                 shutil.copyfileobj(source, target)
                 target.flush()
                 os.fsync(target.fileno())
-            os.replace(backup_temporary, backup)
-        os.replace(temporary, self.state_path)
+            _replace_snapshot_file(backup_temporary, backup)
+        _replace_snapshot_file(temporary, self.state_path)
         if os.name != "nt":
             directory = os.open(self.state_path.parent, os.O_RDONLY)
             try:
@@ -172,11 +191,18 @@ class Engine:
                 self.state_path = bak
                 self.restore()
                 self.state_path = bak.with_name("core-state.json")
-                logging.warning("Recovered core state from %s after invalid primary: %s", bak, error)
-                shutil.copy2(bak, self.state_path)
-                self.persist()
+                try:
+                    shutil.copy2(bak, self.state_path)
+                    self.persist()
+                except OSError as persist_error:
+                    logging.error(
+                        "Recovered core state from %s but could not repair primary snapshot: %s",
+                        bak, persist_error,
+                    )
+                else:
+                    logging.warning("Recovered core state from %s after invalid primary: %s", bak, error)
                 return
-            except (OSError, ValueError, TypeError, KeyError, json.JSONDecodeError) as backup_error:
+            except (OSError, ValueError, TypeError, KeyError, AttributeError, json.JSONDecodeError) as backup_error:
                 logging.error("Core state backup is also invalid: %s", backup_error)
                 self.state_path = bak.with_name("core-state.json")
         clock, state_path = self.clock, self.state_path
@@ -188,6 +214,8 @@ class Engine:
 
     def restore(self):
         value = json.loads(self.state_path.read_text("utf-8"))
+        if not isinstance(value, dict):
+            raise ValueError("Core state snapshot must be an object")
         if value.get("format") != 1:
             raise ValueError("Unsupported core state format")
         self.binding = value.get("binding")
@@ -209,19 +237,30 @@ class Engine:
         self.revoked = {position(item) for item in value.get("revoked", [])}
         self.inflight = value.get("inflight")
         if self.inflight is not None and not self._valid_batch(self.inflight):
-            raise ValueError("Invalid inflight batch in core snapshot")
-        self.retired = {
-            batch["batch_id"]: batch for batch in value.get("retired", [])
-            if self._valid_batch(batch)
-        }
-        if len(self.retired) != len(value.get("retired", [])):
-            raise ValueError("Invalid retired batch in core snapshot")
-        self.retired_acks = value.get("retired_acks", {})
-        if not isinstance(self.retired_acks, dict) or any(
-            not isinstance(key, str) or not isinstance(item, str)
-            for key, item in self.retired_acks.items()
-        ):
-            raise ValueError("Invalid retired ACK state in core snapshot")
+            logging.warning("Discarded invalid inflight batch in core snapshot")
+            self.inflight = None
+        retired = value.get("retired", [])
+        self.retired = {}
+        if not isinstance(retired, list):
+            logging.warning("Discarded invalid retired batch index in core snapshot")
+            retired = []
+        for batch in retired:
+            if not self._valid_batch(batch) or batch["batch_id"] in self.retired:
+                logging.warning("Discarded invalid or duplicate retired batch in core snapshot")
+                continue
+            self.retired[batch["batch_id"]] = batch
+        retired_acks = value.get("retired_acks", {})
+        self.retired_acks = {}
+        if isinstance(retired_acks, dict):
+            self.retired_acks = {
+                key: item for key, item in retired_acks.items()
+                if isinstance(key, str) and isinstance(item, str)
+            }
+            if len(self.retired_acks) != len(retired_acks):
+                logging.warning("Discarded invalid retired ACK entries in core snapshot")
+        else:
+            logging.warning("Discarded invalid retired ACK index in core snapshot")
+        self._trim_retired()
         self.forced = {position(item) for item in value.get("forced", [])}
         self.sequence = int(value.get("sequence", 0))
         self.ready = bool(value.get("ready", False))
@@ -268,6 +307,7 @@ class Engine:
                 and operation.get("op") in ("set", "release")
                 and isinstance(operation.get("pos"), list)
                 and len(operation["pos"]) == 3
+                and all(type(value) is int and abs(value) <= 30_000_000 for value in operation["pos"])
                 and (
                     operation["op"] == "release"
                     or isinstance(operation.get("block"), str)
@@ -278,19 +318,26 @@ class Engine:
 
     def _sanitize_snapshot_blocks(self):
         removed = 0
+        invalid_positions = set()
         for positions in (self.desired, self.acknowledged):
             invalid = [item for item, block in positions.items() if block not in BLOCKS]
             for item in invalid:
                 positions.pop(item, None)
                 self.blocked.discard(item)
                 self.forced.discard(item)
+                invalid_positions.add(item)
             removed += len(invalid)
-        if self.inflight and self._sanitize_batch(self.inflight):
-            removed += 1
-            self.inflight = None
+        for item in invalid_positions:
+            self.conflicts.pop(item, None)
+        if self.inflight:
+            invalid = self._sanitize_batch(self.inflight)
+            removed += invalid
+            if not self.inflight["operations"]:
+                self.inflight = None
         for batch_id, batch in list(self.retired.items()):
-            if self._sanitize_batch(batch):
-                removed += 1
+            invalid = self._sanitize_batch(batch)
+            removed += invalid
+            if not batch["operations"]:
                 self.retired.pop(batch_id, None)
         return removed
 
@@ -302,9 +349,18 @@ class Engine:
             if operation.get("op") == "release"
             or operation.get("block") in BLOCKS
         ]
-        changed = len(supported) != len(operations)
         batch["operations"] = supported
-        return changed or not supported
+        return len(operations) - len(supported)
+
+    def _trim_retired(self):
+        while len(self.retired) > MAX_RETIRED_BATCHES:
+            batch_id = next(iter(self.retired))
+            self.retired.pop(batch_id)
+            logging.warning("Evicted retired batch %s beyond retention limit", batch_id)
+        while len(self.retired_acks) > MAX_RETIRED_ACKS:
+            batch_id = next(iter(self.retired_acks))
+            self.retired_acks.pop(batch_id)
+            logging.warning("Evicted retired ACK %s beyond retention limit", batch_id)
 
     def bind(self, data):
         anchor = position(data["anchor"])
@@ -321,15 +377,17 @@ class Engine:
                 ignored_owned += 1
                 continue
             states[position(entry["pos"])] = entry["block"]
-        if ignored_owned:
-            self.last_migration_warning = (
-                f"Ignored {ignored_owned} owned block(s) not supported by the current palette"
-            )
-            logging.warning(self.last_migration_warning)
+        migration_warning = (
+            f"Ignored {ignored_owned} owned block(s) not supported by the current palette"
+            if ignored_owned else None
+        )
         with self.lock:
             if self.binding and self.binding["session_id"] == session:
                 if (world, dimension, list(anchor)) != (self.binding["world_id"], self.binding["dimension"], self.binding["anchor"]):
                     raise Conflict("Session cannot change world or anchor")
+                self.last_migration_warning = migration_warning
+                if migration_warning:
+                    logging.warning(migration_warning)
                 self.last_mc_seen = self.clock()
                 self.acknowledged = states
                 self.conflicts.clear()
@@ -345,6 +403,9 @@ class Engine:
                 previous["world_id"], previous["dimension"], previous["anchor"]
             ) == (world, dimension, list(anchor))
             self.last_mc_seen = self.clock()
+            self.last_migration_warning = migration_warning
+            if migration_warning:
+                logging.warning(migration_warning)
             self.binding = {"session_id": session, "world_id": world, "dimension": dimension, "anchor": list(anchor)}
             self.reverse_job = None
             self.reverse_receipt = None
@@ -474,8 +535,7 @@ class Engine:
             recomputed = 0
             contribution_count = 0
             deadline = time.monotonic() + MAX_SCENE_SECONDS
-            estimated_cells = 0
-            estimate_limit = MAX_TARGET_BLOCKS + 1
+
             for key, instance in sorted(instances.items()):
                 mesh_id = instance["mesh_id"]
                 if mesh_id not in meshes:
@@ -486,18 +546,7 @@ class Engine:
                 same_transform = instance['transform'] == old_instance.get('transform') and mesh_id == old_instance.get('mesh_id')
                 if settings == old_settings and key in previous and same_transform and geometry_hashes[mesh_id] == old_hashes.get(mesh_id):
                     contributions[key] = previous[key]
-                    estimated_cells += len(previous[key])
                 else:
-                    remaining = max(0, estimate_limit - estimated_cells)
-                    estimate = estimate_voxel_work(
-                        meshes[mesh_id], instance["transform"], scale, origin, anchor,
-                        limit=remaining, cancel=cancel, deadline=deadline,
-                    )
-                    estimated_cells += estimate
-                    if estimated_cells > MAX_TARGET_BLOCKS:
-                        raise ValueError(
-                            f"Model likely exceeds {MAX_TARGET_BLOCKS:,} target blocks; reduce the model or scale"
-                        )
                     contributions[key] = voxelize(
                         meshes[mesh_id], instance["transform"], scale, origin, anchor,
                         budget, with_triangles=True, cancel=cancel, deadline=deadline
@@ -559,6 +608,7 @@ class Engine:
                 self.revision += 1
                 if self.inflight:
                     self.retired[self.inflight["batch_id"]] = self.inflight
+                    self._trim_retired()
                     self.inflight = None
                 self.skipped = 0
                 self.ready = True
@@ -674,6 +724,7 @@ class Engine:
             if stale:
                 self.retired.pop(data["batch_id"], None)
                 self.retired_acks[data["batch_id"]] = fingerprint
+                self._trim_retired()
             else:
                 self.inflight = None
             self.requeue()

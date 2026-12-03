@@ -128,6 +128,44 @@ class ReliabilityTests(unittest.TestCase):
         finally:
             uploads.close()
 
+    def test_segmented_commit_can_be_cancelled_during_voxelization(self):
+        engine=Engine()
+        engine.bind({'session_id':'s','world_id':'w','dimension':'minecraft:overworld','anchor':[0,80,0]})
+        uploads=SceneUploads(engine)
+        started=threading.Event()
+        def wait_until_cancelled(*args,**kwargs):
+            started.set()
+            while not kwargs['cancel'].is_set():
+                time.sleep(.005)
+            raise ValueError('Voxel computation cancelled')
+        scene={
+            'session_id':'s','request_id':'segmented-cancel','base_revision':0,'replace':True,
+            'meshes':{'triangle':{
+                'vertices':[[0,0,0],[1,0,0],[0,1,0]],'triangles':[[0,1,2]],
+            }},
+            'instances':{'one':{
+                'mesh_id':'triangle',
+                'transform':[1,0,0,0,0,1,0,0,0,0,1,0,0,0,0,1],
+            }},
+            'deleted':[],'scale':1,'origin':[0,0,0],'block':'minecraft:stone',
+        }
+        try:
+            with patch('su2mc_core.engine.voxelize',side_effect=wait_until_cancelled):
+                uploads.part({
+                    'session_id':'s','request_id':'segmented-cancel','index':0,
+                    'text':json.dumps(scene),
+                })
+                uploads.commit({'session_id':'s','request_id':'segmented-cancel','parts':1})
+                self.assertTrue(started.wait(5))
+                uploads.cancel({'session_id':'s','request_id':'segmented-cancel'})
+                deadline=time.monotonic()+5
+                while engine.scene_job['state']=='computing' and time.monotonic()<deadline:
+                    time.sleep(.005)
+            self.assertEqual(engine.scene_job['state'],'failed')
+            self.assertIn('cancelled',engine.scene_job['error'].lower())
+        finally:
+            uploads.close()
+
     def test_process_liveness(self):
         self.assertTrue(process_alive(os.getpid()))
         self.assertFalse(process_alive(-1))

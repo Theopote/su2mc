@@ -18,7 +18,7 @@ class LargeModels(unittest.TestCase):
         return {'session_id':'s','request_id':'large','base_revision':0,'replace':True,'scale':1,'origin':[0,0,0], 'block':'minecraft:stone','meshes':{'cube':cube()},'instances':{'one':instance(600)},**updates}
     def test_more_than_100000_voxels_is_rejected_atomically(self):
         mesh={'vertices':[[0,0,0],[400,0,0],[400,300,0],[0,300,0]],'triangles':[[0,1,2],[0,2,3]]}
-        with self.assertRaisesRegex(ValueError,'target blocks'):
+        with self.assertRaisesRegex(ValueError,'target limit exceeded'):
             self.engine.scene(self.scene(meshes={'cube':mesh}))
         self.assertEqual(self.engine.status()['target_blocks'],0)
         self.assertEqual(self.engine.revision,0)
