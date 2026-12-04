@@ -532,6 +532,21 @@ class EngineTests(unittest.TestCase):
         self.assertEqual(self.engine.acknowledged.get((0,80,-1)),"minecraft:white_concrete")
         self.assertEqual(self.engine.revoked,set())
 
+    def test_clear_revoked_requires_bool_and_bumps_epoch(self):
+        self.initial()
+        self.drain()
+        self.assertEqual(self.engine.revoke_epoch, 0)
+        with self.assertRaises(ValueError):
+            self.engine.scene(self.scene(clear_revoked=1))
+        self.engine.undo({"session_id":"session","positions":[[0,80,-1]]})
+        self.engine.scene(self.scene(meshes={"cube":cube()},instances={"a":instance()},
+                                     replace=True,clear_revoked=True))
+        self.assertEqual(self.engine.revoke_epoch, 1)
+        self.engine.undo({"session_id":"session","positions":[[0,80,-1]],"epoch":0})
+        self.assertNotIn((0,80,-1), self.engine.revoked)
+        self.engine.undo({"session_id":"session","positions":[[0,80,-1]],"epoch":1})
+        self.assertIn((0,80,-1), self.engine.revoked)
+
     def test_incremental_matches_fresh_for_rotation_scaling_and_delete(self):
         self.initial(); self.drain()
         for step in range(10):

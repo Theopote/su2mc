@@ -11,7 +11,7 @@ require_relative 'incremental'
 module SU2MC
   METERS = 0.0254
   IDENTITY = Geom::Transformation.new
-  VERSION = '0.10.0'
+  VERSION = '0.10.1'
 
   class Changes < Sketchup::ModelObserver
     def onTransactionCommit(_model); SU2MC.changed; end
@@ -217,8 +217,22 @@ module SU2MC
       return unless confirm_update(kind == :selection ? '同步所选组 / 组件' : '更新当前同步范围到 Minecraft')
       show_panel
       set_progress('正在提取模型')
-      @manual_clear_revoked = true
+      begin_sync_job(kind == :selection ? :manual_selection : :manual_full)
       kind == :selection ? select_roots : sync_now
+    end
+
+    def begin_sync_job(intent)
+      @sync_job = { intent: intent, generation: @generation }
+    end
+
+    def clear_sync_job
+      @sync_job = nil
+    end
+
+    def sync_job_clear_revoked?
+      job = @sync_job
+      return false unless job
+      %i[manual_full manual_selection].include?(job[:intent])
     end
 
     def set_progress(label, value = nil, total = nil)
@@ -603,13 +617,21 @@ module SU2MC
     def sync_now
       return report('后台正在计算模型，请稍候。') if @processing_job
       return report('正在处理，请稍候。') if @busy || @exporting
+      begin_sync_job(:automatic) unless @sync_job
       bind_model(Sketchup.active_model) unless @model
-      return report('同步暂停：请切回已绑定的 SketchUp 文档。') unless @model == Sketchup.active_model
+      unless @model == Sketchup.active_model
+        clear_sync_job
+        return report('同步暂停：请切回已绑定的 SketchUp 文档。')
+      end
       return connect { sync_now } unless @session
-      return send_pending if @pending
+      if @pending
+        clear_sync_job
+        return send_pending
+      end
       @exporting = true
       @dirty = false
       generation = @generation
+      job = @sync_job
       active_path = (@model.active_path || []).map(&:persistent_id)
       @export_model = @model
       @edit_inverse = @model.edit_transform.inverse
@@ -634,6 +656,7 @@ module SU2MC
         begin
           if generation != @generation || @model != Sketchup.active_model || active_path != (@model.active_path || []).map(&:persistent_id)
             UI.stop_timer(timer); @exporting = false; @dirty = true
+            clear_sync_job
             report('模型已变化，等待下一次同步。')
             next
           end
@@ -642,9 +665,10 @@ module SU2MC
           next if fiber.alive?
           UI.stop_timer(timer); @exporting = false
           @mesh_cache.delete_if { |cache_key, _| !@used_cache_keys.key?(cache_key) }
-          prepare_payload(*result)
+          prepare_payload(*result, job)
         rescue StandardError => e
           UI.stop_timer(timer); @exporting = false; @auto = false
+          clear_sync_job
           report("导出失败: #{e.message}")
         end
       end
@@ -904,22 +928,22 @@ module SU2MC
       cached && cached[:mesh].equal?(mesh) ? cached[field] : yield
     end
 
-    def prepare_payload(meshes, instances)
+    def prepare_payload(meshes, instances, job = @sync_job)
       mesh_hashes = meshes.to_h { |k, v| [k, cached_hash(k, v, :geometry_hash) { Digest::SHA256.hexdigest(JSON.generate(v.reject { |field, _| field == 'colors' })) }] }
       color_hashes = meshes.to_h { |k, v| [k, cached_hash(k, v, :color_hash) { Digest::SHA256.hexdigest(JSON.generate(v['colors'])) }] }
       instance_hashes = instances.transform_values { |v| Digest::SHA256.hexdigest(JSON.generate(v)) }
       replace = !!@replace
-      # Only user-confirmed manual sync clears undo tombstones so re-submit can
-      # refill air. Auto-sync and reconnect keep revoked to avoid surprise restore.
-      clear_revoked = !!@manual_clear_revoked
-      @manual_clear_revoked = false
+      # Authorization is bound to this job only; failures clear the job so auto
+      # sync cannot inherit a leftover manual clear_revoked grant.
+      clear_revoked = job && %i[manual_full manual_selection].include?(job[:intent])
+      clear_sync_job
       changed_meshes, changed_colors, changed_instances, deleted = Incremental.changes(
         meshes, instances, mesh_hashes, color_hashes, instance_hashes,
         @mesh_hashes, @color_hashes, @instance_hashes, replace: replace
       )
       payload = { 'session_id' => @session, 'request_id' => SecureRandom.uuid,
                   'base_revision' => @revision, 'replace' => replace,
-                  'clear_revoked' => clear_revoked,
+                  'clear_revoked' => !!clear_revoked,
                   'scale' => @scale, 'block' => @block, 'origin' => @origin,
                   'mode' => @mode || 'single', 'palette' => PALETTES.fetch(@palette || 'stable'),
                   'exclude' => exclude_flags,

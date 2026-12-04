@@ -83,6 +83,7 @@ class Engine:
         self.remaining = set()
         self.blocked = set()
         self.revoked = set()
+        self.revoke_epoch = 0
         self.skipped = 0
         self.inflight = None
         self.retired = {}
@@ -133,6 +134,7 @@ class Engine:
             "conflicts": self._encode_positions(self.conflicts),
             "blocked": [list(item) for item in self.blocked],
             "revoked": [list(item) for item in self.revoked],
+            "revoke_epoch": self.revoke_epoch,
             "inflight": self.inflight,
             "retired": list(self.retired.values()),
             "retired_acks": self.retired_acks,
@@ -235,6 +237,7 @@ class Engine:
         self.conflicts = self._decode_positions(value.get("conflicts", []))
         self.blocked = {position(item) for item in value.get("blocked", [])}
         self.revoked = {position(item) for item in value.get("revoked", [])}
+        self.revoke_epoch = int(value.get("revoke_epoch", 0))
         self.inflight = value.get("inflight")
         if self.inflight is not None and not self._valid_batch(self.inflight):
             logging.warning("Discarded invalid inflight batch in core snapshot")
@@ -424,6 +427,8 @@ class Engine:
             self.remaining, self.skipped = set(), 0
             self.blocked.clear()
             self.revoked = revoked if same_target else set()
+            if not same_target:
+                self.revoke_epoch = 0
             self.dispatch_order.clear()
             self.color_matches, self.color_count = [], 0
             self.exclude = ()
@@ -609,7 +614,7 @@ class Engine:
                         triangle_blocks.append(matches[source]['block'])
                     desired.update((p, triangle_blocks[triangle]) for p,triangle in cells.items())
             clear_revoked = data.get('clear_revoked', False)
-            if clear_revoked not in (True, False):
+            if type(clear_revoked) is not bool:
                 raise ValueError('clear_revoked must be a boolean')
             with self.lock:
                 self.check(data["session_id"])
@@ -617,6 +622,7 @@ class Engine:
                     raise ValueError("Voxel computation cancelled")
                 if clear_revoked:
                     self.revoked.clear()
+                    self.revoke_epoch += 1
                 desired = {p: block for p, block in desired.items() if p not in self.revoked}
                 self.meshes = {i["mesh_id"]: meshes[i["mesh_id"]] for i in instances.values()}
                 self.instances, self.contributions = instances, contributions
@@ -657,6 +663,14 @@ class Engine:
             positions = data.get("positions")
             if not isinstance(positions, list) or not positions:
                 raise ValueError("Undo positions must be a non-empty list")
+            epoch = data.get("epoch", self.revoke_epoch)
+            if type(epoch) is not int:
+                raise ValueError("undo epoch must be an integer")
+            # Delayed undo notices from before a manual clear_revoked must not
+            # re-suppress coordinates the user already asked to restore.
+            if epoch < self.revoke_epoch:
+                self.last_mc_seen = self.clock()
+                return self.status()
             revoked = {position(item) for item in positions}
             self.revoked.update(revoked)
             for item in revoked:
@@ -853,4 +867,5 @@ class Engine:
                     "palette_version": PALETTE_VERSION, "candidate_count": self.candidate_count,
                     "catalog_count": len(CATALOG), "palette_categories": [{"id":key, "label":label, "count":len(CATEGORY_BLOCKS[key])} for key,label in CATEGORY_LABELS.items()],
                     "exclude": list(self.exclude), "color_count": self.color_count,
-                    "color_matches": self.color_matches, "migration_warning": self.last_migration_warning}
+                    "color_matches": self.color_matches, "migration_warning": self.last_migration_warning,
+                    "revoke_epoch": self.revoke_epoch}
