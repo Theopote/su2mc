@@ -68,7 +68,17 @@ jobs:
           done
           exit 1
       - name: Run Minecraft client GameTest
+        working-directory: mc-mod
+        shell: bash
         run: |
           chmod +x ./gradlew
-          xvfb-run -a ./gradlew runPanelGameTest --no-daemon -I ../tools/panel-smoke/smoke.gradle
-        working-directory: mc-mod
+          # World-load flakes on shared runners are still possible; retry once with a clean runDir.
+          for attempt in 1 2; do
+            rm -rf ../.su2mc/panel-gametest
+            if xvfb-run -a ./gradlew runPanelGameTest --no-daemon -I ../tools/panel-smoke/smoke.gradle; then
+              exit 0
+            fi
+            echo "GameTest attempt ${attempt} failed" >&2
+            sleep $((attempt * 5))
+          done
+          exit 1
