@@ -1,3 +1,9 @@
+## 最新状态（2026-12-04 · Phase 1.4 第六轮收尾）
+
+- P1：恢复单区块顺序调度（`recoveryFocusChunk` + `recovery_done`）；恢复完成与 `bindAfterRecovery` 绑定重试分离（防空 pending NPE）；空 `undoNotice` 不入发送队列，`/v1/undo` HTTP 400 终止；`EXTERNALLY_MODIFIED` 对账清除与世界不符的 owned（存档回退匹配则保留）。
+- P2：撤销 notice 按 `WAL_GROUP` 分组落盘，禁止逐块全量重写空/完整 JSON；`earlyResultRows`+`prepareRows` 一次预写、失败统一回滚；恢复期 WAL 只回放一次，进度变化才 `checkpoint`。
+- GameTest：双远处 chunk 焦点、离线 bind 不 NPE、空 notice 丢弃、失效 owned 对账、混合预写回滚。
+
 ## 最新状态（2026-12-04 · Phase 1.4 最终收尾）
 
 - P1：`needsOwnershipRecovery` 要求 `batch==null`（活动批不再误入恢复清理）；`recover` 对 UNLOADED 调 `ensureImportChunk`，EXTERNALLY/AMBIGUOUS/NOT_EXECUTED 不阻塞；恢复完成后再 `/v1/bind`（`bindAfterRecovery`）；`applyPrepared` 执行前重验当前空气/owned；result WAL 失败保留 APPLIED/SKIPPED，仅经 `pendingResultWal` 重试持久化。

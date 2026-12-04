@@ -509,6 +509,7 @@ public final class PanelGameTest implements FabricClientGameTest {
                     claimOp.getAsJsonArray("pos").set(1,new com.google.gson.JsonPrimitive(claimPos.getY()));
                     claimOp.getAsJsonArray("pos").set(2,new com.google.gson.JsonPrimitive(claimPos.getZ()));
                     var claimPending=extPending.deepCopy();
+                    claimPending.remove("recovery_done");
                     claimPending.addProperty("batch_id","claim-batch");
                     var claimOps=new com.google.gson.JsonArray(); claimOps.add(claimOp); claimPending.add("operations",claimOps);
                     check((boolean)recoverMethod.invoke(lifeBridge,claimPending),"verified claim recovery failed");
@@ -570,6 +571,126 @@ public final class PanelGameTest implements FabricClientGameTest {
                     undoReload.undoImport(server,playerId); undoTick.invoke(undoReload);
                     check(level.getBlockState(pos).isOf(net.minecraft.block.Blocks.STONE),"second undo removed older import");
                     check(undoReload.undoStatus().contains("上一份撤销") || !undoReload.canUndo(),"unacked undo notice did not block a new undo transaction");
+                    // Round-6: empty undo notice must not block sync; HTTP 400 clears it.
+                    var emptyNoticeBridge=new com.su2mc.SyncBridge();
+                    var emptyState=com.su2mc.SyncBridge.class.getDeclaredField("stateFile"); emptyState.setAccessible(true);
+                    Path emptyDir=Files.createTempDirectory("su2mc-empty-undo-");
+                    emptyState.set(emptyNoticeBridge,emptyDir.resolve("su2mc-state.json"));
+                    Files.writeString(emptyDir.resolve("su2mc-undo-notice.jsonl"),
+                            "{\"undo_id\":\"empty\",\"epoch\":1,\"positions\":[]}\n");
+                    var loadEmpty=com.su2mc.SyncBridge.class.getDeclaredMethod("loadUndoNotice"); loadEmpty.setAccessible(true);
+                    loadEmpty.invoke(emptyNoticeBridge);
+                    var emptyNoticeField=com.su2mc.SyncBridge.class.getDeclaredField("undoNotice"); emptyNoticeField.setAccessible(true);
+                    check(emptyNoticeField.get(emptyNoticeBridge)==null,"empty undo notice stayed in send queue");
+                    // EXTERNALLY_MODIFIED must drop mismatched owned but keep save-rollback matches.
+                    var staleBridge=new com.su2mc.SyncBridge();
+                    var staleLevel=com.su2mc.SyncBridge.class.getDeclaredField("level"); staleLevel.setAccessible(true); staleLevel.set(staleBridge,level);
+                    var reconcileOwnedField=com.su2mc.SyncBridge.class.getDeclaredField("owned"); reconcileOwnedField.setAccessible(true);
+                    @SuppressWarnings("unchecked")
+                    var reconcileOwned=(java.util.Map<net.minecraft.util.math.BlockPos,String>)reconcileOwnedField.get(staleBridge);
+                    var stalePos=pos.add(12,0,0);
+                    level.setBlockState(stalePos,net.minecraft.block.Blocks.OAK_PLANKS.getDefaultState(),3);
+                    reconcileOwned.put(stalePos,"minecraft:white_concrete");
+                    var staleOp=new com.google.gson.JsonObject();
+                    var staleCoords=new com.google.gson.JsonArray(); staleCoords.add(stalePos.getX()); staleCoords.add(stalePos.getY()); staleCoords.add(stalePos.getZ());
+                    staleOp.add("pos",staleCoords); staleOp.addProperty("op","set"); staleOp.addProperty("block","minecraft:red_concrete");
+                    var stalePending=new com.google.gson.JsonObject();
+                    stalePending.addProperty("session_id","stale"); stalePending.addProperty("revision",1); stalePending.addProperty("batch_id","stale");
+                    var staleOps=new com.google.gson.JsonArray(); staleOps.add(staleOp); stalePending.add("operations",staleOps);
+                    var staleStates=new com.google.gson.JsonArray(); staleStates.add("APPLIED"); stalePending.add("op_states",staleStates);
+                    var staleAir=new com.google.gson.JsonArray(); staleAir.add(true); stalePending.add("before_air",staleAir);
+                    var recoverStale=com.su2mc.SyncBridge.class.getDeclaredMethod("recover",com.google.gson.JsonObject.class); recoverStale.setAccessible(true);
+                    check((boolean)recoverStale.invoke(staleBridge,stalePending),"stale owned recovery did not complete");
+                    check(!reconcileOwned.containsKey(stalePos),"EXTERNALLY_MODIFIED left mismatched owned");
+                    level.setBlockState(stalePos,net.minecraft.block.Blocks.WHITE_CONCRETE.getDefaultState(),3);
+                    reconcileOwned.put(stalePos,"minecraft:white_concrete");
+                    var rollbackPending=stalePending.deepCopy();
+                    rollbackPending.remove("recovery_done");
+                    rollbackPending.addProperty("batch_id","rollback");
+                    // Target red but world matches old owned white — classify EXTERNALLY vs owned keep.
+                    check((boolean)recoverStale.invoke(staleBridge,rollbackPending),"rollback recovery failed");
+                    check(reconcileOwned.containsKey(stalePos),"save-rollback owned was cleared");
+                    // Sequential multi-chunk focus: two unloaded ops must pin first chunk only.
+                    var multiBridge=new com.su2mc.SyncBridge();
+                    staleLevel.set(multiBridge,level);
+                    var multiA=pos.add(1024,5,0); var multiB=pos.add(2048,5,0);
+                    check(!level.getChunkManager().isChunkLoaded(multiA.getX()>>4,multiA.getZ()>>4),"multi-A unexpectedly loaded");
+                    check(!level.getChunkManager().isChunkLoaded(multiB.getX()>>4,multiB.getZ()>>4),"multi-B unexpectedly loaded");
+                    var multiPending=new com.google.gson.JsonObject();
+                    multiPending.addProperty("session_id","multi"); multiPending.addProperty("revision",1); multiPending.addProperty("batch_id","multi");
+                    var multiOps=new com.google.gson.JsonArray();
+                    for(var mp:new net.minecraft.util.math.BlockPos[]{multiA,multiB}) {
+                        var mop=new com.google.gson.JsonObject();
+                        var mc=new com.google.gson.JsonArray(); mc.add(mp.getX()); mc.add(mp.getY()); mc.add(mp.getZ());
+                        mop.add("pos",mc); mop.addProperty("op","set"); mop.addProperty("block","minecraft:stone"); multiOps.add(mop);
+                    }
+                    multiPending.add("operations",multiOps);
+                    var multiStates=new com.google.gson.JsonArray(); multiStates.add("APPLIED"); multiStates.add("APPLIED");
+                    multiPending.add("op_states",multiStates);
+                    var multiAir=new com.google.gson.JsonArray(); multiAir.add(true); multiAir.add(true); multiPending.add("before_air",multiAir);
+                    check(!(boolean)recoverStale.invoke(multiBridge,multiPending),"multi-chunk recovery finished without loads");
+                    var focusField=com.su2mc.SyncBridge.class.getDeclaredField("recoveryFocusChunk"); focusField.setAccessible(true);
+                    var focus=(net.minecraft.util.math.ChunkPos)focusField.get(multiBridge);
+                    check(focus!=null && focus.x==(multiA.getX()>>4) && focus.z==(multiA.getZ()>>4),"recovery did not focus first unloaded chunk");
+                    var importChunkField=com.su2mc.SyncBridge.class.getDeclaredField("importChunk"); importChunkField.setAccessible(true);
+                    var ticket=(net.minecraft.util.math.ChunkPos)importChunkField.get(multiBridge);
+                    check(ticket!=null && ticket.equals(focus),"import ticket was not held on focus chunk");
+                    // Prewrite unified rollback: early skip + prepare must share one failure path.
+                    var preBridge=new com.su2mc.SyncBridge();
+                    staleLevel.set(preBridge,level);
+                    var preState=com.su2mc.SyncBridge.class.getDeclaredField("stateFile"); preState.setAccessible(true);
+                    Path preDir=Files.createTempDirectory("su2mc-prewrite-");
+                    Path preTrap=preDir.resolve("trap"); Files.writeString(preTrap,"x");
+                    preState.set(preBridge,preTrap.resolve("su2mc-state.json"));
+                    var preBatch=new com.google.gson.JsonObject();
+                    preBatch.addProperty("batch_id","pre"); preBatch.addProperty("session_id","pre"); preBatch.addProperty("revision",1);
+                    var preOps=new com.google.gson.JsonArray();
+                    var badPos=new com.google.gson.JsonObject();
+                    var badCoords=new com.google.gson.JsonArray(); badCoords.add(0); badCoords.add(100000); badCoords.add(0);
+                    badPos.add("pos",badCoords); badPos.addProperty("op","set"); badPos.addProperty("block","minecraft:stone"); preOps.add(badPos);
+                    var goodPos=new com.google.gson.JsonObject();
+                    var goodCoords=new com.google.gson.JsonArray(); goodCoords.add(pos.getX()+13); goodCoords.add(pos.getY()); goodCoords.add(pos.getZ());
+                    level.setBlockState(pos.add(13,0,0),net.minecraft.block.Blocks.AIR.getDefaultState(),3);
+                    goodPos.add("pos",goodCoords); goodPos.addProperty("op","set"); goodPos.addProperty("block","minecraft:stone"); preOps.add(goodPos);
+                    preBatch.add("operations",preOps);
+                    var preStates=new com.google.gson.JsonArray(); preStates.add("WAITING_CHUNK"); preStates.add("WAITING_CHUNK");
+                    preBatch.add("op_states",preStates);
+                    var bb=new com.google.gson.JsonArray(); bb.add(com.google.gson.JsonNull.INSTANCE); bb.add(com.google.gson.JsonNull.INSTANCE); preBatch.add("before_blocks",bb);
+                    var bo=new com.google.gson.JsonArray(); bo.add(false); bo.add(false); preBatch.add("before_owned",bo);
+                    var ba=new com.google.gson.JsonArray(); ba.add(false); ba.add(false); preBatch.add("before_air",ba);
+                    var preBatchField=com.su2mc.SyncBridge.class.getDeclaredField("batch"); preBatchField.setAccessible(true); preBatchField.set(preBridge,preBatch);
+                    var preResults=com.su2mc.SyncBridge.class.getDeclaredField("results"); preResults.setAccessible(true);
+                    var preRes=new com.google.gson.JsonArray(); preRes.add(""); preRes.add(""); preResults.set(preBridge,preRes);
+                    var applyPre=com.su2mc.SyncBridge.class.getDeclaredMethod("applyTick"); applyPre.setAccessible(true);
+                    var prePaused=com.su2mc.SyncBridge.class.getDeclaredField("paused"); prePaused.setAccessible(true);
+                    applyPre.invoke(preBridge);
+                    check((boolean)prePaused.get(preBridge)
+                            && !preBatch.getAsJsonArray("op_states").get(1).getAsString().equals("PREPARED"),
+                            "mixed prewrite failure left unproven PREPARED without pause/rollback");
+                    try(var walk=Files.walk(preDir)) {
+                        walk.sorted(java.util.Comparator.reverseOrder()).forEach(p->{ try{Files.deleteIfExists(p);}catch(Exception ignored){} });
+                    }
+                    try(var walk=Files.walk(emptyDir)) {
+                        walk.sorted(java.util.Comparator.reverseOrder()).forEach(p->{ try{Files.deleteIfExists(p);}catch(Exception ignored){} });
+                    }
+                    // Bind-after-recovery: completed recover + offline bind must not NPE on null pending.
+                    var bindBridge=new com.su2mc.SyncBridge();
+                    staleLevel.set(bindBridge,level);
+                    var bindServer=com.su2mc.SyncBridge.class.getDeclaredField("server"); bindServer.setAccessible(true); bindServer.set(bindBridge,server);
+                    var bindAfterFlag=com.su2mc.SyncBridge.class.getDeclaredField("bindAfterRecovery"); bindAfterFlag.setAccessible(true); bindAfterFlag.set(bindBridge,true);
+                    var bindPendingField=com.su2mc.SyncBridge.class.getDeclaredField("pendingBatch"); bindPendingField.setAccessible(true); bindPendingField.set(bindBridge,null);
+                    var bindConnectedFlag=com.su2mc.SyncBridge.class.getDeclaredField("connected"); bindConnectedFlag.setAccessible(true); bindConnectedFlag.set(bindBridge,false);
+                    var bindBusyFlag=com.su2mc.SyncBridge.class.getDeclaredField("busy"); bindBusyFlag.setAccessible(true); bindBusyFlag.set(bindBridge,false);
+                    var bindPausedFlag=com.su2mc.SyncBridge.class.getDeclaredField("paused"); bindPausedFlag.setAccessible(true); bindPausedFlag.set(bindBridge,false);
+                    var bindNextFlag=com.su2mc.SyncBridge.class.getDeclaredField("nextConnect"); bindNextFlag.setAccessible(true); bindNextFlag.set(bindBridge,0L);
+                    var bindAnchorFlag=com.su2mc.SyncBridge.class.getDeclaredField("anchor"); bindAnchorFlag.setAccessible(true); bindAnchorFlag.set(bindBridge,pos);
+                    var bindWorldFlag=com.su2mc.SyncBridge.class.getDeclaredField("worldId"); bindWorldFlag.setAccessible(true); bindWorldFlag.set(bindBridge,"bind-test");
+                    var bindSessionFlag=com.su2mc.SyncBridge.class.getDeclaredField("session"); bindSessionFlag.setAccessible(true); bindSessionFlag.set(bindBridge,"bind-session");
+                    var bindPortFlag=com.su2mc.SyncBridge.class.getDeclaredField("port"); bindPortFlag.setAccessible(true); bindPortFlag.set(bindBridge,1);
+                    var bindTokenFlag=com.su2mc.SyncBridge.class.getDeclaredField("token"); bindTokenFlag.setAccessible(true); bindTokenFlag.set(bindBridge,"0123456789abcdef");
+                    bindBridge.tick(server);
+                    check((boolean)bindAfterFlag.get(bindBridge),"bindAfterRecovery cleared without successful bind");
+                    check(!(boolean)bindConnectedFlag.get(bindBridge),"offline bind incorrectly marked connected");
                     level.setBlockState(pos,net.minecraft.block.Blocks.AIR.getDefaultState(),3);
                     distant[0]=undoReload; far[0]=pos.add(512,5,0);
                     var ensure=com.su2mc.SyncBridge.class.getDeclaredMethod("ensureImportChunk",net.minecraft.util.math.BlockPos.class); ensure.setAccessible(true);
