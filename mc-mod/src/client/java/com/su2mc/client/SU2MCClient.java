@@ -23,6 +23,10 @@ public final class SU2MCClient implements ClientModInitializer {
     public static void beginPick() {
         var client = MinecraftClient.getInstance();
         if (client.player == null) return;
+        if (SU2MC.BRIDGE.referenceLocked()) {
+            client.inGameHud.setOverlayMessage(Text.literal("参考点已锁定；请先在 SU2MC 面板中解锁。"), false);
+            return;
+        }
         if (!client.player.getMainHandStack().isOf(SyncTool.ITEM) && !client.player.getOffHandStack().isOf(SyncTool.ITEM)) {
             client.inGameHud.setOverlayMessage(Text.literal("请先手持 SU2MC 同步工具（创造模式：工具与实用物品）"), false);
             return;
@@ -37,6 +41,7 @@ public final class SU2MCClient implements ClientModInitializer {
         var open = KeyBindingHelper.registerKeyBinding(new KeyBinding("key.su2mc.open", InputUtil.Type.KEYSYM, InputUtil.GLFW_KEY_K, category));
         panelKey=open;
         HudElementRegistry.addLast(SU2MC.id("sync_panel"),(g,tickCounter)->SyncPanelOverlay.render(g,tickCounter.getTickProgress(false)));
+        AnchorMarkerRenderer.register();
         // Hide the bottom hotbar stack while the sidebar owns the view; leave crosshair for aiming.
         suppressHud(VanillaHudElements.HOTBAR);
         suppressHud(VanillaHudElements.INFO_BAR);

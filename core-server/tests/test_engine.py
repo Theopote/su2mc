@@ -175,22 +175,12 @@ class EngineTests(unittest.TestCase):
         with self.assertRaises(ValueError): self.engine.scene(self.scene(meshes={"cube":bad},instances={"a":instance()}))
         self.assertEqual(self.engine.revision,0)
 
-    def test_overlapping_instances_do_not_inflate_target_limit(self):
-        with patch('su2mc_core.engine.MAX_TARGET_BLOCKS', 1):
-            self.engine.scene(self.scene(
-                meshes={"cube":cube()},
-                instances={"a":instance(),"b":instance()},
-            ))
+    def test_overlapping_instances_do_not_inflate_target_count(self):
+        self.engine.scene(self.scene(
+            meshes={"cube":cube()},
+            instances={"a":instance(),"b":instance()},
+        ))
         self.assertEqual(len(self.engine.desired),1)
-
-    def test_multiple_instances_enforce_exact_target_limit_after_voxelizing(self):
-        with patch('su2mc_core.engine.MAX_TARGET_BLOCKS', 1):
-            with self.assertRaisesRegex(ValueError,'target limit exceeded'):
-                self.engine.scene(self.scene(
-                    meshes={"cube":cube()},
-                    instances={"a":instance(),"b":instance(5)},
-                ))
-        self.assertEqual(self.engine.revision,0)
 
     def test_stale_release_ack_does_not_force_an_empty_release(self):
         self.initial()
@@ -205,16 +195,11 @@ class EngineTests(unittest.TestCase):
         self.assertFalse(self.engine.computing.locked())
 
     def test_engine_applies_voxel_and_target_limits_atomically(self):
-        with patch('su2mc_core.engine.MAX_VOXEL_WORK', 10), \
-                patch('su2mc_core.engine.MAX_TARGET_BLOCKS', 1_000_000):
+        with patch('su2mc_core.engine.MAX_VOXEL_WORK', 10):
             with self.assertRaisesRegex(ValueError, 'work limit'):
                 self.engine.scene(self.scene(meshes={"cube":cube(100)},instances={"a":instance()}))
         self.assertEqual(self.engine.revision,0)
         self.assertFalse(self.engine.computing.locked())
-        with patch('su2mc_core.engine.MAX_TARGET_BLOCKS', 0):
-            with self.assertRaisesRegex(ValueError, 'target limit exceeded'):
-                self.engine.scene(self.scene(meshes={"cube":cube()},instances={"a":instance()}))
-        self.assertEqual(self.engine.revision,0)
 
     def test_scene_can_be_cancelled_or_timed_out(self):
         cancel=threading.Event(); cancel.set()

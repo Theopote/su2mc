@@ -6,6 +6,7 @@ import net.minecraft.client.gui.Click;
 import net.minecraft.client.gui.widget.ClickableWidget;
 import net.minecraft.client.gui.widget.ButtonWidget;
 import net.minecraft.client.gui.widget.SliderWidget;
+import net.minecraft.client.gui.widget.TextFieldWidget;
 import net.minecraft.client.gui.tooltip.Tooltip;
 import net.minecraft.client.gui.screen.Screen;
 import net.minecraft.client.input.KeyInput;
@@ -17,9 +18,11 @@ import net.minecraft.server.MinecraftServer;
 
 /** Widget container rendered as a HUD sidebar; never installed as the game's Screen. */
 public final class SyncScreen extends Screen {
-    private static final int VIEW_TOP=30, BOTTOM_SPACE=8, CONTENT_HEIGHT=278;
+    private static final int VIEW_TOP=30, BOTTOM_SPACE=8, CONTENT_HEIGHT=322;
     private int panelWidth, scroll;
-    private ButtonWidget positionMode, undoButton, collapseButton;
+    private ButtonWidget pickReference, applyReference, lockReference, positionMode, undoButton, collapseButton;
+    private TextFieldWidget referenceX, referenceY, referenceZ;
+    private net.minecraft.util.math.BlockPos displayedAnchor;
     private int exportRadius=8;
     private String lastUndoHint;
     private final java.util.Map<ClickableWidget,Text> hoverHelp=new java.util.IdentityHashMap<>();
@@ -35,18 +38,38 @@ public final class SyncScreen extends Screen {
         collapseButton=addDrawableChild(ButtonWidget.builder(Text.literal("<"), b->SyncPanelOverlay.collapse()).dimensions(Math.max(0,panelWidth-20),5,18,20).tooltip(Tooltip.of(Text.literal("收起到左侧边缘；点击左侧窄条展开"))).build());
         explain(collapseButton,"收起到左侧边缘；点击左侧窄条展开");
         button("重新连接",72,b->onServer(SU2MC.BRIDGE::connect));
-        explain(button("设置参考点",94,b->SU2MCClient.beginPick()),"返回游戏，手持同步工具右键方块设点；该点对应 SketchUp 全局原点。");
-        explain(button("暂停 / 继续",116,b->onServer((s,p)->SU2MC.BRIDGE.togglePause())),"暂停或继续模型生成；撤销后默认保持暂停。");
-        positionMode=button("拾取：方块本身",138,b->onServer((s,p)->SU2MC.BRIDGE.toggleReferenceAbove()));
+        pickReference=button("工具拾取参考点",94,b->SU2MCClient.beginPick());
+        explain(pickReference,"返回游戏，手持同步工具右键方块设点；该点对应 SketchUp 全局原点。锁定后不可拾取。");
+        int fieldGap=3, fieldWidth=Math.max(1,(w-fieldGap*2)/3);
+        referenceX=addDrawableChild(new TextFieldWidget(textRenderer,6,VIEW_TOP+116-scroll,fieldWidth,20,Text.literal("X")));
+        referenceY=addDrawableChild(new TextFieldWidget(textRenderer,6+fieldWidth+fieldGap,VIEW_TOP+116-scroll,fieldWidth,20,Text.literal("Y")));
+        referenceZ=addDrawableChild(new TextFieldWidget(textRenderer,6+(fieldWidth+fieldGap)*2,VIEW_TOP+116-scroll,fieldWidth,20,Text.literal("Z")));
+        for(var field:new TextFieldWidget[]{referenceX,referenceY,referenceZ}) {
+            field.setMaxLength(12);
+            field.setTextPredicate(text->text.matches("-?\\d*"));
+            field.setPlaceholder(Text.literal(field==referenceX?"X":field==referenceY?"Y":"Z"));
+            explain(field,"输入 Minecraft 方块整数坐标；点击“应用坐标”后生效。");
+        }
+        int half=Math.max(1,(w-4)/2);
+        applyReference=addDrawableChild(ButtonWidget.builder(fit("应用坐标"),b->onServer((s,p)->SU2MC.BRIDGE.setReferenceCoordinates(s,p,referenceX.getText(),referenceY.getText(),referenceZ.getText())))
+                .dimensions(6,VIEW_TOP+138-scroll,half,20).build());
+        explain(applyReference,"将三个输入框设为 SketchUp 原点；锁定后需先解锁。");
+        lockReference=addDrawableChild(ButtonWidget.builder(fit("锁定参考点"),b->onServer(SU2MC.BRIDGE::toggleReferenceLock))
+                .dimensions(10+half,VIEW_TOP+138-scroll,w-half-4,20).build());
+        explain(lockReference,"锁定后，工具拾取和手动输入都不能改变参考点；标记仍保持显示。");
+        explain(button("暂停 / 继续",160,b->onServer((s,p)->SU2MC.BRIDGE.togglePause())),"暂停或继续模型生成；撤销后默认保持暂停。");
+        positionMode=button("拾取：方块本身",182,b->onServer((s,p)->SU2MC.BRIDGE.toggleReferenceAbove()));
         explain(positionMode,"切换下次设点的坐标：方块本身或上方一格。");
-        addDrawableChild(new SliderWidget(6,VIEW_TOP+160-scroll,w,20,Text.empty(),(exportRadius-1)/63.0) {
+        addDrawableChild(new SliderWidget(6,VIEW_TOP+204-scroll,w,20,Text.empty(),(exportRadius-1)/63.0) {
             { updateMessage(); explain(this,"半径 1–64 格，以参考点为中心，区域边长为 2 × 半径 + 1。"); }
             @Override protected void updateMessage() { setMessage(fit("半径："+(1+(int)Math.round(value*63))+" 格")); }
             @Override protected void applyValue() { exportRadius=1+(int)Math.round(value*63); }
         });
-        explain(button("导入到 SketchUp",182,b->{ int radius=exportRadius; onServer((s,p)->SU2MC.BRIDGE.exportArea(s,p,radius)); }),"导出参考点周围区域，SketchUp 自动接收为独立组。特殊形状按体素近似。");
-        undoButton=button("撤销上次导入",204,b->onServer(SU2MC.BRIDGE::undoImport));
-        explain(button("关闭面板",228,b->SyncPanelOverlay.close(true)),"K / Esc 关闭；面板内滚轮翻页；面板外按住中键转视角。");
+        explain(button("导入到 SketchUp",226,b->{ int radius=exportRadius; onServer((s,p)->SU2MC.BRIDGE.exportArea(s,p,radius)); }),"导出参考点周围区域，SketchUp 自动接收为独立组。特殊形状按体素近似。");
+        undoButton=button("撤销上次导入",248,b->onServer(SU2MC.BRIDGE::undoImport));
+        explain(button("关闭面板",270,b->SyncPanelOverlay.close(true)),"K / Esc 关闭；面板内滚轮翻页；面板外按住中键转视角。");
+        displayedAnchor=null;
+        syncReferenceFields();
     }
     private Text fit(String text) { return Text.literal(textRenderer.trimToWidth(text,Math.max(1,panelWidth-20))); }
     private ButtonWidget button(String text,int y,ButtonWidget.PressAction action) {
@@ -107,6 +130,11 @@ public final class SyncScreen extends Screen {
         if(!SU2MC.BRIDGE.undoStatus().isEmpty()) undoHint+="\n"+SU2MC.BRIDGE.undoStatus();
         if(!undoHint.equals(lastUndoHint)) { explain(undoButton,undoHint); lastUndoHint=undoHint; }
         positionMode.setMessage(fit("拾取："+(SU2MC.BRIDGE.referenceAbove()?"上方一格":"方块本身")));
+        boolean locked=SU2MC.BRIDGE.referenceLocked();
+        pickReference.active=!locked; applyReference.active=!locked; positionMode.active=!locked;
+        referenceX.setEditable(!locked); referenceY.setEditable(!locked); referenceZ.setEditable(!locked);
+        lockReference.setMessage(fit(locked?"解锁参考点":"锁定参考点"));
+        syncReferenceFields();
         g.enableScissor(0,VIEW_TOP,panelWidth,Math.max(VIEW_TOP,height-BOTTOM_SPACE));
         super.render(g,mx,my,delta);
         String message= null;
@@ -116,7 +144,7 @@ public final class SyncScreen extends Screen {
         text(g,message,0,2,SU2MC.BRIDGE.connected()?0xFF8DE2C5:0xFFFF8A8A);
         text(g,SU2MC.BRIDGE.anchorDescription(),30,2,0xFFFFFFFF);
         text(g,SU2MC.BRIDGE.counts(),54,1,0xFFB5BFCD);
-        text(g,SU2MC.BRIDGE.reverseStatus(),252,2,0xFFB5BFCD);
+        text(g,SU2MC.BRIDGE.reverseStatus(),296,2,0xFFB5BFCD);
         g.disableScissor();
         collapseButton.render(g,mx,my,delta);
         // HUD containers are not vanilla Screens; render hover help explicitly,
@@ -166,6 +194,22 @@ public final class SyncScreen extends Screen {
             g.drawTextWithShadow(textRenderer,line,x+padding,ty,0xFFFFFFFF);
             ty+=lineH+lineGap;
         }
+    }
+
+    private void syncReferenceFields() {
+        var anchor=SU2MC.BRIDGE.referenceAnchor();
+        if(anchor==null) {
+            if(displayedAnchor!=null && !referenceX.isFocused() && !referenceY.isFocused() && !referenceZ.isFocused()) {
+                referenceX.setText(""); referenceY.setText(""); referenceZ.setText(""); displayedAnchor=null;
+            }
+            return;
+        }
+        if(displayedAnchor!=null && displayedAnchor.equals(anchor)) return;
+        if(referenceX.isFocused() || referenceY.isFocused() || referenceZ.isFocused()) return;
+        referenceX.setText(Integer.toString(anchor.getX()));
+        referenceY.setText(Integer.toString(anchor.getY()));
+        referenceZ.setText(Integer.toString(anchor.getZ()));
+        displayedAnchor=anchor;
     }
 
     @Override public void close() { SyncPanelOverlay.close(true); }

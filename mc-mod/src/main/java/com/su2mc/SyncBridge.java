@@ -148,7 +148,7 @@ public final class SyncBridge {
     private volatile int ownedCount, conflictCount, pendingCount, skippedCount;
     private MinecraftServer server;
     private ServerWorld level;
-    private BlockPos anchor;
+    private volatile BlockPos anchor;
     private Path stateFile;
     private String worldId, session, token;
     private int port, generation, cursor;
@@ -164,7 +164,8 @@ public final class SyncBridge {
     private long nextConnect;
     private long nextPairingCheck;
     private UUID referencePlayer;
-    private volatile boolean referenceAbove;
+    private volatile String anchorDimension;
+    private volatile boolean referenceAbove, anchorLocked;
     private volatile String anchorDescription = "模型参考点：尚未设置";
     private JsonObject reverseUpload;
     private JsonArray reverseBlocks, reversePalette;
@@ -260,6 +261,9 @@ public final class SyncBridge {
     public boolean paused() { return paused; }
     public String counts() { return "已管理 " + ownedCount + "  待处理 " + pendingCount + "  跳过 " + skippedCount + "  失败 " + conflictCount; }
     public String anchorDescription() { return anchorDescription; }
+    public BlockPos referenceAnchor() { return anchor; }
+    public String referenceDimension() { return anchorDimension; }
+    public boolean referenceLocked() { return anchorLocked; }
     public boolean referenceAbove() { return referenceAbove; }
     public void toggleReferenceAbove() { referenceAbove = !referenceAbove; }
 
@@ -309,14 +313,15 @@ public final class SyncBridge {
             if (player.getEntityWorld() != level) throw new IOException("请回到已绑定维度");
             return player;
         }
-        server=target; level=player.getEntityWorld();
+        server=target; level=player.getEntityWorld(); anchorDimension=dimension();
         stateFile=target.getSavePath(WorldSavePath.ROOT).resolve("su2mc-state.json");
-        owned.clear(); undoBlocks.clear(); undoLogPending.clear(); resetUndoLog=false; undoStamp=null; undoCount=0; anchor=null; undoNotice=null; undoNoticePersistedCount=0; pendingBatch=null; pendingRecovered=false;
+        owned.clear(); undoBlocks.clear(); undoLogPending.clear(); resetUndoLog=false; undoStamp=null; undoCount=0; anchor=null; anchorLocked=false; undoNotice=null; undoNoticePersistedCount=0; pendingBatch=null; pendingRecovered=false;
         if (Files.exists(stateFile)) {
             JsonObject saved=JsonParser.parseString(Files.readString(stateFile)).getAsJsonObject();
             if (!saved.get("dimension").getAsString().equals(dimension())) throw new IOException("请回到首次绑定的维度");
             worldId=saved.get("world_id").getAsString(); anchor=pos(saved.getAsJsonArray("anchor"));
             paused=saved.has("paused") && saved.get("paused").getAsBoolean();
+            anchorLocked=saved.has("anchor_locked") && saved.get("anchor_locked").getAsBoolean();
             if(saved.has("undo_notice")) undoNotice=saved.getAsJsonObject("undo_notice");
             for (JsonElement element:saved.getAsJsonArray("owned")) {
                 JsonObject entry=element.getAsJsonObject(); String id=entry.get("block").getAsString();
@@ -370,28 +375,62 @@ public final class SyncBridge {
         try {
             ServerPlayerEntity player=prepareWorld(target,playerId);
             if (!player.getMainHandStack().isOf(SyncTool.ITEM) && !player.getOffHandStack().isOf(SyncTool.ITEM)) throw new IOException("请手持 SU2MC 同步工具");
+            if(anchorLocked) throw new IOException("参考点已锁定，请先解锁");
             HitResult hit=player.raycast(player.getBlockInteractionRange(),1.0f,false);
             if (!(hit instanceof BlockHitResult blockHit) || hit.getType() != HitResult.Type.BLOCK || !blockHit.getBlockPos().equals(candidate))
                 throw new IOException("目标已变化或超出拾取距离，请重新拾取");
             BlockPos selected=referenceAbove?candidate.up():candidate;
-            if (!level.isInBuildLimit(selected) || !level.getWorldBorder().contains(selected)) throw new IOException("坐标超出世界边界");
-            if (selected.equals(anchor)) {
-                notifyReference(player,"模型参考点已确定："+format(selected));
-                if (!connected) { automaticConnect=true; referencePlayer=playerId; nextConnect=0; }
-                return;
-            }
-            if (undoRunning || undoRequested || busy || batch!=null || ack!=null) throw new IOException("当前批次尚未完成，请稍后重试");
-            BlockPos previous=anchor; anchor=selected.toImmutable();
-            try { save(null); } catch(IOException e) { anchor=previous; throw e; }
-            connected=false; generation++; busy=false; updateAnchorDescription();
-            referencePlayer=playerId; automaticConnect=true; nextConnect=0;
-            status="模型参考点已确定："+format(selected);
-            notifyReference(player,status);
+            setReference(target,player,selected);
         } catch(Exception e) {
             status="参考点设置失败: "+concise(e);
             ServerPlayerEntity player=target.getPlayerManager().getPlayer(playerId);
             if (player!=null) notifyReference(player,status);
         }
+    }
+
+    public void setReferenceCoordinates(MinecraftServer target, UUID playerId, String x, String y, String z) {
+        try {
+            if(anchorLocked) throw new IOException("参考点已锁定，请先解锁");
+            ServerPlayerEntity player=prepareWorld(target,playerId);
+            BlockPos selected;
+            try { selected=new BlockPos(Integer.parseInt(x.trim()),Integer.parseInt(y.trim()),Integer.parseInt(z.trim())); }
+            catch(NumberFormatException e) { throw new IOException("坐标必须是整数"); }
+            setReference(target,player,selected);
+        } catch(Exception e) {
+            status="参考点设置失败: "+concise(e);
+            ServerPlayerEntity player=target.getPlayerManager().getPlayer(playerId);
+            if(player!=null) notifyReference(player,status);
+        }
+    }
+
+    public void toggleReferenceLock(MinecraftServer target, UUID playerId) {
+        try {
+            ServerPlayerEntity player=prepareWorld(target,playerId);
+            if(anchor==null) throw new IOException("请先设置参考点");
+            boolean previous=anchorLocked; anchorLocked=!anchorLocked;
+            try { save(null); }
+            catch(IOException e) { anchorLocked=previous; throw e; }
+            updateAnchorDescription();
+            status=anchorLocked ? "参考点已锁定" : "参考点已解锁";
+            notifyReference(player,status);
+        } catch(Exception e) { status="参考点锁定失败："+concise(e); }
+    }
+
+    private void setReference(MinecraftServer target, ServerPlayerEntity player, BlockPos selected) throws IOException {
+        if(target!=server || player==null) throw new IOException("世界已变化，请重试");
+        if (!level.isInBuildLimit(selected) || !level.getWorldBorder().contains(selected)) throw new IOException("坐标超出世界边界");
+        if (selected.equals(anchor)) {
+            notifyReference(player,"模型参考点已确定："+format(selected));
+            if (!connected) { automaticConnect=true; referencePlayer=player.getUuid(); nextConnect=0; }
+            return;
+        }
+        if (undoRunning || undoRequested || busy || batch!=null || ack!=null) throw new IOException("当前批次尚未完成，请稍后重试");
+        BlockPos previous=anchor; anchor=selected.toImmutable();
+        try { save(null); } catch(IOException e) { anchor=previous; throw e; }
+        connected=false; generation++; busy=false; updateAnchorDescription();
+        referencePlayer=player.getUuid(); automaticConnect=true; nextConnect=0;
+        status="模型参考点已确定："+format(selected);
+        notifyReference(player,status);
     }
 
     private static String format(BlockPos pos) { return "("+pos.getX()+", "+pos.getY()+", "+pos.getZ()+")"; }
@@ -400,7 +439,7 @@ public final class SyncBridge {
     }
 
     private void updateAnchorDescription() {
-        anchorDescription=anchor==null?"模型参考点：尚未设置": "模型参考点已确定："+format(anchor);
+        anchorDescription=anchor==null?"模型参考点：尚未设置": "模型参考点："+format(anchor)+(anchorLocked?" · 已锁定":"");
     }
 
     public void togglePause() {
@@ -419,7 +458,7 @@ public final class SyncBridge {
         generation++; connected = false; reachable = false; busy = false; paused = false; bindCleanupPending=false; pendingRecovered=false;
         // The write-ahead journal already describes an unfinished batch.
         server = null; level = null; batch = null; ack = null; pendingBatch=null;
-        worldLoaded=false; anchor=null; updateAnchorDescription();
+        worldLoaded=false; anchor=null; anchorDimension=null; anchorLocked=false; updateAnchorDescription();
         automaticConnect=false; referencePlayer=null;
         owned.clear(); ownedCount = 0; undoLogPending.clear(); resetUndoLog=false;
         undoBlocks.clear(); undoCount=0; undoRunning=false; undoRequested=false; undoIterator=null;
@@ -756,6 +795,7 @@ public final class SyncBridge {
     private void save(JsonObject pending) throws IOException {
         JsonObject value = new JsonObject(); value.addProperty("world_id", worldId); value.addProperty("dimension", dimension());
         value.add("anchor", xyz(anchor)); value.add("owned", ownedJson()); value.addProperty("paused",paused);
+        value.addProperty("anchor_locked",anchorLocked);
         if(pending!=null) {
             value.add("pending",pending);
             if(pendingRecovered && pending==pendingBatch) value.addProperty("pending_recovered",true);

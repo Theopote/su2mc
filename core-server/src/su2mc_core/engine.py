@@ -23,7 +23,6 @@ IDENTITY = [1,0,0,0, 0,1,0,0, 0,0,1,0, 0,0,0,1]
 BLOCKS = set(BLOCK_ALLOWLIST)
 MAX_VOXEL_WORK = 2_000_000
 MAX_CONTRIBUTION_CELLS = 1_000_000
-MAX_TARGET_BLOCKS = 100_000
 MAX_SCENE_SECONDS = 120
 MAX_RETIRED_BATCHES = 32
 MAX_RETIRED_ACKS = 64
@@ -610,11 +609,6 @@ class Engine:
                         triangle_blocks.append(matches[source]['block'])
                     desired.update((p, triangle_blocks[triangle]) for p,triangle in cells.items())
             desired = {p: block for p, block in desired.items() if p not in self.revoked}
-            if len(desired) > MAX_TARGET_BLOCKS:
-                raise ValueError(
-                    f'Model target limit exceeded ({MAX_TARGET_BLOCKS:,} blocks); '
-                    'reduce the model or scale'
-                )
             with self.lock:
                 self.check(data["session_id"])
                 if cancel is not None and cancel.is_set():

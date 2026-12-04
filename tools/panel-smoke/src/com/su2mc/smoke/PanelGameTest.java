@@ -1,5 +1,6 @@
 package com.su2mc.smoke;
 import com.su2mc.client.SyncPanelOverlay;
+import com.su2mc.client.AnchorMarkerRenderer;
 import com.su2mc.client.SyncScreen;
 import com.su2mc.SyncTool;
 import net.minecraft.client.util.InputUtil;
@@ -192,14 +193,27 @@ public final class PanelGameTest implements FabricClientGameTest {
                     var ownedBefore=new java.util.HashMap<>((java.util.Map<?,?>)ownedField.get(bridge));
                     var metadata=(Path)fileField.get(bridge);
                     check(Files.size(metadata)<32768,"checkpoint should contain a compact undo-log reference");
+                    var manualAnchor=pos.add(5,0,0);
+                    var prepare=com.su2mc.SyncBridge.class.getDeclaredMethod("prepareWorld",net.minecraft.server.MinecraftServer.class,java.util.UUID.class); prepare.setAccessible(true);
+                    var playerId=server.getPlayerManager().getPlayerList().getFirst().getUuid();
+                    bridge.setReferenceCoordinates(server,playerId,Integer.toString(manualAnchor.getX()),Integer.toString(manualAnchor.getY()),Integer.toString(manualAnchor.getZ()));
+                    check(bridge.referenceAnchor().equals(manualAnchor),"manual reference coordinates were not applied");
+                    bridge.toggleReferenceLock(server,playerId);
+                    check(bridge.referenceLocked() && bridge.anchorDescription().contains("锁定"),"reference lock was not activated");
+                    check(com.google.gson.JsonParser.parseString(Files.readString(metadata)).getAsJsonObject().get("anchor_locked").getAsBoolean(),"reference lock was not persisted");
+                    var lockedReload=new com.su2mc.SyncBridge(); prepare.invoke(lockedReload,server,playerId);
+                    check(lockedReload.referenceLocked() && lockedReload.referenceAnchor().equals(manualAnchor),"locked reference did not survive reload");
+                    lockedReload.setReferenceCoordinates(server,playerId,Integer.toString(pos.getX()),Integer.toString(pos.getY()),Integer.toString(pos.getZ()));
+                    check(lockedReload.referenceAnchor().equals(manualAnchor),"locked reference was changed manually");
+                    lockedReload.toggleReferenceLock(server,playerId);
+                    check(!lockedReload.referenceLocked(),"reference could not be unlocked");
                     var undoLog=metadata.resolveSibling("su2mc-undo.jsonl");
                     check(Files.exists(undoLog),"append-only undo log missing");
                     Files.writeString(undoLog,"{\"remove\":["+staleOwned.getX()+","+staleOwned.getY()+","+staleOwned.getZ()+"],\"owned_removed\":true}\n"
                             +"{\"remove\":["+preservedOwned.getX()+","+preservedOwned.getY()+","+preservedOwned.getZ()+"]}\n",
                             java.nio.file.StandardOpenOption.APPEND);
                     var reloaded=new com.su2mc.SyncBridge();
-                    var prepare=com.su2mc.SyncBridge.class.getDeclaredMethod("prepareWorld",net.minecraft.server.MinecraftServer.class,java.util.UUID.class); prepare.setAccessible(true);
-                    var playerId=server.getPlayerManager().getPlayerList().getFirst().getUuid(); prepare.invoke(reloaded,server,playerId);
+                    prepare.invoke(reloaded,server,playerId);
                     ownedBefore.remove(staleOwned);
                     check(ownedBefore.equals(ownedField.get(reloaded)),"owned state did not survive save/reload");
                     check(((java.util.Map<?,?>)ownedField.get(reloaded)).containsKey(preservedOwned),"undo recovery removed preserved ownership");
@@ -344,6 +358,11 @@ public final class PanelGameTest implements FabricClientGameTest {
                 waitForServer(c,world.getServer(),server->!busy(distant[0]),100);
                 world.getServer().runOnServer(server->{distant[0].stop(server);});
             } finally { peer.stop(0); }
+            world.getServer().runOnServer(server->{
+                var prepare=com.su2mc.SyncBridge.class.getDeclaredMethod("prepareWorld",net.minecraft.server.MinecraftServer.class,java.util.UUID.class);
+                prepare.setAccessible(true);
+                prepare.invoke(com.su2mc.SU2MC.BRIDGE,server,server.getPlayerManager().getPlayerList().getFirst().getUuid());
+            });
             var input=c.getInput();
             input.resizeWindow(1280,720);
             c.waitTicks(5);
@@ -354,6 +373,15 @@ public final class PanelGameTest implements FabricClientGameTest {
             c.runOnClient(mc->{
                 check(SyncPanelOverlay.active(),"sidebar did not open");
                 check(mc.currentScreen==null,"overlay installed a fullscreen Screen");
+                var panelField=SyncPanelOverlay.class.getDeclaredField("panel"); panelField.setAccessible(true);
+                var panel=panelField.get(null);
+                int coordinateFields=0;
+                for(var child:((net.minecraft.client.gui.screen.Screen)panel).children())
+                    if(child instanceof net.minecraft.client.gui.widget.TextFieldWidget field) {
+                        coordinateFields++;
+                        check(!field.getText().isBlank(),"coordinate input was not populated from anchor");
+                    }
+                check(coordinateFields==3,"coordinate controls missing");
                 check(org.lwjgl.glfw.GLFW.glfwGetInputMode(
                     mc.getWindow().getHandle(),org.lwjgl.glfw.GLFW.GLFW_CURSOR)
                     == org.lwjgl.glfw.GLFW.GLFW_CURSOR_NORMAL,"cursor not released");
@@ -445,6 +473,14 @@ public final class PanelGameTest implements FabricClientGameTest {
             });
             c.waitTicks(2); c.takeScreenshot("su2mc-undo-tooltip");
             input.setCursorPos(40,120); input.scroll(30); c.waitTicks(2);
+            world.getServer().runOnServer(server->{
+                var anchor=com.su2mc.SU2MC.BRIDGE.referenceAnchor();
+                var player=server.getPlayerManager().getPlayerList().getFirst();
+                player.setPosition(anchor.getX()+6.5,anchor.getY()+0.5,anchor.getZ()+0.5);
+                player.setYaw(90.0f); player.setPitch(0.0f);
+            });
+            c.waitTicks(5);
+            c.runOnClient(mc->check(AnchorMarkerRenderer.renderedThisRun(),"reference marker render callback did not draw"));
             c.takeScreenshot("su2mc-left-sidebar");
             input.holdKey(InputUtil.GLFW_KEY_ESCAPE); c.waitTick();
             c.runOnClient(mc->{check(!SyncPanelOverlay.isOpen(),"escape did not close sidebar"); check(mc.options.pauseOnLostFocus,"focus pause setting not restored"); check(mc.mouse.isCursorLocked(),"cursor not restored");check(mc.currentScreen==null,"escape leaked to pause menu");});
