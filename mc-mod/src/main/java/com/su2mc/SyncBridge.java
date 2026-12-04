@@ -944,9 +944,10 @@ public final class SyncBridge {
     }
 
     private void clearCommittedBatch() throws IOException {
+        // Persist first so a failed write cannot drop in-memory recovery state.
+        writeState(null);
         pendingBatch = null;
         pendingRecovered = false;
-        writeState(null);
     }
 
     private void saveWorldMetadata() throws IOException {

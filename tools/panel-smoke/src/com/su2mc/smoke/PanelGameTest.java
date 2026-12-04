@@ -26,6 +26,30 @@ public final class PanelGameTest implements FabricClientGameTest {
         }
         throw new AssertionError("Timed out waiting for server state");
     }
+    private static boolean applyOp(com.su2mc.SyncBridge bridge,net.minecraft.server.world.ServerWorld level,com.google.gson.JsonObject op) {
+        try {
+            var coords=op.getAsJsonArray("pos");
+            var p=new net.minecraft.util.math.BlockPos(coords.get(0).getAsInt(),coords.get(1).getAsInt(),coords.get(2).getAsInt());
+            var ownedField=com.su2mc.SyncBridge.class.getDeclaredField("owned"); ownedField.setAccessible(true);
+            @SuppressWarnings("unchecked")
+            var owned=(java.util.Map<net.minecraft.util.math.BlockPos,String>)ownedField.get(bridge);
+            boolean wasAir=level.getBlockState(p).isAir();
+            boolean wasOwned=owned.containsKey(p);
+            var apply=com.su2mc.SyncBridge.class.getDeclaredMethod("applyPrepared",com.google.gson.JsonObject.class,boolean.class,boolean.class);
+            apply.setAccessible(true);
+            return (boolean)apply.invoke(bridge,op,wasAir,wasOwned);
+        } catch(ReflectiveOperationException e) { throw new RuntimeException(e); }
+    }
+    private static void saveMeta(com.su2mc.SyncBridge bridge) {
+        try {
+            var save=com.su2mc.SyncBridge.class.getDeclaredMethod("saveWorldMetadata"); save.setAccessible(true); save.invoke(bridge);
+        } catch(ReflectiveOperationException e) { throw new RuntimeException(e); }
+    }
+    private static void checkpoint(com.su2mc.SyncBridge bridge,com.google.gson.JsonObject pending) {
+        try {
+            var save=com.su2mc.SyncBridge.class.getDeclaredMethod("checkpointBatch",com.google.gson.JsonObject.class); save.setAccessible(true); save.invoke(bridge,pending);
+        } catch(ReflectiveOperationException e) { throw new RuntimeException(e); }
+    }
     public void runTest(ClientGameTestContext c) {
         try(var world=c.worldBuilder().create()) {
             world.getServer().runOnServer(server->check(
@@ -63,31 +87,30 @@ public final class PanelGameTest implements FabricClientGameTest {
                     var level=server.getOverworld();
                     var bridge=new com.su2mc.SyncBridge();
                     var field=com.su2mc.SyncBridge.class.getDeclaredField("level"); field.setAccessible(true); field.set(bridge,level);
-                    var apply=com.su2mc.SyncBridge.class.getDeclaredMethod("apply",com.google.gson.JsonObject.class); apply.setAccessible(true);
                     var pos=server.getPlayerManager().getPlayerList().getFirst().getBlockPos().add(2,5,2);
                     level.setBlockState(pos,net.minecraft.block.Blocks.AIR.getDefaultState(),3);
                     var op=new com.google.gson.JsonObject(); var xyz=new com.google.gson.JsonArray(); xyz.add(pos.getX()); xyz.add(pos.getY()); xyz.add(pos.getZ());
                     op.add("pos",xyz); op.addProperty("op","set"); op.addProperty("block","minecraft:white_concrete");
-                    check((boolean)apply.invoke(bridge,op),"air position was not filled");
+                    check(applyOp(bridge,level,op),"air position was not filled");
                     op.addProperty("block","minecraft:stone");
-                    check((boolean)apply.invoke(bridge,op),"owned white concrete was not recolored to stone");
+                    check(applyOp(bridge,level,op),"owned white concrete was not recolored to stone");
                     check(level.getBlockState(pos).isOf(net.minecraft.block.Blocks.STONE),"white concrete did not become stone");
                     op.addProperty("block","minecraft:red_concrete");
-                    check((boolean)apply.invoke(bridge,op),"previous SU block was not recolored");
+                    check(applyOp(bridge,level,op),"previous SU block was not recolored");
                     check(level.getBlockState(pos).isOf(net.minecraft.registry.Registries.BLOCK.get(net.minecraft.util.Identifier.of("minecraft:red_concrete"))),"existing stone did not change");
                     level.setBlockState(pos,net.minecraft.block.Blocks.DIRT.getDefaultState(),3);
-                    check(!(boolean)apply.invoke(bridge,op),"player block was overwritten");
+                    check(!applyOp(bridge,level,op),"player block was overwritten");
                     level.setBlockState(pos,net.minecraft.block.Blocks.AIR.getDefaultState(),3);
-                    check((boolean)apply.invoke(bridge,op),"a cleared position could not be filled again");
-                    op.addProperty("op","release"); check((boolean)apply.invoke(bridge,op),"release did not remove a placed block");
+                    check(applyOp(bridge,level,op),"a cleared position could not be filled again");
+                    op.addProperty("op","release"); check(applyOp(bridge,level,op),"release did not remove a placed block");
                     check(level.getBlockState(pos).isAir(),"released owned block still exists");
                     var edited=pos.add(1,0,0);
                     xyz.set(0,new com.google.gson.JsonPrimitive(edited.getX())); op.addProperty("op","set"); op.addProperty("block","minecraft:stone");
                     level.setBlockState(edited,net.minecraft.block.Blocks.AIR.getDefaultState(),3);
-                    check((boolean)apply.invoke(bridge,op),"second placement failed");
+                    check(applyOp(bridge,level,op),"second placement failed");
                     level.setBlockState(edited,net.minecraft.block.Blocks.DIRT.getDefaultState(),3);
                     xyz.set(0,new com.google.gson.JsonPrimitive(pos.getX()));
-                    check((boolean)apply.invoke(bridge,op),"placement for undo notice failed");
+                    check(applyOp(bridge,level,op),"placement for undo notice failed");
                     Path undoDir=Files.createTempDirectory("su2mc-undo-test-");
                     Path undoState=undoDir.resolve("undo-test.json");
                     for(String name:new String[]{"server","anchor","stateFile","worldId","worldLoaded"}) {
@@ -135,7 +158,8 @@ public final class PanelGameTest implements FabricClientGameTest {
                     var cleanup=com.su2mc.SyncBridge.class.getDeclaredMethod("finishBindCleanup"); cleanup.setAccessible(true);
                     var cleanupPending=com.su2mc.SyncBridge.class.getDeclaredField("bindCleanupPending"); cleanupPending.setAccessible(true); cleanupPending.set(bridge,true);
                     var pending=com.su2mc.SyncBridge.class.getDeclaredField("pendingBatch"); pending.setAccessible(true); pending.set(bridge,new com.google.gson.JsonObject());
-                    var saveRecovery=com.su2mc.SyncBridge.class.getDeclaredMethod("save",com.google.gson.JsonObject.class); saveRecovery.setAccessible(true); saveRecovery.invoke(bridge,pending.get(bridge));
+                    var pendingRecovered=com.su2mc.SyncBridge.class.getDeclaredField("pendingRecovered"); pendingRecovered.setAccessible(true); pendingRecovered.set(bridge,false);
+                    checkpoint(bridge,(com.google.gson.JsonObject)pending.get(bridge));
                     var invalidTarget=Files.createDirectory(undoDir.resolve("invalid-target"));
                     stateField.set(bridge,invalidTarget); cleanup.invoke(bridge);
                     check((boolean)cleanupPending.get(bridge) && pending.get(bridge)!=null,"failed bind cleanup discarded pending recovery");
@@ -143,6 +167,10 @@ public final class PanelGameTest implements FabricClientGameTest {
                     var record=com.su2mc.SyncBridge.class.getDeclaredMethod("recordUndo",net.minecraft.util.math.BlockPos.class,String.class,com.google.gson.JsonObject.class); record.setAccessible(true);
                     var undoDuringRetry=pos.add(2,0,0);
                     level.setBlockState(undoDuringRetry,net.minecraft.block.Blocks.STONE.getDefaultState(),3);
+                    var ownedDuringRetry=com.su2mc.SyncBridge.class.getDeclaredField("owned"); ownedDuringRetry.setAccessible(true);
+                    @SuppressWarnings("unchecked")
+                    var ownedRetryMap=(java.util.Map<net.minecraft.util.math.BlockPos,String>)ownedDuringRetry.get(bridge);
+                    ownedRetryMap.put(undoDuringRetry,"minecraft:stone");
                     record.invoke(bridge,undoDuringRetry,"minecraft:stone",null);
                     var requestedUndo=com.su2mc.SyncBridge.class.getDeclaredField("undoRequested"); requestedUndo.setAccessible(true); requestedUndo.set(bridge,true);
                     var connectedField=com.su2mc.SyncBridge.class.getDeclaredField("connected"); connectedField.setAccessible(true); connectedField.set(bridge,true);
@@ -153,20 +181,23 @@ public final class PanelGameTest implements FabricClientGameTest {
                     stateField.set(bridge,undoState);
                     var nextCleanup=com.su2mc.SyncBridge.class.getDeclaredField("nextBindCleanup"); nextCleanup.setAccessible(true); nextCleanup.set(bridge,0L);
                     bridge.tick(server); connectedField.set(bridge,false);
-                    check(!(boolean)cleanupPending.get(bridge) && pending.get(bridge)==null,"bind cleanup did not retry successfully");
-                    check(!com.google.gson.JsonParser.parseString(Files.readString(undoState)).getAsJsonObject().has("pending"),"bind cleanup left pending on disk");
+                    check(!(boolean)cleanupPending.get(bridge) && pending.get(bridge)!=null,"incomplete pending must survive bind cleanup");
+                    check(com.google.gson.JsonParser.parseString(Files.readString(undoState)).getAsJsonObject().has("pending"),"incomplete pending journal must remain");
+                    pendingRecovered.set(bridge,true); cleanupPending.set(bridge,true); cleanup.invoke(bridge);
+                    check(!(boolean)cleanupPending.get(bridge) && pending.get(bridge)==null,"recovered pending was not cleared");
+                    check(!com.google.gson.JsonParser.parseString(Files.readString(undoState)).getAsJsonObject().has("pending"),"recovered cleanup left pending on disk");
                     var recordSource=new com.google.gson.JsonObject(); recordSource.addProperty("session_id","rebuild"); recordSource.addProperty("revision",1);
                     record.invoke(bridge,pos,"minecraft:stone",recordSource);
-                    saveRecovery.invoke(bridge,(Object)null);
+                    saveMeta(bridge);
                     var missingLog=undoDir.resolve("su2mc-undo.jsonl");
                     Files.delete(missingLog);
-                    saveRecovery.invoke(bridge,(Object)null);
+                    saveMeta(bridge);
                     var rebuilt=Files.readAllLines(missingLog);
                     check(rebuilt.size()==2 && rebuilt.get(0).contains("rebuild:1") && rebuilt.get(1).contains("minecraft:stone"),"missing undo journal did not restore in-memory history");
                     check(com.google.gson.JsonParser.parseString(Files.readString(undoState)).getAsJsonObject().getAsJsonObject("undo").get("checkpoint").getAsLong()==Files.size(missingLog),"rebuilt journal checkpoint is invalid");
                     Files.delete(missingLog);
                     record.invoke(bridge,edited,"minecraft:dirt",recordSource);
-                    saveRecovery.invoke(bridge,(Object)null);
+                    saveMeta(bridge);
                     rebuilt=Files.readAllLines(missingLog);
                     check(rebuilt.get(0).contains("rebuild:1") && rebuilt.stream().anyMatch(row->row.contains("minecraft:dirt")),"missing journal with pending entries was rebuilt without history");
                     Files.deleteIfExists(undoDir.resolve("invalid-target.tmp"));
@@ -179,10 +210,10 @@ public final class PanelGameTest implements FabricClientGameTest {
                     var batchField=com.su2mc.SyncBridge.class.getDeclaredField("batch"); batchField.setAccessible(true);
                     var stamp=new com.google.gson.JsonObject(); stamp.addProperty("session_id","undo-session"); stamp.addProperty("revision",1); batchField.set(bridge,stamp);
                     xyz.set(0,new com.google.gson.JsonPrimitive(pos.getX()));
-                    check((boolean)apply.invoke(bridge,op),"older import failed");
+                    check(applyOp(bridge,level,op),"older import failed");
                     stamp=new com.google.gson.JsonObject(); stamp.addProperty("session_id","undo-session"); stamp.addProperty("revision",2); batchField.set(bridge,stamp);
                     xyz.set(0,new com.google.gson.JsonPrimitive(edited.getX()));
-                    check((boolean)apply.invoke(bridge,op),"latest import failed");
+                    check(applyOp(bridge,level,op),"latest import failed");
                     batchField.set(bridge,null);
                     var fileField=com.su2mc.SyncBridge.class.getDeclaredField("stateFile"); fileField.setAccessible(true);
                     fileField.set(bridge,server.getSavePath(net.minecraft.util.WorldSavePath.ROOT).resolve("su2mc-state.json"));
@@ -192,7 +223,7 @@ public final class PanelGameTest implements FabricClientGameTest {
                     var staleOwned=pos.add(10000,0,10000); var preservedOwned=staleOwned.add(1,0,0);
                     check(!level.getChunkManager().isChunkLoaded(staleOwned.getX()>>4,staleOwned.getZ()>>4),"recovery test chunk unexpectedly loaded");
                     ownedMap.put(staleOwned,"minecraft:stone"); ownedMap.put(preservedOwned,"minecraft:stone");
-                    var save=com.su2mc.SyncBridge.class.getDeclaredMethod("save",com.google.gson.JsonObject.class); save.setAccessible(true); save.invoke(bridge,(Object)null);
+                    saveMeta(bridge);
                     var ownedBefore=new java.util.HashMap<>((java.util.Map<?,?>)ownedField.get(bridge));
                     var metadata=(Path)fileField.get(bridge);
                     check(Files.size(metadata)<32768,"checkpoint should contain a compact undo-log reference");
@@ -248,7 +279,7 @@ public final class PanelGameTest implements FabricClientGameTest {
                     Files.writeString(metadata,pendingState.toString());
                     var firstRecovery=new com.su2mc.SyncBridge(); prepare.invoke(firstRecovery,server,playerId);
                     var recoveryPending=com.su2mc.SyncBridge.class.getDeclaredField("pendingBatch"); recoveryPending.setAccessible(true);
-                    save.invoke(firstRecovery,recoveryPending.get(firstRecovery));
+                    checkpoint(firstRecovery,(com.google.gson.JsonObject)recoveryPending.get(firstRecovery));
                     var checkpointState=com.google.gson.JsonParser.parseString(Files.readString(metadata)).getAsJsonObject();
                     check(checkpointState.get("pending_recovered").getAsBoolean(),"complete pending recovery was not checkpointed");
                     String checkpointLog=Files.readString(undoLog);
@@ -270,14 +301,21 @@ public final class PanelGameTest implements FabricClientGameTest {
                     unloadedOp.add("pos",unloadedCoords); recoveredOps.add(unloadedOp); eligible.add(true);
                     pendingState.add("pending",recoveredBatch); Files.writeString(metadata,pendingState.toString());
                     var incompleteRecovery=new com.su2mc.SyncBridge(); prepare.invoke(incompleteRecovery,server,playerId);
-                    save.invoke(incompleteRecovery,recoveryPending.get(incompleteRecovery));
+                    checkpoint(incompleteRecovery,(com.google.gson.JsonObject)recoveryPending.get(incompleteRecovery));
                     check(!com.google.gson.JsonParser.parseString(Files.readString(metadata)).getAsJsonObject().has("pending_recovered"),"unloaded pending operation was marked recovered");
                     recoveredOps.remove(1); eligible.remove(1);
                     level.setBlockState(recoveredPos,net.minecraft.block.Blocks.DIRT.getDefaultState(),3);
                     pendingState.add("pending",recoveredBatch); Files.writeString(metadata,pendingState.toString());
                     var mismatchedRecovery=new com.su2mc.SyncBridge(); prepare.invoke(mismatchedRecovery,server,playerId);
-                    save.invoke(mismatchedRecovery,recoveryPending.get(mismatchedRecovery));
+                    checkpoint(mismatchedRecovery,(com.google.gson.JsonObject)recoveryPending.get(mismatchedRecovery));
                     check(!com.google.gson.JsonParser.parseString(Files.readString(metadata)).getAsJsonObject().has("pending_recovered"),"unapplied pending operation was marked recovered");
+                    // Same-material player build with eligible=false must never be claimed.
+                    level.setBlockState(recoveredPos,net.minecraft.block.Blocks.STONE.getDefaultState(),3);
+                    var playerBuildBatch=recoveredBatch.deepCopy();
+                    playerBuildBatch.getAsJsonArray("eligible").set(0,new com.google.gson.JsonPrimitive(false));
+                    pendingState.add("pending",playerBuildBatch); Files.writeString(metadata,pendingState.toString());
+                    var playerBuildRecovery=new com.su2mc.SyncBridge(); prepare.invoke(playerBuildRecovery,server,playerId);
+                    check(!((java.util.Map<?,?>)ownedField.get(playerBuildRecovery)).containsKey(recoveredPos),"same-material player build was claimed after crash");
                     Files.writeString(metadata,originalState); Files.writeString(undoLog,originalLog);
                     level.setBlockState(recoveredPos,net.minecraft.block.Blocks.AIR.getDefaultState(),3);
                     check(reloaded.canUndo(),"undo history did not survive reload");
@@ -299,8 +337,7 @@ public final class PanelGameTest implements FabricClientGameTest {
                 var row=new com.google.gson.JsonObject(); var xyz=new com.google.gson.JsonArray(); xyz.add(p.getX()); xyz.add(p.getY()); xyz.add(p.getZ()); row.add("pos",xyz); row.addProperty("op","set"); row.addProperty("block","minecraft:stone");
                 var batch=new com.google.gson.JsonObject(); batch.addProperty("session_id","far-test"); var ops=new com.google.gson.JsonArray(); ops.add(row); batch.add("operations",ops);
                 var validate=com.su2mc.SyncBridge.class.getDeclaredMethod("validateBatch",com.google.gson.JsonObject.class); validate.setAccessible(true); validate.invoke(bridge,batch);
-                var apply=com.su2mc.SyncBridge.class.getDeclaredMethod("apply",com.google.gson.JsonObject.class); apply.setAccessible(true);
-                check((boolean)apply.invoke(bridge,row),"placement beyond 256 blocks failed");
+                check(applyOp(bridge,server.getOverworld(),row),"placement beyond 256 blocks failed");
                 check(server.getOverworld().getBlockState(p).isOf(net.minecraft.block.Blocks.STONE),"distant block missing");
                 server.getOverworld().setBlockState(p,net.minecraft.block.Blocks.AIR.getDefaultState(),3);
                 var release=com.su2mc.SyncBridge.class.getDeclaredMethod("releaseImportChunk"); release.setAccessible(true); release.invoke(bridge);
