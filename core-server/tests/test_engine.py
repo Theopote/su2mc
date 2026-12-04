@@ -598,6 +598,45 @@ class EngineTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.engine.undo({"session_id": "session", "positions": [[0, 80, -1]], "epoch": 9, "undo_id": "future"})
 
+    def test_undo_duplicate_retries_persist_after_flush_failure(self):
+        self.initial()
+        self.drain()
+        failures = {"n": 0}
+        real_persist = self.engine.persist
+
+        def flaky_persist():
+            if failures["n"] == 0:
+                failures["n"] += 1
+                raise OSError("disk full")
+            return real_persist()
+
+        with patch.object(self.engine, "persist", side_effect=flaky_persist):
+            with self.assertRaises(OSError):
+                self.engine.undo({
+                    "session_id": "session",
+                    "positions": [[0, 80, -1]],
+                    "epoch": 0,
+                    "undo_id": "persist-retry",
+                })
+        self.assertIn("persist-retry", self.engine.processed_undo_ids)
+        # Duplicate must call persist again before returning success.
+        persisted = {"n": 0}
+        real2 = self.engine.persist
+
+        def counting_persist():
+            persisted["n"] += 1
+            return real2()
+
+        with patch.object(self.engine, "persist", side_effect=counting_persist):
+            status = self.engine.undo({
+                "session_id": "session",
+                "positions": [[0, 80, -1]],
+                "epoch": 0,
+                "undo_id": "persist-retry",
+            })
+        self.assertEqual(persisted["n"], 1)
+        self.assertIn("pending", status)
+
     def test_incremental_matches_fresh_for_rotation_scaling_and_delete(self):
         self.initial(); self.drain()
         for step in range(10):

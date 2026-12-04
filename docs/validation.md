@@ -1,3 +1,8 @@
+## 最新状态（2026-12-04 · Phase 1 封板 + Phase 2.1）
+
+- Phase 1 封板：`/v1/undo` HTTP 400 分类（空清 / epoch 超前保留重绑 / 其余隔离）；Core undo 去重命中仍 `persist`；ACK 后先存状态再删 notice；双区块恢复全程（焦点 chunk 完成后前进下一未加载 chunk）、bind 失败重试、epoch-ahead GameTest；`test_undo_duplicate_retries_persist_after_flush_failure`。
+- Phase 2.1：owned/undo 体积基线见 `docs/phase2-comms.md`（160k owned / 700k undo 超 8 MiB）；`PayloadUploads` + `/v1/payload/part`、`/v1/bind/commit`、`/v1/undo/commit`；MC `PAYLOAD_SOFT_LIMIT` 6 MiB 走分段上传；直连超限 413、分段提交 HTTP 与 GameTest 覆盖。
+
 ## 最新状态（2026-12-04 · Phase 1.4 第六轮收尾）
 
 - P1：恢复单区块顺序调度（`recoveryFocusChunk` + `recovery_done`）；恢复完成与 `bindAfterRecovery` 绑定重试分离（防空 pending NPE）；空 `undoNotice` 不入发送队列，`/v1/undo` HTTP 400 终止；`EXTERNALLY_MODIFIED` 对账清除与世界不符的 owned（存档回退匹配则保留）。

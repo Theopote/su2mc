@@ -727,6 +727,8 @@ class Engine:
                     if previous is not None and previous != fingerprint:
                         raise Conflict("Undo ID reused with different content")
                     self.last_mc_seen = self.clock()
+                    # Prior apply may have updated memory but failed to flush; never ACK without durable state.
+                    self.persist()
                     return self.status()
             # Intent (revoked tombstones) is epoch-gated. Physical deletes still
             # reconcile ownership so Core cannot stay "converged" while MC is air.

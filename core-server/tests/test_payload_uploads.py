@@ -1,0 +1,187 @@
+"""Segmented bind/undo payload uploads and size baselines."""
+import http.client
+import json
+import tempfile
+import threading
+import unittest
+import urllib.request
+from http.server import ThreadingHTTPServer
+from pathlib import Path
+
+from su2mc_core.engine import Engine
+from su2mc_core.payload_uploads import PayloadUploads, MAX_PAYLOAD_BYTES
+from su2mc_core.server import MAX_BODY, handler_factory
+
+
+def owned_entries(count, block="minecraft:white_concrete"):
+    return [{"pos": [i, 80, 0], "block": block} for i in range(count)]
+
+
+def positions(count):
+    return [[i, 80, 0] for i in range(count)]
+
+
+class PayloadBaselineTests(unittest.TestCase):
+    def test_owned_and_undo_json_sizes_vs_8mib(self):
+        samples = {
+            10_000: (548_891, 118_891),
+            50_000: (2_788_891, 638_891),
+            100_000: (5_588_891, 1_288_891),
+            160_000: (9_008_891, 2_128_891),
+            200_000: (11_288_891, 2_688_891),
+        }
+        for count, (owned_expect, undo_expect) in samples.items():
+            owned = len(json.dumps(owned_entries(count), separators=(",", ":")).encode("utf-8"))
+            undo = len(json.dumps(positions(count), separators=(",", ":")).encode("utf-8"))
+            self.assertEqual(owned, owned_expect, f"owned size drift at N={count}")
+            self.assertEqual(undo, undo_expect, f"undo size drift at N={count}")
+        self.assertGreater(samples[160_000][0], MAX_BODY)
+        self.assertLessEqual(samples[100_000][0], MAX_BODY)
+        undo_700k = len(json.dumps(positions(700_000), separators=(",", ":")).encode("utf-8"))
+        self.assertGreater(undo_700k, MAX_BODY)
+        self.assertLessEqual(MAX_PAYLOAD_BYTES, 64 * 1024 * 1024)
+
+
+class PayloadUploadTests(unittest.TestCase):
+    def setUp(self):
+        self.tmpdir = tempfile.TemporaryDirectory()
+        self.engine = Engine(state_path=Path(self.tmpdir.name) / "core-state.json")
+        self.payloads = PayloadUploads(self.engine)
+
+    def tearDown(self):
+        self.payloads.close()
+        self.tmpdir.cleanup()
+
+    def test_segmented_bind_applies_owned_atomically(self):
+        owned = owned_entries(3)
+        text = json.dumps(owned, separators=(",", ":"))
+        mid = len(text) // 2
+        self.payloads.part({
+            "session_id": "s1", "request_id": "b1", "kind": "bind", "index": 0, "text": text[:mid],
+        })
+        self.payloads.part({
+            "session_id": "s1", "request_id": "b1", "kind": "bind", "index": 1, "text": text[mid:],
+        })
+        status = self.payloads.commit_bind({
+            "session_id": "s1",
+            "request_id": "b1",
+            "parts": 2,
+            "world_id": "w",
+            "dimension": "minecraft:overworld",
+            "anchor": [0, 80, 0],
+        })
+        self.assertEqual(len(self.engine.acknowledged), 3)
+        self.assertEqual(self.engine.binding["session_id"], "s1")
+        self.assertIn("pending", status)
+
+    def test_segmented_undo_after_bind(self):
+        self.engine.bind({
+            "session_id": "s1",
+            "world_id": "w",
+            "dimension": "minecraft:overworld",
+            "anchor": [0, 80, 0],
+            "owned": owned_entries(2),
+        })
+        coords = positions(2)
+        text = json.dumps(coords, separators=(",", ":"))
+        self.payloads.part({
+            "session_id": "s1", "request_id": "u1", "kind": "undo", "index": 0, "text": text,
+        })
+        self.payloads.commit_undo({
+            "session_id": "s1",
+            "request_id": "u1",
+            "parts": 1,
+            "undo_id": "seg-undo",
+            "epoch": 0,
+        })
+        self.assertEqual(self.engine.acknowledged, {})
+        self.assertIn("seg-undo", self.engine.processed_undo_ids)
+
+    def test_http_segmented_bind_exceeds_direct_body_limit(self):
+        engine = Engine(state_path=Path(self.tmpdir.name) / "http-state.json")
+        server = ThreadingHTTPServer(("127.0.0.1", 0), handler_factory(engine, "tok"))
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        host, port = "127.0.0.1", server.server_port
+        url = f"http://{host}:{port}"
+
+        def expect_413(path):
+            # Content-Length alone triggers 413; avoid writing a multi-MiB body (Windows aborts).
+            conn = http.client.HTTPConnection(host, port, timeout=10)
+            try:
+                conn.putrequest("POST", path)
+                conn.putheader("Authorization", "Bearer tok")
+                conn.putheader("Content-Type", "application/json")
+                conn.putheader("Content-Length", str(MAX_BODY + 1))
+                conn.endheaders()
+                response = conn.getresponse()
+                body = response.read()
+                self.assertEqual(response.status, 413, body.decode("utf-8", "replace"))
+            finally:
+                conn.close()
+
+        def call(path, data):
+            req = urllib.request.Request(
+                url + path,
+                data=json.dumps(data).encode(),
+                headers={"Authorization": "Bearer tok", "Content-Type": "application/json"},
+            )
+            with urllib.request.urlopen(req) as response:
+                return json.load(response)
+
+        try:
+            owned = owned_entries(160_000)
+            text = json.dumps(owned, separators=(",", ":"))
+            self.assertGreater(len(text.encode("utf-8")), MAX_BODY)
+            expect_413("/v1/bind")
+            chunk = 3 * 1024 * 1024
+            parts = [text[i:i + chunk] for i in range(0, len(text), chunk)]
+            for index, part in enumerate(parts):
+                call("/v1/payload/part", {
+                    "session_id": "http-s",
+                    "request_id": "big-bind",
+                    "kind": "bind",
+                    "index": index,
+                    "text": part,
+                })
+            status = call("/v1/bind/commit", {
+                "session_id": "http-s",
+                "request_id": "big-bind",
+                "parts": len(parts),
+                "world_id": "w",
+                "dimension": "minecraft:overworld",
+                "anchor": [0, 80, 0],
+            })
+            self.assertEqual(len(engine.acknowledged), 160_000)
+            self.assertIn("pending", status)
+
+            undo_text = json.dumps(positions(700_000), separators=(",", ":"))
+            self.assertGreater(len(undo_text.encode("utf-8")), MAX_BODY)
+            expect_413("/v1/undo")
+            undo_parts = [undo_text[i:i + chunk] for i in range(0, len(undo_text), chunk)]
+            for index, part in enumerate(undo_parts):
+                call("/v1/payload/part", {
+                    "session_id": "http-s",
+                    "request_id": "big-undo",
+                    "kind": "undo",
+                    "index": index,
+                    "text": part,
+                })
+            call("/v1/undo/commit", {
+                "session_id": "http-s",
+                "request_id": "big-undo",
+                "parts": len(undo_parts),
+                "undo_id": "big-undo",
+                "epoch": 0,
+            })
+            self.assertIn("big-undo", engine.processed_undo_ids)
+        finally:
+            server.shutdown()
+            server.server_close()
+            thread.join(timeout=5)
+            server.RequestHandlerClass.uploads.close()
+            server.RequestHandlerClass.payloads.close()
+
+
+if __name__ == "__main__":
+    unittest.main()

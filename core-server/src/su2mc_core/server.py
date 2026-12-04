@@ -13,6 +13,7 @@ from urllib.parse import parse_qs, urlsplit
 from .engine import Conflict, Engine
 from . import __version__
 from .uploads import SceneUploads
+from .payload_uploads import PayloadUploads
 from .lifecycle import process_alive
 
 MAX_BODY = 8 * 1024 * 1024
@@ -20,6 +21,7 @@ MAX_BODY = 8 * 1024 * 1024
 
 def handler_factory(engine, token):
     uploads = SceneUploads(engine)
+    payloads = PayloadUploads(engine)
     class Handler(BaseHTTPRequestHandler):
         def setup(self):
             super().setup()
@@ -61,9 +63,22 @@ def handler_factory(engine, token):
                         self.reply(413, {"error": "Request exceeds 8 MiB or is empty"})
                         return
                     data = json.loads(self.rfile.read(size))
-                    routes = {"/v1/scene/part": uploads.part, "/v1/scene/commit": uploads.commit, "/v1/bind": engine.bind, "/v1/scene": engine.scene_direct, "/v1/ack": engine.ack, "/v1/ack-next": engine.ack_next, "/v1/heartbeat": engine.heartbeat,
-                                  "/v1/reverse": engine.reverse_upload, "/v1/reverse/ack": engine.reverse_ack,
-                                  "/v1/undo": engine.undo, "/v1/scene/cancel": uploads.cancel}
+                    routes = {
+                        "/v1/scene/part": uploads.part,
+                        "/v1/scene/commit": uploads.commit,
+                        "/v1/scene/cancel": uploads.cancel,
+                        "/v1/payload/part": payloads.part,
+                        "/v1/bind/commit": payloads.commit_bind,
+                        "/v1/undo/commit": payloads.commit_undo,
+                        "/v1/bind": engine.bind,
+                        "/v1/scene": engine.scene_direct,
+                        "/v1/ack": engine.ack,
+                        "/v1/ack-next": engine.ack_next,
+                        "/v1/heartbeat": engine.heartbeat,
+                        "/v1/reverse": engine.reverse_upload,
+                        "/v1/reverse/ack": engine.reverse_ack,
+                        "/v1/undo": engine.undo,
+                    }
                     if route.path not in routes:
                         self.reply(404, {"error": "Unknown endpoint"})
                         return
@@ -97,6 +112,7 @@ def handler_factory(engine, token):
             self.dispatch(True)
 
     Handler.uploads = uploads
+    Handler.payloads = payloads
     return Handler
 
 
@@ -152,6 +168,7 @@ def main():
         stopped.set()
         server.server_close()
         server.RequestHandlerClass.uploads.close()
+        server.RequestHandlerClass.payloads.close()
 
 
 if __name__ == "__main__":
