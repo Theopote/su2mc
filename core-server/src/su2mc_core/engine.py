@@ -84,7 +84,9 @@ class Engine:
         self.blocked = set()
         self.revoked = set()
         self.revoke_epoch = 0
-        self.processed_undo_ids = set()
+        # undo_id -> fingerprint; order tracks eviction (oldest first).
+        self.processed_undo_ids = {}
+        self.processed_undo_order = deque()
         self.skipped = 0
         self.inflight = None
         self.retired = {}
@@ -136,7 +138,11 @@ class Engine:
             "blocked": [list(item) for item in self.blocked],
             "revoked": [list(item) for item in self.revoked],
             "revoke_epoch": self.revoke_epoch,
-            "processed_undo_ids": sorted(self.processed_undo_ids),
+            "processed_undo_ids": [
+                {"id": undo_id, "fingerprint": self.processed_undo_ids[undo_id]}
+                for undo_id in self.processed_undo_order
+                if undo_id in self.processed_undo_ids
+            ],
             "inflight": self.inflight,
             "retired": list(self.retired.values()),
             "retired_acks": self.retired_acks,
@@ -240,7 +246,20 @@ class Engine:
         self.blocked = {position(item) for item in value.get("blocked", [])}
         self.revoked = {position(item) for item in value.get("revoked", [])}
         self.revoke_epoch = int(value.get("revoke_epoch", 0))
-        self.processed_undo_ids = {str(item) for item in value.get("processed_undo_ids", [])}
+        self.processed_undo_ids = {}
+        self.processed_undo_order = deque()
+        for item in value.get("processed_undo_ids", []):
+            if isinstance(item, str):
+                undo_id, fingerprint = str(item), None
+            elif isinstance(item, Mapping):
+                undo_id = str(item.get("id", ""))
+                fingerprint = item.get("fingerprint")
+            else:
+                continue
+            if not undo_id or undo_id in self.processed_undo_ids:
+                continue
+            self.processed_undo_ids[undo_id] = fingerprint
+            self.processed_undo_order.append(undo_id)
         self.inflight = value.get("inflight")
         if self.inflight is not None and not self._valid_batch(self.inflight):
             logging.warning("Discarded invalid inflight batch in core snapshot")
@@ -660,6 +679,25 @@ class Engine:
             self.last_mc_seen = self.clock()
             return self.status()
 
+    @staticmethod
+    def _undo_fingerprint(data, coords):
+        return digest({
+            "positions": sorted(list(item) for item in coords),
+            "epoch": data.get("epoch"),
+            "world_id": data.get("world_id"),
+            "dimension": data.get("dimension"),
+        })
+
+    def _remember_undo(self, undo_id, fingerprint):
+        if undo_id in self.processed_undo_ids:
+            self.processed_undo_ids[undo_id] = fingerprint
+            return
+        self.processed_undo_ids[undo_id] = fingerprint
+        self.processed_undo_order.append(undo_id)
+        while len(self.processed_undo_order) > 256:
+            old = self.processed_undo_order.popleft()
+            self.processed_undo_ids.pop(old, None)
+
     def undo(self, data):
         with self.lock:
             self.check(data["session_id"])
@@ -669,14 +707,27 @@ class Engine:
             epoch = data.get("epoch", self.revoke_epoch)
             if type(epoch) is not int:
                 raise ValueError("undo epoch must be an integer")
+            if epoch > self.revoke_epoch:
+                raise ValueError("undo epoch is ahead of the bound world")
+            if self.binding:
+                world_id = data.get("world_id")
+                dimension = data.get("dimension")
+                if world_id is not None and world_id != self.binding.get("world_id"):
+                    raise Conflict("Undo world_id does not match binding")
+                if dimension is not None and dimension != self.binding.get("dimension"):
+                    raise Conflict("Undo dimension does not match binding")
+            coords = {position(item) for item in positions}
             undo_id = data.get("undo_id")
+            fingerprint = self._undo_fingerprint(data, coords)
             if undo_id is not None:
                 if type(undo_id) is not str or not undo_id:
                     raise ValueError("undo_id must be a non-empty string")
                 if undo_id in self.processed_undo_ids:
+                    previous = self.processed_undo_ids[undo_id]
+                    if previous is not None and previous != fingerprint:
+                        raise Conflict("Undo ID reused with different content")
                     self.last_mc_seen = self.clock()
                     return self.status()
-            coords = {position(item) for item in positions}
             # Intent (revoked tombstones) is epoch-gated. Physical deletes still
             # reconcile ownership so Core cannot stay "converged" while MC is air.
             if epoch >= self.revoke_epoch:
@@ -693,9 +744,7 @@ class Engine:
                         self.conflicts.pop(item, None)
                         self.blocked.discard(item)
             if undo_id is not None:
-                self.processed_undo_ids.add(undo_id)
-                if len(self.processed_undo_ids) > 256:
-                    self.processed_undo_ids = set(sorted(self.processed_undo_ids)[-128:])
+                self._remember_undo(undo_id, fingerprint)
             self.requeue()
             self.last_mc_seen = self.clock()
             self.persist()

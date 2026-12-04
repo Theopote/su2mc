@@ -7,6 +7,7 @@ require 'fileutils'
 require_relative 'service'
 require_relative 'reverse'
 require_relative 'incremental'
+require_relative 'sync_job'
 
 module SU2MC
   METERS = 0.0254
@@ -222,7 +223,7 @@ module SU2MC
     end
 
     def begin_sync_job(intent)
-      @sync_job = { intent: intent, generation: @generation }
+      @sync_job = SyncJob.begin_job(intent, generation: @generation)
     end
 
     def clear_sync_job
@@ -623,12 +624,8 @@ module SU2MC
         clear_sync_job if job && job[:intent] != :automatic
         return report('正在处理，请稍候。')
       end
-      if job.nil?
-        begin_sync_job(:automatic)
-        job = @sync_job
-      else
-        @sync_job = job
-      end
+      job = SyncJob.resolve_job(@sync_job, job)
+      @sync_job = job
       bind_model(Sketchup.active_model) unless @model
       unless @model == Sketchup.active_model
         clear_sync_job
@@ -946,7 +943,7 @@ module SU2MC
       replace = !!@replace
       # Authorization is bound to this job only; failures clear the job so auto
       # sync cannot inherit a leftover manual clear_revoked grant.
-      clear_revoked = job && %i[manual_full manual_selection].include?(job[:intent])
+      clear_revoked = SyncJob.prepare_clear_revoked?(job)
       clear_sync_job
       changed_meshes, changed_colors, changed_instances, deleted = Incremental.changes(
         meshes, instances, mesh_hashes, color_hashes, instance_hashes,

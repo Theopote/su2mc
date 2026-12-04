@@ -1,43 +1,23 @@
 #!/usr/bin/env ruby
 # frozen_string_literal: true
 
-# Lightweight assertions for SyncJob intent isolation (no SketchUp runtime).
+# Exercises the production SyncJob module without SketchUp.
 
-def begin_sync_job(store, intent, generation = 1)
-  store[:sync_job] = { intent: intent, generation: generation }
-end
+require_relative '../su-plugin/su2mc/sync_job'
 
-def clear_sync_job(store)
-  store[:sync_job] = nil
-end
+manual = SU2MC::SyncJob.begin_job(:manual_full, generation: 1)
+raise 'manual job missing' unless SU2MC::SyncJob.prepare_clear_revoked?(manual)
 
-def prepare_clear_revoked(job)
-  job && %i[manual_full manual_selection].include?(job[:intent])
-end
-
-def sync_now_job(store, job: nil)
-  if job.nil?
-    begin_sync_job(store, :automatic)
-    job = store[:sync_job]
-  else
-    store[:sync_job] = job
-  end
-  job
-end
-
-store = {}
-manual = begin_sync_job(store, :manual_full)
-raise 'manual job missing' unless prepare_clear_revoked(manual)
-
-# Connect/export failure must clear leftover manual grant before automatic sync.
-clear_sync_job(store)
-auto = sync_now_job(store, job: nil)
-raise 'automatic job should not clear revoked' if prepare_clear_revoked(auto)
+auto = SU2MC::SyncJob.resolve_job(nil, nil)
+raise 'automatic job should not clear revoked' if SU2MC::SyncJob.prepare_clear_revoked?(auto)
 raise 'automatic intent wrong' unless auto[:intent] == :automatic
 
 # Explicit job argument must not inherit a previous manual grant.
-store[:sync_job] = { intent: :manual_full, generation: 1 }
-auto2 = sync_now_job(store, job: begin_sync_job({}, :automatic))
-raise 'explicit automatic job leaked manual grant' if prepare_clear_revoked(auto2)
+auto2 = SU2MC::SyncJob.resolve_job(
+  SU2MC::SyncJob.begin_job(:manual_full, generation: 1),
+  SU2MC::SyncJob.begin_job(:automatic, generation: 2)
+)
+raise 'explicit automatic job leaked manual grant' if SU2MC::SyncJob.prepare_clear_revoked?(auto2)
+raise 'explicit automatic intent wrong' unless auto2[:intent] == :automatic
 
 puts 'ruby_sync_job_test: ok'

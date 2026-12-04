@@ -1,3 +1,7 @@
+## 最新状态（2026-12-04 · Phase 1.4）
+
+- Phase 1.4 事务闭环：`replayBatchWal` 在 `recover` 前合并 `su2mc-batch.jsonl`；`applyTick` 按 `op_states` 扫描并用索引写 ACK；未完成所有权恢复时拒绝新批次；`undo_id` 内容不可变（Core fingerprint）；WAL 分组 `force`；撤销通知原子替换；CI GameTest 3 分钟硬超时并上传诊断。
+
 ## 最新状态（2026-12-03）
 
 - 修复 owned 材质改色、真实 ownership 持久化、release、核心状态快照、旧批次 ACK 收敛、撤销墓碑与自动重连。
@@ -8,7 +12,7 @@
 - 生成候选与 MC 接收器统一为 280 项安全建筑方块白名单，排除 TNT、命令方块、基岩、液体、刷怪笼和功能/发光/重力类。
 - `.github/workflows/ci.yml` 运行 Python unittest、Ruby 语法与增量过滤测试、Fabric build、MC Client GameTest、版本与 RBZ 打包烟测。
 - P0 复审尾项：MC Client GameTest 已修复 1.21.10 / Fabric API 0.138.4+1.21.10 的窗口焦点、输入和等待 API 迁移，并在 JDK 25 本地实际通过；[GitHub Actions run 47073141299](https://github.com/Theopote/su2mc/actions/runs/47073141299) 的 core、package、game-test 均通过。客户端 GameTest 当前在 Ubuntu/Xvfb 执行，Windows 客户端行为仍需手动验收。改色、release、owned 往返有生产 `SyncBridge` 回归覆盖；改色 GameTest 直接调用 `apply()`，尚非 SU→Core→MC 全链路验证（T6c 部分关闭）。
-- 客户端 GameTest 依赖 Fabric 内部 `ClientGameTestImpl`（升级 Fabric API 时须复核）；测试 mixin 将世界加载上限设为 1,800 tick（约 90s，失败快失败），并节流每 tick INFO 为稀疏心跳。CI `game-test` 在 `windows-latest` 与 core/package **并行**、单次执行、job 上限 10 分钟；失败时上传 `panel-gametest` logs/crash-reports。此前 Ubuntu/Xvfb + 6,000 tick/重试曾把失败反馈拖到 10–30 分钟（如 [run 47330640415](https://github.com/Theopote/su2mc/actions/runs/47330640415)）；成功路径仍约 1 分钟（如 [run 47323452270](https://github.com/Theopote/su2mc/actions/runs/47323452270)）。
+- 客户端 GameTest 依赖 Fabric 内部 `ClientGameTestImpl`（升级 Fabric API 时须复核）；测试 mixin 将世界加载上限设为 1,800 tick（约 90s），并节流每 tick INFO。CI `game-test` 与 core/package **并行**，跑在 Ubuntu/Xvfb（tick 会推进，超时能生效）；步骤硬超时 3 分钟、job 5 分钟，失败/取消时上传 logs。Windows GHA 曾把客户端冻住导致 1800 tick 无效、拖到 job 上限才停（[run 47337634358](https://github.com/Theopote/su2mc/actions/runs/47337634358)）。成功路径约 1 分钟（如 [run 47323452270](https://github.com/Theopote/su2mc/actions/runs/47323452270)）。
 - 第三轮尾项（2026-12-03，本机 Windows、Temurin JDK 25.0.4.1）：Python 97 项、Fabric build 和隔离 Client GameTest 通过，覆盖撤销通知去重、日志检查点与旧状态迁移、损坏日志报错保留、pending 清理失败重试、旧批次迁移以及核心直连/分段场景互斥。Windows 客户端仍无 CI 门禁；新会话补发已验证核心差分，尚未完成三端断线重连实测；损坏日志仍需备份后人工修复。
 - 第四轮本地验证（2026-12-03，Windows 11、Python 3.13.10、Temurin JDK 25.0.4.1）：可靠性测试 15 项、Fabric build 与隔离 Client GameTest 通过，覆盖 Windows 原生快照替换及失败路径、运行中撤销日志重建、清理重试时的心跳和实际键盘事件。该本地结果不能替代 HEAD 的 GitHub Actions 重跑。
 - 第四轮续项（2026-12-03，同机）：Core 103 项、Fabric build 和隔离 Client GameTest 通过，覆盖 pending 检查点重启、未加载/不匹配位置重查、流式与直连场景的增量结果和请求幂等。约 1.56 MiB、150 个全部引用网格的样本，`tracemalloc` 记录的 Python 堆峰值从约 20.3 MB 降至约 14.1 MB；这是样本测量，不含 SQLite 原生内存或操作系统缓存，也不是总内存上限。单网格、缓存及目标体素仍会驻留内存。

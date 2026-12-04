@@ -77,6 +77,8 @@ public final class SyncBridge {
         var player=target.getPlayerManager().getPlayer(playerId);
         if(player==null || player.getEntityWorld()!=level || player.isSpectator()) { undoStatus=status="请回到绑定维度"; return; }
         if(undoRunning || undoRequested) return;
+        // A started undo_id/payload is immutable until Core ACKs; do not append more coords.
+        if(undoNotice!=null) { undoStatus=status="请等待上一份撤销确认后再继续"; return; }
         if(batch!=null || ack!=null || pendingCount>0 || reverseScanning || reverseUpload!=null) { undoStatus=status="请等待当前生成或导出完成后撤销"; return; }
         if(undoBlocks.isEmpty()) { undoStatus=status="没有可撤销的导入"; return; }
         paused=true;
@@ -89,6 +91,7 @@ public final class SyncBridge {
         if(undoRequested) {
             if(busy) return;
             undoRequested=false;
+            if(undoNotice!=null) { undoStatus=status="请等待上一份撤销确认后再继续"; return; }
             if(batch!=null || ack!=null || pendingCount>0) { undoStatus=status="有新的生成任务，请完成后再撤销"; return; }
             undoIterator=undoBlocks.entrySet().iterator(); undoCurrent=null; undoRunning=true; undoRemoved=undoPreserved=0;
         }
@@ -309,8 +312,12 @@ public final class SyncBridge {
             ownedCount = owned.size(); conflictCount = 0; pendingCount = 0;
             ackFailures=0;
             if (pendingBatch != null) {
+                // Snapshot + WAL → ownership recovery before bind so Core sees restored owned.
+                replayBatchWal(pendingBatch);
                 abandonUnexecutedOps(pendingBatch);
+                pendingRecovered = recover(pendingBatch);
                 checkpointBatch(pendingBatch);
+                if (pendingRecovered) clearBatchWal();
             } else saveWorldMetadata();
             JsonObject hello = new JsonObject();
             hello.addProperty("world_id", worldId); hello.addProperty("dimension", dimension());
@@ -382,7 +389,14 @@ public final class SyncBridge {
             if (saved.has("pending")) {
                 pendingBatch=saved.getAsJsonObject("pending").deepCopy();
                 pendingRecovered=saved.has("pending_recovered") && saved.get("pending_recovered").getAsBoolean();
+                replayBatchWal(pendingBatch);
                 if(!pendingRecovered) pendingRecovered=recover(pendingBatch);
+                checkpointBatch(pendingBatch);
+                if(pendingRecovered) clearBatchWal();
+            } else {
+                // Orphan WAL without pending is isolated; never delete blindly.
+                if (Files.isRegularFile(batchWalFile()))
+                    SU2MC.LOGGER.warn("Isolated batch WAL without pending snapshot at {}", batchWalFile());
             }
             owned.entrySet().removeIf(e -> hasLoadedChunk(e.getKey())
                     && !Registries.BLOCK.getId(level.getBlockState(e.getKey()).getBlock()).toString()
@@ -537,6 +551,12 @@ public final class SyncBridge {
             }
             return;
         }
+        // Ownership recovery must finish before accepting new build batches.
+        if (needsOwnershipRecovery()) {
+            if (!paused) recoverOwnershipTick();
+            keepAlive();
+            return;
+        }
         if (batch != null && ack == null && !paused) applyTick();
         if (busy || System.currentTimeMillis() < nextPoll) return;
         if (reverseScanning) { keepAlive(); return; }
@@ -579,6 +599,30 @@ public final class SyncBridge {
         }
     }
 
+    private boolean needsOwnershipRecovery() {
+        return pendingBatch != null && hasModernJournal(pendingBatch) && !pendingRecovered;
+    }
+
+    private void recoverOwnershipTick() {
+        try {
+            replayBatchWal(pendingBatch);
+            pendingRecovered = recover(pendingBatch);
+            checkpointBatch(pendingBatch);
+            if (pendingRecovered) {
+                clearBatchWal();
+                clearCommittedBatch();
+                pendingBatch = null;
+                pendingRecovered = false;
+                status = paused ? "已连接 · 生成已暂停" : "已连接 · 所有权恢复完成";
+            } else {
+                status = paused ? "已连接 · 待认领未完成所有权（已暂停）" : "已连接 · 正在认领未完成所有权";
+            }
+        } catch (IOException e) {
+            paused = true;
+            status = "所有权恢复失败，已暂停：" + concise(e);
+        }
+    }
+
     private void keepAlive() {
         if (!connected || busy || System.currentTimeMillis() < nextHeartbeat || System.currentTimeMillis() < nextPoll) return;
         nextHeartbeat=System.currentTimeMillis()+5000;
@@ -613,7 +657,7 @@ public final class SyncBridge {
                 reply.add("before_air", beforeAir);
                 reply.addProperty("undo_tracking", true);
                 prepareBatch(reply);
-                batch = reply; results = new JsonArray(); cursor = 0;
+                batch = reply; results = emptyResults(operations.size()); cursor = 0;
                 status = "正在生成…";
                 return true;
             } catch (Exception e) {
@@ -642,6 +686,8 @@ public final class SyncBridge {
         if (conflictCount > 0) status = "部分位置未加载或无法放置；靠近后可重新提交。已有方块已跳过";
     }
 
+    private static final int WAL_GROUP = 64;
+
     private void applyTick() {
         if (batch == null || !batch.has("op_states")) {
             // Legacy eligible-only pending must never enter the modern executor.
@@ -653,57 +699,71 @@ public final class SyncBridge {
         JsonArray beforeBlocks = batch.getAsJsonArray("before_blocks");
         JsonArray beforeOwned = batch.getAsJsonArray("before_owned");
         JsonArray beforeAir = batch.getAsJsonArray("before_air");
+        if (results == null || results.size() != operations.size()) results = emptyResults(operations.size());
+        // One deadline covers prepare + WAL + apply + result WAL for this group.
         long deadline = System.nanoTime() + 2_000_000L;
-        int count = 0;
         List<Integer> prepared = new ArrayList<>();
         List<JsonObject> prepareRows = new ArrayList<>();
-        while (cursor < operations.size() && count++ < 256 && System.nanoTime() < deadline) {
-            JsonObject operation = operations.get(cursor).getAsJsonObject();
-            BlockPos workPos = pos(operation.getAsJsonArray("pos"));
-            String stateName = states.get(cursor).getAsString();
+        List<JsonObject> earlyResultRows = new ArrayList<>();
+        int grouped = 0;
+        // Scan by op_states — never rely on a single cursor that can skip WAITING after WAL failure.
+        for (int i = 0; i < operations.size() && grouped < WAL_GROUP && System.nanoTime() < deadline; i++) {
+            String stateName = states.get(i).getAsString();
             if (OP_COMMITTED.equals(stateName) || OP_APPLIED.equals(stateName) || OP_SKIPPED.equals(stateName)) {
-                if (results.size() <= cursor)
-                    results.add(OP_APPLIED.equals(stateName) || OP_COMMITTED.equals(stateName) ? "ok" : "skipped");
-                cursor++;
+                if (isBlankResult(i))
+                    setResult(i, OP_APPLIED.equals(stateName) || OP_COMMITTED.equals(stateName) ? "ok" : "skipped");
                 continue;
             }
+            JsonObject operation = operations.get(i).getAsJsonObject();
+            BlockPos workPos = pos(operation.getAsJsonArray("pos"));
             if (!level.isInBuildLimit(workPos) || !level.getWorldBorder().contains(workPos)) {
-                states.set(cursor, new JsonPrimitive(OP_SKIPPED));
-                results.add("conflict");
-                try { appendBatchWal(resultRow(cursor, OP_SKIPPED, "conflict")); }
-                catch (IOException e) { paused = true; status = "批次预写失败，已暂停：" + concise(e); return; }
-                cursor++;
+                states.set(i, new JsonPrimitive(OP_SKIPPED));
+                setResult(i, "conflict");
+                earlyResultRows.add(resultRow(i, OP_SKIPPED, "conflict"));
+                grouped++;
+                continue;
+            }
+            if (OP_PREPARED.equals(stateName)) {
+                prepared.add(i);
+                grouped++;
                 continue;
             }
             if (!ensureImportChunk(workPos)) break;
-            if (OP_PREPARED.equals(stateName)) {
-                prepared.add(cursor);
-                cursor++;
-                continue;
-            }
             BlockState actual = level.getBlockState(workPos);
             boolean ownedHere = owned.containsKey(workPos);
             boolean air = actual.isAir();
             String beforeId = Registries.BLOCK.getId(actual.getBlock()).toString();
-            beforeBlocks.set(cursor, new JsonPrimitive(beforeId));
-            beforeOwned.set(cursor, new JsonPrimitive(ownedHere));
-            beforeAir.set(cursor, new JsonPrimitive(air));
-            states.set(cursor, new JsonPrimitive(OP_PREPARED));
-            prepareRows.add(prepareRow(cursor, beforeId, ownedHere, air));
-            prepared.add(cursor);
-            cursor++;
+            beforeBlocks.set(i, new JsonPrimitive(beforeId));
+            beforeOwned.set(i, new JsonPrimitive(ownedHere));
+            beforeAir.set(i, new JsonPrimitive(air));
+            states.set(i, new JsonPrimitive(OP_PREPARED));
+            prepareRows.add(prepareRow(i, beforeId, ownedHere, air));
+            prepared.add(i);
+            grouped++;
+        }
+        if (!earlyResultRows.isEmpty()) {
+            try { appendBatchWalGroup(earlyResultRows); }
+            catch (IOException e) {
+                for (JsonObject row : earlyResultRows) {
+                    int index = row.get("index").getAsInt();
+                    states.set(index, new JsonPrimitive(OP_WAITING));
+                    setResult(index, "");
+                }
+                paused = true; status = "批次预写失败，已暂停：" + concise(e); return;
+            }
         }
         if (!prepareRows.isEmpty()) {
-            try {
-                for (JsonObject row : prepareRows) appendBatchWal(row);
-            } catch (IOException e) {
-                // Roll newly prepared ops back to WAITING so a failed WAL cannot claim PREPARED evidence.
+            try { appendBatchWalGroup(prepareRows); }
+            catch (IOException e) {
                 for (JsonObject row : prepareRows)
                     states.set(row.get("index").getAsInt(), new JsonPrimitive(OP_WAITING));
                 paused = true; status = "批次预写失败，已暂停：" + concise(e); return;
             }
         }
+        List<JsonObject> resultRows = new ArrayList<>();
+        List<Integer> appliedNow = new ArrayList<>();
         for (int index : prepared) {
+            if (System.nanoTime() >= deadline) break;
             if (!OP_PREPARED.equals(states.get(index).getAsString())) continue;
             JsonObject operation = operations.get(index).getAsJsonObject();
             boolean air = beforeAir.get(index).getAsBoolean();
@@ -715,19 +775,28 @@ public final class SyncBridge {
             if (ok) {
                 states.set(index, new JsonPrimitive(OP_APPLIED));
                 result = "ok";
-                results.add("ok");
             } else {
                 states.set(index, new JsonPrimitive(OP_SKIPPED));
                 result = level.getBlockState(pos(operation.getAsJsonArray("pos"))).isAir() ? "conflict" : "skipped";
-                results.add(result);
             }
-            try { appendBatchWal(resultRow(index, states.get(index).getAsString(), result)); }
-            catch (IOException e) { paused = true; status = "批次结果写入失败，已暂停：" + concise(e); return; }
+            setResult(index, result);
+            resultRows.add(resultRow(index, states.get(index).getAsString(), result));
+            appliedNow.add(index);
+        }
+        if (!resultRows.isEmpty()) {
+            try { appendBatchWalGroup(resultRows); }
+            catch (IOException e) {
+                // World may already reflect these ops; keep PREPARED so scan retries and WAL can catch up.
+                for (int index : appliedNow) {
+                    states.set(index, new JsonPrimitive(OP_PREPARED));
+                    setResult(index, "");
+                }
+                paused = true; status = "批次结果写入失败，已暂停：" + concise(e); return;
+            }
         }
         ownedCount = owned.size();
         try { flushUndoLog(); }
         catch (IOException e) { paused = true; status = "撤销日志保存失败，已暂停：" + concise(e); return; }
-        // Progress uses the append-only batch WAL; do not rewrite the full owned snapshot every tick.
         boolean allTerminal = true;
         for (int i = 0; i < states.size(); i++) {
             String stateName = states.get(i).getAsString();
@@ -738,6 +807,7 @@ public final class SyncBridge {
         if (allTerminal) {
             releaseImportChunk();
             try {
+                validateAckResults(operations.size(), states);
                 for (int i = 0; i < states.size(); i++) {
                     if (OP_APPLIED.equals(states.get(i).getAsString()))
                         states.set(i, new JsonPrimitive(OP_COMMITTED));
@@ -749,6 +819,34 @@ public final class SyncBridge {
                 status = "批次已执行 · 等待确认";
                 nextPoll = 0;
             } catch (IOException e) { paused = true; status = "保存所有权失败，已暂停：" + concise(e); }
+            catch (IllegalStateException e) { paused = true; status = "批次结果不完整，已暂停：" + concise(e); }
+        }
+    }
+
+    private static JsonArray emptyResults(int size) {
+        JsonArray values = new JsonArray();
+        for (int i = 0; i < size; i++) values.add("");
+        return values;
+    }
+
+    private boolean isBlankResult(int index) {
+        return index >= results.size() || results.get(index).isJsonNull()
+                || (results.get(index).isJsonPrimitive() && results.get(index).getAsString().isEmpty());
+    }
+
+    private void setResult(int index, String value) {
+        while (results.size() <= index) results.add("");
+        results.set(index, new JsonPrimitive(value));
+    }
+
+    private void validateAckResults(int opCount, JsonArray states) {
+        if (results == null || results.size() != opCount)
+            throw new IllegalStateException("ACK results size mismatch");
+        for (int i = 0; i < opCount; i++) {
+            if (isBlankResult(i)) throw new IllegalStateException("ACK missing result at " + i);
+            String stateName = states.get(i).getAsString();
+            if (!(OP_COMMITTED.equals(stateName) || OP_APPLIED.equals(stateName) || OP_SKIPPED.equals(stateName)))
+                throw new IllegalStateException("ACK non-terminal state at " + i);
         }
     }
 
@@ -781,15 +879,38 @@ public final class SyncBridge {
         return stateFile.resolveSibling("su2mc-batch.jsonl");
     }
 
-    private void appendBatchWal(JsonObject row) throws IOException {
+    private void appendBatchWalGroup(List<JsonObject> rows) throws IOException {
+        if (rows == null || rows.isEmpty()) return;
         Path journal = batchWalFile();
-        Files.writeString(journal, row.toString() + '\n', StandardCharsets.UTF_8,
+        StringBuilder text = new StringBuilder();
+        for (JsonObject row : rows) text.append(row).append('\n');
+        Files.writeString(journal, text.toString(), StandardCharsets.UTF_8,
                 StandardOpenOption.CREATE, StandardOpenOption.APPEND);
         try (var channel = FileChannel.open(journal, StandardOpenOption.WRITE)) { channel.force(true); }
     }
 
     private void clearBatchWal() throws IOException {
         Files.deleteIfExists(batchWalFile());
+    }
+
+    /** Merge durable WAL evidence into pending before recover(). Never deletes the WAL. */
+    private void replayBatchWal(JsonObject pending) throws IOException {
+        Path journal = batchWalFile();
+        if (!Files.isRegularFile(journal)) return;
+        List<String> lines = Files.readAllLines(journal, StandardCharsets.UTF_8);
+        List<JsonObject> rows;
+        try {
+            rows = BatchRecovery.parseWalLines(lines);
+        } catch (IllegalArgumentException e) {
+            throw new IOException("批次 WAL 损坏，原文件已保留：" + concise(e), e);
+        }
+        if (rows.isEmpty()) return;
+        BatchRecovery.WalMerge merge = BatchRecovery.mergeWalIntoPending(pending, rows);
+        if (merge.identityMismatch) {
+            SU2MC.LOGGER.warn("Isolating batch WAL ({}): {}", merge.message, journal);
+            status = "批次日志与快照不一致，已隔离保留日志";
+            return;
+        }
     }
 
     private void validateBatch(JsonObject value) throws IOException {
@@ -1056,6 +1177,7 @@ public final class SyncBridge {
             results = null;
             cursor = 0;
             if (pendingBatch != null) {
+                replayBatchWal(pendingBatch);
                 abandonUnexecutedOps(pendingBatch);
                 if (!pendingRecovered) pendingRecovered = recover(pendingBatch);
                 if (!hasModernJournal(pendingBatch) || pendingRecovered) {
@@ -1067,7 +1189,7 @@ public final class SyncBridge {
                     status = paused ? "已连接 · 生成已暂停" : "已重新连接 · 等待 SketchUp 同步未完成场景";
                     return;
                 }
-                // Keep pending only to finish ownership recovery for unloaded APPLIED ops.
+                // Keep pending for tick-driven ownership recovery; never accept new batches yet.
                 checkpointBatch(pendingBatch);
                 bindCleanupPending = false;
                 status = paused ? "已连接 · 待认领未完成所有权（已暂停）" : "已连接 · 正在认领未完成所有权";
@@ -1088,6 +1210,8 @@ public final class SyncBridge {
     }
 
     private void prepareBatch(JsonObject pending) throws IOException {
+        if (needsOwnershipRecovery())
+            throw new IOException("所有权恢复未完成，拒绝覆盖未恢复批次");
         pendingBatch = pending;
         pendingRecovered = false;
         clearBatchWal();
@@ -1119,11 +1243,14 @@ public final class SyncBridge {
         if (worldId != null && !undoNotice.has("world_id")) undoNotice.addProperty("world_id", worldId);
         if (level != null && !undoNotice.has("dimension")) undoNotice.addProperty("dimension", dimension());
         JsonArray positions = undoNotice.getAsJsonArray("positions");
-        // Persist the full transaction so crash recovery keeps the original epoch/identity.
+        // Temp + force + atomic replace so a crash cannot truncate away the prior notice.
         Path journal = undoNoticeFile();
-        Files.writeString(journal, undoNotice.toString() + '\n', StandardCharsets.UTF_8,
+        Path temp = journal.resolveSibling(journal.getFileName().toString() + ".tmp");
+        Files.writeString(temp, undoNotice.toString() + '\n', StandardCharsets.UTF_8,
                 StandardOpenOption.CREATE, StandardOpenOption.TRUNCATE_EXISTING);
-        try (var channel = FileChannel.open(journal, StandardOpenOption.WRITE)) { channel.force(true); }
+        try (var channel = FileChannel.open(temp, StandardOpenOption.WRITE)) { channel.force(true); }
+        try { Files.move(temp, journal, StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING); }
+        catch (AtomicMoveNotSupportedException e) { Files.move(temp, journal, StandardCopyOption.REPLACE_EXISTING); }
         undoNoticePersistedCount = positions.size();
     }
 

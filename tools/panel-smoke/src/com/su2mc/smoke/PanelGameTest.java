@@ -172,6 +172,9 @@ public final class PanelGameTest implements FabricClientGameTest {
                     var ownedRetryMap=(java.util.Map<net.minecraft.util.math.BlockPos,String>)ownedDuringRetry.get(bridge);
                     ownedRetryMap.put(undoDuringRetry,"minecraft:stone");
                     record.invoke(bridge,undoDuringRetry,"minecraft:stone",null);
+                    // Simulate Core ACK of the prior undo notice so a new undo transaction may start.
+                    noticeField.set(bridge,null);
+                    Files.deleteIfExists(undoDir.resolve("su2mc-undo-notice.jsonl"));
                     var requestedUndo=com.su2mc.SyncBridge.class.getDeclaredField("undoRequested"); requestedUndo.setAccessible(true); requestedUndo.set(bridge,true);
                     var connectedField=com.su2mc.SyncBridge.class.getDeclaredField("connected"); connectedField.setAccessible(true); connectedField.set(bridge,true);
                     var nextHeartbeat=com.su2mc.SyncBridge.class.getDeclaredField("nextHeartbeat"); nextHeartbeat.setAccessible(true); nextHeartbeat.set(bridge,Long.MAX_VALUE);
@@ -327,6 +330,29 @@ public final class PanelGameTest implements FabricClientGameTest {
                     check(com.su2mc.BatchRecovery.classifySet("APPLIED",true,true,true)==com.su2mc.BatchRecovery.ClaimResult.VERIFIED,"APPLIED match should verify");
                     check(com.su2mc.BatchRecovery.classifySet("PREPARED",true,true,true)==com.su2mc.BatchRecovery.ClaimResult.AMBIGUOUS,"PREPARED must not claim");
                     check(com.su2mc.BatchRecovery.classifySet("WAITING_CHUNK",true,false,false)==com.su2mc.BatchRecovery.ClaimResult.NOT_EXECUTED,"WAITING must stay unexecuted");
+                    // WAL parse skips truncated tail; merge restores APPLIED evidence by index.
+                    var walLines=java.util.List.of(
+                            "{\"type\":\"prepare\",\"batch_id\":\"b1\",\"session_id\":\"s1\",\"index\":0,\"before_block\":\"minecraft:air\",\"before_owned\":false,\"before_air\":true}",
+                            "{\"type\":\"result\",\"batch_id\":\"b1\",\"session_id\":\"s1\",\"index\":0,\"state\":\"APPLIED\",\"result\":\"ok\"}",
+                            "{\"type\":\"result\",\"batch_id\":\"b1\",\"session_id\":\"s1\",\"index\":1,\"state\":\"SKIPPED_EXISTING\",\"result\":\"conflict\"}",
+                            "{truncated-tail");
+                    var walRows=com.su2mc.BatchRecovery.parseWalLines(walLines);
+                    check(walRows.size()==3,"truncated WAL tail was not skipped");
+                    var walPending=new com.google.gson.JsonObject();
+                    walPending.addProperty("batch_id","b1"); walPending.addProperty("session_id","s1");
+                    var walOps=new com.google.gson.JsonArray();
+                    for(int i=0;i<3;i++){ var walOp=new com.google.gson.JsonObject(); walOp.addProperty("op","set"); walOp.addProperty("block","minecraft:stone");
+                        var walCoords=new com.google.gson.JsonArray(); walCoords.add(i); walCoords.add(80); walCoords.add(0); walOp.add("pos",walCoords); walOps.add(walOp); }
+                    walPending.add("operations",walOps);
+                    var walStates=new com.google.gson.JsonArray();
+                    for(int i=0;i<3;i++) walStates.add("WAITING_CHUNK");
+                    walPending.add("op_states",walStates);
+                    var walMerge=com.su2mc.BatchRecovery.mergeWalIntoPending(walPending,walRows);
+                    check(!walMerge.identityMismatch && walPending.getAsJsonArray("op_states").get(0).getAsString().equals("APPLIED"),"WAL replay did not restore APPLIED");
+                    check(walPending.getAsJsonArray("op_states").get(1).getAsString().equals("SKIPPED_EXISTING"),"WAL conflict index lost");
+                    check(walPending.getAsJsonArray("op_states").get(2).getAsString().equals("WAITING_CHUNK"),"unmentioned index should stay WAITING");
+                    var mismatch=com.su2mc.BatchRecovery.mergeWalIntoPending(walPending,java.util.List.of(com.google.gson.JsonParser.parseString("{\"type\":\"result\",\"batch_id\":\"other\",\"session_id\":\"s1\",\"index\":0,\"state\":\"APPLIED\",\"result\":\"ok\"}").getAsJsonObject()));
+                    check(mismatch.identityMismatch,"mismatched WAL batch_id was not isolated");
                     // Undo notice crash recovery must keep the original epoch.
                     var noticeBridge=new com.su2mc.SyncBridge();
                     var noticeState=com.su2mc.SyncBridge.class.getDeclaredField("stateFile"); noticeState.setAccessible(true);
@@ -346,16 +372,22 @@ public final class PanelGameTest implements FabricClientGameTest {
                     check(restoredNotice!=null && restoredNotice.get("epoch").getAsInt()==3 && restoredNotice.get("undo_id").getAsString().equals("notice-1"),"undo notice lost original epoch");
                     Files.deleteIfExists(noticeDir.resolve("su2mc-undo-notice.jsonl"));
                     Files.delete(noticeDir);
-                    Files.writeString(metadata,originalState); Files.writeString(undoLog,originalLog);
+                    var undoOnlyState=com.google.gson.JsonParser.parseString(originalState).getAsJsonObject();
+                    undoOnlyState.remove("undo_notice");
+                    Files.writeString(metadata,undoOnlyState.toString()); Files.writeString(undoLog,originalLog);
+                    Files.deleteIfExists(metadata.resolveSibling("su2mc-undo-notice.jsonl"));
                     level.setBlockState(recoveredPos,net.minecraft.block.Blocks.AIR.getDefaultState(),3);
-                    check(reloaded.canUndo(),"undo history did not survive reload");
-                    reloaded.undoImport(server,playerId); undoTick.invoke(reloaded);
+                    var undoReload=new com.su2mc.SyncBridge(); prepare.invoke(undoReload,server,playerId);
+                    check(undoReload.canUndo(),"undo history did not survive reload");
+                    undoReload.undoImport(server,playerId); undoTick.invoke(undoReload);
                     check(level.getBlockState(edited).isAir(),"latest import not undone after reload");
                     check(level.getBlockState(pos).isOf(net.minecraft.block.Blocks.STONE),"undo removed an older import");
-                    reloaded.undoImport(server,playerId); undoTick.invoke(reloaded);
+                    // New undo while prior notice is unacked must be refused (immutable undo_id).
+                    undoReload.undoImport(server,playerId); undoTick.invoke(undoReload);
                     check(level.getBlockState(pos).isOf(net.minecraft.block.Blocks.STONE),"second undo removed older import");
+                    check(undoReload.undoStatus().contains("上一份撤销") || !undoReload.canUndo(),"unacked undo notice did not block a new undo transaction");
                     level.setBlockState(pos,net.minecraft.block.Blocks.AIR.getDefaultState(),3);
-                    distant[0]=reloaded; far[0]=pos.add(512,5,0);
+                    distant[0]=undoReload; far[0]=pos.add(512,5,0);
                     var ensure=com.su2mc.SyncBridge.class.getDeclaredMethod("ensureImportChunk",net.minecraft.util.math.BlockPos.class); ensure.setAccessible(true);
                     check(!(boolean)ensure.invoke(reloaded,far[0]),"distant region was already loaded");
                 } catch(Exception e) { throw new RuntimeException(e); }

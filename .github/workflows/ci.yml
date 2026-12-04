@@ -48,10 +48,9 @@ jobs:
           python tools/check_package.py
 
   game-test:
-    # Independent of core/package: run in parallel for faster feedback.
-    # Windows avoids Ubuntu/Xvfb world-load stalls. Fail fast — no multi-attempt waits.
-    runs-on: windows-latest
-    timeout-minutes: 10
+    # Parallel with core/package. Fail fast: 3m step / 5m job. Capture diagnostics on hang.
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-java@v4
@@ -59,22 +58,48 @@ jobs:
           distribution: temurin
           java-version: "25"
       - uses: gradle/actions/setup-gradle@v4
-      - name: Run Minecraft client GameTest
-        working-directory: mc-mod
-        shell: pwsh
+      - name: Install virtual display
+        shell: bash
         run: |
-          if (Test-Path ../.su2mc/panel-gametest) {
-            Remove-Item -Recurse -Force ../.su2mc/panel-gametest
-          }
-          & .\gradlew.bat runPanelGameTest --no-daemon -I ../tools/panel-smoke/smoke.gradle
-          exit $LASTEXITCODE
-      - name: Upload GameTest runDir on failure
-        if: failure()
+          for attempt in 1 2 3; do
+            if sudo apt-get update && sudo apt-get install -y --no-install-recommends xvfb; then
+              exit 0
+            fi
+            sleep $((attempt * 5))
+          done
+          exit 1
+      - name: Run Minecraft client GameTest
+        id: gametest
+        timeout-minutes: 3
+        working-directory: mc-mod
+        shell: bash
+        run: |
+          chmod +x ./gradlew
+          rm -rf ../.su2mc/panel-gametest
+          mkdir -p ../.su2mc/panel-gametest/diagnostics
+          set +e
+          xvfb-run -a ./gradlew runPanelGameTest --no-daemon -I ../tools/panel-smoke/smoke.gradle
+          code=$?
+          if [ "$code" -ne 0 ]; then
+            mkdir -p ../.su2mc/panel-gametest/diagnostics
+            {
+              echo "game-test exit=$code"
+              pgrep -af java || true
+              for pid in $(pgrep -f 'net.fabricmc|GradleWorkerMain|Minecraft' || true); do
+                echo "==== jcmd $pid Thread.print ===="
+                jcmd "$pid" Thread.print 2>/dev/null || true
+              done
+            } > ../.su2mc/panel-gametest/diagnostics/threads.txt 2>&1 || true
+          fi
+          exit $code
+      - name: Upload GameTest diagnostics
+        if: failure() || cancelled()
         uses: actions/upload-artifact@v4
         with:
           name: panel-gametest-rundir
           path: |
             .su2mc/panel-gametest/logs
             .su2mc/panel-gametest/crash-reports
+            .su2mc/panel-gametest/diagnostics
           if-no-files-found: ignore
           retention-days: 7

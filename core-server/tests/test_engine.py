@@ -567,6 +567,37 @@ class EngineTests(unittest.TestCase):
         self.engine.undo({"session_id": "session", "positions": [[0, 80, -1]], "epoch": 0, "undo_id": "late-1"})
         self.assertEqual(self.drain(), [])
 
+    def test_undo_id_rejects_mutated_payload(self):
+        self.initial()
+        self.drain()
+        self.engine.undo({"session_id": "session", "positions": [[0, 80, -1]], "epoch": 0, "undo_id": "u-mut"})
+        with self.assertRaises(Conflict):
+            self.engine.undo({
+                "session_id": "session",
+                "positions": [[0, 80, -1], [1, 80, -1]],
+                "epoch": 0,
+                "undo_id": "u-mut",
+            })
+
+    def test_undo_id_eviction_is_fifo(self):
+        self.initial()
+        self.drain()
+        for index in range(260):
+            self.engine.undo({
+                "session_id": "session",
+                "positions": [[index, 80, -1]],
+                "epoch": 0,
+                "undo_id": f"fifo-{index}",
+            })
+        self.assertEqual(len(self.engine.processed_undo_order), 256)
+        self.assertNotIn("fifo-0", self.engine.processed_undo_ids)
+        self.assertIn("fifo-259", self.engine.processed_undo_ids)
+
+    def test_undo_rejects_future_epoch(self):
+        self.initial()
+        with self.assertRaises(ValueError):
+            self.engine.undo({"session_id": "session", "positions": [[0, 80, -1]], "epoch": 9, "undo_id": "future"})
+
     def test_incremental_matches_fresh_for_rotation_scaling_and_delete(self):
         self.initial(); self.drain()
         for step in range(10):
