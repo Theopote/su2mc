@@ -14,10 +14,11 @@ public abstract class WorldLoadTimeoutMixin {
     @Unique
     private static int su2mc$worldLoadTicks;
 
-    // sipush 1200 is inside the wait loop; this runs every iteration — never reset state here.
+    // Healthy loads finish in seconds. Keep only a small buffer over Fabric's 1200
+    // so a stuck runner fails in ~90s instead of burning 5–10 minutes on retries.
     @ModifyConstant(method = "waitForWorldLoad", constant = @Constant(intValue = 1200), require = 1)
     private static int allowSlowWorldStartup(int original) {
-        return 6000;
+        return 1800;
     }
 
     @Redirect(
@@ -29,8 +30,8 @@ public abstract class WorldLoadTimeoutMixin {
             require = 1
     )
     private static void throttleWorldLoadLog(Logger logger, String format, Object level, Object screen) {
-        // Fabric logs on every wait tick; spam stalls Ubuntu/Xvfb runners into
-        // "Timeout loading world". Keep a sparse heartbeat for CI diagnosis.
+        // Fabric logs on every wait tick; spam can stall world load on CI.
+        // Keep a sparse heartbeat for diagnosis without the per-tick tax.
         int tick = ++su2mc$worldLoadTicks;
         if (tick == 1 || tick % 100 == 0) {
             logger.info("SU2MC world-load wait tick={} level={} screen={}", tick, level, screen);

@@ -48,12 +48,10 @@ jobs:
           python tools/check_package.py
 
   game-test:
-    # Ubuntu/Xvfb intermittently stalls Fabric world load past 6000 ticks (~5–7m) even
-    # with per-tick INFO silenced; successful runs finish the GameTest step in ~1m.
-    # Windows matches local GameTest and avoids the Xvfb soft-stall path.
+    # Independent of core/package: run in parallel for faster feedback.
+    # Windows avoids Ubuntu/Xvfb world-load stalls. Fail fast — no multi-attempt waits.
     runs-on: windows-latest
-    needs: [core, package]
-    timeout-minutes: 30
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-java@v4
@@ -65,16 +63,11 @@ jobs:
         working-directory: mc-mod
         shell: pwsh
         run: |
-          foreach ($attempt in 1..2) {
-            if (Test-Path ../.su2mc/panel-gametest) {
-              Remove-Item -Recurse -Force ../.su2mc/panel-gametest
-            }
-            & .\gradlew.bat runPanelGameTest --no-daemon -I ../tools/panel-smoke/smoke.gradle
-            if ($LASTEXITCODE -eq 0) { exit 0 }
-            Write-Host "GameTest attempt $attempt failed" -ForegroundColor Yellow
-            Start-Sleep -Seconds ($attempt * 5)
+          if (Test-Path ../.su2mc/panel-gametest) {
+            Remove-Item -Recurse -Force ../.su2mc/panel-gametest
           }
-          exit 1
+          & .\gradlew.bat runPanelGameTest --no-daemon -I ../tools/panel-smoke/smoke.gradle
+          exit $LASTEXITCODE
       - name: Upload GameTest runDir on failure
         if: failure()
         uses: actions/upload-artifact@v4
