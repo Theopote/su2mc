@@ -9,12 +9,44 @@ import com.google.gson.JsonObject;
  * Prefer missing ownership over claiming player-built blocks.
  */
 public final class BatchRecovery {
+    public enum ClaimResult {
+        VERIFIED,
+        NOT_EXECUTED,
+        UNLOADED,
+        AMBIGUOUS,
+        EXTERNALLY_MODIFIED
+    }
+
     private BatchRecovery() {}
 
-    public static boolean mayClaimSet(String opState, boolean beforeAir, boolean currentMatchesTarget) {
-        if (!currentMatchesTarget) return false;
-        if ("APPLIED".equals(opState) || "COMMITTED".equals(opState)) return true;
-        return "PREPARED".equals(opState) && beforeAir;
+    public static ClaimResult classifySet(String opState, boolean chunkLoaded, boolean beforeAir, boolean currentMatchesTarget) {
+        if (!chunkLoaded) {
+            if ("APPLIED".equals(opState) || "COMMITTED".equals(opState) || "PREPARED".equals(opState) || "WAITING_CHUNK".equals(opState))
+                return ClaimResult.UNLOADED;
+            return ClaimResult.NOT_EXECUTED;
+        }
+        if ("WAITING_CHUNK".equals(opState) || "SKIPPED_EXISTING".equals(opState))
+            return ClaimResult.NOT_EXECUTED;
+        if ("PREPARED".equals(opState)) {
+            if (!beforeAir) return ClaimResult.AMBIGUOUS;
+            return currentMatchesTarget ? ClaimResult.AMBIGUOUS : ClaimResult.NOT_EXECUTED;
+        }
+        if ("APPLIED".equals(opState) || "COMMITTED".equals(opState)) {
+            if (currentMatchesTarget) return ClaimResult.VERIFIED;
+            return ClaimResult.EXTERNALLY_MODIFIED;
+        }
+        return ClaimResult.AMBIGUOUS;
+    }
+
+    /** Claim only when execution evidence is reliable. */
+    public static boolean mayClaim(ClaimResult result) {
+        return result == ClaimResult.VERIFIED;
+    }
+
+    public static boolean recoveryComplete(ClaimResult result) {
+        return result == ClaimResult.VERIFIED
+                || result == ClaimResult.NOT_EXECUTED
+                || result == ClaimResult.AMBIGUOUS;
     }
 
     public static boolean mayClaimLegacyEligible(boolean wasEligible, boolean currentMatchesTarget) {

@@ -23,6 +23,8 @@ jobs:
         run: find su-plugin tools -type f -name '*.rb' -print0 | xargs -0 -n1 ruby -c
       - name: Test Ruby incremental filtering
         run: ruby tools/ruby_incremental_test.rb
+      - name: Test Ruby sync job intent isolation
+        run: ruby tools/ruby_sync_job_test.rb
 
   package:
     runs-on: windows-latest

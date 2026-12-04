@@ -123,7 +123,7 @@ public final class PanelGameTest implements FabricClientGameTest {
                     check(level.getBlockState(edited).isOf(net.minecraft.block.Blocks.DIRT),"undo deleted player edit");
                     check(!bridge.canUndo() && bridge.paused(),"undo did not consume history and pause generation");
                     check(Files.readString(undoState).contains("undo-test"),"undo state not saved");
-                    check(Files.readString(undoDir.resolve("su2mc-undo-notice.jsonl")).contains("\"pos\""),"undo notice journal not saved");
+                    check(Files.readString(undoDir.resolve("su2mc-undo-notice.jsonl")).contains("\"positions\""),"undo notice journal not saved");
                     check(Files.readString(undoDir.resolve("su2mc-undo.jsonl")).contains("\"owned_removed\":true"),"undo ownership removal was not journaled");
                     var journal=undoDir.resolve("su2mc-undo-notice.jsonl");
                     Files.writeString(journal,"{\"pos\":[1,2,3]}\n{\"pos\":[1,2,3]}\n");
@@ -139,10 +139,10 @@ public final class PanelGameTest implements FabricClientGameTest {
                     merged.add(com.google.gson.JsonParser.parseString("[7,8,9]"));
                     var persistNotice=com.su2mc.SyncBridge.class.getDeclaredMethod("persistUndoNoticeDelta"); persistNotice.setAccessible(true); persistNotice.invoke(mergeBridge);
                     var journalLines=Files.readAllLines(journal);
-                    check(journalLines.size()==4 && journalLines.get(2).contains("[4,5,6]") && journalLines.get(3).contains("[7,8,9]"),"notice migration duplicated persisted positions or lost legacy entries");
+                    check(journalLines.size()==1 && journalLines.get(0).contains("[1,2,3]") && journalLines.get(0).contains("[4,5,6]") && journalLines.get(0).contains("[7,8,9]") && journalLines.get(0).contains("\"epoch\""),"notice migration lost positions or epoch");
                     var reloadedNotice=new com.su2mc.SyncBridge(); stateField.set(reloadedNotice,undoState);
                     loadNotice.invoke(reloadedNotice); persistNotice.invoke(reloadedNotice);
-                    check(Files.readAllLines(journal).equals(journalLines),"notice reload duplicated journal entries");
+                    check(Files.readAllLines(journal).size()==1 && Files.readString(journal).contains("[7,8,9]"),"notice reload duplicated or lost journal entries");
                     for(String broken:new String[]{"{\"pos\":","{}","{\"pos\":[1,2,30000001]}"}) {
                         String corrupt="{\"pos\":[1,2,3]}\n"+broken;
                         Files.writeString(journal,corrupt);
@@ -181,11 +181,11 @@ public final class PanelGameTest implements FabricClientGameTest {
                     stateField.set(bridge,undoState);
                     var nextCleanup=com.su2mc.SyncBridge.class.getDeclaredField("nextBindCleanup"); nextCleanup.setAccessible(true); nextCleanup.set(bridge,0L);
                     bridge.tick(server); connectedField.set(bridge,false);
-                    check(!(boolean)cleanupPending.get(bridge) && pending.get(bridge)!=null,"incomplete pending must survive bind cleanup");
-                    check(com.google.gson.JsonParser.parseString(Files.readString(undoState)).getAsJsonObject().has("pending"),"incomplete pending journal must remain");
-                    pendingRecovered.set(bridge,true); cleanupPending.set(bridge,true); cleanup.invoke(bridge);
-                    check(!(boolean)cleanupPending.get(bridge) && pending.get(bridge)==null,"recovered pending was not cleared");
-                    check(!com.google.gson.JsonParser.parseString(Files.readString(undoState)).getAsJsonObject().has("pending"),"recovered cleanup left pending on disk");
+                    // Legacy / empty pending has no op_states: abandon and clear; never resume into applyTick.
+                    check(!(boolean)cleanupPending.get(bridge) && pending.get(bridge)==null,"legacy pending without op_states was not abandoned");
+                    check(!com.google.gson.JsonParser.parseString(Files.readString(undoState)).getAsJsonObject().has("pending"),"legacy pending journal was not cleared");
+                    var batchAfterCleanup=com.su2mc.SyncBridge.class.getDeclaredField("batch"); batchAfterCleanup.setAccessible(true);
+                    check(batchAfterCleanup.get(bridge)==null,"bind cleanup resumed an old batch under the new session");
                     var recordSource=new com.google.gson.JsonObject(); recordSource.addProperty("session_id","rebuild"); recordSource.addProperty("revision",1);
                     record.invoke(bridge,pos,"minecraft:stone",recordSource);
                     saveMeta(bridge);
@@ -316,6 +316,36 @@ public final class PanelGameTest implements FabricClientGameTest {
                     pendingState.add("pending",playerBuildBatch); Files.writeString(metadata,pendingState.toString());
                     var playerBuildRecovery=new com.su2mc.SyncBridge(); prepare.invoke(playerBuildRecovery,server,playerId);
                     check(!((java.util.Map<?,?>)ownedField.get(playerBuildRecovery)).containsKey(recoveredPos),"same-material player build was claimed after crash");
+                    // Legacy eligible pending must never enter the modern executor.
+                    var legacyBridge=new com.su2mc.SyncBridge();
+                    var legacyLevel=com.su2mc.SyncBridge.class.getDeclaredField("level"); legacyLevel.setAccessible(true); legacyLevel.set(legacyBridge,level);
+                    var legacyBatch=com.su2mc.SyncBridge.class.getDeclaredField("batch"); legacyBatch.setAccessible(true);
+                    legacyBatch.set(legacyBridge,recoveredBatch.deepCopy());
+                    var applyTick=com.su2mc.SyncBridge.class.getDeclaredMethod("applyTick"); applyTick.setAccessible(true);
+                    applyTick.invoke(legacyBridge);
+                    check(legacyBatch.get(legacyBridge)==null,"legacy eligible pending entered applyTick");
+                    check(com.su2mc.BatchRecovery.classifySet("APPLIED",true,true,true)==com.su2mc.BatchRecovery.ClaimResult.VERIFIED,"APPLIED match should verify");
+                    check(com.su2mc.BatchRecovery.classifySet("PREPARED",true,true,true)==com.su2mc.BatchRecovery.ClaimResult.AMBIGUOUS,"PREPARED must not claim");
+                    check(com.su2mc.BatchRecovery.classifySet("WAITING_CHUNK",true,false,false)==com.su2mc.BatchRecovery.ClaimResult.NOT_EXECUTED,"WAITING must stay unexecuted");
+                    // Undo notice crash recovery must keep the original epoch.
+                    var noticeBridge=new com.su2mc.SyncBridge();
+                    var noticeState=com.su2mc.SyncBridge.class.getDeclaredField("stateFile"); noticeState.setAccessible(true);
+                    Path noticeDir=Files.createTempDirectory("su2mc-notice-epoch-");
+                    noticeState.set(noticeBridge,noticeDir.resolve("su2mc-state.json"));
+                    var epochNoticeField=com.su2mc.SyncBridge.class.getDeclaredField("undoNotice"); epochNoticeField.setAccessible(true);
+                    var notice=new com.google.gson.JsonObject();
+                    notice.addProperty("undo_id","notice-1"); notice.addProperty("epoch",3);
+                    var noticePos=new com.google.gson.JsonArray(); noticePos.add(com.google.gson.JsonParser.parseString("[1,2,3]"));
+                    notice.add("positions",noticePos); epochNoticeField.set(noticeBridge,notice);
+                    var persistNoticeTxn=com.su2mc.SyncBridge.class.getDeclaredMethod("persistUndoNoticeDelta"); persistNoticeTxn.setAccessible(true);
+                    persistNoticeTxn.invoke(noticeBridge);
+                    epochNoticeField.set(noticeBridge,null);
+                    var loadNoticeTxn=com.su2mc.SyncBridge.class.getDeclaredMethod("loadUndoNotice"); loadNoticeTxn.setAccessible(true);
+                    loadNoticeTxn.invoke(noticeBridge);
+                    var restoredNotice=(com.google.gson.JsonObject)epochNoticeField.get(noticeBridge);
+                    check(restoredNotice!=null && restoredNotice.get("epoch").getAsInt()==3 && restoredNotice.get("undo_id").getAsString().equals("notice-1"),"undo notice lost original epoch");
+                    Files.deleteIfExists(noticeDir.resolve("su2mc-undo-notice.jsonl"));
+                    Files.delete(noticeDir);
                     Files.writeString(metadata,originalState); Files.writeString(undoLog,originalLog);
                     level.setBlockState(recoveredPos,net.minecraft.block.Blocks.AIR.getDefaultState(),3);
                     check(reloaded.canUndo(),"undo history did not survive reload");

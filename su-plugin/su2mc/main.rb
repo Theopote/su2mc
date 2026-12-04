@@ -11,7 +11,7 @@ require_relative 'incremental'
 module SU2MC
   METERS = 0.0254
   IDENTITY = Geom::Transformation.new
-  VERSION = '0.10.1'
+  VERSION = '0.10.2'
 
   class Changes < Sketchup::ModelObserver
     def onTransactionCommit(_model); SU2MC.changed; end
@@ -120,7 +120,7 @@ module SU2MC
         if @auto && @dirty && !@processing_job && !@busy && !@exporting && !@starting &&
             @model == Sketchup.active_model && Time.now >= (@retry_at || Time.at(0)) &&
             Time.now - (@last_change || Time.at(0)) >= 0.35
-          sync_now
+          sync_now(job: begin_sync_job(:automatic))
         end
       end
       load_stable_swatches
@@ -218,7 +218,7 @@ module SU2MC
       show_panel
       set_progress('正在提取模型')
       begin_sync_job(kind == :selection ? :manual_selection : :manual_full)
-      kind == :selection ? select_roots : sync_now
+      kind == :selection ? select_roots : sync_now(job: @sync_job)
     end
 
     def begin_sync_job(intent)
@@ -227,12 +227,6 @@ module SU2MC
 
     def clear_sync_job
       @sync_job = nil
-    end
-
-    def sync_job_clear_revoked?
-      job = @sync_job
-      return false unless job
-      %i[manual_full manual_selection].include?(job[:intent])
     end
 
     def set_progress(label, value = nil, total = nil)
@@ -527,9 +521,16 @@ module SU2MC
 
     def connect(&after)
       @connection_wanted = true
-      return if @busy || @exporting || @starting
-      request('/v1/status') do |data|
+      if @busy || @exporting || @starting
+        clear_sync_job if after
+        return
+      end
+      request('/v1/status', failure: proc { |_error|
+        clear_sync_job
+        report('服务响应失败，手动同步授权已取消；请重试。')
+      }) do |data|
         if data['core_version'] != VERSION
+          clear_sync_job
           @starting = true
           launch_service('UPGRADE')
           next
@@ -550,6 +551,7 @@ module SU2MC
         @candidate_count = data['candidate_count']
         binding = data['binding']
         if binding.nil?
+          clear_sync_job
           @minecraft_anchor = nil
           @session = nil; @pending = nil; @processing_job = nil; @tracking_import = false; @progress = nil
           @retry_at = Time.now + 2
@@ -611,27 +613,36 @@ module SU2MC
       @origin = [0.0, 0.0, 0.0]
       @color_hashes = {}; @mesh_hashes = {}; @instance_hashes = {}; @replace = true; @pending = nil
       changed
-      connect { sync_now }
+      job = @sync_job
+      connect { sync_now(job: job) }
     end
 
-    def sync_now
+    def sync_now(job: nil)
       return report('后台正在计算模型，请稍候。') if @processing_job
-      return report('正在处理，请稍候。') if @busy || @exporting
-      begin_sync_job(:automatic) unless @sync_job
+      if @busy || @exporting
+        clear_sync_job if job && job[:intent] != :automatic
+        return report('正在处理，请稍候。')
+      end
+      if job.nil?
+        begin_sync_job(:automatic)
+        job = @sync_job
+      else
+        @sync_job = job
+      end
       bind_model(Sketchup.active_model) unless @model
       unless @model == Sketchup.active_model
         clear_sync_job
         return report('同步暂停：请切回已绑定的 SketchUp 文档。')
       end
-      return connect { sync_now } unless @session
+      return connect { sync_now(job: job) } unless @session
       if @pending
+        # An older queued payload must not consume a fresh manual clear_revoked grant.
         clear_sync_job
         return send_pending
       end
       @exporting = true
       @dirty = false
       generation = @generation
-      job = @sync_job
       active_path = (@model.active_path || []).map(&:persistent_id)
       @export_model = @model
       @edit_inverse = @model.edit_transform.inverse
