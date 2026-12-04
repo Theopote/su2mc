@@ -1,3 +1,9 @@
+## 最新状态（2026-12-04 · Phase 1.4 最终收尾）
+
+- P1：`needsOwnershipRecovery` 要求 `batch==null`（活动批不再误入恢复清理）；`recover` 对 UNLOADED 调 `ensureImportChunk`，EXTERNALLY/AMBIGUOUS/NOT_EXECUTED 不阻塞；恢复完成后再 `/v1/bind`（`bindAfterRecovery`）；`applyPrepared` 执行前重验当前空气/owned；result WAL 失败保留 APPLIED/SKIPPED，仅经 `pendingResultWal` 重试持久化。
+- P2：身份不匹配 WAL 原子隔离为 `su2mc-batch.quarantine.<ts>.jsonl`；`BatchRecovery` 严格要求 result `state` 与 prepare `before_air`；`undoNotice` 期间禁止改参考点；撤销首次删块前先持久化 notice。
+- GameTest 生产链路覆盖：acceptBatch→tick 不进恢复、PREPARED 后玩家块不覆盖、result WAL 失败不二次 RELEASE、EXTERNALLY 不永久阻塞、恢复后 owned 认领、WAL 隔离与严格字段。
+
 ## 最新状态（2026-12-04 · Phase 1.4）
 
 - Phase 1.4 事务闭环：`replayBatchWal` 在 `recover` 前合并 `su2mc-batch.jsonl`；`applyTick` 按 `op_states` 扫描并用索引写 ACK；未完成所有权恢复时拒绝新批次；`undo_id` 内容不可变（Core fingerprint）；WAL 分组 `force`；撤销通知原子替换；CI GameTest 3 分钟硬超时并上传诊断。

@@ -233,6 +233,9 @@ public final class PanelGameTest implements FabricClientGameTest {
                     var manualAnchor=pos.add(5,0,0);
                     var prepare=com.su2mc.SyncBridge.class.getDeclaredMethod("prepareWorld",net.minecraft.server.MinecraftServer.class,java.util.UUID.class); prepare.setAccessible(true);
                     var playerId=server.getPlayerManager().getPlayerList().getFirst().getUuid();
+                    // Simulate Core ACK of undo notice so reference moves are allowed again.
+                    noticeField.set(bridge,null);
+                    Files.deleteIfExists(metadata.resolveSibling("su2mc-undo-notice.jsonl"));
                     bridge.setReferenceCoordinates(server,playerId,Integer.toString(manualAnchor.getX()),Integer.toString(manualAnchor.getY()),Integer.toString(manualAnchor.getZ()));
                     check(bridge.referenceAnchor().equals(manualAnchor),"manual reference coordinates were not applied");
                     bridge.toggleReferenceLock(server,playerId);
@@ -311,7 +314,8 @@ public final class PanelGameTest implements FabricClientGameTest {
                     pendingState.add("pending",recoveredBatch); Files.writeString(metadata,pendingState.toString());
                     var mismatchedRecovery=new com.su2mc.SyncBridge(); prepare.invoke(mismatchedRecovery,server,playerId);
                     checkpoint(mismatchedRecovery,(com.google.gson.JsonObject)recoveryPending.get(mismatchedRecovery));
-                    check(!com.google.gson.JsonParser.parseString(Files.readString(metadata)).getAsJsonObject().has("pending_recovered"),"unapplied pending operation was marked recovered");
+                    check(com.google.gson.JsonParser.parseString(Files.readString(metadata)).getAsJsonObject().get("pending_recovered").getAsBoolean(),"externally modified pending must finish without blocking");
+                    check(!((java.util.Map<?,?>)ownedField.get(mismatchedRecovery)).containsKey(recoveredPos),"mismatched pending must not claim player blocks");
                     // Same-material player build with eligible=false must never be claimed.
                     level.setBlockState(recoveredPos,net.minecraft.block.Blocks.STONE.getDefaultState(),3);
                     var playerBuildBatch=recoveredBatch.deepCopy();
@@ -353,6 +357,186 @@ public final class PanelGameTest implements FabricClientGameTest {
                     check(walPending.getAsJsonArray("op_states").get(2).getAsString().equals("WAITING_CHUNK"),"unmentioned index should stay WAITING");
                     var mismatch=com.su2mc.BatchRecovery.mergeWalIntoPending(walPending,java.util.List.of(com.google.gson.JsonParser.parseString("{\"type\":\"result\",\"batch_id\":\"other\",\"session_id\":\"s1\",\"index\":0,\"state\":\"APPLIED\",\"result\":\"ok\"}").getAsJsonObject()));
                     check(mismatch.identityMismatch,"mismatched WAL batch_id was not isolated");
+                    try {
+                        com.su2mc.BatchRecovery.mergeWalIntoPending(walPending,java.util.List.of(com.google.gson.JsonParser.parseString("{\"type\":\"result\",\"batch_id\":\"b1\",\"session_id\":\"s1\",\"index\":2,\"result\":\"ok\"}").getAsJsonObject()));
+                        throw new AssertionError("result WAL without state was accepted");
+                    } catch(IllegalArgumentException expected) {
+                        check(expected.getMessage().contains("state"),"strict result WAL did not require state");
+                    }
+                    try {
+                        com.su2mc.BatchRecovery.mergeWalIntoPending(walPending,java.util.List.of(com.google.gson.JsonParser.parseString("{\"type\":\"prepare\",\"batch_id\":\"b1\",\"session_id\":\"s1\",\"index\":2,\"before_block\":\"minecraft:air\",\"before_owned\":false}").getAsJsonObject()));
+                        throw new AssertionError("prepare WAL without before_air was accepted");
+                    } catch(IllegalArgumentException expected) {
+                        check(expected.getMessage().contains("before_"),"strict prepare WAL did not require before_air");
+                    }
+                    // Production lifecycle: active batch must never enter ownership recovery cleanup.
+                    var lifeBridge=new com.su2mc.SyncBridge();
+                    var lifeLevel=com.su2mc.SyncBridge.class.getDeclaredField("level"); lifeLevel.setAccessible(true); lifeLevel.set(lifeBridge,level);
+                    var lifeSession=com.su2mc.SyncBridge.class.getDeclaredField("session"); lifeSession.setAccessible(true); lifeSession.set(lifeBridge,"life-session");
+                    Path lifeDir=Files.createTempDirectory("su2mc-life-");
+                    Path lifeState=lifeDir.resolve("su2mc-state.json");
+                    var lifeStateField=com.su2mc.SyncBridge.class.getDeclaredField("stateFile"); lifeStateField.setAccessible(true); lifeStateField.set(lifeBridge,lifeState);
+                    var lifeServer=com.su2mc.SyncBridge.class.getDeclaredField("server"); lifeServer.setAccessible(true); lifeServer.set(lifeBridge,server);
+                    var lifeAnchor=com.su2mc.SyncBridge.class.getDeclaredField("anchor"); lifeAnchor.setAccessible(true); lifeAnchor.set(lifeBridge,pos);
+                    var lifeWorldId=com.su2mc.SyncBridge.class.getDeclaredField("worldId"); lifeWorldId.setAccessible(true); lifeWorldId.set(lifeBridge,"life-world");
+                    var lifeLoaded=com.su2mc.SyncBridge.class.getDeclaredField("worldLoaded"); lifeLoaded.setAccessible(true); lifeLoaded.set(lifeBridge,true);
+                    var lifePos=pos.add(8,0,0);
+                    level.setBlockState(lifePos,net.minecraft.block.Blocks.AIR.getDefaultState(),3);
+                    var lifeOp=new com.google.gson.JsonObject();
+                    var lifeCoords=new com.google.gson.JsonArray(); lifeCoords.add(lifePos.getX()); lifeCoords.add(lifePos.getY()); lifeCoords.add(lifePos.getZ());
+                    lifeOp.add("pos",lifeCoords); lifeOp.addProperty("op","set"); lifeOp.addProperty("block","minecraft:white_concrete");
+                    var lifeBatch=new com.google.gson.JsonObject();
+                    lifeBatch.addProperty("type","batch"); lifeBatch.addProperty("session_id","life-session");
+                    lifeBatch.addProperty("batch_id","life-batch"); lifeBatch.addProperty("revision",1);
+                    var lifeOps=new com.google.gson.JsonArray(); lifeOps.add(lifeOp); lifeBatch.add("operations",lifeOps);
+                    var acceptLife=com.su2mc.SyncBridge.class.getDeclaredMethod("acceptBatch",com.google.gson.JsonObject.class); acceptLife.setAccessible(true);
+                    check((boolean)acceptLife.invoke(lifeBridge,lifeBatch),"lifecycle acceptBatch failed");
+                    var needsRecovery=com.su2mc.SyncBridge.class.getDeclaredMethod("needsOwnershipRecovery"); needsRecovery.setAccessible(true);
+                    check(!(boolean)needsRecovery.invoke(lifeBridge),"active batch incorrectly needs ownership recovery");
+                    var lifePending=com.su2mc.SyncBridge.class.getDeclaredField("pendingBatch"); lifePending.setAccessible(true);
+                    var pendingSnapshot=((com.google.gson.JsonObject)lifePending.get(lifeBridge)).deepCopy();
+                    var recoverTick=com.su2mc.SyncBridge.class.getDeclaredMethod("recoverOwnershipTick"); recoverTick.setAccessible(true);
+                    recoverTick.invoke(lifeBridge);
+                    check(lifePending.get(lifeBridge)!=null && ((com.google.gson.JsonObject)lifePending.get(lifeBridge)).get("batch_id").getAsString().equals("life-batch"),"active pending snapshot was cleared by recovery");
+                    check(pendingSnapshot.getAsJsonArray("op_states").size()==((com.google.gson.JsonObject)lifePending.get(lifeBridge)).getAsJsonArray("op_states").size(),"recovery mutated active pending op_states");
+                    var lifeApply=com.su2mc.SyncBridge.class.getDeclaredMethod("applyTick"); lifeApply.setAccessible(true);
+                    var lifeBatchField=com.su2mc.SyncBridge.class.getDeclaredField("batch"); lifeBatchField.setAccessible(true);
+                    var lifeAckField=com.su2mc.SyncBridge.class.getDeclaredField("ack"); lifeAckField.setAccessible(true);
+                    var lifeResultsField=com.su2mc.SyncBridge.class.getDeclaredField("results"); lifeResultsField.setAccessible(true);
+                    var lifeConnectedField=com.su2mc.SyncBridge.class.getDeclaredField("connected"); lifeConnectedField.setAccessible(true);
+                    var lifeBusyField=com.su2mc.SyncBridge.class.getDeclaredField("busy"); lifeBusyField.setAccessible(true);
+                    // Force prepare-only: mark PREPARED without applying, then player places, then applyTick must skip.
+                    var preparedOnly=(com.google.gson.JsonObject)lifeBatchField.get(lifeBridge);
+                    preparedOnly.getAsJsonArray("op_states").set(0,new com.google.gson.JsonPrimitive("PREPARED"));
+                    preparedOnly.getAsJsonArray("before_blocks").set(0,new com.google.gson.JsonPrimitive("minecraft:air"));
+                    preparedOnly.getAsJsonArray("before_owned").set(0,new com.google.gson.JsonPrimitive(false));
+                    preparedOnly.getAsJsonArray("before_air").set(0,new com.google.gson.JsonPrimitive(true));
+                    lifeAckField.set(lifeBridge,null);
+                    level.setBlockState(lifePos,net.minecraft.block.Blocks.DIRT.getDefaultState(),3);
+                    lifeApply.invoke(lifeBridge);
+                    check(level.getBlockState(lifePos).isOf(net.minecraft.block.Blocks.DIRT),"PREPARED tick overwrote a player block");
+                    check(((com.google.gson.JsonObject)lifeBatchField.get(lifeBridge)).getAsJsonArray("op_states").get(0).getAsString().equals("SKIPPED_EXISTING"),"player block conflict was not skipped");
+                    // Result WAL retry queue must not re-execute RELEASE.
+                    var releasePos=pos.add(9,0,0);
+                    level.setBlockState(releasePos,net.minecraft.block.Blocks.STONE.getDefaultState(),3);
+                    var lifeOwnedField=com.su2mc.SyncBridge.class.getDeclaredField("owned"); lifeOwnedField.setAccessible(true);
+                    @SuppressWarnings("unchecked")
+                    var lifeOwned=(java.util.Map<net.minecraft.util.math.BlockPos,String>)lifeOwnedField.get(lifeBridge);
+                    lifeOwned.put(releasePos,"minecraft:stone");
+                    var releaseOp=new com.google.gson.JsonObject();
+                    var releaseCoords=new com.google.gson.JsonArray(); releaseCoords.add(releasePos.getX()); releaseCoords.add(releasePos.getY()); releaseCoords.add(releasePos.getZ());
+                    releaseOp.add("pos",releaseCoords); releaseOp.addProperty("op","release");
+                    var releaseBatch=new com.google.gson.JsonObject();
+                    releaseBatch.addProperty("type","batch"); releaseBatch.addProperty("session_id","life-session");
+                    releaseBatch.addProperty("batch_id","life-release"); releaseBatch.addProperty("revision",2);
+                    var releaseOps=new com.google.gson.JsonArray(); releaseOps.add(releaseOp); releaseBatch.add("operations",releaseOps);
+                    acceptLife.invoke(lifeBridge,releaseBatch);
+                    lifeApply.invoke(lifeBridge);
+                    lifeApply.invoke(lifeBridge);
+                    var releaseBatchObj=(com.google.gson.JsonObject)lifeBatchField.get(lifeBridge);
+                    check((releaseBatchObj!=null && (releaseBatchObj.getAsJsonArray("op_states").get(0).getAsString().equals("APPLIED") || releaseBatchObj.getAsJsonArray("op_states").get(0).getAsString().equals("COMMITTED"))) || lifeAckField.get(lifeBridge)!=null,"release lifecycle did not apply");
+                    check(level.getBlockState(releasePos).isAir(),"release did not clear owned stone");
+                    var pendingWalField=com.su2mc.SyncBridge.class.getDeclaredField("pendingResultWal"); pendingWalField.setAccessible(true);
+                    @SuppressWarnings("unchecked")
+                    var pendingWal=(java.util.List<com.google.gson.JsonObject>)pendingWalField.get(lifeBridge);
+                    var queued=new com.google.gson.JsonObject();
+                    queued.addProperty("type","result"); queued.addProperty("batch_id","life-release");
+                    queued.addProperty("session_id","life-session"); queued.addProperty("index",0);
+                    queued.addProperty("state","APPLIED"); queued.addProperty("result","ok");
+                    pendingWal.add(queued);
+                    // Force WAL parent to a file so append fails; memory state must stay APPLIED.
+                    Path walTrap=lifeDir.resolve("wal-trap");
+                    Files.writeString(walTrap,"not-a-directory");
+                    lifeStateField.set(lifeBridge,walTrap.resolve("su2mc-state.json"));
+                    var pausedField=com.su2mc.SyncBridge.class.getDeclaredField("paused"); pausedField.setAccessible(true);
+                    pausedField.set(lifeBridge,false);
+                    {
+                        var restoreBatch=releaseBatch.deepCopy();
+                        var restoreStates=new com.google.gson.JsonArray(); restoreStates.add("APPLIED");
+                        restoreBatch.add("op_states",restoreStates);
+                        var beforeBlocks=new com.google.gson.JsonArray(); beforeBlocks.add("minecraft:stone");
+                        var beforeOwned=new com.google.gson.JsonArray(); beforeOwned.add(true);
+                        var beforeAir=new com.google.gson.JsonArray(); beforeAir.add(false);
+                        restoreBatch.add("before_blocks",beforeBlocks); restoreBatch.add("before_owned",beforeOwned); restoreBatch.add("before_air",beforeAir);
+                        lifeBatchField.set(lifeBridge,restoreBatch);
+                        var results=new com.google.gson.JsonArray(); results.add("ok"); lifeResultsField.set(lifeBridge,results);
+                        lifeAckField.set(lifeBridge,null);
+                    }
+                    level.setBlockState(releasePos,net.minecraft.block.Blocks.STONE.getDefaultState(),3); // player rebuild must not be released again
+                    lifeOwned.put(releasePos,"minecraft:stone");
+                    lifeApply.invoke(lifeBridge);
+                    check((boolean)pausedField.get(lifeBridge),"result WAL failure did not pause");
+                    check(level.getBlockState(releasePos).isOf(net.minecraft.block.Blocks.STONE),"RELEASE re-executed after result WAL failure");
+                    check(((com.google.gson.JsonObject)lifeBatchField.get(lifeBridge)).getAsJsonArray("op_states").get(0).getAsString().equals("APPLIED"),"APPLIED was rolled back to PREPARED after WAL failure");
+                    lifeStateField.set(lifeBridge,lifeState);
+                    pausedField.set(lifeBridge,false);
+                    lifeApply.invoke(lifeBridge);
+                    check(pendingWal.isEmpty(),"pending result WAL was not retried");
+                    // Quarantine identity-mismatched WAL.
+                    lifeStateField.set(lifeBridge,lifeState);
+                    Path lifeWal=lifeDir.resolve("su2mc-batch.jsonl");
+                    Files.writeString(lifeWal,"{\"type\":\"result\",\"batch_id\":\"other\",\"session_id\":\"life-session\",\"index\":0,\"state\":\"APPLIED\",\"result\":\"ok\"}\n");
+                    var replay=com.su2mc.SyncBridge.class.getDeclaredMethod("replayBatchWal",com.google.gson.JsonObject.class); replay.setAccessible(true);
+                    var quarantinePending=new com.google.gson.JsonObject();
+                    quarantinePending.addProperty("batch_id","life-batch"); quarantinePending.addProperty("session_id","life-session");
+                    quarantinePending.add("operations",lifeOps.deepCopy());
+                    var qStates=new com.google.gson.JsonArray(); qStates.add("WAITING_CHUNK"); quarantinePending.add("op_states",qStates);
+                    replay.invoke(lifeBridge,quarantinePending);
+                    check(!Files.exists(lifeWal),"mismatched WAL was not quarantined away from active path");
+                    try(var stream=Files.list(lifeDir)) {
+                        check(stream.anyMatch(p->p.getFileName().toString().startsWith("su2mc-batch.quarantine.")),"quarantine file missing");
+                    }
+                    // Modern EXTERNALLY_MODIFIED must not block recovery completion.
+                    var extPos=pos.add(10,0,0);
+                    level.setBlockState(extPos,net.minecraft.block.Blocks.DIRT.getDefaultState(),3);
+                    var extOp=new com.google.gson.JsonObject();
+                    var extCoords=new com.google.gson.JsonArray(); extCoords.add(extPos.getX()); extCoords.add(extPos.getY()); extCoords.add(extPos.getZ());
+                    extOp.add("pos",extCoords); extOp.addProperty("op","set"); extOp.addProperty("block","minecraft:stone");
+                    var extPending=new com.google.gson.JsonObject();
+                    extPending.addProperty("session_id","life-session"); extPending.addProperty("revision",3);
+                    extPending.addProperty("batch_id","ext-batch"); extPending.addProperty("undo_tracking",true);
+                    var extOps=new com.google.gson.JsonArray(); extOps.add(extOp); extPending.add("operations",extOps);
+                    var extStates=new com.google.gson.JsonArray(); extStates.add("APPLIED"); extPending.add("op_states",extStates);
+                    var extAir=new com.google.gson.JsonArray(); extAir.add(true); extPending.add("before_air",extAir);
+                    var recoverMethod=com.su2mc.SyncBridge.class.getDeclaredMethod("recover",com.google.gson.JsonObject.class); recoverMethod.setAccessible(true);
+                    check((boolean)recoverMethod.invoke(lifeBridge,extPending),"EXTERNALLY_MODIFIED blocked recovery");
+                    check(!lifeOwned.containsKey(extPos),"EXTERNALLY_MODIFIED claimed a player block");
+                    // Bind-after-recovery path records final owned after claim.
+                    var claimPos=pos.add(11,0,0);
+                    level.setBlockState(claimPos,net.minecraft.block.Blocks.STONE.getDefaultState(),3);
+                    var claimOp=extOp.deepCopy();
+                    claimOp.getAsJsonArray("pos").set(0,new com.google.gson.JsonPrimitive(claimPos.getX()));
+                    claimOp.getAsJsonArray("pos").set(1,new com.google.gson.JsonPrimitive(claimPos.getY()));
+                    claimOp.getAsJsonArray("pos").set(2,new com.google.gson.JsonPrimitive(claimPos.getZ()));
+                    var claimPending=extPending.deepCopy();
+                    claimPending.addProperty("batch_id","claim-batch");
+                    var claimOps=new com.google.gson.JsonArray(); claimOps.add(claimOp); claimPending.add("operations",claimOps);
+                    check((boolean)recoverMethod.invoke(lifeBridge,claimPending),"verified claim recovery failed");
+                    check(lifeOwned.containsKey(claimPos),"verified recovery did not claim owned block");
+                    var bindAfter=com.su2mc.SyncBridge.class.getDeclaredField("bindAfterRecovery"); bindAfter.setAccessible(true);
+                    bindAfter.set(lifeBridge,true);
+                    lifePending.set(lifeBridge,claimPending);
+                    var pendingRecoveredLife=com.su2mc.SyncBridge.class.getDeclaredField("pendingRecovered"); pendingRecoveredLife.setAccessible(true);
+                    pendingRecoveredLife.set(lifeBridge,false);
+                    lifeBatchField.set(lifeBridge,null);
+                    lifeConnectedField.set(lifeBridge,false);
+                    lifeBusyField.set(lifeBridge,false);
+                    // Without a live core, recoverOwnershipTick still finishes and attempts bind.
+                    recoverTick.invoke(lifeBridge);
+                    check((boolean)pendingRecoveredLife.get(lifeBridge) || lifePending.get(lifeBridge)==null,"bind-after recovery did not complete");
+                    try(var walk=Files.walk(lifeDir)) {
+                        walk.sorted(java.util.Comparator.reverseOrder()).forEach(p->{ try { Files.deleteIfExists(p); } catch(Exception ignored) {} });
+                    }
+                    // Undo notice must block reference moves.
+                    var noticeBlock=new com.su2mc.SyncBridge();
+                    lifeLevel.set(noticeBlock,level); lifeServer.set(noticeBlock,server); lifeStateField.set(noticeBlock,metadata);
+                    lifeAnchor.set(noticeBlock,manualAnchor); lifeWorldId.set(noticeBlock,"undo-test"); lifeLoaded.set(noticeBlock,true);
+                    var noticeFieldLife=com.su2mc.SyncBridge.class.getDeclaredField("undoNotice"); noticeFieldLife.setAccessible(true);
+                    var blockingNotice=new com.google.gson.JsonObject(); blockingNotice.add("positions",new com.google.gson.JsonArray());
+                    noticeFieldLife.set(noticeBlock,blockingNotice);
+                    noticeBlock.setReferenceCoordinates(server,playerId,Integer.toString(pos.getX()),Integer.toString(pos.getY()),Integer.toString(pos.getZ()));
+                    check(noticeBlock.referenceAnchor().equals(manualAnchor),"undo notice did not block reference move");
+                    check(noticeBlock.status().contains("撤销"),"undo notice block did not surface status");
                     // Undo notice crash recovery must keep the original epoch.
                     var noticeBridge=new com.su2mc.SyncBridge();
                     var noticeState=com.su2mc.SyncBridge.class.getDeclaredField("stateFile"); noticeState.setAccessible(true);

@@ -11,6 +11,7 @@ import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 
 /**
  * Pure helpers for batch recovery ownership decisions and WAL merge.
@@ -40,6 +41,9 @@ public final class BatchRecovery {
         }
     }
 
+    private static final Set<String> RESULT_STATES = Set.of(
+            "APPLIED", "COMMITTED", "SKIPPED_EXISTING");
+
     private BatchRecovery() {}
 
     public static ClaimResult classifySet(String opState, boolean chunkLoaded, boolean beforeAir, boolean currentMatchesTarget) {
@@ -66,10 +70,12 @@ public final class BatchRecovery {
         return result == ClaimResult.VERIFIED;
     }
 
+    /** Terminal verification outcomes that must not block the sync loop. */
     public static boolean recoveryComplete(ClaimResult result) {
         return result == ClaimResult.VERIFIED
                 || result == ClaimResult.NOT_EXECUTED
-                || result == ClaimResult.AMBIGUOUS;
+                || result == ClaimResult.AMBIGUOUS
+                || result == ClaimResult.EXTERNALLY_MODIFIED;
     }
 
     public static boolean mayClaimLegacyEligible(boolean wasEligible, boolean currentMatchesTarget) {
@@ -105,6 +111,7 @@ public final class BatchRecovery {
     /**
      * Last-write-wins per (type,index). Validates batch/session identity against pending when present.
      * Mutates pending op_states / before_* in place when identity matches.
+     * Incomplete execution evidence is rejected — never defaulted to APPLIED.
      */
     public static WalMerge mergeWalIntoPending(JsonObject pending, List<JsonObject> rows) {
         if (rows == null || rows.isEmpty())
@@ -132,6 +139,24 @@ public final class BatchRecovery {
             String type = row.get("type").getAsString();
             if (!"prepare".equals(type) && !"result".equals(type))
                 throw new IllegalArgumentException("Unknown WAL type: " + type);
+            if ("prepare".equals(type)) {
+                if (!row.has("before_air") || !row.has("before_block") || !row.has("before_owned"))
+                    throw new IllegalArgumentException("prepare WAL missing before_* evidence at " + index);
+            } else {
+                if (!row.has("state") || !row.has("result"))
+                    throw new IllegalArgumentException("result WAL missing state/result at " + index);
+                String state = row.get("state").getAsString();
+                if (!RESULT_STATES.contains(state))
+                    throw new IllegalArgumentException("result WAL illegal state at " + index + ": " + state);
+                String result = row.get("result").getAsString();
+                if ("APPLIED".equals(state) || "COMMITTED".equals(state)) {
+                    if (!"ok".equals(result))
+                        throw new IllegalArgumentException("result WAL state/result mismatch at " + index);
+                } else if ("SKIPPED_EXISTING".equals(state)) {
+                    if (!("conflict".equals(result) || "skipped".equals(result)))
+                        throw new IllegalArgumentException("result WAL state/result mismatch at " + index);
+                }
+            }
             latest.put(type + ":" + index, row);
         }
 
@@ -146,13 +171,12 @@ public final class BatchRecovery {
             String type = row.get("type").getAsString();
             if ("prepare".equals(type)) {
                 states.set(index, new JsonPrimitive("PREPARED"));
-                if (row.has("before_block")) beforeBlocks.set(index, new JsonPrimitive(row.get("before_block").getAsString()));
-                if (row.has("before_owned")) beforeOwned.set(index, new JsonPrimitive(row.get("before_owned").getAsBoolean()));
-                if (row.has("before_air")) beforeAir.set(index, new JsonPrimitive(row.get("before_air").getAsBoolean()));
+                beforeBlocks.set(index, new JsonPrimitive(row.get("before_block").getAsString()));
+                beforeOwned.set(index, new JsonPrimitive(row.get("before_owned").getAsBoolean()));
+                beforeAir.set(index, new JsonPrimitive(row.get("before_air").getAsBoolean()));
                 prepares++;
             } else {
-                String state = row.has("state") ? row.get("state").getAsString() : "APPLIED";
-                states.set(index, new JsonPrimitive(state));
+                states.set(index, new JsonPrimitive(row.get("state").getAsString()));
                 results++;
             }
         }
