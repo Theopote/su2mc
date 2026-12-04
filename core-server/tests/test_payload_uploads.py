@@ -3,13 +3,14 @@ import http.client
 import json
 import tempfile
 import threading
+import time
 import unittest
 import urllib.request
 from http.server import ThreadingHTTPServer
 from pathlib import Path
 
-from su2mc_core.engine import Engine
-from su2mc_core.payload_uploads import PayloadUploads, MAX_PAYLOAD_BYTES
+from su2mc_core.engine import Conflict, Engine
+from su2mc_core.payload_uploads import PayloadUploads, MAX_PAYLOAD_BYTES, PAYLOAD_TTL_SECONDS
 from su2mc_core.server import MAX_BODY, handler_factory
 
 
@@ -181,6 +182,113 @@ class PayloadUploadTests(unittest.TestCase):
             thread.join(timeout=5)
             server.RequestHandlerClass.uploads.close()
             server.RequestHandlerClass.payloads.close()
+
+    def test_bind_new_session_while_core_has_old_session(self):
+        self.engine.bind({
+            "session_id": "session-a",
+            "world_id": "w",
+            "dimension": "minecraft:overworld",
+            "anchor": [0, 80, 0],
+            "owned": owned_entries(1),
+        })
+        owned = owned_entries(4)
+        text = json.dumps(owned, separators=(",", ":"))
+        mid = len(text) // 2
+        self.payloads.part({
+            "session_id": "session-b", "request_id": "rebind", "kind": "bind", "index": 0, "text": text[:mid],
+        })
+        self.payloads.part({
+            "session_id": "session-b", "request_id": "rebind", "kind": "bind", "index": 1, "text": text[mid:],
+        })
+        status = self.payloads.commit_bind({
+            "session_id": "session-b",
+            "request_id": "rebind",
+            "parts": 2,
+            "world_id": "w",
+            "dimension": "minecraft:overworld",
+            "anchor": [0, 80, 0],
+        })
+        self.assertEqual(self.engine.binding["session_id"], "session-b")
+        self.assertEqual(len(self.engine.acknowledged), 4)
+        self.assertIn("pending", status)
+
+    def test_commit_receipt_replays_after_staging_cleared(self):
+        owned = owned_entries(2)
+        text = json.dumps(owned, separators=(",", ":"))
+        self.payloads.part({
+            "session_id": "s1", "request_id": "recv", "kind": "bind", "index": 0, "text": text,
+        })
+        commit = {
+            "session_id": "s1",
+            "request_id": "recv",
+            "parts": 1,
+            "world_id": "w",
+            "dimension": "minecraft:overworld",
+            "anchor": [0, 80, 0],
+        }
+        first = self.payloads.commit_bind(commit)
+        second = self.payloads.commit_bind(commit)
+        self.assertEqual(first, second)
+        self.assertEqual(self.engine.binding["session_id"], "s1")
+        with self.assertRaises(Conflict):
+            self.payloads.commit_bind({**commit, "anchor": [1, 80, 0]})
+
+    def test_stale_bind_upload_rejected_after_newer_bind(self):
+        text_a = json.dumps(owned_entries(2), separators=(",", ":"))
+        self.payloads.part({
+            "session_id": "old", "request_id": "stale", "kind": "bind", "index": 0, "text": text_a,
+        })
+        # Complete a newer bind before the stale staging commits.
+        text_b = json.dumps(owned_entries(3), separators=(",", ":"))
+        self.payloads.part({
+            "session_id": "new", "request_id": "fresh", "kind": "bind", "index": 0, "text": text_b,
+        })
+        self.payloads.commit_bind({
+            "session_id": "new",
+            "request_id": "fresh",
+            "parts": 1,
+            "world_id": "w",
+            "dimension": "minecraft:overworld",
+            "anchor": [0, 80, 0],
+        })
+        # Re-stage the abandoned upload under the old request after generation bump.
+        self.payloads.part({
+            "session_id": "old", "request_id": "stale2", "kind": "bind", "index": 0, "text": text_a,
+        })
+        # Manually mark staging as from a prior generation.
+        self.payloads.staging_bind_generation = self.payloads.bind_generation - 1
+        with self.assertRaises(Conflict):
+            self.payloads.commit_bind({
+                "session_id": "old",
+                "request_id": "stale2",
+                "parts": 1,
+                "world_id": "w",
+                "dimension": "minecraft:overworld",
+                "anchor": [0, 80, 0],
+            })
+
+    def test_expired_staging_requires_resend_from_zero(self):
+        text = json.dumps(owned_entries(2), separators=(",", ":"))
+        self.payloads.part({
+            "session_id": "s1", "request_id": "ttl", "kind": "bind", "index": 0, "text": text[:10],
+        })
+        self.payloads.last_activity = time.monotonic() - PAYLOAD_TTL_SECONDS - 1
+        with self.assertRaises(Conflict):
+            self.payloads.part({
+                "session_id": "s1", "request_id": "ttl", "kind": "bind", "index": 1, "text": text[10:],
+            })
+        self.payloads.part({
+            "session_id": "s1", "request_id": "ttl", "kind": "bind", "index": 0, "text": text,
+        })
+        status = self.payloads.commit_bind({
+            "session_id": "s1",
+            "request_id": "ttl",
+            "parts": 1,
+            "world_id": "w",
+            "dimension": "minecraft:overworld",
+            "anchor": [0, 80, 0],
+        })
+        self.assertIn("pending", status)
 
 
 if __name__ == "__main__":

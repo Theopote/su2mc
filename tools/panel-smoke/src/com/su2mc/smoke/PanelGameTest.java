@@ -734,7 +734,9 @@ public final class PanelGameTest implements FabricClientGameTest {
             var heartbeats=new java.util.concurrent.atomic.AtomicInteger();
             var bindHits=new java.util.concurrent.atomic.AtomicInteger();
             var undoHits=new java.util.concurrent.atomic.AtomicInteger();
+            var undoCommitHits=new java.util.concurrent.atomic.AtomicInteger();
             var payloadParts=new java.util.concurrent.atomic.AtomicInteger();
+            var payloadPartFails=new java.util.concurrent.atomic.AtomicInteger();
             var bindCommits=new java.util.concurrent.atomic.AtomicInteger();
             com.sun.net.httpserver.HttpServer peer;
             try {
@@ -764,11 +766,25 @@ public final class PanelGameTest implements FabricClientGameTest {
                     exchange.sendResponseHeaders(400,err.length);
                     try(var output=exchange.getResponseBody()) { output.write(err); }
                 });
+                peer.createContext("/v1/undo/commit",exchange->{
+                    undoCommitHits.incrementAndGet(); exchange.getRequestBody().readAllBytes();
+                    byte[] err="{\"error\":\"epoch is ahead of core\"}".getBytes(java.nio.charset.StandardCharsets.UTF_8);
+                    exchange.sendResponseHeaders(400,err.length);
+                    try(var output=exchange.getResponseBody()) { output.write(err); }
+                });
                 peer.createContext("/v1/payload/part",exchange->{
-                    payloadParts.incrementAndGet(); exchange.getRequestBody().readAllBytes();
-                    byte[] body="{\"received\":0,\"kind\":\"bind\"}".getBytes(java.nio.charset.StandardCharsets.UTF_8);
-                    exchange.sendResponseHeaders(200,body.length);
-                    try(var output=exchange.getResponseBody()) { output.write(body); }
+                    int n=payloadParts.incrementAndGet(); exchange.getRequestBody().readAllBytes();
+                    // First part attempt fails once so tick must resume the same index.
+                    if(n==1) {
+                        payloadPartFails.incrementAndGet();
+                        byte[] err="{\"error\":\"transient part failure\"}".getBytes(java.nio.charset.StandardCharsets.UTF_8);
+                        exchange.sendResponseHeaders(500,err.length);
+                        try(var output=exchange.getResponseBody()) { output.write(err); }
+                    } else {
+                        byte[] body="{\"received\":0,\"kind\":\"bind\"}".getBytes(java.nio.charset.StandardCharsets.UTF_8);
+                        exchange.sendResponseHeaders(200,body.length);
+                        try(var output=exchange.getResponseBody()) { output.write(body); }
+                    }
                 });
                 peer.createContext("/v1/bind/commit",exchange->{
                     bindCommits.incrementAndGet(); exchange.getRequestBody().readAllBytes();
@@ -930,12 +946,122 @@ public final class PanelGameTest implements FabricClientGameTest {
                     start.invoke(bridge,"bind","[{\"pos\":[0,80,0],\"block\":\"minecraft:stone\"}]",commit);
                     distant[0]=bridge;
                 });
+                // First part fails with 500; tick-driven retry must continue the same upload.
+                waitForServer(c,world.getServer(),server->payloadPartFails.get()>=1 && !busy(distant[0]),100);
+                world.getServer().runOnServer(server->{
+                    var nextPoll=com.su2mc.SyncBridge.class.getDeclaredField("nextPoll"); nextPoll.setAccessible(true);
+                    nextPoll.set(distant[0],0L);
+                    distant[0].tick(server);
+                });
                 waitForServer(c,world.getServer(),server->bindCommits.get()>=1 && !busy(distant[0]),100);
                 world.getServer().runOnServer(server->{
-                    check(payloadParts.get()>=1,"segmented bind skipped payload parts");
+                    check(payloadPartFails.get()>=1,"segmented bind did not observe a mid-flight part failure");
+                    check(payloadParts.get()>=2,"tick did not retry payload part after failure");
                     check(bindCommits.get()>=1,"segmented bind did not commit");
                     var connectedField=com.su2mc.SyncBridge.class.getDeclaredField("connected"); connectedField.setAccessible(true);
                     check((boolean)connectedField.get(distant[0]),"segmented bind did not mark connected");
+                });
+                // Segmented undo commit 400 epoch-ahead uses the same failure handler as direct undo.
+                world.getServer().runOnServer(server->{
+                    var bridge=new com.su2mc.SyncBridge();
+                    Path segUndoDir;
+                    try { segUndoDir=Files.createTempDirectory("su2mc-seg-undo-"); }
+                    catch(java.io.IOException e) { throw new RuntimeException(e); }
+                    for(String name:new String[]{"server","level","port","token","session","worldId","anchor","stateFile","worldLoaded","connected","busy","paused","nextPoll"}) {
+                        var f=com.su2mc.SyncBridge.class.getDeclaredField(name); f.setAccessible(true);
+                        f.set(bridge,switch(name) {
+                            case "server" -> server;
+                            case "level" -> server.getOverworld();
+                            case "port" -> peer.getAddress().getPort();
+                            case "token" -> "test";
+                            case "session" -> "seg-undo";
+                            case "worldId" -> "seg-undo-world";
+                            case "anchor" -> far[0];
+                            case "stateFile" -> segUndoDir.resolve("su2mc-state.json");
+                            case "worldLoaded","connected" -> true;
+                            case "busy","paused" -> false;
+                            default -> 0L;
+                        });
+                    }
+                    var notice=new com.google.gson.JsonObject();
+                    notice.addProperty("undo_id","seg-epoch"); notice.addProperty("epoch",9);
+                    var noticePos=new com.google.gson.JsonArray();
+                    var coord=new com.google.gson.JsonArray(); coord.add(4); coord.add(5); coord.add(6); noticePos.add(coord);
+                    notice.add("positions",noticePos);
+                    var payloadUndo=com.su2mc.SyncBridge.class.getDeclaredField("payloadUndoNotice"); payloadUndo.setAccessible(true);
+                    payloadUndo.set(bridge,notice);
+                    var commit=new com.google.gson.JsonObject();
+                    commit.addProperty("undo_id","seg-epoch"); commit.addProperty("epoch",9);
+                    // Force commit path (no parts left) so /v1/undo/commit is hit.
+                    var partsField=com.su2mc.SyncBridge.class.getDeclaredField("payloadParts"); partsField.setAccessible(true);
+                    partsField.set(bridge,java.util.List.of());
+                    var idx=com.su2mc.SyncBridge.class.getDeclaredField("payloadPartIndex"); idx.setAccessible(true); idx.set(bridge,0);
+                    var kind=com.su2mc.SyncBridge.class.getDeclaredField("payloadKind"); kind.setAccessible(true); kind.set(bridge,"undo");
+                    var req=com.su2mc.SyncBridge.class.getDeclaredField("payloadRequestId"); req.setAccessible(true); req.set(bridge,"seg-undo-req");
+                    var commitField=com.su2mc.SyncBridge.class.getDeclaredField("payloadCommit"); commitField.setAccessible(true); commitField.set(bridge,commit);
+                    var send=com.su2mc.SyncBridge.class.getDeclaredMethod("sendNextPayloadPart"); send.setAccessible(true);
+                    send.invoke(bridge);
+                    distant[0]=bridge;
+                });
+                waitForServer(c,world.getServer(),server->undoCommitHits.get()>=1 && !busy(distant[0]),100);
+                world.getServer().runOnServer(server->{
+                    var noticeField=com.su2mc.SyncBridge.class.getDeclaredField("undoNotice"); noticeField.setAccessible(true);
+                    var notice=(com.google.gson.JsonObject)noticeField.get(distant[0]);
+                    var epochResync=com.su2mc.SyncBridge.class.getDeclaredField("undoEpochResync"); epochResync.setAccessible(true);
+                    check(notice!=null && notice.get("undo_id").getAsString().equals("seg-epoch"),"segmented undo epoch-ahead cleared notice");
+                    check((boolean)epochResync.get(distant[0]),"segmented undo epoch-ahead did not set undoEpochResync");
+                });
+                // Unconfirmed journal restored when snapshot lacks undo_notice.
+                world.getServer().runOnServer(server->{
+                    var bridge=new com.su2mc.SyncBridge();
+                    Path orphanDir;
+                    try {
+                        orphanDir=Files.createTempDirectory("su2mc-orphan-notice-");
+                        Path state=orphanDir.resolve("su2mc-state.json");
+                        Files.writeString(state,"{\"world_id\":\"o\",\"dimension\":\"minecraft:overworld\",\"anchor\":[0,80,0],\"owned\":[],\"paused\":false,\"anchor_locked\":false,\"last_confirmed_undo_id\":\"old-id\"}");
+                        Files.writeString(orphanDir.resolve("su2mc-undo-notice.jsonl"),
+                                "{\"undo_id\":\"fresh-id\",\"epoch\":1,\"positions\":[[1,2,3]]}\n");
+                        var stateField=com.su2mc.SyncBridge.class.getDeclaredField("stateFile"); stateField.setAccessible(true);
+                        stateField.set(bridge,state);
+                        var confirmed=com.su2mc.SyncBridge.class.getDeclaredField("lastConfirmedUndoId"); confirmed.setAccessible(true);
+                        confirmed.set(bridge,"old-id");
+                        var load=com.su2mc.SyncBridge.class.getDeclaredMethod("loadUndoNotice",boolean.class); load.setAccessible(true);
+                        load.invoke(bridge,false);
+                        var noticeField=com.su2mc.SyncBridge.class.getDeclaredField("undoNotice"); noticeField.setAccessible(true);
+                        var notice=(com.google.gson.JsonObject)noticeField.get(bridge);
+                        check(notice!=null && notice.get("undo_id").getAsString().equals("fresh-id"),"unconfirmed undo journal was not restored");
+                    } catch(Exception e) { throw new RuntimeException(e); }
+                });
+                // paused must not block bind-after-recovery reconnect.
+                world.getServer().runOnServer(server->{
+                    var bridge=new com.su2mc.SyncBridge();
+                    Path pauseDir;
+                    try { pauseDir=Files.createTempDirectory("su2mc-pause-bind-"); }
+                    catch(java.io.IOException e) { throw new RuntimeException(e); }
+                    for(String name:new String[]{"server","level","port","token","session","worldId","anchor","stateFile","worldLoaded","connected","busy","paused","bindAfterRecovery","automaticConnect","nextConnect"}) {
+                        var f=com.su2mc.SyncBridge.class.getDeclaredField(name); f.setAccessible(true);
+                        f.set(bridge,switch(name) {
+                            case "server" -> server;
+                            case "level" -> server.getOverworld();
+                            case "port" -> peer.getAddress().getPort();
+                            case "token" -> "test";
+                            case "session" -> "pause-bind";
+                            case "worldId" -> "pause-world";
+                            case "anchor" -> far[0];
+                            case "stateFile" -> pauseDir.resolve("su2mc-state.json");
+                            case "worldLoaded","paused","bindAfterRecovery" -> true;
+                            case "connected","busy","automaticConnect" -> false;
+                            default -> 0L;
+                        });
+                    }
+                    bridge.tick(server);
+                    distant[0]=bridge;
+                });
+                waitForServer(c,world.getServer(),server->bindHits.get()>=3 && !busy(distant[0]),100);
+                world.getServer().runOnServer(server->{
+                    check(bindHits.get()>=3,"paused bind-after-recovery did not attempt bind");
+                    var connectedField=com.su2mc.SyncBridge.class.getDeclaredField("connected"); connectedField.setAccessible(true);
+                    check((boolean)connectedField.get(distant[0]),"paused bind-after-recovery did not connect");
                     distant[0].stop(server);
                 });
             } finally { peer.stop(0); }

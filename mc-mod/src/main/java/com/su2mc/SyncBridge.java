@@ -198,8 +198,11 @@ public final class SyncBridge {
     private int undoNoticeDirty; // positions added since last notice persist
     private boolean undoNoticeFileCleanupPending;
     private boolean undoEpochResync; // clamp notice epoch after Core rebuild / ahead-epoch 400
+    private String lastConfirmedUndoId; // durable ACK identity; journal with same id is orphan
     /** Soft limit before switching bind/undo to segmented /v1/payload uploads. */
     private static final int PAYLOAD_SOFT_LIMIT = 6 * 1024 * 1024;
+    /** Hard assemble cap — must match Core MAX_PAYLOAD_BYTES. */
+    private static final int MAX_PAYLOAD_BYTES = 64 * 1024 * 1024;
     private static final int PAYLOAD_PART_CHARS = 4 * 1024 * 1024;
     private List<String> payloadParts;
     private int payloadPartIndex;
@@ -330,6 +333,7 @@ public final class SyncBridge {
             SU2MC.LOGGER.info("Connecting SU2MC core using {} on 127.0.0.1:{}",pairingFile,port);
             session = UUID.randomUUID().toString();
             generation++;
+            clearPayloadContext();
             reverseScanning=false; reverseBlocks=null; reverseUpload=null; reverseSentId=null;
             JsonObject unfinished=batch!=null?batch:pendingBatch;
             if(batch!=null) pendingRecovered=false;
@@ -393,9 +397,7 @@ public final class SyncBridge {
         connected = true;
         automaticConnect = false;
         bindAfterRecovery = false;
-        payloadParts = null;
-        payloadCommit = null;
-        payloadKind = null;
+        clearPayloadContext();
         if (reply.has("revoke_epoch")) revokeEpoch = reply.get("revoke_epoch").getAsInt();
         if (undoEpochResync && undoNotice != null) {
             undoNotice.addProperty("epoch", revokeEpoch);
@@ -413,6 +415,13 @@ public final class SyncBridge {
     }
 
     private void startPayloadUpload(String kind, String assembledJson, JsonObject commitMeta) {
+        int bytes = assembledJson.getBytes(StandardCharsets.UTF_8).length;
+        if (bytes > MAX_PAYLOAD_BYTES) {
+            clearPayloadContext();
+            if ("undo".equals(kind)) payloadUndoNotice = null;
+            status = "模型数据超过 " + (MAX_PAYLOAD_BYTES / 1024 / 1024) + " MiB 上限，无法上传";
+            return;
+        }
         payloadKind = kind;
         payloadRequestId = UUID.randomUUID().toString();
         payloadParts = splitPayloadText(assembledJson);
@@ -422,12 +431,21 @@ public final class SyncBridge {
         sendNextPayloadPart();
     }
 
+    private void clearPayloadContext() {
+        payloadParts = null;
+        payloadCommit = null;
+        payloadKind = null;
+        payloadRequestId = null;
+        payloadPartIndex = 0;
+    }
+
     private void sendNextPayloadPart() {
-        if (payloadParts == null || payloadPartIndex >= payloadParts.size()) {
+        if (payloadParts == null) return;
+        if (payloadPartIndex >= payloadParts.size()) {
             JsonObject commit = payloadCommit.deepCopy();
             commit.addProperty("session_id", session);
             commit.addProperty("request_id", payloadRequestId);
-            commit.addProperty("parts", payloadParts == null ? 0 : payloadParts.size());
+            commit.addProperty("parts", payloadParts.size());
             String path = "bind".equals(payloadKind) ? "/v1/bind/commit" : "/v1/undo/commit";
             request(path, commit, reply -> {
                 if ("bind".equals(payloadKind)) onBindSuccess(reply);
@@ -449,12 +467,16 @@ public final class SyncBridge {
     }
 
     private void onSegmentedUndoSuccess(JsonObject reply) {
-        readCounts(reply);
-        JsonObject notice = payloadUndoNotice;
+        confirmUndoFromCore(reply, payloadUndoNotice);
         payloadUndoNotice = null;
-        payloadParts = null;
-        payloadCommit = null;
-        payloadKind = null;
+        clearPayloadContext();
+    }
+
+    /** Shared success path for direct /v1/undo and segmented /v1/undo/commit. */
+    private void confirmUndoFromCore(JsonObject reply, JsonObject notice) {
+        readCounts(reply);
+        if (notice != null && notice.has("undo_id"))
+            lastConfirmedUndoId = notice.get("undo_id").getAsString();
         undoNotice = null;
         undoNoticePersistedCount = 0;
         undoNoticeDirty = 0;
@@ -475,6 +497,39 @@ public final class SyncBridge {
         }
     }
 
+    private void handleUndoFailure(String detail) {
+        String lower = detail.toLowerCase(Locale.ROOT);
+        if (lower.contains("non-empty") || lower.contains("must be a non-empty")) {
+            clearUndoNotice();
+            clearPayloadContext();
+            payloadUndoNotice = null;
+            status = "撤销通知为空，已丢弃";
+        } else if (lower.contains("epoch is ahead")) {
+            // Keep deletions; rebind then clamp epoch — do not erase evidence.
+            undoEpochResync = true;
+            clearPayloadContext();
+            // Restore notice into send queue if segmented path held it aside.
+            if (payloadUndoNotice != null) {
+                undoNotice = payloadUndoNotice;
+                payloadUndoNotice = null;
+            }
+            connected = false;
+            automaticConnect = true;
+            nextConnect = 0;
+            status = "撤销 epoch 超前，保留通知并重新绑定…";
+        } else {
+            if (payloadUndoNotice != null) {
+                undoNotice = payloadUndoNotice;
+                payloadUndoNotice = null;
+            }
+            clearPayloadContext();
+            quarantineUndoNotice(detail);
+            status = "撤销通知被拒绝，已隔离保留：" + detail;
+        }
+        reachable = true;
+        nextPoll = 0;
+    }
+
     private ServerPlayerEntity prepareWorld(MinecraftServer target, UUID playerId) throws IOException {
         if (target.isDedicated()) throw new IOException("仅支持本机单人世界");
         ServerPlayerEntity player = target.getPlayerManager().getPlayer(playerId);
@@ -486,7 +541,7 @@ public final class SyncBridge {
         }
         server=target; level=player.getEntityWorld(); anchorDimension=dimension();
         stateFile=target.getSavePath(WorldSavePath.ROOT).resolve("su2mc-state.json");
-        owned.clear(); undoBlocks.clear(); undoLogPending.clear(); resetUndoLog=false; undoStamp=null; undoCount=0; anchor=null; anchorLocked=false; undoNotice=null; undoNoticePersistedCount=0; undoNoticeDirty=0; undoNoticeFileCleanupPending=false; undoEpochResync=false; pendingBatch=null; pendingRecovered=false; bindAfterRecovery=false; recoveryWalReplayed=false; recoveryFocusChunk=null; pendingResultWal.clear();
+        owned.clear(); undoBlocks.clear(); undoLogPending.clear(); resetUndoLog=false; undoStamp=null; undoCount=0; anchor=null; anchorLocked=false; undoNotice=null; undoNoticePersistedCount=0; undoNoticeDirty=0; undoNoticeFileCleanupPending=false; undoEpochResync=false; lastConfirmedUndoId=null; pendingBatch=null; pendingRecovered=false; bindAfterRecovery=false; recoveryWalReplayed=false; recoveryFocusChunk=null; pendingResultWal.clear(); clearPayloadContext(); payloadUndoNotice=null;
         if (Files.exists(stateFile)) {
             JsonObject saved=JsonParser.parseString(Files.readString(stateFile)).getAsJsonObject();
             if (!saved.get("dimension").getAsString().equals(dimension())) throw new IOException("请回到首次绑定的维度");
@@ -495,6 +550,7 @@ public final class SyncBridge {
             anchorLocked=saved.has("anchor_locked") && saved.get("anchor_locked").getAsBoolean();
             boolean stateHasUndoNotice=saved.has("undo_notice");
             if(stateHasUndoNotice) undoNotice=saved.getAsJsonObject("undo_notice");
+            if(saved.has("last_confirmed_undo_id")) lastConfirmedUndoId=saved.get("last_confirmed_undo_id").getAsString();
             for (JsonElement element:saved.getAsJsonArray("owned")) {
                 JsonObject entry=element.getAsJsonObject(); String id=entry.get("block").getAsString();
                 if (!ALLOWED.contains(id)) {
@@ -637,7 +693,7 @@ public final class SyncBridge {
         releaseImportChunk();
         reverseScanning=false; reverseBlocks=null; reverseUpload=null; reverseSentId=null;
         generation++; connected = false; reachable = false; busy = false; paused = false; bindCleanupPending=false; pendingRecovered=false; bindAfterRecovery=false; recoveryWalReplayed=false; recoveryFocusChunk=null;
-        payloadParts=null; payloadCommit=null; payloadKind=null; payloadUndoNotice=null; payloadPartIndex=0;
+        clearPayloadContext(); payloadUndoNotice=null;
         pendingResultWal.clear();
         // The write-ahead journal already describes an unfinished batch.
         server = null; level = null; batch = null; ack = null; pendingBatch=null;
@@ -666,6 +722,11 @@ public final class SyncBridge {
         }
         if(undoRunning || undoRequested) { undoTick(); keepAlive(); return; }
         if (reverseScanning) scanReverseTick();
+        // In-flight segmented bind/undo resumes from tick — not only from success callbacks.
+        if (payloadParts != null && !busy && System.currentTimeMillis() >= nextPoll) {
+            sendNextPayloadPart();
+            return;
+        }
         if (connected && !busy && System.currentTimeMillis()>=nextPairingCheck) {
             nextPairingCheck=System.currentTimeMillis()+3000;
             try {
@@ -685,7 +746,8 @@ public final class SyncBridge {
                 // Recover until owned is final; then only retry bind — never re-enter recover on null pending.
                 if (needsOwnershipRecovery()) {
                     if (!paused) recoverOwnershipTick();
-                } else if (!paused && System.currentTimeMillis() >= nextConnect) {
+                } else if (System.currentTimeMillis() >= nextConnect) {
+                    // paused blocks world generation only — reconnect/bind must still proceed.
                     nextConnect = System.currentTimeMillis() + 2000;
                     requestBind();
                 }
@@ -747,28 +809,7 @@ public final class SyncBridge {
                     startPayloadUpload("undo", positionsText, commit);
                     return;
                 }
-                request("/v1/undo",notice,reply->{
-                    readCounts(reply);
-                    // Confirm locally first, then delete journal — never recreate the undo txn on cleanup failure.
-                    undoNotice = null;
-                    undoNoticePersistedCount = 0;
-                    undoNoticeDirty = 0;
-                    undoEpochResync = false;
-                    try { saveWorldMetadata(); }
-                    catch(IOException e) {
-                        undoNotice = notice;
-                        undoNoticePersistedCount = notice.getAsJsonArray("positions").size();
-                        status = "撤销已确认但状态保存失败：" + concise(e);
-                        return;
-                    }
-                    try {
-                        Files.deleteIfExists(undoNoticeFile());
-                        undoNoticeFileCleanupPending = false;
-                    } catch (IOException e) {
-                        undoNoticeFileCleanupPending = true;
-                        status = "撤销已确认，通知文件待清理：" + concise(e);
-                    }
-                });
+                request("/v1/undo",notice,reply->confirmUndoFromCore(reply, notice));
                 return;
             }
         }
@@ -1493,14 +1534,6 @@ public final class SyncBridge {
         JsonArray legacyPositions = new JsonArray();
         Set<BlockPos> seen = new HashSet<>();
         if (Files.isRegularFile(journal)) {
-            // State without undo_notice means Core already ACKed — journal is an orphan, do not re-queue.
-            if (!stateHasUndoNotice && fromState == null) {
-                try { Files.deleteIfExists(journal); }
-                catch (IOException e) { undoNoticeFileCleanupPending = true; }
-                undoNotice = null;
-                undoNoticePersistedCount = 0;
-                return;
-            }
             final JsonObject[] latest = {null};
             readJournal(journal, row -> {
                 if (row.has("positions") && row.has("epoch")) {
@@ -1513,6 +1546,26 @@ public final class SyncBridge {
                 }
             });
             fromJournal = latest[0];
+            // Only drop a journal when Core already confirmed this exact undo_id.
+            if (!stateHasUndoNotice && fromState == null && fromJournal != null
+                    && fromJournal.has("undo_id")
+                    && fromJournal.get("undo_id").getAsString().equals(lastConfirmedUndoId)) {
+                try { Files.deleteIfExists(journal); }
+                catch (IOException e) { undoNoticeFileCleanupPending = true; }
+                undoNotice = null;
+                undoNoticePersistedCount = 0;
+                return;
+            }
+            // Snapshot missing undo_notice but journal has an unconfirmed notice — restore (crash window).
+            if (!stateHasUndoNotice && fromState == null && fromJournal != null) {
+                JsonArray loaded = fromJournal.has("positions") ? fromJournal.getAsJsonArray("positions") : null;
+                if (loaded != null && !loaded.isEmpty()) {
+                    undoNotice = fromJournal.deepCopy();
+                    if (!undoNotice.has("undo_id")) undoNotice.addProperty("undo_id", UUID.randomUUID().toString());
+                    undoNoticePersistedCount = loaded.size();
+                    return;
+                }
+            }
         }
         if (fromJournal != null) {
             JsonArray loaded = fromJournal.has("positions") ? fromJournal.getAsJsonArray("positions") : null;
@@ -1660,6 +1713,7 @@ public final class SyncBridge {
             if(pendingRecovered && pending==pendingBatch) value.addProperty("pending_recovered",true);
         }
         if(undoNotice!=null) value.add("undo_notice",undoNotice);
+        if(lastConfirmedUndoId!=null) value.addProperty("last_confirmed_undo_id", lastConfirmedUndoId);
         flushUndoLog();
         if(undoStamp!=null) {
             JsonObject undo=new JsonObject(); undo.addProperty("stamp",undoStamp); undo.addProperty("log","su2mc-undo.jsonl");
@@ -1732,24 +1786,61 @@ public final class SyncBridge {
                 if (path.equals("/v1/reverse") && (detail.startsWith("HTTP 400") || detail.startsWith("HTTP 413") || detail.startsWith("HTTP 409"))) {
                     reverseUpload=null; reverseStatus="导出被拒绝："+detail; reachable=true; return;
                 }
-                if (path.equals("/v1/undo") && detail.startsWith("HTTP 400")) {
-                    String lower = detail.toLowerCase(Locale.ROOT);
-                    if (lower.contains("non-empty") || lower.contains("must be a non-empty")) {
-                        clearUndoNotice();
-                        status = "撤销通知为空，已丢弃";
-                    } else if (lower.contains("epoch is ahead")) {
-                        // Keep deletions; rebind then clamp epoch — do not erase evidence.
-                        undoEpochResync = true;
+                if ((path.equals("/v1/undo") || path.equals("/v1/undo/commit")) && detail.startsWith("HTTP 400")) {
+                    handleUndoFailure(detail);
+                    return;
+                }
+                if (path.equals("/v1/payload/part") || path.equals("/v1/bind/commit") || path.equals("/v1/undo/commit")) {
+                    if (detail.startsWith("HTTP 413")) {
+                        clearPayloadContext();
+                        payloadUndoNotice = null;
+                        status = "分段上传被拒绝（超过单请求上限）: " + detail;
+                        reachable = true;
+                        nextPoll = 0;
+                        return;
+                    }
+                    if (detail.startsWith("HTTP 401")) {
+                        clearPayloadContext();
                         connected = false;
                         automaticConnect = true;
                         nextConnect = 0;
-                        status = "撤销 epoch 超前，保留通知并重新绑定…";
-                    } else {
-                        quarantineUndoNotice(detail);
-                        status = "撤销通知被拒绝，已隔离保留：" + detail;
+                        status = "配对失效，正在重新连接…";
+                        return;
                     }
-                    reachable = true;
-                    nextPoll = 0;
+                    String lowerPayload = detail.toLowerCase(Locale.ROOT);
+                    if (detail.startsWith("HTTP 409") && (lowerPayload.contains("segment zero")
+                            || lowerPayload.contains("expired"))) {
+                        // Core staging gone — restart from part 0 with the same request_id/parts.
+                        payloadPartIndex = 0;
+                        status = "分段暂存已过期，正在从头重传…";
+                        reachable = true;
+                        nextPoll = System.currentTimeMillis() + 2000;
+                        return;
+                    }
+                    if (path.equals("/v1/undo/commit") && detail.startsWith("HTTP 409")) {
+                        // Undo session mismatch — reconnect while keeping notice.
+                        if (payloadUndoNotice != null) {
+                            undoNotice = payloadUndoNotice;
+                            payloadUndoNotice = null;
+                        }
+                        clearPayloadContext();
+                        connected = false;
+                        automaticConnect = true;
+                        nextConnect = 0;
+                        status = "服务会话已变化，正在自动重新连接并保留所有权…";
+                        return;
+                    }
+                    if (path.equals("/v1/bind/commit") && detail.startsWith("HTTP 409")) {
+                        clearPayloadContext();
+                        connected = false;
+                        automaticConnect = true;
+                        nextConnect = 0;
+                        status = "分段绑定被拒绝，正在重新连接: " + detail;
+                        return;
+                    }
+                    // timeout / 5xx / other: keep payload context for tick-driven retry
+                    status = "分段上传暂时失败，将自动重试: " + detail;
+                    nextPoll = System.currentTimeMillis() + 2000;
                     return;
                 }
                 if(detail.startsWith("HTTP 409") || detail.startsWith("HTTP 401")) {

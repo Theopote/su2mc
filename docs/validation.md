@@ -1,3 +1,8 @@
+## 最新状态（2026-12-04 · Phase 2.1.1 分段生命周期）
+
+- P1：bind 分段允许新 Session（undo 仍校验当前绑定）；`bind_generation` 拒绝迟到 commit；tick 驱动分段重试；commit 回执缓存；`last_confirmed_undo_id` 避免误删未确认 notice。
+- P2：`/v1/undo` 与 `/v1/undo/commit` 统一 400 处理；客户端 64 MiB 预检；`paused` 不阻断 bind/payload；生命周期失败注入测试。
+
 ## 最新状态（2026-12-04 · Phase 1 封板 + Phase 2.1）
 
 - Phase 1 封板：`/v1/undo` HTTP 400 分类（空清 / epoch 超前保留重绑 / 其余隔离）；Core undo 去重命中仍 `persist`；ACK 后先存状态再删 notice；双区块恢复全程（焦点 chunk 完成后前进下一未加载 chunk）、bind 失败重试、epoch-ahead GameTest；`test_undo_duplicate_retries_persist_after_flush_failure`。
