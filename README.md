@@ -4,7 +4,7 @@
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](https://opensource.org/licenses/MIT)
 
-当前阶段：**0.9.1 开发预览版**。正向导入不设置固定目标方块上限，采用 64 MiB 分段上传、后台体素计算、按区块顺序生成与远处区块按需加载。支持 Minecraft 撤销最近一次实际新增的模型方块。新增 Minecraft 参考点周围区域反向导入（半径滑动条、隐藏面剔除、贪婪合并）。支持单方块和 CIELAB 材质颜色映射，完整扫描 Minecraft 1.21.10 原版目录 1,166 个方块，并将生成限制为 280 个安全建筑方块。支持按哈希增量上传、定义网格缓存、owned/核心状态恢复、HTTP 在线检测与自动重连。安装器和纹理 UV 采样尚未实现。
+当前阶段：**0.9.2 开发预览版**。正向导入不设置固定目标方块上限，采用 64 MiB 分段上传、后台体素计算、按区块顺序生成与远处区块按需加载。支持 Minecraft 撤销最近一次实际新增的模型方块。新增 Minecraft 参考点周围区域反向导入（半径滑动条、隐藏面剔除、贪婪合并）。支持单方块和 CIELAB 材质颜色映射，完整扫描 Minecraft 1.21.10 原版目录 1,166 个方块，并将生成限制为 280 个安全建筑方块。支持按哈希增量上传、定义网格缓存、owned/核心状态恢复、HTTP 在线检测与自动重连。安装器和纹理 UV 采样尚未实现。
 
 先阅读 [反向导入](docs/reverse-import.md)、[安装与使用](docs/quickstart.md)、[验证记录](docs/validation.md) 和 [实际预览协议](docs/protocol-preview.md)。`docs/architecture.md`、`docs/protocol.md` 是长期设计，部分功能尚未实现。
 
@@ -63,4 +63,4 @@ Minecraft 单人游戏也有逻辑服务端；世界修改必须在该端完成�
 - 已补齐客户端入口，删除未使用的模板 mixin 配置及 ExampleMixin。
 - 项目已初始化 Git；本机配对文件和构建产物不纳入版本控制。
 
-下一步：安装 0.9.1 RBZ/JAR，验证真实模型材质改色与自动同步，再优化大型模型与恢复能力。阶段细节见 [开发路线](docs/roadmap.md)。安装器安排在链路稳定后。
+下一步：安装 0.9.2 RBZ/JAR，验证真实模型材质改色与自动同步，再优化大型模型与恢复能力。阶段细节见 [开发路线](docs/roadmap.md)。安装器安排在链路稳定后。

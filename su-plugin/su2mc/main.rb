@@ -11,7 +11,7 @@ require_relative 'incremental'
 module SU2MC
   METERS = 0.0254
   IDENTITY = Geom::Transformation.new
-  VERSION = '0.9.1'
+  VERSION = '0.9.2'
 
   class Changes < Sketchup::ModelObserver
     def onTransactionCommit(_model); SU2MC.changed; end
