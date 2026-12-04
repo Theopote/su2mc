@@ -20,7 +20,7 @@ public final class AnchorMarkerRenderer {
     public static void register() {
         WorldRenderEvents.BEFORE_DEBUG_RENDER.register(context -> {
             var client=MinecraftClient.getInstance();
-            if(client.world==null) return;
+            if(client.world==null || client.player==null || !client.player.isInCreativeMode()) return;
             var anchor=SU2MC.BRIDGE.referenceAnchor();
             String dimension=SU2MC.BRIDGE.referenceDimension();
             if(anchor==null || dimension==null

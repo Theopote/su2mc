@@ -66,7 +66,7 @@ public final class SyncPanelOverlay {
 
     public static boolean active() {
         var mc=MinecraftClient.getInstance();
-        return open && mc.player!=null && mc.world!=null
+        return open && mc.player!=null && mc.player.isInCreativeMode() && mc.world!=null
             && mc.currentScreen==null && mc.getOverlay()==null && mc.isWindowFocused();
     }
 
@@ -224,6 +224,10 @@ public final class SyncPanelOverlay {
 
         if(!active()) {
             var mc=MinecraftClient.getInstance();
+            if(mc.player!=null && !mc.player.isInCreativeMode()) {
+                mc.inGameHud.setOverlayMessage(net.minecraft.text.Text.literal("SU2MC 仅支持创造模式。"),false);
+                return true;
+            }
             if(SU2MCClient.isPanelKey(event) && mc.currentScreen==null && mc.getOverlay()==null && mc.player!=null) {
                 if(press) open();
                 return true;

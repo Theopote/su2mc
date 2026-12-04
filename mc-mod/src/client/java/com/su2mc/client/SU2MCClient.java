@@ -23,6 +23,10 @@ public final class SU2MCClient implements ClientModInitializer {
     public static void beginPick() {
         var client = MinecraftClient.getInstance();
         if (client.player == null) return;
+        if (!client.player.isInCreativeMode()) {
+            client.inGameHud.setOverlayMessage(Text.literal("SU2MC 仅支持创造模式。"), false);
+            return;
+        }
         if (SU2MC.BRIDGE.referenceLocked()) {
             client.inGameHud.setOverlayMessage(Text.literal("参考点已锁定；请先在 SU2MC 面板中解锁。"), false);
             return;
@@ -53,6 +57,11 @@ public final class SU2MCClient implements ClientModInitializer {
             SyncPanelOverlay.ensureCursorState();
             SyncPanelOverlay.tick();
             if (client.player == null) { openRequested = false; return; }
+            if (!client.player.isInCreativeMode()) {
+                openRequested = false;
+                SyncPanelOverlay.close(false);
+                return;
+            }
             // Panel key is handled in Keyboard mixin (PRESS only). Do not use
             // KeyBinding.wasPressed(): GLFW REPEAT would toggle every tick.
             if (openRequested) {

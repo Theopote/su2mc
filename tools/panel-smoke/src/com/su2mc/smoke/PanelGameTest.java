@@ -28,6 +28,9 @@ public final class PanelGameTest implements FabricClientGameTest {
     }
     public void runTest(ClientGameTestContext c) {
         try(var world=c.worldBuilder().create()) {
+            world.getServer().runOnServer(server->check(
+                    server.getPlayerManager().getPlayerList().getFirst().changeGameMode(net.minecraft.world.GameMode.CREATIVE),
+                    "could not enter creative mode for SU2MC test"));
             final com.su2mc.SyncBridge[] distant={null};
             final net.minecraft.util.math.BlockPos[] far={null};
             world.getServer().runOnServer(server -> {
@@ -492,6 +495,16 @@ public final class PanelGameTest implements FabricClientGameTest {
             c.runOnClient(mc->{check(!SyncPanelOverlay.isOpen(),"escape did not close sidebar"); check(mc.options.pauseOnLostFocus,"focus pause setting not restored"); check(mc.mouse.isCursorLocked(),"cursor not restored");check(mc.currentScreen==null,"escape leaked to pause menu");});
             input.releaseKey(InputUtil.GLFW_KEY_ESCAPE); c.waitTick();
             c.runOnClient(mc->check(mc.currentScreen==null,"escape release opened pause menu"));
+            world.getServer().runOnServer(server->check(
+                    server.getPlayerManager().getPlayerList().getFirst().changeGameMode(net.minecraft.world.GameMode.SURVIVAL),
+                    "could not enter survival mode"));
+            c.waitTicks(5);
+            c.runOnClient(mc->check(!mc.player.isInCreativeMode(),"client did not observe survival mode"));
+            input.holdKey(InputUtil.GLFW_KEY_K); c.waitTicks(2); input.releaseKey(InputUtil.GLFW_KEY_K);
+            c.runOnClient(mc->check(!SyncPanelOverlay.isOpen(),"survival player opened SU2MC sidebar"));
+            world.getServer().runOnServer(server->check(
+                    server.getPlayerManager().getPlayerList().getFirst().changeGameMode(net.minecraft.world.GameMode.CREATIVE),
+                    "could not restore creative mode"));
             try { Files.writeString(Path.of("panel-gametest-result.json"),"{\"ok\":true,\"checks\":[\"512-block distant chunk load and placement; compact undo-log reload; undo and air-only placement protection\",\"HUD-only sidebar and free cursor\",\"middle-only camera movement\",\"UI/game keyboard routing and held-key release\",\"slider capture outside sidebar without world attack\",\"escape close and cursor restoration\"]}"); } catch(Exception e) { throw new RuntimeException(e); }
         } catch(ReflectiveOperationException e) { throw new RuntimeException(e); }
     }

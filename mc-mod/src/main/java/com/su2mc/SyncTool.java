@@ -27,18 +27,21 @@ public final class SyncTool {
                 .register(entries -> entries.addAfter(Items.COMPASS, ITEM));
         UseItemCallback.EVENT.register((player, world, hand) -> {
             if (!player.getStackInHand(hand).isOf(ITEM) || player.isSpectator()) return ActionResult.PASS;
+            if (!player.isInCreativeMode()) return ActionResult.PASS;
             if (world.isClient()) clientUse.accept(null);
             return ActionResult.SUCCESS;
         });
         // Cancel block interaction, including chests, while the tool is held.
         UseBlockCallback.EVENT.register((player, world, hand, hit) -> {
             if (!player.getStackInHand(hand).isOf(ITEM) || player.isSpectator()) return ActionResult.PASS;
+            if (!player.isInCreativeMode()) return ActionResult.PASS;
             if (!world.isClient() && world.getServer() != null)
                 SU2MC.BRIDGE.pickReference(world.getServer(), player.getUuid(), hit.getBlockPos().toImmutable());
             return ActionResult.SUCCESS;
         });
         UseEntityCallback.EVENT.register((player, world, hand, entity, hit) -> {
             if (!player.getStackInHand(hand).isOf(ITEM) || player.isSpectator()) return ActionResult.PASS;
+            if (!player.isInCreativeMode()) return ActionResult.PASS;
             if (world.isClient()) clientUse.accept(null);
             return ActionResult.SUCCESS;
         });

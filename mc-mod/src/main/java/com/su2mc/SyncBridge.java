@@ -309,6 +309,7 @@ public final class SyncBridge {
         if (target.isDedicated()) throw new IOException("仅支持本机单人世界");
         ServerPlayerEntity player = target.getPlayerManager().getPlayer(playerId);
         if (player == null || player.isSpectator()) throw new IOException("请以非旁观者模式进入世界");
+        if (!player.isInCreativeMode()) throw new IOException("SU2MC 仅支持创造模式");
         if (worldLoaded && server == target) {
             if (player.getEntityWorld() != level) throw new IOException("请回到已绑定维度");
             return player;
@@ -467,6 +468,14 @@ public final class SyncBridge {
 
     public void tick(MinecraftServer target) {
         if (target != server) return;
+        if(referencePlayer!=null) {
+            ServerPlayerEntity player=target.getPlayerManager().getPlayer(referencePlayer);
+            if(player!=null && !player.isInCreativeMode()) {
+                stop(target);
+                status="SU2MC 已关闭：请在创造模式使用";
+                return;
+            }
+        }
         if(connected && bindCleanupPending) {
             if(System.currentTimeMillis()>=nextBindCleanup) finishBindCleanup();
             if(undoRunning || undoRequested) undoTick();
