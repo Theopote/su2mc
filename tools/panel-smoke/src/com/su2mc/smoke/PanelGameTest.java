@@ -480,6 +480,12 @@ public final class PanelGameTest implements FabricClientGameTest {
                 player.setYaw(90.0f); player.setPitch(0.0f);
             });
             c.waitTicks(5);
+            c.runOnClient(mc->{
+                var anchor=com.su2mc.SU2MC.BRIDGE.referenceAnchor();
+                mc.player.setPosition(anchor.getX()+6.5,anchor.getY()+0.5,anchor.getZ()+0.5);
+                mc.player.setYaw(90.0f); mc.player.setPitch(0.0f);
+            });
+            c.waitTicks(2);
             c.runOnClient(mc->check(AnchorMarkerRenderer.renderedThisRun(),"reference marker render callback did not draw"));
             c.takeScreenshot("su2mc-left-sidebar");
             input.holdKey(InputUtil.GLFW_KEY_ESCAPE); c.waitTick();

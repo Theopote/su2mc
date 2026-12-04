@@ -2,7 +2,8 @@
 
 - 修复 owned 材质改色、真实 ownership 持久化、release、核心状态快照、旧批次 ACK 收敛、撤销墓碑与自动重连。
 - Ruby 现按几何/颜色/实例哈希发送增量；核心仅派发 acknowledged→desired 差集，无变化不会产生 MC 写入操作。
-- 增加 100,000 目标方块、1,000,000 累计贡献、2,000,000 体素工作、64 MiB/1024 段上传上限。
+- 移除 100,000 固定目标方块上限；保留 1,000,000 累计贡献、2,000,000 体素工作、64 MiB/1024 段上传保护。
+- 2026-12-04 本地验证：120,001 级目标模型仍可后台计算并按每批 512 个操作派发；Minecraft 参考点支持手动 X/Y/Z、锁定持久化、锁定后输入拒绝，以及方块轮廓加全可建筑高度中央线渲染。
 - 生成候选与 MC 接收器统一为 280 项安全建筑方块白名单，排除 TNT、命令方块、基岩、液体、刷怪笼和功能/发光/重力类。
 - `.github/workflows/ci.yml` 运行 Python unittest、Ruby 语法与增量过滤测试、Fabric build、MC Client GameTest、版本与 RBZ 打包烟测。
 - P0 复审尾项：MC Client GameTest 已修复 1.21.10 / Fabric API 0.138.4+1.21.10 的窗口焦点、输入和等待 API 迁移，并在 JDK 25 本地实际通过；[GitHub Actions run 47073141299](https://github.com/Theopote/su2mc/actions/runs/47073141299) 的 core、package、game-test 均通过。客户端 GameTest 当前在 Ubuntu/Xvfb 执行，Windows 客户端行为仍需手动验收。改色、release、owned 往返有生产 `SyncBridge` 回归覆盖；改色 GameTest 直接调用 `apply()`，尚非 SU→Core→MC 全链路验证（T6c 部分关闭）。
