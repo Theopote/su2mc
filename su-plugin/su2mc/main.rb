@@ -11,7 +11,7 @@ require_relative 'incremental'
 module SU2MC
   METERS = 0.0254
   IDENTITY = Geom::Transformation.new
-  VERSION = '0.9.2'
+  VERSION = '0.10.0'
 
   class Changes < Sketchup::ModelObserver
     def onTransactionCommit(_model); SU2MC.changed; end
@@ -217,6 +217,7 @@ module SU2MC
       return unless confirm_update(kind == :selection ? '同步所选组 / 组件' : '更新当前同步范围到 Minecraft')
       show_panel
       set_progress('正在提取模型')
+      @manual_clear_revoked = true
       kind == :selection ? select_roots : sync_now
     end
 
@@ -908,12 +909,17 @@ module SU2MC
       color_hashes = meshes.to_h { |k, v| [k, cached_hash(k, v, :color_hash) { Digest::SHA256.hexdigest(JSON.generate(v['colors'])) }] }
       instance_hashes = instances.transform_values { |v| Digest::SHA256.hexdigest(JSON.generate(v)) }
       replace = !!@replace
+      # Only user-confirmed manual sync clears undo tombstones so re-submit can
+      # refill air. Auto-sync and reconnect keep revoked to avoid surprise restore.
+      clear_revoked = !!@manual_clear_revoked
+      @manual_clear_revoked = false
       changed_meshes, changed_colors, changed_instances, deleted = Incremental.changes(
         meshes, instances, mesh_hashes, color_hashes, instance_hashes,
         @mesh_hashes, @color_hashes, @instance_hashes, replace: replace
       )
       payload = { 'session_id' => @session, 'request_id' => SecureRandom.uuid,
                   'base_revision' => @revision, 'replace' => replace,
+                  'clear_revoked' => clear_revoked,
                   'scale' => @scale, 'block' => @block, 'origin' => @origin,
                   'mode' => @mode || 'single', 'palette' => PALETTES.fetch(@palette || 'stable'),
                   'exclude' => exclude_flags,

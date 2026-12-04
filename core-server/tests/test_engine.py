@@ -191,8 +191,26 @@ class EngineTests(unittest.TestCase):
         self.engine.ack({
             "session_id":"session","batch_id":release["batch_id"],"results":["ok"]
         })
-        self.assertFalse(any(item in self.engine.forced for item in [(0,80,-1)]))
+        pos=(0,80,-1)
+        self.assertNotIn(pos, self.engine.forced)
+        self.assertNotIn(pos, self.engine.acknowledged)
         self.assertFalse(self.engine.computing.locked())
+        ops=self.drain()
+        self.assertIn({"pos":[0,80,-1],"op":"set","block":"minecraft:white_concrete"}, ops)
+        self.assertEqual(self.engine.acknowledged.get(pos), "minecraft:white_concrete")
+
+    def test_stale_release_ack_with_empty_desired_stays_idle(self):
+        self.initial()
+        self.drain()
+        self.engine.scene(self.scene(deleted=["a"]))
+        release=self.engine.batch("session")
+        self.engine.scene(self.scene(meshes={},instances={},deleted=["a"],replace=True))
+        self.engine.ack({
+            "session_id":"session","batch_id":release["batch_id"],"results":["ok"]
+        })
+        self.assertNotIn((0,80,-1), self.engine.forced)
+        self.assertEqual(self.drain(), [])
+        self.assertEqual(self.engine.batch("session")["type"], "idle")
 
     def test_engine_applies_voxel_and_target_limits_atomically(self):
         with patch('su2mc_core.engine.MAX_VOXEL_WORK', 10):
@@ -501,6 +519,18 @@ class EngineTests(unittest.TestCase):
         })
         self.assertEqual(self.engine.desired,{})
         self.assertEqual(self.engine.batch("replacement")["type"],"idle")
+
+    def test_clear_revoked_allows_manual_resync(self):
+        self.initial()
+        self.drain()
+        self.engine.undo({"session_id":"session","positions":[[0,80,-1]]})
+        self.assertEqual(self.engine.desired,{})
+        self.engine.scene(self.scene(meshes={"cube":cube()},instances={"a":instance()},
+                                     replace=True,clear_revoked=True))
+        ops=self.drain()
+        self.assertIn({"pos":[0,80,-1],"op":"set","block":"minecraft:white_concrete"}, ops)
+        self.assertEqual(self.engine.acknowledged.get((0,80,-1)),"minecraft:white_concrete")
+        self.assertEqual(self.engine.revoked,set())
 
     def test_incremental_matches_fresh_for_rotation_scaling_and_delete(self):
         self.initial(); self.drain()

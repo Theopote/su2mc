@@ -608,11 +608,16 @@ class Engine:
                             matches[source] = {'rgb':list(source), 'block':mapped, 'delta_e':round(distance, 3), 'source':CATALOG[mapped]['source']}
                         triangle_blocks.append(matches[source]['block'])
                     desired.update((p, triangle_blocks[triangle]) for p,triangle in cells.items())
-            desired = {p: block for p, block in desired.items() if p not in self.revoked}
+            clear_revoked = data.get('clear_revoked', False)
+            if clear_revoked not in (True, False):
+                raise ValueError('clear_revoked must be a boolean')
             with self.lock:
                 self.check(data["session_id"])
                 if cancel is not None and cancel.is_set():
                     raise ValueError("Voxel computation cancelled")
+                if clear_revoked:
+                    self.revoked.clear()
+                desired = {p: block for p, block in desired.items() if p not in self.revoked}
                 self.meshes = {i["mesh_id"]: meshes[i["mesh_id"]] for i in instances.values()}
                 self.instances, self.contributions = instances, contributions
                 self.settings, self.desired = settings, desired
@@ -720,8 +725,16 @@ class Engine:
                 raise ValueError("One ok/skipped/conflict result required for every operation")
             for op, result in zip(operations, results):
                 if stale:
-                    if result == "ok" and op.get("op") == "set":
-                        self.forced.add(tuple(op["pos"]))
+                    if result == "ok":
+                        if op.get("op") == "set":
+                            # Old set may still be in the world; force reconvergence
+                            # against the latest desired without rewriting acknowledged
+                            # from the retired batch payload.
+                            self.forced.add(tuple(op["pos"]))
+                        elif op.get("op") == "release":
+                            # World already cleared this cell; drop ownership so a
+                            # recreated desired position can emit a fresh set.
+                            self.acknowledged.pop(tuple(op["pos"]), None)
                     continue
                 p = tuple(op["pos"])
                 if result == "ok":

@@ -15,7 +15,7 @@
 | POST /v1/ack | MC 执行完批次后提交每项 ok/conflict；收到确认才拉取下一批 |
 | POST /v1/undo | MC 撤销完成后提交需要从核心永久抑制的位置 |
 
-`/v1/scene` 字段：`session_id`、`request_id`、`base_revision`、`replace`、`meshes`、`instances`、`deleted`、`scale`、`origin`、`block`。
+`/v1/scene` 字段：`session_id`、`request_id`、`base_revision`、`replace`、可选 `clear_revoked`（默认 false；为 true 时清空撤销抑制坐标，供用户主动完整同步补空位）、`meshes`、`instances`、`deleted`、`scale`、`origin`、`block`。
 
 - meshes 是 mesh_id → {vertices, triangles, colors?} 字典；米制局部坐标，三角形 0 起始索引。
 - instances 是 instance_id → {mesh_id, transform, color?} 字典；row-major 4×4，米制平移，作用于列向量。
@@ -26,7 +26,7 @@
 
 批次结构为 `{type:"batch", batch_id, sequence, session_id, revision, operations}`。每项是 `{op:"set", pos:[x,y,z], block:"minecraft:white_concrete"}` 或 `{op:"release", pos:[x,y,z]}`。空队列返回 `{type:"idle", …status}`。
 
-ACK 为 `{session_id, batch_id, results:["ok","conflict",…]}`，每项按操作下标对应。MC 保留已执行 ACK，网络失败只重试确认，不再次执行世界修改。Core 在 ACK 前保持批次不可变。新场景计算与在途批次并存，ACK 后从实际应用状态追赶最新目标。
+ACK 为 `{session_id, batch_id, results:["ok","conflict",…]}`，每项按操作下标对应。MC 保留已执行 ACK，网络失败只重试确认，不再次执行世界修改。Core 在 ACK 前保持批次不可变。新场景计算与在途批次并存，ACK 后从实际应用状态追赶最新目标。过期批次的成功 `set` 记入 `forced` 以强制再收敛；成功 `release` 从 `acknowledged` 移除该坐标（不 forced），以便重建场景时补 `set`，且在 desired 已空时不产生空 release。
 
 冲突位置不自动热循环重试，新场景提交会清除冲突抑制并再尝试。Core 只把 acknowledged/desired 差集排入队列；新场景提交后旧批次被标为 retired，仍可幂等确认，但确认结果不会直接写入新场景的 acknowledged，而是标记受影响位置让最新场景重新收敛。删除最后一个贡献时生成 `release`，MC 仅在位置仍等于本绑定最后写入状态时清为空气。
 

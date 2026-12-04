@@ -568,6 +568,15 @@ public final class SyncBridge {
         if (reply.get("type").getAsString().equals("batch")) {
             try {
                 validateBatch(reply);
+                // Kick off the same distant-chunk ticket path used by applyTick so
+                // eligibility is not permanently tied to the pre-load snapshot alone.
+                for (JsonElement e : reply.getAsJsonArray("operations")) {
+                    BlockPos warm = pos(e.getAsJsonObject().getAsJsonArray("pos"));
+                    if (level.isInBuildLimit(warm) && level.getWorldBorder().contains(warm) && !hasLoadedChunk(warm)) {
+                        ensureImportChunk(warm);
+                        break;
+                    }
+                }
                 // Validate eligibility on the server thread before journaling; no world edits yet.
                 JsonArray checks = new JsonArray();
                 for (JsonElement e : reply.getAsJsonArray("operations")) checks.add(eligible(e.getAsJsonObject()));
@@ -663,6 +672,9 @@ public final class SyncBridge {
         if (!eligible(op)) return false;
         BlockPos p = pos(op.getAsJsonArray("pos"));
         boolean release = op.get("op").getAsString().equals("release");
+        // Only true air→block placements count as CREATED for undo. Updates to
+        // already-owned cells (color changes) must not enter the undo set.
+        boolean created = !release && level.getBlockState(p).isAir();
         BlockState target = release ? Blocks.AIR.getDefaultState() : state(op.get("block").getAsString());
         if (!release && !target.canPlaceAt(level, p)) return false;
         if (!level.getBlockState(p).equals(target) && !level.setBlockState(p, target, 3)) return false;
@@ -670,7 +682,7 @@ public final class SyncBridge {
         // Never claim ownership of a state we did not actually place.
         if (!level.getBlockState(p).equals(target)) return false;
         if (release) owned.remove(p); else owned.put(p, op.get("block").getAsString());
-        if (!release) recordUndo(p,op.get("block").getAsString(),batch);
+        if (!release && created) recordUndo(p,op.get("block").getAsString(),batch);
         return true;
     }
 
@@ -678,20 +690,30 @@ public final class SyncBridge {
         JsonArray ops = pending.getAsJsonArray("operations"), checks = pending.getAsJsonArray("eligible");
         boolean complete=true;
         for (int i = 0; i < ops.size(); i++) {
-            if (!checks.get(i).getAsBoolean()) continue;
-            JsonObject op = ops.get(i).getAsJsonObject(); BlockPos p = pos(op.getAsJsonArray("pos"));
+            boolean wasEligible = checks.get(i).getAsBoolean();
+            JsonObject op = ops.get(i).getAsJsonObject();
+            BlockPos p = pos(op.getAsJsonArray("pos"));
             if (!hasLoadedChunk(p)) { complete=false; continue; }
             BlockState current = level.getBlockState(p);
             if (op.get("op").getAsString().equals("release")) {
+                // Never delete from an ineligible release; only clear ownership when
+                // the pre-check approved the op and the cell is already air.
+                if (!wasEligible) continue;
                 if (current.isAir()) owned.remove(p); else complete=false;
             } else if (current.equals(state(op.get("block").getAsString()))) {
+                // Distant chunks may have been marked ineligible at accept time,
+                // then placed after ensureImportChunk during applyTick. Claim
+                // ownership whenever the world already matches the set target.
                 String block=op.get("block").getAsString();
+                boolean created = !owned.containsKey(p);
                 owned.put(p,block);
-                if(pending.has("undo_tracking")) {
+                if(wasEligible && created && pending.has("undo_tracking")) {
                     String stamp=pending.get("session_id").getAsString()+":"+pending.get("revision").getAsInt();
                     if(!stamp.equals(undoStamp) || !block.equals(undoBlocks.get(p))) recordUndo(p,block,pending);
                 }
-            } else complete=false;
+            } else if (wasEligible) {
+                complete=false;
+            }
         }
         return complete;
     }
