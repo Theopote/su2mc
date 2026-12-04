@@ -2,6 +2,7 @@ package com.su2mc.smoke.mixin;
 
 import net.fabricmc.fabric.impl.client.gametest.util.ClientGameTestImpl;
 import org.spongepowered.asm.mixin.Mixin;
+import org.spongepowered.asm.mixin.Unique;
 import org.spongepowered.asm.mixin.injection.At;
 import org.spongepowered.asm.mixin.injection.Constant;
 import org.spongepowered.asm.mixin.injection.ModifyConstant;
@@ -10,10 +11,12 @@ import org.slf4j.Logger;
 
 @Mixin(value = ClientGameTestImpl.class, remap = false)
 public abstract class WorldLoadTimeoutMixin {
+    @Unique
+    private static int su2mc$worldLoadTicks;
+
+    // sipush 1200 is inside the wait loop; this runs every iteration — never reset state here.
     @ModifyConstant(method = "waitForWorldLoad", constant = @Constant(intValue = 1200), require = 1)
     private static int allowSlowWorldStartup(int original) {
-        // Keep a generous CI budget, but silence per-tick INFO spam below so the wait
-        // itself does not stall world generation on Ubuntu/Xvfb runners.
         return 6000;
     }
 
@@ -25,9 +28,14 @@ public abstract class WorldLoadTimeoutMixin {
             ),
             require = 1
     )
-    private static void silencePerTickWorldLoadLog(Logger logger, String format, Object level, Object screen) {
-        // Fabric logs on every wait tick; thousands of INFO lines slow CI enough to hit
-        // "Timeout loading world" before the flat test world finishes.
-        if (logger.isDebugEnabled()) logger.debug(format, level, screen);
+    private static void throttleWorldLoadLog(Logger logger, String format, Object level, Object screen) {
+        // Fabric logs on every wait tick; spam stalls Ubuntu/Xvfb runners into
+        // "Timeout loading world". Keep a sparse heartbeat for CI diagnosis.
+        int tick = ++su2mc$worldLoadTicks;
+        if (tick == 1 || tick % 100 == 0) {
+            logger.info("SU2MC world-load wait tick={} level={} screen={}", tick, level, screen);
+        } else if (logger.isDebugEnabled()) {
+            logger.debug(format, level, screen);
+        }
     }
 }

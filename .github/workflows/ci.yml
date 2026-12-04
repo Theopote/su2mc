@@ -6,6 +6,7 @@ on:
 
 permissions:
   contents: read
+  actions: write
 
 jobs:
   core:
@@ -47,9 +48,12 @@ jobs:
           python tools/check_package.py
 
   game-test:
-    runs-on: ubuntu-latest
+    # Ubuntu/Xvfb intermittently stalls Fabric world load past 6000 ticks (~5–7m) even
+    # with per-tick INFO silenced; successful runs finish the GameTest step in ~1m.
+    # Windows matches local GameTest and avoids the Xvfb soft-stall path.
+    runs-on: windows-latest
     needs: [core, package]
-    timeout-minutes: 20
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-java@v4
@@ -57,28 +61,27 @@ jobs:
           distribution: temurin
           java-version: "25"
       - uses: gradle/actions/setup-gradle@v4
-      - name: Install virtual display
-        shell: bash
-        run: |
-          for attempt in 1 2 3; do
-            if sudo apt-get update && sudo apt-get install -y --no-install-recommends xvfb; then
-              exit 0
-            fi
-            sleep $((attempt * 5))
-          done
-          exit 1
       - name: Run Minecraft client GameTest
         working-directory: mc-mod
-        shell: bash
+        shell: pwsh
         run: |
-          chmod +x ./gradlew
-          # World-load flakes on shared runners are still possible; retry once with a clean runDir.
-          for attempt in 1 2; do
-            rm -rf ../.su2mc/panel-gametest
-            if xvfb-run -a ./gradlew runPanelGameTest --no-daemon -I ../tools/panel-smoke/smoke.gradle; then
-              exit 0
-            fi
-            echo "GameTest attempt ${attempt} failed" >&2
-            sleep $((attempt * 5))
-          done
+          foreach ($attempt in 1..2) {
+            if (Test-Path ../.su2mc/panel-gametest) {
+              Remove-Item -Recurse -Force ../.su2mc/panel-gametest
+            }
+            & .\gradlew.bat runPanelGameTest --no-daemon -I ../tools/panel-smoke/smoke.gradle
+            if ($LASTEXITCODE -eq 0) { exit 0 }
+            Write-Host "GameTest attempt $attempt failed" -ForegroundColor Yellow
+            Start-Sleep -Seconds ($attempt * 5)
+          }
           exit 1
+      - name: Upload GameTest runDir on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: panel-gametest-rundir
+          path: |
+            .su2mc/panel-gametest/logs
+            .su2mc/panel-gametest/crash-reports
+          if-no-files-found: ignore
+          retention-days: 7
