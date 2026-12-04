@@ -150,6 +150,7 @@ public final class SyncBridge {
     private ServerWorld level;
     private volatile BlockPos anchor;
     private Path stateFile;
+    private Path pairingFile;
     private String worldId, session, token;
     private int port, generation, cursor;
     private boolean busy;
@@ -276,13 +277,13 @@ public final class SyncBridge {
             prepareWorld(target, playerId);
             referencePlayer=playerId;
             if (anchor == null) { status = "请先用同步工具右键方块设置模型参考点"; return; }
-            String profile = System.getenv("USERPROFILE");
-            Path pairingFile = Path.of(profile == null || profile.isBlank() ? System.getProperty("user.home") : profile, ".su2mc", "connection.json");
-            if (!Files.isRegularFile(pairingFile)) throw new IOException("请在 SketchUp 点击启动并连接；参考点已保留");
+            pairingFile=findPairingFile();
+            if (pairingFile==null) throw new IOException("未找到配对文件，请在 SketchUp 点击启动并连接；预期路径："+pairingPathHint());
             JsonObject pairing = JsonParser.parseString(Files.readString(pairingFile)).getAsJsonObject();
             token = pairing.get("token").getAsString();
             port = pairing.get("port").getAsInt();
             if (port < 1 || port > 65535 || token.length() < 16) throw new IOException("配对配置无效");
+            SU2MC.LOGGER.info("Connecting SU2MC core using {} on 127.0.0.1:{}",pairingFile,port);
             session = UUID.randomUUID().toString();
             generation++;
             reverseScanning=false; reverseBlocks=null; reverseUpload=null; reverseSentId=null;
@@ -302,7 +303,10 @@ public final class SyncBridge {
                 bindCleanupPending=true;
                 finishBindCleanup();
             });
-        } catch (Exception e) { status = "连接失败: " + concise(e); }
+        } catch (Exception e) {
+            status = "连接失败: " + concise(e);
+            SU2MC.LOGGER.warn("SU2MC connection preflight failed: {}",status);
+        }
     }
 
     private ServerPlayerEntity prepareWorld(MinecraftServer target, UUID playerId) throws IOException {
@@ -487,10 +491,11 @@ public final class SyncBridge {
         if (connected && !busy && System.currentTimeMillis()>=nextPairingCheck) {
             nextPairingCheck=System.currentTimeMillis()+3000;
             try {
-                String profile=System.getenv("USERPROFILE");
-                Path file=Path.of(profile==null || profile.isBlank()?System.getProperty("user.home"):profile,".su2mc","connection.json");
+                Path file=findPairingFile();
+                if(file==null) throw new IOException("未找到配对文件");
                 JsonObject pairing=JsonParser.parseString(Files.readString(file)).getAsJsonObject();
                 if (pairing.get("port").getAsInt()!=port || !pairing.get("token").getAsString().equals(token)) {
+                    pairingFile=file;
                     connected=false; automaticConnect=true; generation++; nextConnect=0;
                     ack=null; ackFailures=0;
                     status="核心服务已更新，正在自动重新连接…";
@@ -866,6 +871,7 @@ public final class SyncBridge {
             if(error!=null) {
                 reachable=false;
                 String detail=concise(error);
+                SU2MC.LOGGER.warn("SU2MC request {} failed: {}",path,detail);
                 if (path.equals("/v1/ack-next") && (detail.startsWith("HTTP 409") || detail.startsWith("HTTP 401"))) {
                     ack=null; batch=null; ackFailures=0;
                     connected=false; automaticConnect=true; nextConnect=0;
@@ -907,5 +913,29 @@ public final class SyncBridge {
     private static String concise(Throwable e) {
         while(e.getCause()!=null) e=e.getCause();
         String s=e.getMessage(); return s==null?e.getClass().getSimpleName():s.substring(0,Math.min(s.length(),160));
+    }
+
+    private static Path findPairingFile() {
+        LinkedHashSet<String> homes=new LinkedHashSet<>();
+        homes.add(System.getenv("USERPROFILE"));
+        homes.add(System.getProperty("user.home"));
+        homes.add(System.getenv("HOME"));
+        Path newest=null;
+        for(String home:homes) {
+            if(home==null || home.isBlank()) continue;
+            Path candidate=Path.of(home,".su2mc","connection.json");
+            if(!Files.isRegularFile(candidate)) continue;
+            try {
+                if(newest==null || Files.getLastModifiedTime(candidate).compareTo(Files.getLastModifiedTime(newest))>0)
+                    newest=candidate;
+            } catch(IOException e) { SU2MC.LOGGER.warn("Cannot inspect SU2MC pairing file {}",candidate,e); }
+        }
+        return newest;
+    }
+
+    private static String pairingPathHint() {
+        String home=System.getenv("USERPROFILE");
+        if(home==null || home.isBlank()) home=System.getProperty("user.home");
+        return Path.of(home,".su2mc","connection.json").toString();
     }
 }

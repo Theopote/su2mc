@@ -11,6 +11,13 @@ module SU2MC
       socket.close
       port
     end
+    def self.port_available?(port)
+      socket = TCPServer.new('127.0.0.1', port)
+      socket.close
+      true
+    rescue StandardError
+      false
+    end
     def self.source
       bundled = File.join(__dir__, 'core')
       return bundled if File.file?(File.join(bundled, 'su2mc_core', 'server.py'))

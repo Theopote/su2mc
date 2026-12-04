@@ -107,6 +107,7 @@ def main():
     parser.add_argument("--data-dir", type=Path, default=Path.home() / ".su2mc")
     args = parser.parse_args()
     args.data_dir.mkdir(parents=True, exist_ok=True)
+    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s su2mc-core: %(message)s")
     config_file = args.data_dir / "connection.json"
     token = json.loads(config_file.read_text("utf-8"))["token"] if config_file.exists() else secrets.token_hex(24)
     if not 1 <= args.port <= 65535:
@@ -130,6 +131,7 @@ def main():
     print(f"Pairing file: {config_file.resolve()}")
     print("Select this file in SketchUp; Minecraft reads it from your home directory.")
     print("Large models: segmented uploads and background voxelization. Keep this console open.", flush=True)
+    logging.info("Core %s ready; data directory %s; loopback port %s", __version__, args.data_dir.resolve(), args.port)
     stopped = threading.Event()
     def watch_owner():
         while not stopped.wait(2):

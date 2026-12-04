@@ -26,6 +26,7 @@ SU +X → MC +X，SU +Z → MC +Y，SU +Y → MC -Z。MC 整数坐标表示方�
 
 SketchUp 主界面显示连接状态、模型参考点、同步操作、比例和输出方块。高级设置折叠收纳配对文件、Python 路径和说明。比例与方块保存在 SketchUp 首选项。
 两端共用 %USERPROFILE%\.su2mc\connection.json。正常使用无需选配对文件；“启动并连接”会恢复默认路径，避免误用测试文件。
+如果默认端口已被其他程序占用，插件会自动选择可用端口并写入新的配对文件。Minecraft 会兼容查找 `USERPROFILE`、Java `user.home` 和 `HOME` 下的 `.su2mc/connection.json`，并优先采用最近更新的有效文件。Minecraft 日志会记录所选端口、配对路径及请求失败原因，但不会记录 token。
 
 后台启动优先使用保存的 Python 路径、开发项目 venv、常见 Python312 安装路径，最后尝试 Windows pyw.exe -3.12。若没有找到，展开高级设置，选择安装目录里的 pythonw.exe。此版仍需要 Python 3.12，尚未提供独立 EXE 运行时。
 

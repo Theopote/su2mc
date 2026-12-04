@@ -480,7 +480,11 @@ module SU2MC
       if File.file?(@pairing_path)
         port = Integer(JSON.parse(File.read(@pairing_path))['port']) rescue 28761
       end
-      port = Service.available_port if upgrade
+      if upgrade || !Service.port_available?(port)
+        old_port = port
+        port = Service.available_port
+        report("配对端口 #{old_port} 不可用，已自动选择端口 #{port}。") unless upgrade
+      end
       Service.launch(port)
       @startup_deadline = Time.now + 15
       report('正在后台启动本机服务…')
