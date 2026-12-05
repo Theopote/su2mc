@@ -39,7 +39,7 @@ class ReliabilityTests(unittest.TestCase):
         kernel=Mock(MoveFileExW=move)
         platform=os.name
         windows_os=SimpleNamespace(name='nt',strerror=os.strerror)
-        with patch('su2mc_core.engine.os',windows_os), \
+        with patch('su2mc_core.persistence.os',windows_os), \
                 patch('ctypes.WinDLL',return_value=kernel,create=True) as load:
             self.assertEqual(os.name,platform)
             _replace_snapshot_file('old.tmp','snapshot.json')
