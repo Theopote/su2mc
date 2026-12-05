@@ -16,6 +16,7 @@ from pathlib import Path
 from .geometry import validate_mesh, vector, voxelize
 from .colors import FAMILIES, DEFAULT_PALETTE, candidates, nearest, normalize_exclude, rgb, color_or_block
 from .palette import PALETTE, PALETTE_VERSION, CATALOG, CATEGORY_LABELS, CATEGORY_BLOCKS, BLOCK_ALLOWLIST
+from .persistence import Persistence, load_snapshot
 from .reverse import mesh_area
 
 IDENTITY = [1,0,0,0, 0,1,0,0, 0,0,1,0, 0,0,0,1]
@@ -25,8 +26,6 @@ MAX_CONTRIBUTION_CELLS = 1_000_000
 MAX_SCENE_SECONDS = 120
 MAX_RETIRED_BATCHES = 32
 MAX_RETIRED_ACKS = 64
-_MOVEFILE_REPLACE_EXISTING = 0x1
-_MOVEFILE_WRITE_THROUGH = 0x8
 
 
 class Conflict(ValueError):
@@ -42,21 +41,6 @@ def position(value):
     if any(type(v) is not int or abs(v) > 30_000_000 for v in value):
         raise ValueError("Invalid block position")
     return tuple(value)
-
-
-def _replace_snapshot_file(source, destination):
-    if os.name != "nt":
-        os.replace(source, destination)
-        return
-    import ctypes
-
-    move_file = ctypes.WinDLL("kernel32", use_last_error=True).MoveFileExW
-    move_file.argtypes = (ctypes.c_wchar_p, ctypes.c_wchar_p, ctypes.c_uint32)
-    move_file.restype = ctypes.c_int
-    flags = _MOVEFILE_REPLACE_EXISTING | _MOVEFILE_WRITE_THROUGH
-    if not move_file(str(source), str(destination), flags):
-        error = ctypes.get_last_error()
-        raise OSError(error, os.strerror(error), str(destination))
 
 
 class Engine:
@@ -114,6 +98,14 @@ class Engine:
             "persist_ms": 0.0,
             "persist_calls": 0,
             "persist_bytes": 0,
+            "snapshot_bytes": 0,
+            "snapshot_ms": 0.0,
+            "snapshot_calls": 0,
+            "backup_bytes": 0,
+            "backup_ms": 0.0,
+            "wal_bytes": 0,
+            "wal_ms": 0.0,
+            "wal_calls": 0,
             "scene_ms": 0.0,
             "scene_calls": 0,
             "voxelize_ms": 0.0,
@@ -123,6 +115,8 @@ class Engine:
         self.last_migration_warning = None
         self.direct_cancel_events = {}
         self.state_path = Path(state_path) if state_path else None
+        self.store = Persistence(self.state_path)
+        self.checkpoint_lsn = 0
         if self.state_path and self.state_path.exists():
             try:
                 self.restore()
@@ -137,11 +131,8 @@ class Engine:
     def _decode_positions(value):
         return {position(item[0]): item[1] for item in value}
 
-    def persist(self):
-        if not self.state_path:
-            return
-        started = time.perf_counter()
-        value = {
+    def _snapshot_value(self):
+        return {
             "format": 1,
             "binding": self.binding,
             "revision": self.revision,
@@ -159,6 +150,7 @@ class Engine:
             "revoked": [list(item) for item in self.revoked],
             "revoke_epoch": self.revoke_epoch,
             "bind_generation": self.bind_generation,
+            "checkpoint_lsn": self.checkpoint_lsn,
             "processed_undo_ids": [
                 {"id": undo_id, "fingerprint": self.processed_undo_ids[undo_id]}
                 for undo_id in self.processed_undo_order
@@ -183,37 +175,44 @@ class Engine:
             "color_matches": self.color_matches,
             "migration_warning": self.last_migration_warning,
         }
-        self.state_path.parent.mkdir(parents=True, exist_ok=True)
-        temporary = self.state_path.with_suffix(self.state_path.suffix + ".tmp")
-        payload = json.dumps(
-            value, ensure_ascii=False, allow_nan=False, separators=(",", ":")
+
+    def _apply_persist_stats(self, stats):
+        self.metrics["persist_ms"] = round(
+            self.metrics.get("persist_ms", 0.0) + stats.get("persist_ms", 0.0), 3
         )
-        payload_bytes = len(payload.encode("utf-8"))
-        with temporary.open("w", encoding="utf-8") as stream:
-            stream.write(payload)
-            stream.flush()
-            os.fsync(stream.fileno())
-        backup = self.state_path.with_name(self.state_path.name + ".bak")
-        backup_temporary = backup.with_suffix(backup.suffix + ".tmp")
-        if self.state_path.exists():
-            with self.state_path.open("rb") as source, backup_temporary.open("wb") as target:
-                shutil.copyfileobj(source, target)
-                target.flush()
-                os.fsync(target.fileno())
-            _replace_snapshot_file(backup_temporary, backup)
-        _replace_snapshot_file(temporary, self.state_path)
-        elapsed_ms = (time.perf_counter() - started) * 1000.0
-        self.metrics["persist_ms"] = round(self.metrics.get("persist_ms", 0.0) + elapsed_ms, 3)
         self.metrics["persist_calls"] = int(self.metrics.get("persist_calls", 0)) + 1
-        self.metrics["persist_bytes"] = int(self.metrics.get("persist_bytes", 0)) + payload_bytes
-        self.perf["persist_ms"] = round(elapsed_ms, 3)
-        self.perf["persist_bytes"] = payload_bytes
-        if os.name != "nt":
-            directory = os.open(self.state_path.parent, os.O_RDONLY)
-            try:
-                os.fsync(directory)
-            finally:
-                os.close(directory)
+        self.metrics["persist_bytes"] = int(self.metrics.get("persist_bytes", 0)) + int(
+            stats.get("persist_bytes", 0)
+        )
+        self.metrics["snapshot_bytes"] = int(self.metrics.get("snapshot_bytes", 0)) + int(
+            stats.get("snapshot_bytes", 0)
+        )
+        self.metrics["snapshot_ms"] = round(
+            self.metrics.get("snapshot_ms", 0.0) + stats.get("snapshot_ms", 0.0), 3
+        )
+        self.metrics["snapshot_calls"] = int(self.metrics.get("snapshot_calls", 0)) + 1
+        self.metrics["backup_bytes"] = int(self.metrics.get("backup_bytes", 0)) + int(
+            stats.get("backup_bytes", 0)
+        )
+        self.metrics["backup_ms"] = round(
+            self.metrics.get("backup_ms", 0.0) + stats.get("backup_ms", 0.0), 3
+        )
+        self.perf["persist_ms"] = round(stats.get("persist_ms", 0.0), 3)
+        self.perf["persist_bytes"] = int(stats.get("persist_bytes", 0))
+        self.perf["snapshot_bytes"] = int(stats.get("snapshot_bytes", 0))
+        self.perf["backup_bytes"] = int(stats.get("backup_bytes", 0))
+
+    def persist(self):
+        if not self.state_path:
+            return
+        if self.store.state_path != self.state_path:
+            self.store = Persistence(self.state_path)
+            self.store.checkpoint_lsn = self.checkpoint_lsn
+        value = self._snapshot_value()
+        stats = self.store.write_snapshot(value)
+        self.checkpoint_lsn = int(value.get("checkpoint_lsn", 0))
+        self.store.checkpoint_lsn = self.checkpoint_lsn
+        self._apply_persist_stats(stats)
 
     def _recover_invalid_snapshot(self, error):
         backup_path = self.state_path.with_suffix(
@@ -229,6 +228,7 @@ class Engine:
                 self.state_path = bak
                 self.restore()
                 self.state_path = bak.with_name("core-state.json")
+                self.store = Persistence(self.state_path)
                 try:
                     shutil.copy2(bak, self.state_path)
                     self.persist()
@@ -251,11 +251,9 @@ class Engine:
         self.__init__(clock=clock, state_path=state_path)
 
     def restore(self):
-        value = json.loads(self.state_path.read_text("utf-8"))
-        if not isinstance(value, dict):
-            raise ValueError("Core state snapshot must be an object")
-        if value.get("format") != 1:
-            raise ValueError("Unsupported core state format")
+        if self.state_path and (not hasattr(self, "store") or self.store.state_path != self.state_path):
+            self.store = Persistence(self.state_path)
+        value = self.store.load_snapshot() if self.state_path else load_snapshot(self.state_path)
         self.binding = value.get("binding")
         if self.binding:
             self.binding["anchor"] = [int(item) for item in self.binding["anchor"]]
@@ -275,6 +273,9 @@ class Engine:
         self.revoked = {position(item) for item in value.get("revoked", [])}
         self.revoke_epoch = int(value.get("revoke_epoch", 0))
         self.bind_generation = int(value.get("bind_generation", 0))
+        self.checkpoint_lsn = int(value.get("checkpoint_lsn", 0))
+        self.store.checkpoint_lsn = self.checkpoint_lsn
+        self.store.next_lsn = max(self.store.next_lsn, self.checkpoint_lsn + 1)
         self.processed_undo_ids = {}
         self.processed_undo_order = deque()
         for item in value.get("processed_undo_ids", []):
@@ -804,9 +805,11 @@ class Engine:
         with self.lock:
             self.check(session)
             self.last_mc_seen = self.clock()
+            # Only return a batch that was already durable (prior successful persist).
             if self.inflight:
                 return copy.deepcopy(self.inflight)
             operations = []
+            taken = []
             if self.ready:
                 while len(operations) < 512 and self.dispatch_order:
                     p = self.dispatch_order.popleft()
@@ -823,12 +826,34 @@ class Engine:
                     else:
                         operation["op"] = "release"
                     operations.append(operation)
+                    taken.append(p)
             if not operations:
                 return {"type": "idle", **self.status()}
+            previous_sequence = self.sequence
             self.sequence += 1
-            self.inflight = {"type": "batch", "batch_id": str(uuid.uuid4()), "sequence": self.sequence,
-                             "session_id": session, "revision": self.revision, "operations": operations}
-            self.persist()
+            batch = {
+                "type": "batch",
+                "batch_id": str(uuid.uuid4()),
+                "sequence": self.sequence,
+                "session_id": session,
+                "revision": self.revision,
+                "operations": operations,
+            }
+            # remaining = queued only; inflight owns dispatched coords.
+            for p in taken:
+                self.remaining.discard(p)
+            self.inflight = batch
+            try:
+                self.persist()
+            except Exception:
+                # Never expose an undurable batch: roll queue state back.
+                self.inflight = None
+                self.sequence = previous_sequence
+                for p in taken:
+                    if self._position_needs_dispatch(p, set()):
+                        self.remaining.add(p)
+                self._merge_into_dispatch(taken)
+                raise
             return copy.deepcopy(self.inflight)
 
     def ack(self, data):
@@ -839,6 +864,7 @@ class Engine:
             if self.last_ack and data["batch_id"] == self.last_ack[0]:
                 if fingerprint != self.last_ack[1]:
                     raise Conflict("ACK changed")
+                # Idempotent ACK still requires a durable flush before success.
                 self.persist()
                 return self.status()
             retired_ack = self.retired_acks.get(data["batch_id"])
@@ -1056,13 +1082,16 @@ class Engine:
 
     def status(self):
         with self.lock:
-            pending = len(self.remaining) if self.ready else 0
+            queued = len(self.remaining) if self.ready else 0
+            inflight_count = len(self.inflight["operations"]) if self.inflight else 0
+            pending = queued + inflight_count if self.ready else 0
             return {"protocol": 1, "binding": self.binding, "revision": self.revision,
                     "reverse_pending": self.reverse_job['job_id'] if self.reverse_job and self.reverse_job['session_id'] == self.binding['session_id'] else None,
                     "minecraft_online": self.last_mc_seen is not None and self.clock()-self.last_mc_seen <= 15,
                     "ready": self.ready, "computing": self.computing.locked() or bool(self.scene_job and self.scene_job["state"] == "computing"), "scene_job": self.scene_job,
                     "target_blocks": len(self.desired), "owned_blocks": len(self.acknowledged),
-                    "pending": pending, "skipped": self.skipped, "conflicts": len(self.conflicts), "metrics": dict(self.metrics),
+                    "queued": queued, "inflight": inflight_count, "pending": pending,
+                    "skipped": self.skipped, "conflicts": len(self.conflicts), "metrics": dict(self.metrics),
                     "perf": dict(self.perf),
                     "palette_version": PALETTE_VERSION, "candidate_count": self.candidate_count,
                     "catalog_count": len(CATALOG), "palette_categories": [{"id":key, "label":label, "count":len(CATEGORY_BLOCKS[key])} for key,label in CATEGORY_LABELS.items()],

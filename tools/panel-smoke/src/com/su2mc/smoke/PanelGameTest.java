@@ -740,6 +740,7 @@ public final class PanelGameTest implements FabricClientGameTest {
             var bindCommits=new java.util.concurrent.atomic.AtomicInteger();
             var forceBindingChanged=new java.util.concurrent.atomic.AtomicBoolean();
             var forcePermanentReject=new java.util.concurrent.atomic.AtomicBoolean();
+            var batchHits=new java.util.concurrent.atomic.AtomicInteger();
             com.sun.net.httpserver.HttpServer peer;
             try {
                 peer=com.sun.net.httpserver.HttpServer.create(new java.net.InetSocketAddress("127.0.0.1",0),0);
@@ -804,6 +805,12 @@ public final class PanelGameTest implements FabricClientGameTest {
                 peer.createContext("/v1/bind/commit",exchange->{
                     bindCommits.incrementAndGet(); exchange.getRequestBody().readAllBytes();
                     byte[] body="{\"pending\":0,\"revoke_epoch\":4}".getBytes(java.nio.charset.StandardCharsets.UTF_8);
+                    exchange.sendResponseHeaders(200,body.length);
+                    try(var output=exchange.getResponseBody()) { output.write(body); }
+                });
+                peer.createContext("/v1/batch",exchange->{
+                    batchHits.incrementAndGet(); exchange.getRequestBody().readAllBytes();
+                    byte[] body="{\"type\":\"idle\",\"pending\":0}".getBytes(java.nio.charset.StandardCharsets.UTF_8);
                     exchange.sendResponseHeaders(200,body.length);
                     try(var output=exchange.getResponseBody()) { output.write(body); }
                 });
@@ -1256,9 +1263,11 @@ public final class PanelGameTest implements FabricClientGameTest {
                     check(notice!=null && notice.get("undo_id").getAsString().equals("perm-reject"),"permanent reject cleared undo notice");
                     check((boolean)terminal.get(distant[0]),"permanent reject did not set send terminal");
                     check(partsField.get(distant[0])==null,"permanent reject left payload context");
+                    int batchesBefore=batchHits.get();
                     distant[0].tick(server);
                     check(payloadParts.get()==partsBefore,"permanent reject tick resent payload part");
                     check(partsField.get(distant[0])==null,"permanent reject tick recreated payload");
+                    check(batchHits.get()==batchesBefore,"undo terminal still requested /v1/batch");
                     distant[0].stop(server);
                 });
             } finally { peer.stop(0); }

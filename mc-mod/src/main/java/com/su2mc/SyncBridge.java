@@ -738,6 +738,7 @@ public final class SyncBridge {
 
     public void togglePause() {
         if(undoRunning || undoRequested) { status="正在撤销，请等待完成"; return; }
+        if(undoNotice != null) { status="撤销尚未完成对账，无法恢复生成"; return; }
         if(stateFile==null || !worldLoaded) { status="请先连接当前世界"; return; }
         boolean previous=paused;
         paused=!paused;
@@ -848,7 +849,9 @@ public final class SyncBridge {
             keepAlive();
             return;
         }
-        if (batch != null && ack == null && !paused) applyTick();
+        // Outstanding undo (including terminal send failure) blocks world generation only.
+        boolean undoOutstanding = undoNotice != null;
+        if (batch != null && ack == null && !paused && !undoOutstanding) applyTick();
         if (busy || System.currentTimeMillis() < nextPoll) return;
         if (reverseScanning) { keepAlive(); return; }
         if (reverseUpload!=null) {
@@ -886,6 +889,13 @@ public final class SyncBridge {
                 request("/v1/undo",notice,reply->confirmUndoFromCore(reply, notice));
                 return;
             }
+        }
+        if (undoOutstanding) {
+            if (payloadSendTerminal) status = "撤销尚未完成对账，已停止自动重试；生成已暂停";
+            else if (status == null || status.isEmpty() || status.startsWith("已连接") || status.startsWith("正在同步"))
+                status = "撤销尚未完成对账，暂停生成";
+            keepAlive();
+            return;
         }
         if (ack != null) {
             request("/v1/ack-next", ack, reply -> {

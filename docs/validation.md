@@ -1,3 +1,10 @@
+## 最新状态（2026-12-05 · Phase 2.2.3a 持久化基础）
+
+- 可靠性：`batch()` 仅在快照持久化成功后暴露 inflight；失败回滚队列；未确认撤销（含 `payloadSendTerminal`）禁止 `applyTick`/`/v1/batch`。
+- 语义：`remaining`=未派发，`status.queued`/`inflight`/`pending=queued+inflight`。
+- 模块：新增 `persistence.py`（format-1 快照原子写 + `.bak`；`core-runtime.wal` 追加/重放/校验和/损坏尾部；检查点后才 compact，且不越过 `.bak` LSN）。生产 Batch/ACK 仍走全量快照（2.2.3b 再迁 WAL）。
+- 指标：`snapshot_*` / `backup_*` / `wal_*`；本阶段不以 wall-time 大幅下降为验收目标。
+
 ## 最新状态（2026-12-05 · Phase 2.2.2 增量差异队列）
 
 - 通信残留：`bind_generation` 先于 `persist`；`payloadSendTerminal` + oversized 跳过重复序列化；永久拒绝保留 notice 不再自动重发。

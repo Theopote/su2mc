@@ -15,7 +15,8 @@ from pathlib import Path
 from types import SimpleNamespace
 from http.server import ThreadingHTTPServer
 from unittest.mock import Mock, patch
-from su2mc_core.engine import Engine, Conflict, _replace_snapshot_file, digest
+from su2mc_core.engine import Engine, Conflict, digest
+from su2mc_core.persistence import replace_snapshot_file as _replace_snapshot_file
 from su2mc_core.server import handler_factory
 from su2mc_core.uploads import SceneUploads, StagedScene, cleanup_abandoned, load_scene
 from su2mc_core.lifecycle import process_alive
