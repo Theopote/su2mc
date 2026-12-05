@@ -36,7 +36,13 @@ MAX_RETIRED_ACKS = 64
 
 
 class Conflict(ValueError):
-    pass
+    def __init__(self, message, code=None):
+        super().__init__(message)
+        self.code = code
+
+
+MATERIAL_CACHE_LIMIT = 4096
+RECOVERY_REQUIRED = "RECOVERY_REQUIRED"
 
 
 def digest(value):
@@ -143,11 +149,18 @@ class Engine:
             "cached_instances": 0,
             "contribution_cells": 0,
             "target_blocks": 0,
+            "geometry_hash_misses": 0,
+            "material_cache_hits": 0,
+            "material_cache_misses": 0,
+            "voxel_probe_cells": 0,
         }
         self.perf = {}  # last-sample timings for status/diagnostics
         self.last_migration_warning = None
         self.direct_cancel_events = {}
         self.recovery_error = None
+        self.mesh_geometry_hashes = {}
+        self._material_match_cache = {}
+        self._material_match_order = deque()
         self.state_path = Path(state_path) if state_path else None
         # Defer WAL repair to bootstrap so corrupt complete records become recovery_error.
         self.store = Persistence(self.state_path, repair=False)
@@ -163,6 +176,68 @@ class Engine:
     @staticmethod
     def _decode_positions(value):
         return {position(item[0]): item[1] for item in value}
+
+    def _rebuild_mesh_geometry_hashes(self):
+        self.mesh_geometry_hashes = {
+            mesh_id: digest({"vertices": mesh["vertices"], "triangles": mesh["triangles"]})
+            for mesh_id, mesh in self.meshes.items()
+        }
+
+    def _mesh_geometry_hash(self, mesh_id, mesh, *, force=False):
+        if not force and mesh_id in self.mesh_geometry_hashes:
+            return self.mesh_geometry_hashes[mesh_id], False
+        value = digest({"vertices": mesh["vertices"], "triangles": mesh["triangles"]})
+        previous = self.mesh_geometry_hashes.get(mesh_id)
+        self.mesh_geometry_hashes[mesh_id] = value
+        return value, previous != value
+
+    def _remember_material_match(self, key, entry):
+        if key in self._material_match_cache:
+            return
+        self._material_match_cache[key] = entry
+        self._material_match_order.append(key)
+        while len(self._material_match_order) > MATERIAL_CACHE_LIMIT:
+            old = self._material_match_order.popleft()
+            self._material_match_cache.pop(old, None)
+
+    def _resolve_material_color(self, color, families, exclude, mode, block, matches):
+        """Map one triangle/instance color; uses cross-scene material cache."""
+        if color is None:
+            return block
+        if isinstance(color, str):
+            mapped = color_or_block(color, BLOCKS)
+            cache_key = ("id", mapped, families, exclude, mode, block, PALETTE_VERSION)
+            hit = self._material_match_cache.get(cache_key)
+            if hit is None:
+                hit = {
+                    "rgb": list(PALETTE.get(mapped, (0, 0, 0))),
+                    "block": mapped,
+                    "delta_e": 0.0,
+                    "source": "material_id",
+                }
+                self._remember_material_match(cache_key, hit)
+                self.metrics["material_cache_misses"] = int(self.metrics.get("material_cache_misses", 0)) + 1
+            else:
+                self.metrics["material_cache_hits"] = int(self.metrics.get("material_cache_hits", 0)) + 1
+            matches[mapped] = hit
+            return mapped
+        source = rgb(color)
+        cache_key = ("rgb", source, families, exclude, mode, block, PALETTE_VERSION)
+        hit = self._material_match_cache.get(cache_key)
+        if hit is None:
+            mapped, distance = nearest(source, families, exclude)
+            hit = {
+                "rgb": list(source),
+                "block": mapped,
+                "delta_e": round(distance, 3),
+                "source": CATALOG[mapped]["source"],
+            }
+            self._remember_material_match(cache_key, hit)
+            self.metrics["material_cache_misses"] = int(self.metrics.get("material_cache_misses", 0)) + 1
+        else:
+            self.metrics["material_cache_hits"] = int(self.metrics.get("material_cache_hits", 0)) + 1
+        matches[source] = hit
+        return hit["block"]
 
     def _snapshot_value(self):
         return {
@@ -383,11 +458,17 @@ class Engine:
         primary = self.state_path
         bak = primary.with_name(primary.name + ".bak")
         if not primary.exists() and not bak.exists():
-            if self.store.wal_path and self.store.wal_path.exists():
+            wal = self.store.wal_path
+            if wal and wal.exists() and wal.stat().st_size > 0:
                 try:
                     self.store.repair_wal_tail()
                 except PersistenceError as error:
                     self._enter_recovery_failure(error)
+                    return
+                # Orphan WAL without a snapshot base is not a clean empty start.
+                self._enter_recovery_failure(
+                    PersistenceError(f"Orphan WAL without snapshot: {wal}")
+                )
             return
         if primary.exists():
             try:
@@ -418,10 +499,20 @@ class Engine:
             return
         self._sync_store()
         wal = self.store.wal_path
-        self._archive_runtime_file(wal, "WAL")
+        if wal and wal.exists():
+            archived = self._archive_runtime_file(wal, "WAL")
+            if archived is None and wal.exists():
+                # Keep recovery_error and LSNs; do not invent a clean baseline over a stuck WAL.
+                raise Conflict(
+                    f"Core recovery failed; cannot archive WAL for resync ({wal})",
+                    code=RECOVERY_REQUIRED,
+                )
         self.checkpoint_lsn = 0
         self.last_applied_lsn = 0
         self._wal_seen.clear()
+        self.mesh_geometry_hashes.clear()
+        self._material_match_cache.clear()
+        self._material_match_order.clear()
         self.store = Persistence(self.state_path, repair=False)
         self.store.checkpoint_lsn = 0
         self.store.next_lsn = 1
@@ -576,6 +667,9 @@ class Engine:
         self.candidate_count = int(value.get("candidate_count", self.candidate_count))
         self.color_count = int(value.get("color_count", 0))
         self.color_matches = value.get("color_matches", [])
+        self._rebuild_mesh_geometry_hashes()
+        self._material_match_cache.clear()
+        self._material_match_order.clear()
         removed = self._sanitize_snapshot_blocks()
         if removed:
             self.last_migration_warning = (
@@ -898,6 +992,9 @@ class Engine:
             self.reverse_receipt = None
             self.revision = 0
             self.meshes, self.instances, self.contributions = {}, {}, {}
+            self.mesh_geometry_hashes.clear()
+            self._material_match_cache.clear()
+            self._material_match_order.clear()
             self.settings, self.last_request, self.last_ack = None, None, None
             self.desired, self.acknowledged, self.conflicts = {}, states, {}
             self.inflight, self.sequence, self.ready = None, 0, False
@@ -924,7 +1021,8 @@ class Engine:
     def check(self, session):
         if self.recovery_error:
             raise Conflict(
-                f"Core recovery failed; rebind and synchronize selection ({self.recovery_error})"
+                f"Core recovery failed; rebind and synchronize selection ({self.recovery_error})",
+                code=RECOVERY_REQUIRED,
             )
         if not self.binding or session != self.binding["session_id"]:
             raise Conflict("Minecraft binding changed; reconnect and synchronize selection")
@@ -1051,15 +1149,24 @@ class Engine:
 
             used_meshes = {}
             geometry_hashes = {}
+            geometry_hash_misses = 0
             hash_started = time.perf_counter()
-            old_hashes = {key: digest({'vertices':mesh['vertices'], 'triangles':mesh['triangles']}) for key,mesh in old_meshes.items()}
+            old_hashes = {}
+            for key, mesh in old_meshes.items():
+                value, missed = self._mesh_geometry_hash(key, mesh, force=False)
+                old_hashes[key] = value
+                if missed:
+                    geometry_hash_misses += 1
             geometry_hash_ms += (time.perf_counter() - hash_started) * 1000.0
             settings = (scale, origin)
             contributions = {}
             budget = [MAX_VOXEL_WORK]
+            probes = [0]
             recomputed = 0
             contribution_count = 0
             deadline = time.monotonic() + MAX_SCENE_SECONDS
+            material_hits_before = int(self.metrics.get("material_cache_hits", 0))
+            material_misses_before = int(self.metrics.get("material_cache_misses", 0))
 
             for key, instance in sorted(instances.items()):
                 mesh_id = instance["mesh_id"]
@@ -1070,7 +1177,12 @@ class Engine:
                     mesh = {**mesh, 'colors': patches[mesh_id]} if mesh_id in patches else mesh
                     used_meshes[mesh_id] = mesh
                     hash_started = time.perf_counter()
-                    geometry_hashes[mesh_id] = digest({'vertices':mesh['vertices'], 'triangles':mesh['triangles']})
+                    value, missed = self._mesh_geometry_hash(
+                        mesh_id, mesh, force=mesh_id in uploads
+                    )
+                    geometry_hashes[mesh_id] = value
+                    if missed:
+                        geometry_hash_misses += 1
                     geometry_hash_ms += (time.perf_counter() - hash_started) * 1000.0
                 if instance.get('color') is not None:
                     color_or_block(instance['color'], BLOCKS)
@@ -1091,7 +1203,8 @@ class Engine:
                     voxel_started = time.perf_counter()
                     contributions[key] = voxelize(
                         used_meshes[mesh_id], instance["transform"], scale, origin, anchor,
-                        budget, with_triangles=True, cancel=cancel, deadline=deadline
+                        budget, with_triangles=True, cancel=cancel, deadline=deadline,
+                        probes=probes,
                     )
                     voxelize_ms += (time.perf_counter() - voxel_started) * 1000.0
                     recomputed += 1
@@ -1102,6 +1215,12 @@ class Engine:
                         'reduce the model or scale'
                     )
             meshes = used_meshes
+            # Drop hashes for meshes no longer referenced.
+            self.mesh_geometry_hashes = {
+                mesh_id: self.mesh_geometry_hashes[mesh_id]
+                for mesh_id in meshes
+                if mesh_id in self.mesh_geometry_hashes
+            }
             desired = {}
             matches = {}
             for key, cells in contributions.items():
@@ -1112,29 +1231,15 @@ class Engine:
                     desired.update((p, block) for p in cells)
                     contribution_merge_ms += (time.perf_counter() - merge_started) * 1000.0
                 else:
+                    if cancel is not None and cancel.is_set():
+                        raise ValueError("Voxel computation cancelled")
                     material_started = time.perf_counter()
                     triangle_blocks = []
                     for color in mesh.get('colors', [None] * len(mesh['triangles'])):
                         color = color if color is not None else instance.get('color')
-                        if color is None:
-                            triangle_blocks.append(block)
-                            continue
-                        if isinstance(color, str):
-                            mapped = color_or_block(color, BLOCKS)
-                            if mapped not in matches:
-                                matches[mapped] = {
-                                    'rgb': list(PALETTE.get(mapped, (0, 0, 0))),
-                                    'block': mapped,
-                                    'delta_e': 0.0,
-                                    'source': 'material_id',
-                                }
-                            triangle_blocks.append(mapped)
-                            continue
-                        source = rgb(color)
-                        if source not in matches:
-                            mapped, distance = nearest(source, families, exclude)
-                            matches[source] = {'rgb':list(source), 'block':mapped, 'delta_e':round(distance, 3), 'source':CATALOG[mapped]['source']}
-                        triangle_blocks.append(matches[source]['block'])
+                        triangle_blocks.append(
+                            self._resolve_material_color(color, families, exclude, mode, block, matches)
+                        )
                     material_map_ms += (time.perf_counter() - material_started) * 1000.0
                     merge_started = time.perf_counter()
                     desired.update((p, triangle_blocks[triangle]) for p,triangle in cells.items())
@@ -1205,6 +1310,20 @@ class Engine:
                 self.perf["triangle_count"] = triangle_count
                 self.perf["contribution_cells"] = contribution_count
                 self.perf["target_blocks"] = len(desired)
+                self.metrics["geometry_hash_misses"] = int(
+                    self.metrics.get("geometry_hash_misses", 0)
+                ) + geometry_hash_misses
+                self.metrics["voxel_probe_cells"] = int(
+                    self.metrics.get("voxel_probe_cells", 0)
+                ) + probes[0]
+                self.perf["geometry_hash_misses"] = geometry_hash_misses
+                self.perf["voxel_probe_cells"] = probes[0]
+                self.perf["material_cache_hits"] = int(
+                    self.metrics.get("material_cache_hits", 0)
+                ) - material_hits_before
+                self.perf["material_cache_misses"] = int(
+                    self.metrics.get("material_cache_misses", 0)
+                ) - material_misses_before
                 storage_started = time.perf_counter()
                 self._durable_checkpoint(promote_bak=True)
                 scene_storage_ms = (time.perf_counter() - storage_started) * 1000.0

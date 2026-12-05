@@ -1,15 +1,22 @@
-"""Programmatic scene fixtures A–D for Phase 2.2.4a scene baselines."""
+"""Programmatic scene fixtures A–D plus configurable building generators."""
 
 from su2mc_core.engine import IDENTITY
 
 
-def box_mesh(size=1.0, color=None):
-    s = float(size)
+def box_mesh(sx=1.0, sy=None, sz=None, color=None):
+    """Axis-aligned box; size may be scalar or (sx, sy, sz)."""
+    if sy is None and sz is None and isinstance(sx, (list, tuple)):
+        sx, sy, sz = sx
+    if sy is None:
+        sy = sx
+    if sz is None:
+        sz = sx
+    sx, sy, sz = float(sx), float(sy), float(sz)
     colors = [color] * 12 if color is not None else None
     mesh = {
         "vertices": [
-            [0, 0, 0], [s, 0, 0], [s, s, 0], [0, s, 0],
-            [0, 0, s], [s, 0, s], [s, s, s], [0, s, s],
+            [0, 0, 0], [sx, 0, 0], [sx, sy, 0], [0, sy, 0],
+            [0, 0, sz], [sx, 0, sz], [sx, sy, sz], [0, sy, sz],
         ],
         "triangles": [
             [0, 2, 1], [0, 3, 2], [4, 5, 6], [4, 6, 7],
@@ -22,12 +29,15 @@ def box_mesh(size=1.0, color=None):
     return mesh
 
 
-def translated(x=0.0, y=0.0, z=0.0, mesh_id="mesh"):
+def translated(x=0.0, y=0.0, z=0.0, mesh_id="mesh", color=None):
     matrix = list(IDENTITY)
     matrix[3] = float(x)
     matrix[7] = float(y)
     matrix[11] = float(z)
-    return {"mesh_id": mesh_id, "transform": matrix}
+    item = {"mesh_id": mesh_id, "transform": matrix}
+    if color is not None:
+        item["color"] = color
+    return item
 
 
 def fixture_a_single_volume():
@@ -87,6 +97,89 @@ ALL_FIXTURES = (
 )
 
 
+def generate_building_campus(
+    name,
+    *,
+    buildings_x=2,
+    buildings_z=2,
+    floors=4,
+    width=8.0,
+    depth=8.0,
+    floor_height=3.0,
+    wall_thickness=0.35,
+    window_stride=2.0,
+):
+    """
+    Configurable campus: shared floor/wall/window/roof/column meshes with
+    overlapping wall/floor contributions. Scale via building/floor counts —
+    not by enlarging a single cube.
+    """
+    meshes = {
+        "floor": box_mesh(width, wall_thickness, depth, color=[170, 160, 150]),
+        "wall_x": box_mesh(width, floor_height, wall_thickness, color=[200, 200, 205]),
+        "wall_z": box_mesh(wall_thickness, floor_height, depth, color=[200, 200, 205]),
+        "window": box_mesh(1.0, 1.2, wall_thickness * 0.6, color=[120, 170, 210]),
+        "roof": box_mesh(width + 0.4, wall_thickness * 1.2, depth + 0.4, color=[130, 50, 50]),
+        "column": box_mesh(0.5, floor_height, 0.5, color=[140, 140, 145]),
+    }
+    instances = {}
+    pitch_x = width + 4.0
+    pitch_z = depth + 4.0
+    idx = 0
+    for bx in range(buildings_x):
+        for bz in range(buildings_z):
+            ox = bx * pitch_x
+            oz = bz * pitch_z
+            for story in range(floors):
+                y = story * floor_height
+                instances[f"floor-{idx}"] = translated(ox, y, oz, "floor")
+                instances[f"wall-n-{idx}"] = translated(ox, y, oz, "wall_x")
+                instances[f"wall-s-{idx}"] = translated(ox, y, oz + depth - wall_thickness, "wall_x")
+                instances[f"wall-w-{idx}"] = translated(ox, y, oz, "wall_z")
+                instances[f"wall-e-{idx}"] = translated(ox + width - wall_thickness, y, oz, "wall_z")
+                instances[f"col-nw-{idx}"] = translated(ox, y, oz, "column")
+                instances[f"col-ne-{idx}"] = translated(ox + width - 0.5, y, oz, "column")
+                instances[f"col-sw-{idx}"] = translated(ox, y, oz + depth - 0.5, "column")
+                instances[f"col-se-{idx}"] = translated(ox + width - 0.5, y, oz + depth - 0.5, "column")
+                wx = ox + 1.0
+                while wx + 1.0 < ox + width - 1.0:
+                    instances[f"win-n-{idx}-{wx:.0f}"] = translated(wx, y + 1.0, oz, "window")
+                    instances[f"win-s-{idx}-{wx:.0f}"] = translated(
+                        wx, y + 1.0, oz + depth - wall_thickness, "window"
+                    )
+                    wx += window_stride
+                idx += 1
+            roof_y = floors * floor_height
+            instances[f"roof-{bx}-{bz}"] = translated(ox - 0.2, roof_y, oz - 0.2, "roof")
+    return {"name": name, "meshes": meshes, "instances": instances}
+
+
+def fixture_medium_campus():
+    """Medium: ~10k–30k target blocks via multi-building campus."""
+    return generate_building_campus(
+        "M_medium",
+        buildings_x=3,
+        buildings_z=3,
+        floors=6,
+        width=10.0,
+        depth=10.0,
+        floor_height=3.0,
+    )
+
+
+def fixture_large_campus():
+    """Large: optional 50k–100k class campus (`SU2MC_SCENE_LARGE=1`)."""
+    return generate_building_campus(
+        "L_large",
+        buildings_x=5,
+        buildings_z=5,
+        floors=8,
+        width=12.0,
+        depth=12.0,
+        floor_height=3.2,
+    )
+
+
 def scene_payload(session, request_id, revision, fixture, **overrides):
     data = {
         "session_id": session,
@@ -107,3 +200,20 @@ def scene_payload(session, request_id, revision, fixture, **overrides):
 
 def triangle_count(meshes):
     return sum(len(mesh.get("triangles", [])) for mesh in meshes.values())
+
+
+def full_scene_oracle(session, fixture, **scene_kwargs):
+    """Fresh Engine full rebuild used as correctness reference."""
+    from su2mc_core.engine import Engine
+
+    engine = Engine()
+    engine.bind({
+        "session_id": session,
+        "world_id": "w",
+        "dimension": "minecraft:overworld",
+        "anchor": [0, 80, 0],
+        "owned": [],
+    })
+    payload = scene_payload(session, "oracle", 0, fixture, replace=True, **scene_kwargs)
+    engine.scene(payload)
+    return dict(engine.desired)

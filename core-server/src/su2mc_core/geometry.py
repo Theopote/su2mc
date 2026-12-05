@@ -1,6 +1,5 @@
 """Deterministic surface voxelizer; no native dependencies needed."""
 
-from itertools import product
 from math import ceil, floor, isfinite
 import time
 
@@ -70,7 +69,7 @@ def transformed_points(mesh, matrix, scale, origin, anchor):
 
 
 def voxelize(mesh, matrix, scale, origin, anchor, budget=None, with_triangles=False,
-             cancel=None, deadline=None):
+             cancel=None, deadline=None, probes=None):
     points = transformed_points(mesh, matrix, scale, origin, anchor)
     if not points:
         return {} if with_triangles else set()
@@ -93,22 +92,26 @@ def voxelize(mesh, matrix, scale, origin, anchor, budget=None, with_triangles=Fa
         axis = max(range(3), key=lambda i: abs(normal[i]))
         u,v = (axis+1)%3,(axis+2)%3
         constant = dot(normal,tri[0])
-        for x,y in product(ranges[u],ranges[v]):
-            heights = [(constant-normal[u]*xx-normal[v]*yy)/normal[axis]
-                       for xx in (x,x+1) for yy in (y,y+1)]
-            first = max(ranges[axis].start, floor(min(heights)-1e-9))
-            last = min(ranges[axis].stop-1, floor(max(heights)+1e-9))
-            for z in range(first,last+1):
-                if cancel is not None and cancel.is_set():
-                    raise ValueError("Voxel computation cancelled")
-                if deadline is not None and time.monotonic() >= deadline:
-                    raise TimeoutError("Voxel computation timed out; reduce the model size or scale")
-                if budget is not None:
-                    budget[0] -= 1
-                    if budget[0]<0:
-                        raise ValueError('Voxel work limit exceeded; reduce the model or scale')
-                cell = [0,0,0]; cell[u]=x; cell[v]=y; cell[axis]=z; cell=tuple(cell)
-                if cell not in occupied and intersects(tri,cell):
-                    if with_triangles: occupied[cell]=triangle_index
-                    else: occupied.add(cell)
+        # Nested ranges avoid itertools.product materializing large span caches.
+        for x in ranges[u]:
+            for y in ranges[v]:
+                heights = [(constant-normal[u]*xx-normal[v]*yy)/normal[axis]
+                           for xx in (x,x+1) for yy in (y,y+1)]
+                first = max(ranges[axis].start, floor(min(heights)-1e-9))
+                last = min(ranges[axis].stop-1, floor(max(heights)+1e-9))
+                for z in range(first,last+1):
+                    if cancel is not None and cancel.is_set():
+                        raise ValueError("Voxel computation cancelled")
+                    if deadline is not None and time.monotonic() >= deadline:
+                        raise TimeoutError("Voxel computation timed out; reduce the model size or scale")
+                    if probes is not None:
+                        probes[0] += 1
+                    if budget is not None:
+                        budget[0] -= 1
+                        if budget[0]<0:
+                            raise ValueError('Voxel work limit exceeded; reduce the model or scale')
+                    cell = [0,0,0]; cell[u]=x; cell[v]=y; cell[axis]=z; cell=tuple(cell)
+                    if cell not in occupied and intersects(tri,cell):
+                        if with_triangles: occupied[cell]=triangle_index
+                        else: occupied.add(cell)
     return occupied

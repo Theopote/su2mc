@@ -1,3 +1,10 @@
+## 最新状态（2026-12-05 · Phase 2.2.4b 几何/材质缓存）
+
+- 基准纠偏：纯材质操作在稳定几何上断言 `recomputed_instances==0`；完整 `desired` 比较；增量 vs 全量 oracle；Medium 校园夹具 ≥10k 目标方块。
+- 缓存：`mesh_geometry_hashes` + 跨 scene 材质匹配有界缓存；`voxel_probe_cells` / hash&material 命中指标。
+- 恢复：WAL 归档失败保留 `recovery_error`；孤儿 WAL → recovery；409 带 `code=RECOVERY_REQUIRED`；SyncBridge 优先统一处理。
+- 报告：`docs/phase224b-scene-baseline.md`；ACK 默认 10k/100k 不变。
+
 ## 最新状态（2026-12-05 · Phase 2.2.4a 恢复三修 + 场景基准）
 
 - P1 恢复：`load_snapshot` 初始化主/备 LSN 缓存，禁止用新主 LSN 猜测 bak；Engine `_bootstrap_persistence` 统一主/bak/坏 WAL → `recovery_error`（进程不崩）；recovery 下成功 `bind` 归档 WAL 并重建干净检查点；MC 对含 `Core recovery failed` 的 409 禁用自动重连。

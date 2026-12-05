@@ -652,6 +652,91 @@ class EngineBatchWalTests(unittest.TestCase):
             self.assertEqual(store._cached_primary_lsn, 5)
             self.assertEqual(store._cached_bak_lsn, 3)
 
+    def test_periodic_checkpoint_without_promote_bak_survives_primary_loss(self):
+        from su2mc_core.engine import Engine
+
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "core-state.json"
+            engine = self._bound_engine(path, n=4)
+            bak = path.with_name("core-state.json.bak")
+            bak_lsn_before = int(load_snapshot(bak).get("checkpoint_lsn", 0))
+            batch = engine.batch("s")
+            engine.ack({
+                "session_id": "s",
+                "batch_id": batch["batch_id"],
+                "results": ["ok"] * len(batch["operations"]),
+            })
+            # Ordinary compact checkpoint must not invent bak LSN == new primary.
+            engine._durable_checkpoint(promote_bak=False)
+            self.assertEqual(
+                int(load_snapshot(bak).get("checkpoint_lsn", 0)),
+                bak_lsn_before,
+            )
+            expected = Engine(state_path=path)
+            path.write_text("{not-json", encoding="utf-8")
+            recovered = Engine(state_path=path)
+            self.assertIsNone(recovered.recovery_error)
+            assert_engine_state_equal(self, expected, recovered, "periodic-bak-wal")
+
+    def test_orphan_wal_without_snapshot_sets_recovery_error(self):
+        from su2mc_core.engine import Conflict, Engine
+        from su2mc_core.persistence import record_checksum
+
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "core-state.json"
+            wal = path.with_name("core-runtime.wal")
+            body = {
+                "lsn": 1,
+                "type": "batch_issued",
+                "batch_id": "orphan",
+                "session_id": "s",
+                "revision": 0,
+                "operations": [],
+            }
+            body["checksum"] = record_checksum(body)
+            wal.write_bytes((json.dumps(body) + "\n").encode("utf-8"))
+            recovered = Engine(state_path=path)
+            self.assertIsNotNone(recovered.recovery_error)
+            self.assertIn("Orphan WAL", recovered.recovery_error)
+            with self.assertRaises(Conflict) as ctx:
+                recovered.batch("s")
+            self.assertEqual(getattr(ctx.exception, "code", None), "RECOVERY_REQUIRED")
+
+    def test_wal_archive_failure_keeps_recovery_error(self):
+        from su2mc_core.engine import Conflict, Engine
+        from su2mc_core.persistence import record_checksum
+
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "core-state.json"
+            engine = self._bound_engine(path, n=1)
+            body = {
+                "lsn": engine.last_applied_lsn + 1,
+                "type": "batch_issued",
+                "batch_id": "bad-rev",
+                "session_id": "s",
+                "revision": engine.revision + 7,
+                "bind_generation": engine.bind_generation,
+                "operations": [],
+            }
+            body["checksum"] = record_checksum(body)
+            with engine.store.wal_path.open("ab") as stream:
+                stream.write((json.dumps(body) + "\n").encode("utf-8"))
+            recovered = Engine(state_path=path)
+            self.assertIsNotNone(recovered.recovery_error)
+            prior = recovered.recovery_error
+            with patch.object(recovered, "_archive_runtime_file", return_value=None):
+                with self.assertRaises(Conflict) as ctx:
+                    recovered.bind({
+                        "session_id": "fresh",
+                        "world_id": "w",
+                        "dimension": "minecraft:overworld",
+                        "anchor": [0, 80, 0],
+                        "owned": [],
+                    })
+            self.assertEqual(getattr(ctx.exception, "code", None), "RECOVERY_REQUIRED")
+            self.assertEqual(recovered.recovery_error, prior)
+            self.assertTrue(path.with_name("core-runtime.wal").exists())
+
 
 if __name__ == "__main__":
     unittest.main()

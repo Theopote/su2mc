@@ -88,6 +88,12 @@ public final class PanelGameTest implements FabricClientGameTest {
                             case "nextConnect" -> check((long)value>System.currentTimeMillis(),"rejection retry was not backed off");
                         }
                     }
+                    check(com.su2mc.SyncBridge.isCoreRecoveryFailure(
+                            "HTTP 409: {\"error\":\"Core recovery failed; rebind\",\"code\":\"RECOVERY_REQUIRED\"}"),
+                            "RECOVERY_REQUIRED payload was not classified as recovery failure");
+                    check(!com.su2mc.SyncBridge.isCoreRecoveryFailure(
+                            "HTTP 409: {\"error\":\"Minecraft binding changed; reconnect and synchronize selection\"}"),
+                            "ordinary binding 409 was misclassified as recovery failure");
                     var level=server.getOverworld();
                     var bridge=new com.su2mc.SyncBridge();
                     var field=com.su2mc.SyncBridge.class.getDeclaredField("level"); field.setAccessible(true); field.set(bridge,level);

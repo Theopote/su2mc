@@ -94,7 +94,11 @@ def handler_factory(engine, token):
                     return
                 self.reply(200, result)
             except Conflict as exc:
-                self.reply(409, {"error": str(exc)})
+                body = {"error": str(exc)}
+                code = getattr(exc, "code", None)
+                if code:
+                    body["code"] = code
+                self.reply(409, body)
             except TimeoutError as exc:
                 self.reply(504, {"error": str(exc)})
             except (ValueError, KeyError, TypeError, IndexError, AttributeError) as exc:
