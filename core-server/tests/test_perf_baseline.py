@@ -126,6 +126,11 @@ class PerfBaselineTests(unittest.TestCase):
                     "wal_encode_ms": round(delta.get("wal_encode_ms", 0), 3),
                     "wal_write_ms": round(delta.get("wal_write_ms", 0), 3),
                     "compact_ms": round(delta.get("compact_ms", 0), 3),
+                    "storage_ms": round(
+                        delta.get("persist_ms", 0) + delta.get("compact_ms", 0), 3
+                    ),
+                    "storage_bytes": int(delta.get("persist_bytes", 0))
+                    + int(delta.get("compact_bytes", 0)),
                 })
 
         out_dir = Path(__file__).resolve().parents[2] / ".su2mc"
@@ -139,10 +144,13 @@ class PerfBaselineTests(unittest.TestCase):
             lines = [
                 "# Phase 2.2.3c WAL performance baseline\n\n",
                 "Synthetic bind + scene checkpoint + full ACK drain. "
-                "`persist_bytes` = snapshot+backup+wal. Hot-path `wal_scan_calls` must stay 0 during drain.\n\n",
+                "`persist_bytes` = snapshot+backup+wal. "
+                "`storage_ms`/`storage_bytes` = persist + compact. "
+                "Hot-path `wal_scan_calls` must stay 0 during drain.\n\n",
                 "| N | batches | wall_ms | snapshot_calls | wal_calls | wal_scan_calls | "
-                "wal_fsync_ms | wal_encode_ms | wal_write_ms | compact_ms | persist_ms | persist_bytes |\n",
-                "|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|\n",
+                "wal_fsync_ms | wal_encode_ms | wal_write_ms | compact_ms | persist_ms | "
+                "storage_ms | persist_bytes | storage_bytes |\n",
+                "|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|\n",
             ]
             for row in rows:
                 lines.append(
@@ -150,7 +158,9 @@ class PerfBaselineTests(unittest.TestCase):
                     f"{row.get('snapshot_calls', 0)} | {row.get('wal_calls', 0)} | "
                     f"{row.get('wal_scan_calls', 0)} | {row.get('wal_fsync_ms', 0)} | "
                     f"{row.get('wal_encode_ms', 0)} | {row.get('wal_write_ms', 0)} | "
-                    f"{row.get('compact_ms', 0)} | {row['persist_ms']} | {row['persist_bytes']:,} |\n"
+                    f"{row.get('compact_ms', 0)} | {row['persist_ms']} | "
+                    f"{row.get('storage_ms', 0)} | {row['persist_bytes']:,} | "
+                    f"{row.get('storage_bytes', 0):,} |\n"
                 )
             lines.append(
                 "\nDefault unittest writes `.su2mc/perf-baseline-latest.json` only. "

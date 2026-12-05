@@ -1297,6 +1297,57 @@ public final class PanelGameTest implements FabricClientGameTest {
                     int batchesAfterReload=batchHits.get();
                     distant[0].tick(server);
                     check(batchHits.get()==batchesAfterReload,"reloaded undo reconcile pending still requested /v1/batch");
+                    // Confirm success must clear pending before save so restart cannot revive it.
+                    try {
+                        Path confirmDir=Files.createTempDirectory("su2mc-undo-confirm-");
+                        Path confirmState=confirmDir.resolve("su2mc-state.json");
+                        var confirmBridge=new com.su2mc.SyncBridge();
+                        for(String name:new String[]{"server","level","port","token","session","worldId","anchor","stateFile","worldLoaded","connected","busy","paused"}) {
+                            var f=com.su2mc.SyncBridge.class.getDeclaredField(name); f.setAccessible(true);
+                            f.set(confirmBridge,switch(name) {
+                                case "server" -> server;
+                                case "level" -> server.getOverworld();
+                                case "port" -> peer.getAddress().getPort();
+                                case "token" -> "test";
+                                case "session" -> "confirm-session";
+                                case "worldId" -> "confirm-world";
+                                case "anchor" -> far[0];
+                                case "stateFile" -> confirmState;
+                                case "worldLoaded","connected" -> true;
+                                default -> false;
+                            });
+                        }
+                        pendingField.set(confirmBridge, true);
+                        var confirmNotice=new com.google.gson.JsonObject();
+                        confirmNotice.addProperty("undo_id","confirm-ok"); confirmNotice.addProperty("epoch",1);
+                        var confirmPos=new com.google.gson.JsonArray();
+                        var confirmCoord=new com.google.gson.JsonArray(); confirmCoord.add(9); confirmCoord.add(9); confirmCoord.add(9);
+                        confirmPos.add(confirmCoord); confirmNotice.add("positions",confirmPos);
+                        noticeField.set(confirmBridge, confirmNotice);
+                        var confirm=com.su2mc.SyncBridge.class.getDeclaredMethod("confirmUndoFromCore",
+                                com.google.gson.JsonObject.class, com.google.gson.JsonObject.class);
+                        confirm.setAccessible(true);
+                        var reply=new com.google.gson.JsonObject();
+                        reply.addProperty("pending",0); reply.addProperty("conflicts",0); reply.addProperty("skipped",0);
+                        confirm.invoke(confirmBridge, reply, confirmNotice);
+                        check(!(boolean)pendingField.get(confirmBridge),"confirm left undoReconcilePending set");
+                        check(noticeField.get(confirmBridge)==null,"confirm left undoNotice");
+                        check(Files.isRegularFile(confirmState),"confirm did not write state");
+                        var confirmedSaved=com.google.gson.JsonParser.parseString(Files.readString(confirmState)).getAsJsonObject();
+                        check(!confirmedSaved.has("undo_reconcile_pending")
+                                || !confirmedSaved.get("undo_reconcile_pending").getAsBoolean(),
+                                "confirm persisted undo_reconcile_pending=true");
+                        check(confirmedSaved.has("last_confirmed_undo_id")
+                                && confirmedSaved.get("last_confirmed_undo_id").getAsString().equals("confirm-ok"),
+                                "confirm did not persist last_confirmed_undo_id");
+                        // Simulate restart load of the saved flag (absent/false → generation allowed).
+                        pendingField.set(confirmBridge, false);
+                        noticeField.set(confirmBridge, null);
+                        if (confirmedSaved.has("undo_reconcile_pending")
+                                && confirmedSaved.get("undo_reconcile_pending").getAsBoolean())
+                            pendingField.set(confirmBridge, true);
+                        check(!(boolean)pendingField.get(confirmBridge),"reloaded confirmed undo revived pending");
+                    } catch (Exception e) { throw new RuntimeException(e); }
                     distant[0].stop(server);
                 });
             } finally { peer.stop(0); }

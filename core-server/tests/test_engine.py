@@ -602,15 +602,15 @@ class EngineTests(unittest.TestCase):
         self.initial()
         self.drain()
         failures = {"n": 0}
-        real_persist = self.engine.persist
+        real_checkpoint = self.engine._durable_checkpoint
 
-        def flaky_persist():
+        def flaky_checkpoint(**kwargs):
             if failures["n"] == 0:
                 failures["n"] += 1
                 raise OSError("disk full")
-            return real_persist()
+            return real_checkpoint(**kwargs)
 
-        with patch.object(self.engine, "persist", side_effect=flaky_persist):
+        with patch.object(self.engine, "_durable_checkpoint", side_effect=flaky_checkpoint):
             with self.assertRaises(OSError):
                 self.engine.undo({
                     "session_id": "session",
@@ -619,15 +619,15 @@ class EngineTests(unittest.TestCase):
                     "undo_id": "persist-retry",
                 })
         self.assertIn("persist-retry", self.engine.processed_undo_ids)
-        # Duplicate must call persist again before returning success.
+        # Duplicate must durable-checkpoint again before returning success.
         persisted = {"n": 0}
-        real2 = self.engine.persist
+        real2 = self.engine._durable_checkpoint
 
-        def counting_persist():
+        def counting_checkpoint(**kwargs):
             persisted["n"] += 1
-            return real2()
+            return real2(**kwargs)
 
-        with patch.object(self.engine, "persist", side_effect=counting_persist):
+        with patch.object(self.engine, "_durable_checkpoint", side_effect=counting_checkpoint):
             status = self.engine.undo({
                 "session_id": "session",
                 "positions": [[0, 80, -1]],

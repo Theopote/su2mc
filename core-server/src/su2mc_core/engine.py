@@ -124,6 +124,8 @@ class Engine:
             "compact_ms": 0.0,
             "compact_bytes": 0,
             "compact_calls": 0,
+            "storage_ms": 0.0,
+            "storage_bytes": 0,
             "restore_ms": 0.0,
             "scene_ms": 0.0,
             "scene_calls": 0,
@@ -133,6 +135,7 @@ class Engine:
         self.perf = {}  # last-sample timings for status/diagnostics
         self.last_migration_warning = None
         self.direct_cancel_events = {}
+        self.recovery_error = None
         self.state_path = Path(state_path) if state_path else None
         self.store = Persistence(self.state_path)
         self.checkpoint_lsn = 0
@@ -249,6 +252,13 @@ class Engine:
                         "compact_ms", "compact_bytes", "compact_calls"):
                 if key in self.store.metrics:
                     self.metrics[key] = self.store.metrics[key]
+        self.metrics["storage_ms"] = round(
+            float(self.metrics.get("persist_ms", 0.0)) + float(self.metrics.get("compact_ms", 0.0)),
+            3,
+        )
+        self.metrics["storage_bytes"] = int(self.metrics.get("persist_bytes", 0)) + int(
+            self.metrics.get("compact_bytes", 0)
+        )
         self.perf["persist_ms"] = round(stats.get("persist_ms", 0.0), 3)
         self.perf["persist_bytes"] = int(stats.get("persist_bytes", 0))
         self.perf["snapshot_bytes"] = int(stats.get("snapshot_bytes", 0))
@@ -256,6 +266,8 @@ class Engine:
         self.perf["wal_bytes"] = int(stats.get("wal_bytes", 0))
         self.perf["wal_scan_ms"] = float(self.metrics.get("wal_scan_ms", 0.0))
         self.perf["wal_fsync_ms"] = float(self.metrics.get("wal_fsync_ms", 0.0))
+        self.perf["storage_ms"] = float(self.metrics.get("storage_ms", 0.0))
+        self.perf["storage_bytes"] = int(self.metrics.get("storage_bytes", 0))
 
     def _sync_store(self):
         if not self.state_path:
@@ -343,6 +355,18 @@ class Engine:
     def _mark_applied(self, lsn):
         self.last_applied_lsn = max(self.last_applied_lsn, int(lsn))
 
+    def _enter_recovery_failure(self, error):
+        """Keep durable files; block dispatch until the user rebinds/resyncs."""
+        message = str(error)
+        logging.error("Core recovery refused (files retained): %s", message)
+        self.recovery_error = message
+        self.ready = False
+        self.inflight = None
+        self.remaining = set()
+        self.dispatch_order.clear()
+        self._in_dispatch.clear()
+        self.scene_job = None
+
     def _recover_invalid_snapshot(self, error):
         backup_path = self.state_path.with_suffix(
             self.state_path.suffix + f".corrupt-{time.time_ns()}"
@@ -359,6 +383,15 @@ class Engine:
                 self.state_path = bak
                 self.store = Persistence(self.state_path)
                 self.restore()
+                if self.recovery_error:
+                    # Snapshot from bak loaded but WAL replay refused; keep files and stay blocked.
+                    self.state_path = primary
+                    self.store = Persistence(self.state_path)
+                    self.store.checkpoint_lsn = self.checkpoint_lsn
+                    self.store.next_lsn = max(self.store.next_lsn, self.last_applied_lsn + 1)
+                    if self.store.wal_path and self.store.wal_path.exists():
+                        self.store.valid_end_offset = self.store.wal_path.stat().st_size
+                    return
                 self.state_path = primary
                 self.store = Persistence(self.state_path)
                 self.store.checkpoint_lsn = self.checkpoint_lsn
@@ -379,12 +412,9 @@ class Engine:
             except (OSError, ValueError, TypeError, KeyError, AttributeError, json.JSONDecodeError, PersistenceError) as backup_error:
                 logging.error("Core state backup is also invalid: %s", backup_error)
                 self.state_path = primary
-        clock, state_path = self.clock, primary
-        try:
-            state_path.unlink(missing_ok=True)
-        except OSError as unlink_error:
-            logging.error("Cannot remove invalid core state %s: %s", state_path, unlink_error)
-        self.__init__(clock=clock, state_path=state_path)
+                self.store = Persistence(self.state_path)
+        # Do not unlink or blank-reinit: retain primary/bak/WAL and require explicit rebind.
+        self._enter_recovery_failure(error)
 
     def restore(self):
         restore_started = time.perf_counter()
@@ -489,8 +519,13 @@ class Engine:
             )
             logging.warning(self.last_migration_warning)
         # Replay WAL after snapshot, then rebuild queue once.
-        self._replay_wal()
-        self.requeue()
+        try:
+            self._replay_wal()
+            self.requeue()
+            self.recovery_error = None
+        except PersistenceError as wal_error:
+            # Keep snapshot memory; refuse silent apply of mismatched/corrupt WAL.
+            self._enter_recovery_failure(wal_error)
         self.metrics["restore_ms"] = round(
             self.metrics.get("restore_ms", 0.0) + (time.perf_counter() - restore_started) * 1000.0,
             3,
@@ -777,6 +812,7 @@ class Engine:
                 self.bind_generation += 1
                 self.requeue()
                 self._durable_checkpoint(promote_bak=True)
+                self.recovery_error = None
                 return self.status()
             if self.computing.locked() or (self.scene_job and self.scene_job["state"] == "computing"):
                 raise Conflict("Scene computing; retry binding shortly")
@@ -812,9 +848,14 @@ class Engine:
             # Generation is part of the bind mutation; checkpoint after it advances.
             self.bind_generation += 1
             self._durable_checkpoint(promote_bak=True)
+            self.recovery_error = None
             return self.status()
 
     def check(self, session):
+        if self.recovery_error:
+            raise Conflict(
+                f"Core recovery failed; rebind and synchronize selection ({self.recovery_error})"
+            )
         if not self.binding or session != self.binding["session_id"]:
             raise Conflict("Minecraft binding changed; reconnect and synchronize selection")
 
@@ -1098,7 +1139,7 @@ class Engine:
                         raise Conflict("Undo ID reused with different content")
                     self.last_mc_seen = self.clock()
                     # Prior apply may have updated memory but failed to flush; never ACK without durable state.
-                    self.persist()
+                    self._durable_checkpoint(promote_bak=True)
                     return self.status()
             # Intent (revoked tombstones) is epoch-gated. Physical deletes still
             # reconcile ownership so Core cannot stay "converged" while MC is air.
@@ -1119,7 +1160,8 @@ class Engine:
                 self._remember_undo(undo_id, fingerprint)
             self.update_positions(coords)
             self.last_mc_seen = self.clock()
-            self.persist()
+            # Promote bak so primary loss cannot revive pre-undo desired/ack.
+            self._durable_checkpoint(promote_bak=True)
             return self.status()
 
     def batch(self, session):
@@ -1376,4 +1418,5 @@ class Engine:
                     "catalog_count": len(CATALOG), "palette_categories": [{"id":key, "label":label, "count":len(CATEGORY_BLOCKS[key])} for key,label in CATEGORY_LABELS.items()],
                     "exclude": list(self.exclude), "color_count": self.color_count,
                     "color_matches": self.color_matches, "migration_warning": self.last_migration_warning,
-                    "revoke_epoch": self.revoke_epoch, "bind_generation": self.bind_generation}
+                    "revoke_epoch": self.revoke_epoch, "bind_generation": self.bind_generation,
+                    "recovery_error": self.recovery_error}

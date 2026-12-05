@@ -462,12 +462,14 @@ class EngineBatchWalTests(unittest.TestCase):
             self.assertEqual(restored.binding["session_id"], "other")
 
     def test_revision_mismatch_on_replay_refuses_silent_apply(self):
-        from su2mc_core.engine import Engine
+        from su2mc_core.engine import Conflict, Engine
         from su2mc_core.persistence import record_checksum
 
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "core-state.json"
             engine = self._bound_engine(path, n=1)
+            desired_before = dict(engine.desired)
+            acknowledged_before = dict(engine.acknowledged)
             body = {
                 "lsn": engine.last_applied_lsn + 1,
                 "type": "batch_issued",
@@ -480,10 +482,66 @@ class EngineBatchWalTests(unittest.TestCase):
             body["checksum"] = record_checksum(body)
             with engine.store.wal_path.open("ab") as stream:
                 stream.write((json.dumps(body) + "\n").encode("utf-8"))
-            # Recovery must not silently apply the foreign-revision batch.
+            # Recovery must keep snapshot state, retain files, and block dispatch.
             recovered = Engine(state_path=path)
             inflight_id = (recovered.inflight or {}).get("batch_id")
             self.assertNotEqual(inflight_id, "bad-rev")
+            self.assertIsNotNone(recovered.recovery_error)
+            self.assertEqual(recovered.desired, desired_before)
+            self.assertEqual(recovered.acknowledged, acknowledged_before)
+            self.assertTrue(path.exists())
+            self.assertTrue(path.with_name("core-state.json.bak").exists())
+            self.assertTrue(path.with_name("core-runtime.wal").exists())
+            with self.assertRaises(Conflict):
+                recovered.batch("s")
+
+    def test_undo_promote_bak_survives_primary_loss(self):
+        from su2mc_core.engine import Engine
+
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "core-state.json"
+            engine = self._bound_engine(path, n=2)
+            batch = engine.batch("s")
+            engine.ack({
+                "session_id": "s",
+                "batch_id": batch["batch_id"],
+                "results": ["ok", "ok"],
+            })
+            engine.undo({
+                "session_id": "s",
+                "undo_id": "u-bak",
+                "epoch": engine.revoke_epoch,
+                "positions": [[0, 80, 0]],
+            })
+            self.assertIn((0, 80, 0), engine.revoked)
+            self.assertNotIn((0, 80, 0), engine.desired)
+            path.write_text("{not-json", encoding="utf-8")
+            recovered = Engine(state_path=path)
+            self.assertIsNone(recovered.recovery_error)
+            self.assertIn((0, 80, 0), recovered.revoked)
+            self.assertNotIn((0, 80, 0), recovered.desired)
+            self.assertNotIn((0, 80, 0), recovered.acknowledged)
+            self.assertIn("u-bak", recovered.processed_undo_ids)
+
+    def test_dual_corrupt_snapshots_refuse_blank_reinit(self):
+        from su2mc_core.engine import Conflict, Engine
+
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "core-state.json"
+            bak = path.with_name("core-state.json.bak")
+            wal = path.with_name("core-runtime.wal")
+            path.write_text("{not-json", encoding="utf-8")
+            bak.write_text("{also-bad", encoding="utf-8")
+            wal.write_text("", encoding="utf-8")
+            recovered = Engine(state_path=path)
+            self.assertIsNotNone(recovered.recovery_error)
+            self.assertTrue(path.exists())
+            self.assertTrue(bak.exists())
+            self.assertTrue(wal.exists())
+            self.assertFalse(recovered.ready)
+            self.assertIsNone(recovered.binding)
+            with self.assertRaises(Conflict):
+                recovered.batch("s")
 
 
 if __name__ == "__main__":

@@ -1,3 +1,9 @@
+## 最新状态（2026-12-05 · Phase 2.2.3c 可靠性收尾）
+
+- P1：`confirmUndoFromCore` 先清 `undoReconcilePending` 再落盘；成功 Undo 走 `_durable_checkpoint(promote_bak=True)`；恢复失败设 `recovery_error` 并保留文件，禁止静默空白化（`batch`/`check` 拒绝，成功 `bind` 清除）。
+- P2：`_scan_records` 预计算 `content_end`；compact 使用主/备 LSN 缓存；`storage_ms`/`storage_bytes` = persist + compact。
+- 基准：10k/100k/500k 见 `docs/phase223-wal-baseline.md`（本机 `SU2MC_PERF_LARGE=1`：500k ≈ 34.4 s wall，`wal_scan_calls=0`）。
+
 ## 最新状态（2026-12-05 · Phase 2.2.3c WAL 性能与恢复收尾）
 
 - 热路径：正常 WAL 追加不再全量 `repair_wal_tail`（仅启动/长度异常时扫描）；`wal_scan_*` / `wal_encode_ms` / `wal_write_ms` / `wal_fsync_ms` / `compact_*` 拆分计量。

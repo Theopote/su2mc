@@ -155,6 +155,8 @@ class Persistence:
         self.next_lsn = 1
         self.valid_end_offset = 0
         self.append_blocked = False
+        self._cached_primary_lsn = None
+        self._cached_bak_lsn = None
         self.metrics = {
             "snapshot_bytes": 0,
             "snapshot_ms": 0.0,
@@ -208,6 +210,10 @@ class Persistence:
         expected_lsn = None if allow_any_start else after_lsn + 1
         seen_lsn = {}
         length = len(raw)
+        # Last non-whitespace byte index + 1; avoids per-line raw[line_end:].strip() copies.
+        content_end = length
+        while content_end > 0 and raw[content_end - 1] in b" \t\r\n":
+            content_end -= 1
         while offset < length:
             nl = raw.find(b"\n", offset)
             if nl < 0:
@@ -218,7 +224,7 @@ class Persistence:
             if not line_bytes.strip():
                 offset = line_end
                 continue
-            at_eof = line_end >= length or not raw[line_end:].strip()
+            at_eof = line_end >= content_end
             try:
                 text = line_bytes.decode("utf-8")
                 record = json.loads(text)
@@ -348,7 +354,15 @@ class Persistence:
             }
         value = dict(value)
         value.setdefault("checkpoint_lsn", self.checkpoint_lsn)
+        previous_primary = self._cached_primary_lsn
         stats = write_snapshot(self.state_path, value, preserve_backup=preserve_backup)
+        stamped = int(value.get("checkpoint_lsn", self.checkpoint_lsn) or 0)
+        self._cached_primary_lsn = stamped
+        if not preserve_backup and previous_primary is not None:
+            # Primary→bak promotion: new bak carries the prior primary LSN.
+            self._cached_bak_lsn = previous_primary
+        elif self._cached_bak_lsn is None and not preserve_backup:
+            self._cached_bak_lsn = stamped
         self._record_snapshot_stats(stats)
         return stats
 
@@ -554,23 +568,33 @@ class Persistence:
             return {"compact_ms": 0.0, "compact_bytes": 0}
         started = time.perf_counter()
         up_to_lsn = int(up_to_lsn)
-        primary_lsn = 0
-        if self.state_path.exists():
+        primary_lsn = self._cached_primary_lsn
+        if primary_lsn is None and self.state_path.exists():
             try:
                 primary_lsn = int(load_snapshot(self.state_path).get("checkpoint_lsn", 0))
+                self._cached_primary_lsn = primary_lsn
             except (OSError, ValueError, json.JSONDecodeError, TypeError):
                 raise PersistenceError("Cannot compact WAL without a readable primary snapshot")
+        if primary_lsn is None:
+            raise PersistenceError("Cannot compact WAL without a readable primary snapshot")
+        primary_lsn = int(primary_lsn)
         if up_to_lsn > primary_lsn:
             raise PersistenceError(
                 f"Refusing to compact WAL to {up_to_lsn} beyond durable snapshot LSN {primary_lsn}"
             )
         bak = self.state_path.with_name(self.state_path.name + ".bak")
-        bak_lsn = primary_lsn
-        if bak.exists():
-            try:
-                bak_lsn = int(load_snapshot(bak).get("checkpoint_lsn", 0))
-            except (OSError, ValueError, json.JSONDecodeError, TypeError):
-                bak_lsn = 0
+        bak_lsn = self._cached_bak_lsn
+        if bak_lsn is None:
+            bak_lsn = primary_lsn
+            if bak.exists():
+                try:
+                    bak_lsn = int(load_snapshot(bak).get("checkpoint_lsn", 0))
+                    self._cached_bak_lsn = bak_lsn
+                except (OSError, ValueError, json.JSONDecodeError, TypeError):
+                    bak_lsn = 0
+                    self._cached_bak_lsn = 0
+        else:
+            bak_lsn = int(bak_lsn)
         retain_after = min(primary_lsn, bak_lsn, up_to_lsn)
         keep = list(self.read_transactions(after_lsn=retain_after, strict=True))
         temporary = self.wal_path.with_suffix(self.wal_path.suffix + ".tmp")

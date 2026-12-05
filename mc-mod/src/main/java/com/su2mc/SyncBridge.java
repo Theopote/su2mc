@@ -540,6 +540,8 @@ public final class SyncBridge {
         undoNoticePersistedCount = 0;
         undoNoticeDirty = 0;
         undoEpochResync = false;
+        // Clear before save so a crash/restart cannot revive a confirmed undo as pending.
+        undoReconcilePending = false;
         try { saveWorldMetadata(); }
         catch (IOException e) {
             undoNotice = notice;
@@ -548,7 +550,6 @@ public final class SyncBridge {
             status = "撤销已确认但状态保存失败：" + concise(e);
             return;
         }
-        undoReconcilePending = false;
         try {
             Files.deleteIfExists(undoNoticeFile());
             undoNoticeFileCleanupPending = false;
