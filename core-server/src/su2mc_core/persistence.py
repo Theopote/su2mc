@@ -179,6 +179,8 @@ class Persistence:
             "compact_calls": 0,
         }
         self.last = {}
+        self.init_error = None
+        # Engine passes repair=False and maps PersistenceError into recovery_error.
         if self.wal_path and self.wal_path.exists() and repair:
             self.repair_wal_tail()
 
@@ -336,9 +338,23 @@ class Persistence:
         value = load_snapshot(self.state_path)
         self.checkpoint_lsn = int(value.get("checkpoint_lsn", 0))
         self.next_lsn = max(self.next_lsn, self.checkpoint_lsn + 1)
+        # Cache must mirror confirmed on-disk LSNs after restart.
+        self._cached_primary_lsn = self.checkpoint_lsn
+        bak = self.state_path.with_name(self.state_path.name + ".bak")
+        if bak.exists():
+            try:
+                self._cached_bak_lsn = int(load_snapshot(bak).get("checkpoint_lsn", 0))
+            except (OSError, ValueError, json.JSONDecodeError, TypeError):
+                self._cached_bak_lsn = None
+        else:
+            self._cached_bak_lsn = None
         if self.wal_path and self.wal_path.exists():
             self.repair_wal_tail()
         return value
+
+    def invalidate_lsn_cache(self):
+        self._cached_primary_lsn = None
+        self._cached_bak_lsn = None
 
     def write_snapshot(self, value: dict, preserve_backup: bool = False) -> dict:
         if not self.state_path:
@@ -355,14 +371,17 @@ class Persistence:
         value = dict(value)
         value.setdefault("checkpoint_lsn", self.checkpoint_lsn)
         previous_primary = self._cached_primary_lsn
-        stats = write_snapshot(self.state_path, value, preserve_backup=preserve_backup)
+        try:
+            stats = write_snapshot(self.state_path, value, preserve_backup=preserve_backup)
+        except Exception:
+            self.invalidate_lsn_cache()
+            raise
         stamped = int(value.get("checkpoint_lsn", self.checkpoint_lsn) or 0)
         self._cached_primary_lsn = stamped
         if not preserve_backup and previous_primary is not None:
             # Primary→bak promotion: new bak carries the prior primary LSN.
             self._cached_bak_lsn = previous_primary
-        elif self._cached_bak_lsn is None and not preserve_backup:
-            self._cached_bak_lsn = stamped
+        # When bak LSN is unknown, leave None — compact_wal will read disk once.
         self._record_snapshot_stats(stats)
         return stats
 

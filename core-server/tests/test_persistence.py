@@ -543,6 +543,115 @@ class EngineBatchWalTests(unittest.TestCase):
             with self.assertRaises(Conflict):
                 recovered.batch("s")
 
+    def test_lsn_cache_survives_restart_and_bak_wal_recovery(self):
+        from su2mc_core.engine import Engine
+
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "core-state.json"
+            engine = self._bound_engine(path, n=6)
+            engine._durable_checkpoint(promote_bak=True)
+            # Restart must hydrate primary/bak LSN caches from disk (not guess bak = new primary).
+            restarted = Engine(state_path=path)
+            self.assertEqual(
+                restarted.store._cached_primary_lsn,
+                restarted.checkpoint_lsn,
+            )
+            bak = path.with_name("core-state.json.bak")
+            self.assertTrue(bak.exists())
+            self.assertEqual(
+                restarted.store._cached_bak_lsn,
+                int(load_snapshot(bak).get("checkpoint_lsn", 0)),
+            )
+            batch = restarted.batch("s")
+            restarted.ack({
+                "session_id": "s",
+                "batch_id": batch["batch_id"],
+                "results": ["ok"] * len(batch["operations"]),
+            })
+            restarted._durable_checkpoint(promote_bak=True)
+            expected = Engine(state_path=path)
+            path.write_text("{not-json", encoding="utf-8")
+            recovered = Engine(state_path=path)
+            self.assertIsNone(recovered.recovery_error)
+            assert_engine_state_equal(self, expected, recovered, "lsn-bak-wal")
+
+    def test_corrupt_complete_wal_starts_with_recovery_error(self):
+        from su2mc_core.engine import Conflict, Engine
+        from su2mc_core.persistence import record_checksum
+
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "core-state.json"
+            engine = self._bound_engine(path, n=2)
+            bad = {
+                "lsn": engine.last_applied_lsn + 1,
+                "type": "batch_issued",
+                "batch_id": "bad-checksum",
+                "session_id": "s",
+                "revision": engine.revision,
+                "bind_generation": engine.bind_generation,
+                "operations": [],
+            }
+            bad["checksum"] = "0" * 64
+            with engine.store.wal_path.open("ab") as stream:
+                stream.write((json.dumps(bad) + "\n").encode("utf-8"))
+            recovered = Engine(state_path=path)
+            self.assertIsNotNone(recovered.recovery_error)
+            status = recovered.status()
+            self.assertEqual(status["recovery_error"], recovered.recovery_error)
+            self.assertTrue(path.exists())
+            self.assertTrue(path.with_name("core-runtime.wal").exists())
+            with self.assertRaises(Conflict):
+                recovered.batch("s")
+
+    def test_recovery_bind_archives_wal_and_clears_on_restart(self):
+        from su2mc_core.engine import Engine
+        from su2mc_core.persistence import record_checksum
+
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "core-state.json"
+            engine = self._bound_engine(path, n=1)
+            body = {
+                "lsn": engine.last_applied_lsn + 1,
+                "type": "batch_issued",
+                "batch_id": "bad-rev",
+                "session_id": "s",
+                "revision": engine.revision + 99,
+                "bind_generation": engine.bind_generation,
+                "operations": [{"op": "set", "pos": [0, 80, 0], "block": "minecraft:white_concrete"}],
+            }
+            body["checksum"] = record_checksum(body)
+            wal = path.with_name("core-runtime.wal")
+            with wal.open("ab") as stream:
+                stream.write((json.dumps(body) + "\n").encode("utf-8"))
+            recovered = Engine(state_path=path)
+            self.assertIsNotNone(recovered.recovery_error)
+            recovered.bind({
+                "session_id": "fresh",
+                "world_id": "w",
+                "dimension": "minecraft:overworld",
+                "anchor": [0, 80, 0],
+                "owned": [],
+            })
+            self.assertIsNone(recovered.recovery_error)
+            quarantined = list(Path(tmp).glob("core-runtime.wal.quarantine.*"))
+            self.assertTrue(quarantined)
+            # Quarantined WAL must not poison a subsequent cold start.
+            again = Engine(state_path=path)
+            self.assertIsNone(again.recovery_error)
+            self.assertEqual(again.binding["session_id"], "fresh")
+
+    def test_write_snapshot_does_not_guess_bak_lsn_from_new_primary(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "core-state.json"
+            store = Persistence(path, repair=False)
+            store.write_snapshot({"format": 1, "revision": 1, "checkpoint_lsn": 3})
+            self.assertEqual(store._cached_primary_lsn, 3)
+            # First write has no previous primary cache; bak must stay unknown.
+            self.assertIsNone(store._cached_bak_lsn)
+            store.write_snapshot({"format": 1, "revision": 2, "checkpoint_lsn": 5})
+            self.assertEqual(store._cached_primary_lsn, 5)
+            self.assertEqual(store._cached_bak_lsn, 3)
+
 
 if __name__ == "__main__":
     unittest.main()

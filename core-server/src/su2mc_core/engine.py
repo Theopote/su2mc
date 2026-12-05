@@ -131,21 +131,30 @@ class Engine:
             "scene_calls": 0,
             "voxelize_ms": 0.0,
             "voxelize_calls": 0,
+            "scene_validate_ms": 0.0,
+            "scene_diff_ms": 0.0,
+            "geometry_hash_ms": 0.0,
+            "material_map_ms": 0.0,
+            "contribution_merge_ms": 0.0,
+            "scene_storage_ms": 0.0,
+            "mesh_count": 0,
+            "instance_count": 0,
+            "triangle_count": 0,
+            "cached_instances": 0,
+            "contribution_cells": 0,
+            "target_blocks": 0,
         }
         self.perf = {}  # last-sample timings for status/diagnostics
         self.last_migration_warning = None
         self.direct_cancel_events = {}
         self.recovery_error = None
         self.state_path = Path(state_path) if state_path else None
-        self.store = Persistence(self.state_path)
+        # Defer WAL repair to bootstrap so corrupt complete records become recovery_error.
+        self.store = Persistence(self.state_path, repair=False)
         self.checkpoint_lsn = 0
         self.last_applied_lsn = 0
         self._wal_seen = {}
-        if self.state_path and self.state_path.exists():
-            try:
-                self.restore()
-            except (OSError, ValueError, TypeError, KeyError, AttributeError, json.JSONDecodeError, PersistenceError) as error:
-                self._recover_invalid_snapshot(error)
+        self._bootstrap_persistence()
 
     @staticmethod
     def _encode_positions(value):
@@ -367,33 +376,89 @@ class Engine:
         self._in_dispatch.clear()
         self.scene_job = None
 
-    def _recover_invalid_snapshot(self, error):
-        backup_path = self.state_path.with_suffix(
-            self.state_path.suffix + f".corrupt-{time.time_ns()}"
-        )
+    def _bootstrap_persistence(self):
+        """Load primary or bak; map WAL/snapshot failures to recovery_error without crashing."""
+        if not self.state_path:
+            return
+        primary = self.state_path
+        bak = primary.with_name(primary.name + ".bak")
+        if not primary.exists() and not bak.exists():
+            if self.store.wal_path and self.store.wal_path.exists():
+                try:
+                    self.store.repair_wal_tail()
+                except PersistenceError as error:
+                    self._enter_recovery_failure(error)
+            return
+        if primary.exists():
+            try:
+                self.restore()
+                return
+            except (OSError, ValueError, TypeError, KeyError, AttributeError, json.JSONDecodeError, PersistenceError) as error:
+                self._recover_invalid_snapshot(error)
+                return
+        # Primary missing but bak present — treat as invalid primary recovery.
+        self._recover_invalid_snapshot(FileNotFoundError(f"Primary snapshot missing: {primary}"))
+
+    def _archive_runtime_file(self, path: Path, label: str):
+        if not path or not path.exists():
+            return None
+        stamped = path.with_name(f"{path.name}.quarantine.{time.time_ns()}")
         try:
-            shutil.copy2(self.state_path, backup_path)
-        except OSError as backup_error:
-            logging.error("Cannot back up invalid core state %s: %s", self.state_path, backup_error)
-        bak = self.state_path.with_name(self.state_path.name + ".bak")
-        primary = bak.with_name("core-state.json") if bak.name.endswith(".bak") else self.state_path
-        if bak.exists():
+            path.replace(stamped)
+            logging.warning("Archived %s for recovery resync: %s -> %s", label, path, stamped)
+            return stamped
+        except OSError as error:
+            logging.error("Cannot archive %s %s: %s", label, path, error)
+            return None
+
+    def _reset_runtime_after_recovery(self):
+        """Quarantine stale WAL and establish a clean checkpoint base after explicit rebind."""
+        if not self.state_path:
+            self.recovery_error = None
+            return
+        self._sync_store()
+        wal = self.store.wal_path
+        self._archive_runtime_file(wal, "WAL")
+        self.checkpoint_lsn = 0
+        self.last_applied_lsn = 0
+        self._wal_seen.clear()
+        self.store = Persistence(self.state_path, repair=False)
+        self.store.checkpoint_lsn = 0
+        self.store.next_lsn = 1
+        self.store.valid_end_offset = 0
+        self.store.invalidate_lsn_cache()
+        self._durable_checkpoint(promote_bak=True)
+        self.recovery_error = None
+
+    def _recover_invalid_snapshot(self, error):
+        primary = self.state_path
+        bak = primary.with_name(primary.name + ".bak") if primary else None
+        if primary and primary.exists():
+            backup_path = primary.with_suffix(
+                primary.suffix + f".corrupt-{time.time_ns()}"
+            )
+            try:
+                shutil.copy2(primary, backup_path)
+            except OSError as backup_error:
+                logging.error("Cannot back up invalid core state %s: %s", primary, backup_error)
+        primary = bak.with_name("core-state.json") if bak and bak.name.endswith(".bak") else self.state_path
+        if bak and bak.exists():
             try:
                 # Load bak + replay WAL from bak checkpoint_lsn before writing primary.
                 self.state_path = bak
-                self.store = Persistence(self.state_path)
+                self.store = Persistence(self.state_path, repair=False)
                 self.restore()
                 if self.recovery_error:
                     # Snapshot from bak loaded but WAL replay refused; keep files and stay blocked.
                     self.state_path = primary
-                    self.store = Persistence(self.state_path)
+                    self.store = Persistence(self.state_path, repair=False)
                     self.store.checkpoint_lsn = self.checkpoint_lsn
                     self.store.next_lsn = max(self.store.next_lsn, self.last_applied_lsn + 1)
                     if self.store.wal_path and self.store.wal_path.exists():
                         self.store.valid_end_offset = self.store.wal_path.stat().st_size
                     return
                 self.state_path = primary
-                self.store = Persistence(self.state_path)
+                self.store = Persistence(self.state_path, repair=False)
                 self.store.checkpoint_lsn = self.checkpoint_lsn
                 self.store.next_lsn = max(self.store.next_lsn, self.last_applied_lsn + 1)
                 if self.store.wal_path and self.store.wal_path.exists():
@@ -412,14 +477,14 @@ class Engine:
             except (OSError, ValueError, TypeError, KeyError, AttributeError, json.JSONDecodeError, PersistenceError) as backup_error:
                 logging.error("Core state backup is also invalid: %s", backup_error)
                 self.state_path = primary
-                self.store = Persistence(self.state_path)
+                self.store = Persistence(self.state_path, repair=False)
         # Do not unlink or blank-reinit: retain primary/bak/WAL and require explicit rebind.
         self._enter_recovery_failure(error)
 
     def restore(self):
         restore_started = time.perf_counter()
         if self.state_path and (not hasattr(self, "store") or self.store.state_path != self.state_path):
-            self.store = Persistence(self.state_path)
+            self.store = Persistence(self.state_path, repair=False)
         value = self.store.load_snapshot() if self.state_path else load_snapshot(self.state_path)
         self.binding = value.get("binding")
         if self.binding:
@@ -796,6 +861,7 @@ class Engine:
             if ignored_owned else None
         )
         with self.lock:
+            recovering = bool(self.recovery_error)
             if expected_generation is not None and int(expected_generation) != self.bind_generation:
                 raise Conflict("Payload bind upload superseded by a newer binding")
             if self.binding and self.binding["session_id"] == session:
@@ -811,8 +877,10 @@ class Engine:
                 # Generation is part of the bind mutation; checkpoint after it advances.
                 self.bind_generation += 1
                 self.requeue()
-                self._durable_checkpoint(promote_bak=True)
-                self.recovery_error = None
+                if recovering:
+                    self._reset_runtime_after_recovery()
+                else:
+                    self._durable_checkpoint(promote_bak=True)
                 return self.status()
             if self.computing.locked() or (self.scene_job and self.scene_job["state"] == "computing"):
                 raise Conflict("Scene computing; retry binding shortly")
@@ -847,8 +915,10 @@ class Engine:
             self._wal_seen.clear()
             # Generation is part of the bind mutation; checkpoint after it advances.
             self.bind_generation += 1
-            self._durable_checkpoint(promote_bak=True)
-            self.recovery_error = None
+            if recovering:
+                self._reset_runtime_after_recovery()
+            else:
+                self._durable_checkpoint(promote_bak=True)
             return self.status()
 
     def check(self, session):
@@ -929,7 +999,16 @@ class Engine:
             anchor = self.binding["anchor"]
         scene_started = time.perf_counter()
         voxelize_ms = 0.0
+        scene_validate_ms = 0.0
+        scene_diff_ms = 0.0
+        geometry_hash_ms = 0.0
+        material_map_ms = 0.0
+        contribution_merge_ms = 0.0
+        requeue_ms = 0.0
+        scene_storage_ms = 0.0
+        cached_instances = 0
         try:
+            validate_started = time.perf_counter()
             uploads = data.get("meshes", {})
             if not isinstance(uploads, Mapping):
                 raise ValueError("Invalid mesh collection")
@@ -968,9 +1047,13 @@ class Engine:
             families = tuple(sorted(set(families)))
             exclude = normalize_exclude(data.get('exclude', []))
             candidate_count = len(candidates(families, exclude))
+            scene_validate_ms = (time.perf_counter() - validate_started) * 1000.0
+
             used_meshes = {}
             geometry_hashes = {}
+            hash_started = time.perf_counter()
             old_hashes = {key: digest({'vertices':mesh['vertices'], 'triangles':mesh['triangles']}) for key,mesh in old_meshes.items()}
+            geometry_hash_ms += (time.perf_counter() - hash_started) * 1000.0
             settings = (scale, origin)
             contributions = {}
             budget = [MAX_VOXEL_WORK]
@@ -986,13 +1069,24 @@ class Engine:
                     mesh = meshes[mesh_id]
                     mesh = {**mesh, 'colors': patches[mesh_id]} if mesh_id in patches else mesh
                     used_meshes[mesh_id] = mesh
+                    hash_started = time.perf_counter()
                     geometry_hashes[mesh_id] = digest({'vertices':mesh['vertices'], 'triangles':mesh['triangles']})
+                    geometry_hash_ms += (time.perf_counter() - hash_started) * 1000.0
                 if instance.get('color') is not None:
                     color_or_block(instance['color'], BLOCKS)
+                diff_started = time.perf_counter()
                 old_instance = old_instances.get(key, {})
                 same_transform = instance['transform'] == old_instance.get('transform') and mesh_id == old_instance.get('mesh_id')
-                if settings == old_settings and key in previous and same_transform and geometry_hashes[mesh_id] == old_hashes.get(mesh_id):
+                reuse = (
+                    settings == old_settings
+                    and key in previous
+                    and same_transform
+                    and geometry_hashes[mesh_id] == old_hashes.get(mesh_id)
+                )
+                scene_diff_ms += (time.perf_counter() - diff_started) * 1000.0
+                if reuse:
                     contributions[key] = previous[key]
+                    cached_instances += 1
                 else:
                     voxel_started = time.perf_counter()
                     contributions[key] = voxelize(
@@ -1014,8 +1108,11 @@ class Engine:
                 instance = instances[key]
                 mesh = meshes[instance['mesh_id']]
                 if mode == 'single':
+                    merge_started = time.perf_counter()
                     desired.update((p, block) for p in cells)
+                    contribution_merge_ms += (time.perf_counter() - merge_started) * 1000.0
                 else:
+                    material_started = time.perf_counter()
                     triangle_blocks = []
                     for color in mesh.get('colors', [None] * len(mesh['triangles'])):
                         color = color if color is not None else instance.get('color')
@@ -1038,10 +1135,14 @@ class Engine:
                             mapped, distance = nearest(source, families, exclude)
                             matches[source] = {'rgb':list(source), 'block':mapped, 'delta_e':round(distance, 3), 'source':CATALOG[mapped]['source']}
                         triangle_blocks.append(matches[source]['block'])
+                    material_map_ms += (time.perf_counter() - material_started) * 1000.0
+                    merge_started = time.perf_counter()
                     desired.update((p, triangle_blocks[triangle]) for p,triangle in cells.items())
+                    contribution_merge_ms += (time.perf_counter() - merge_started) * 1000.0
             clear_revoked = data.get('clear_revoked', False)
             if type(clear_revoked) is not bool:
                 raise ValueError('clear_revoked must be a boolean')
+            triangle_count = sum(len(mesh.get('triangles', [])) for mesh in meshes.values())
             with self.lock:
                 self.check(data["session_id"])
                 if cancel is not None and cancel.is_set():
@@ -1068,18 +1169,49 @@ class Engine:
                 # Retry conflicts on an explicit new scene revision, never in a hot loop.
                 self.conflicts.clear()
                 self.blocked.clear()
+                requeue_started = time.perf_counter()
                 self.requeue()
+                requeue_ms = (time.perf_counter() - requeue_started) * 1000.0
                 self.last_request = (data["request_id"], fingerprint)
                 self.metrics["mesh_uploads"] += len(uploads)
                 self.metrics["recomputed_instances"] += recomputed
+                self.metrics["cached_instances"] = int(self.metrics.get("cached_instances", 0)) + cached_instances
+                self.metrics["mesh_count"] = len(self.meshes)
+                self.metrics["instance_count"] = len(self.instances)
+                self.metrics["triangle_count"] = triangle_count
+                self.metrics["contribution_cells"] = contribution_count
+                self.metrics["target_blocks"] = len(desired)
                 scene_ms = (time.perf_counter() - scene_started) * 1000.0
                 self.metrics["scene_ms"] = round(self.metrics.get("scene_ms", 0.0) + scene_ms, 3)
                 self.metrics["scene_calls"] = int(self.metrics.get("scene_calls", 0)) + 1
                 self.metrics["voxelize_ms"] = round(self.metrics.get("voxelize_ms", 0.0) + voxelize_ms, 3)
                 self.metrics["voxelize_calls"] = int(self.metrics.get("voxelize_calls", 0)) + recomputed
+                for name, value in (
+                    ("scene_validate_ms", scene_validate_ms),
+                    ("scene_diff_ms", scene_diff_ms),
+                    ("geometry_hash_ms", geometry_hash_ms),
+                    ("material_map_ms", material_map_ms),
+                    ("contribution_merge_ms", contribution_merge_ms),
+                ):
+                    self.metrics[name] = round(self.metrics.get(name, 0.0) + value, 3)
+                    self.perf[name] = round(value, 3)
                 self.perf["scene_ms"] = round(scene_ms, 3)
                 self.perf["voxelize_ms"] = round(voxelize_ms, 3)
+                self.perf["requeue_ms"] = round(requeue_ms, 3)
+                self.perf["recomputed_instances"] = recomputed
+                self.perf["cached_instances"] = cached_instances
+                self.perf["mesh_count"] = len(self.meshes)
+                self.perf["instance_count"] = len(self.instances)
+                self.perf["triangle_count"] = triangle_count
+                self.perf["contribution_cells"] = contribution_count
+                self.perf["target_blocks"] = len(desired)
+                storage_started = time.perf_counter()
                 self._durable_checkpoint(promote_bak=True)
+                scene_storage_ms = (time.perf_counter() - storage_started) * 1000.0
+                self.metrics["scene_storage_ms"] = round(
+                    self.metrics.get("scene_storage_ms", 0.0) + scene_storage_ms, 3
+                )
+                self.perf["scene_storage_ms"] = round(scene_storage_ms, 3)
                 return self.status()
         finally:
             self.computing.release()

@@ -1,3 +1,9 @@
+## 最新状态（2026-12-05 · Phase 2.2.4a 恢复三修 + 场景基准）
+
+- P1 恢复：`load_snapshot` 初始化主/备 LSN 缓存，禁止用新主 LSN 猜测 bak；Engine `_bootstrap_persistence` 统一主/bak/坏 WAL → `recovery_error`（进程不崩）；recovery 下成功 `bind` 归档 WAL 并重建干净检查点；MC 对含 `Core recovery failed` 的 409 禁用自动重连。
+- 场景：`scene()` 拆分 validate/diff/hash/voxelize/material/merge/requeue/storage 计时与计数；夹具 A–D + 编辑/材质操作矩阵见 `docs/phase224-scene-baseline.md`（`SU2MC_SCENE_WRITE_DOCS=1`）。材质改色当前多数仍会重算体素（观测项，未改算法）。
+- ACK 基准默认仍为 10k/100k，`SU2MC_PERF_LARGE=1` 才跑 500k。
+
 ## 最新状态（2026-12-05 · Phase 2.2.3c 可靠性收尾）
 
 - P1：`confirmUndoFromCore` 先清 `undoReconcilePending` 再落盘；成功 Undo 走 `_durable_checkpoint(promote_bak=True)`；恢复失败设 `recovery_error` 并保留文件，禁止静默空白化（`batch`/`check` 拒绝，成功 `bind` 清除）。

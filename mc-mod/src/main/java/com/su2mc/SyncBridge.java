@@ -1881,8 +1881,14 @@ public final class SyncBridge {
                 SU2MC.LOGGER.warn("SU2MC request {} failed: {}",path,detail);
                 if (path.equals("/v1/ack-next") && (detail.startsWith("HTTP 409") || detail.startsWith("HTTP 401"))) {
                     ack=null; batch=null; ackFailures=0;
-                    connected=false; automaticConnect=true; nextConnect=0;
-                    status="旧批次会话已失效，正在用已保存所有权重新绑定…";
+                    connected=false;
+                    if (detail.contains("Core recovery failed")) {
+                        automaticConnect=false;
+                        status="Core 恢复失败，请通过面板重新绑定并同步选择: "+detail;
+                    } else {
+                        automaticConnect=true; nextConnect=0;
+                        status="旧批次会话已失效，正在用已保存所有权重新绑定…";
+                    }
                     return;
                 }
                 if (path.equals("/v1/ack-next") && ++ackFailures>=3) {
@@ -1964,9 +1970,14 @@ public final class SyncBridge {
                 }
                 if(detail.startsWith("HTTP 409") || detail.startsWith("HTTP 401")) {
                     connected=false;
-                    automaticConnect=true;
-                    nextConnect=0;
-                    status="服务会话已变化，正在自动重新连接并保留所有权…";
+                    if (detail.contains("Core recovery failed")) {
+                        automaticConnect=false;
+                        status="Core 恢复失败，请通过面板重新绑定并同步选择: "+detail;
+                    } else {
+                        automaticConnect=true;
+                        nextConnect=0;
+                        status="服务会话已变化，正在自动重新连接并保留所有权…";
+                    }
                 } else status="服务未连接，保留批次并自动重试: "+detail;
                 return;
             }
