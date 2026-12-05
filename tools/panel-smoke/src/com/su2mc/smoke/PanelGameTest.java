@@ -738,6 +738,7 @@ public final class PanelGameTest implements FabricClientGameTest {
             var payloadParts=new java.util.concurrent.atomic.AtomicInteger();
             var payloadPartFails=new java.util.concurrent.atomic.AtomicInteger();
             var bindCommits=new java.util.concurrent.atomic.AtomicInteger();
+            var forceBindingChanged=new java.util.concurrent.atomic.AtomicBoolean();
             com.sun.net.httpserver.HttpServer peer;
             try {
                 peer=com.sun.net.httpserver.HttpServer.create(new java.net.InetSocketAddress("127.0.0.1",0),0);
@@ -773,7 +774,14 @@ public final class PanelGameTest implements FabricClientGameTest {
                     try(var output=exchange.getResponseBody()) { output.write(err); }
                 });
                 peer.createContext("/v1/payload/part",exchange->{
-                    int n=payloadParts.incrementAndGet(); exchange.getRequestBody().readAllBytes();
+                    int n=payloadParts.incrementAndGet();
+                    exchange.getRequestBody().readAllBytes();
+                    if(forceBindingChanged.get()) {
+                        byte[] err="{\"error\":\"Minecraft binding changed; reconnect and synchronize selection\"}".getBytes(java.nio.charset.StandardCharsets.UTF_8);
+                        exchange.sendResponseHeaders(409,err.length);
+                        try(var output=exchange.getResponseBody()) { output.write(err); }
+                        return;
+                    }
                     // First part attempt fails once so tick must resume the same index.
                     if(n==1) {
                         payloadPartFails.incrementAndGet();
@@ -1062,7 +1070,121 @@ public final class PanelGameTest implements FabricClientGameTest {
                     check(bindHits.get()>=3,"paused bind-after-recovery did not attempt bind");
                     var connectedField=com.su2mc.SyncBridge.class.getDeclaredField("connected"); connectedField.setAccessible(true);
                     check((boolean)connectedField.get(distant[0]),"paused bind-after-recovery did not connect");
+                });
+                // Exclusive payload tick: waiting upload must not fall into connect().
+                world.getServer().runOnServer(server->{
+                    var bridge=new com.su2mc.SyncBridge();
+                    for(String name:new String[]{"server","level","port","token","session","worldId","anchor","worldLoaded","connected","busy","automaticConnect","nextConnect","nextPoll","nextPairingCheck","generation"}) {
+                        var f=com.su2mc.SyncBridge.class.getDeclaredField(name); f.setAccessible(true);
+                        f.set(bridge,switch(name) {
+                            case "server" -> server;
+                            case "level" -> server.getOverworld();
+                            case "port" -> peer.getAddress().getPort();
+                            case "token" -> "test";
+                            case "session" -> "exclusive-payload";
+                            case "worldId" -> "exclusive-world";
+                            case "anchor" -> far[0];
+                            case "worldLoaded","automaticConnect" -> true;
+                            case "connected","busy" -> false;
+                            case "generation" -> 7;
+                            case "nextConnect" -> 0L;
+                            default -> Long.MAX_VALUE; // nextPoll/nextPairingCheck far future — hold exclusive without sending
+                        });
+                    }
+                    var partsField=com.su2mc.SyncBridge.class.getDeclaredField("payloadParts"); partsField.setAccessible(true);
+                    partsField.set(bridge,java.util.List.of("{\"pos\":[0,80,0]}"));
+                    var kind=com.su2mc.SyncBridge.class.getDeclaredField("payloadKind"); kind.setAccessible(true); kind.set(bridge,"bind");
+                    var idx=com.su2mc.SyncBridge.class.getDeclaredField("payloadPartIndex"); idx.setAccessible(true); idx.set(bridge,0);
+                    bridge.tick(server);
+                    check(partsField.get(bridge)!=null,"exclusive payload tick cleared upload while waiting");
+                    var gen=com.su2mc.SyncBridge.class.getDeclaredField("generation"); gen.setAccessible(true);
+                    check((int)gen.get(bridge)==7,"exclusive payload tick entered connect() and bumped generation");
+                    distant[0]=bridge;
+                });
+                // Mid-flight undo part session mismatch → rebind, keep notice.
+                world.getServer().runOnServer(server->{
+                    forceBindingChanged.set(true);
+                    var bridge=new com.su2mc.SyncBridge();
+                    Path mismatchDir;
+                    try { mismatchDir=Files.createTempDirectory("su2mc-part-session-"); }
+                    catch(java.io.IOException e) { throw new RuntimeException(e); }
+                    for(String name:new String[]{"server","level","port","token","session","worldId","anchor","stateFile","worldLoaded","connected","busy","paused","nextPoll"}) {
+                        var f=com.su2mc.SyncBridge.class.getDeclaredField(name); f.setAccessible(true);
+                        f.set(bridge,switch(name) {
+                            case "server" -> server;
+                            case "level" -> server.getOverworld();
+                            case "port" -> peer.getAddress().getPort();
+                            case "token" -> "test";
+                            case "session" -> "part-session";
+                            case "worldId" -> "part-world";
+                            case "anchor" -> far[0];
+                            case "stateFile" -> mismatchDir.resolve("su2mc-state.json");
+                            case "worldLoaded","connected" -> true;
+                            case "busy","paused" -> false;
+                            default -> 0L;
+                        });
+                    }
+                    var notice=new com.google.gson.JsonObject();
+                    notice.addProperty("undo_id","part-mismatch"); notice.addProperty("epoch",1);
+                    var noticePos=new com.google.gson.JsonArray();
+                    var coord=new com.google.gson.JsonArray(); coord.add(7); coord.add(8); coord.add(9); noticePos.add(coord);
+                    notice.add("positions",noticePos);
+                    var payloadUndo=com.su2mc.SyncBridge.class.getDeclaredField("payloadUndoNotice"); payloadUndo.setAccessible(true);
+                    payloadUndo.set(bridge,notice);
+                    var partsField=com.su2mc.SyncBridge.class.getDeclaredField("payloadParts"); partsField.setAccessible(true);
+                    partsField.set(bridge,java.util.List.of("[[7,8,9]]"));
+                    var kind=com.su2mc.SyncBridge.class.getDeclaredField("payloadKind"); kind.setAccessible(true); kind.set(bridge,"undo");
+                    var idx=com.su2mc.SyncBridge.class.getDeclaredField("payloadPartIndex"); idx.setAccessible(true); idx.set(bridge,0);
+                    var req=com.su2mc.SyncBridge.class.getDeclaredField("payloadRequestId"); req.setAccessible(true); req.set(bridge,"part-mismatch-req");
+                    var commitField=com.su2mc.SyncBridge.class.getDeclaredField("payloadCommit"); commitField.setAccessible(true);
+                    var commit=new com.google.gson.JsonObject(); commit.addProperty("undo_id","part-mismatch"); commit.addProperty("epoch",1);
+                    commitField.set(bridge,commit);
+                    var send=com.su2mc.SyncBridge.class.getDeclaredMethod("sendNextPayloadPart"); send.setAccessible(true);
+                    send.invoke(bridge);
+                    distant[0]=bridge;
+                });
+                waitForServer(c,world.getServer(),server->!busy(distant[0]),100);
+                world.getServer().runOnServer(server->{
+                    forceBindingChanged.set(false);
+                    var noticeField=com.su2mc.SyncBridge.class.getDeclaredField("undoNotice"); noticeField.setAccessible(true);
+                    var notice=(com.google.gson.JsonObject)noticeField.get(distant[0]);
+                    var connectedField=com.su2mc.SyncBridge.class.getDeclaredField("connected"); connectedField.setAccessible(true);
+                    var partsField=com.su2mc.SyncBridge.class.getDeclaredField("payloadParts"); partsField.setAccessible(true);
+                    check(notice!=null && notice.get("undo_id").getAsString().equals("part-mismatch"),"part session mismatch cleared undo notice");
+                    check(!(boolean)connectedField.get(distant[0]),"part session mismatch kept connection");
+                    check(partsField.get(distant[0])==null,"part session mismatch left payload context");
+                });
+                // Oversized terminal: flag stops per-tick undo resend/reserialize.
+                world.getServer().runOnServer(server->{
+                    var bridge=new com.su2mc.SyncBridge();
+                    for(String name:new String[]{"server","level","port","token","session","worldId","anchor","worldLoaded","connected","busy","paused","nextPoll","payloadOversized"}) {
+                        var f=com.su2mc.SyncBridge.class.getDeclaredField(name); f.setAccessible(true);
+                        f.set(bridge,switch(name) {
+                            case "server" -> server;
+                            case "level" -> server.getOverworld();
+                            case "port" -> peer.getAddress().getPort();
+                            case "token" -> "test";
+                            case "session" -> "oversize";
+                            case "worldId" -> "oversize-world";
+                            case "anchor" -> far[0];
+                            case "worldLoaded","connected","payloadOversized" -> true;
+                            case "busy","paused" -> false;
+                            default -> 0L;
+                        });
+                    }
+                    var notice=new com.google.gson.JsonObject();
+                    notice.addProperty("undo_id","oversize-n"); notice.addProperty("epoch",1);
+                    var noticePos=new com.google.gson.JsonArray();
+                    var coord=new com.google.gson.JsonArray(); coord.add(1); coord.add(1); coord.add(1); noticePos.add(coord);
+                    notice.add("positions",noticePos);
+                    var noticeField=com.su2mc.SyncBridge.class.getDeclaredField("undoNotice"); noticeField.setAccessible(true);
+                    noticeField.set(bridge,notice);
+                    bridge.tick(server);
+                    check(noticeField.get(bridge)==notice,"oversized terminal still mutated undo notice");
+                    var partsField=com.su2mc.SyncBridge.class.getDeclaredField("payloadParts"); partsField.setAccessible(true);
+                    check(partsField.get(bridge)==null,"oversized terminal started a payload upload");
                     distant[0].stop(server);
+                    bridge.stop(server);
                 });
             } finally { peer.stop(0); }
             world.getServer().runOnServer(server->{

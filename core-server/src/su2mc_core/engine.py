@@ -84,6 +84,7 @@ class Engine:
         self.blocked = set()
         self.revoked = set()
         self.revoke_epoch = 0
+        self.bind_generation = 0  # shared by direct /v1/bind and segmented bind commits
         # undo_id -> fingerprint; order tracks eviction (oldest first).
         self.processed_undo_ids = {}
         self.processed_undo_order = deque()
@@ -100,7 +101,22 @@ class Engine:
         self.color_count = 0
         self.exclude = ()
         self.candidate_count = len(candidates(DEFAULT_PALETTE))
-        self.metrics = {"mesh_uploads": 0, "recomputed_instances": 0, "applied": 0}
+        self.metrics = {
+            "mesh_uploads": 0,
+            "recomputed_instances": 0,
+            "applied": 0,
+            "requeue_ms": 0.0,
+            "requeue_calls": 0,
+            "requeue_changed": 0,
+            "persist_ms": 0.0,
+            "persist_calls": 0,
+            "persist_bytes": 0,
+            "scene_ms": 0.0,
+            "scene_calls": 0,
+            "voxelize_ms": 0.0,
+            "voxelize_calls": 0,
+        }
+        self.perf = {}  # last-sample timings for status/diagnostics
         self.last_migration_warning = None
         self.direct_cancel_events = {}
         self.state_path = Path(state_path) if state_path else None
@@ -121,6 +137,7 @@ class Engine:
     def persist(self):
         if not self.state_path:
             return
+        started = time.perf_counter()
         value = {
             "format": 1,
             "binding": self.binding,
@@ -138,6 +155,7 @@ class Engine:
             "blocked": [list(item) for item in self.blocked],
             "revoked": [list(item) for item in self.revoked],
             "revoke_epoch": self.revoke_epoch,
+            "bind_generation": self.bind_generation,
             "processed_undo_ids": [
                 {"id": undo_id, "fingerprint": self.processed_undo_ids[undo_id]}
                 for undo_id in self.processed_undo_order
@@ -167,6 +185,7 @@ class Engine:
         payload = json.dumps(
             value, ensure_ascii=False, allow_nan=False, separators=(",", ":")
         )
+        payload_bytes = len(payload.encode("utf-8"))
         with temporary.open("w", encoding="utf-8") as stream:
             stream.write(payload)
             stream.flush()
@@ -180,6 +199,12 @@ class Engine:
                 os.fsync(target.fileno())
             _replace_snapshot_file(backup_temporary, backup)
         _replace_snapshot_file(temporary, self.state_path)
+        elapsed_ms = (time.perf_counter() - started) * 1000.0
+        self.metrics["persist_ms"] = round(self.metrics.get("persist_ms", 0.0) + elapsed_ms, 3)
+        self.metrics["persist_calls"] = int(self.metrics.get("persist_calls", 0)) + 1
+        self.metrics["persist_bytes"] = int(self.metrics.get("persist_bytes", 0)) + payload_bytes
+        self.perf["persist_ms"] = round(elapsed_ms, 3)
+        self.perf["persist_bytes"] = payload_bytes
         if os.name != "nt":
             directory = os.open(self.state_path.parent, os.O_RDONLY)
             try:
@@ -246,6 +271,7 @@ class Engine:
         self.blocked = {position(item) for item in value.get("blocked", [])}
         self.revoked = {position(item) for item in value.get("revoked", [])}
         self.revoke_epoch = int(value.get("revoke_epoch", 0))
+        self.bind_generation = int(value.get("bind_generation", 0))
         self.processed_undo_ids = {}
         self.processed_undo_order = deque()
         for item in value.get("processed_undo_ids", []):
@@ -391,13 +417,15 @@ class Engine:
             self.retired_acks.pop(batch_id)
             logging.warning("Evicted retired ACK %s beyond retention limit", batch_id)
 
-    def bind(self, data):
+    def bind(self, data, expected_generation=None):
         anchor = position(data["anchor"])
         world = str(data["world_id"])
         dimension = str(data["dimension"])
         session = str(data["session_id"])
         if not world or not dimension or not session:
             raise ValueError("Missing binding identity")
+        if expected_generation is None and "expected_generation" in data:
+            expected_generation = data.get("expected_generation")
         owned = data.get("owned", [])
         states = {}
         ignored_owned = 0
@@ -411,6 +439,8 @@ class Engine:
             if ignored_owned else None
         )
         with self.lock:
+            if expected_generation is not None and int(expected_generation) != self.bind_generation:
+                raise Conflict("Payload bind upload superseded by a newer binding")
             if self.binding and self.binding["session_id"] == session:
                 if (world, dimension, list(anchor)) != (self.binding["world_id"], self.binding["dimension"], self.binding["anchor"]):
                     raise Conflict("Session cannot change world or anchor")
@@ -423,6 +453,7 @@ class Engine:
                 self.blocked.clear()
                 self.requeue()
                 self.persist()
+                self.bind_generation += 1
                 return self.status()
             if self.computing.locked() or (self.scene_job and self.scene_job["state"] == "computing"):
                 raise Conflict("Scene computing; retry binding shortly")
@@ -455,6 +486,7 @@ class Engine:
             self.color_matches, self.color_count = [], 0
             self.exclude = ()
             self.persist()
+            self.bind_generation += 1
             return self.status()
 
     def check(self, session):
@@ -527,6 +559,8 @@ class Engine:
             old_meshes = self.meshes
             old_settings = self.settings
             anchor = self.binding["anchor"]
+        scene_started = time.perf_counter()
+        voxelize_ms = 0.0
         try:
             uploads = data.get("meshes", {})
             if not isinstance(uploads, Mapping):
@@ -592,10 +626,12 @@ class Engine:
                 if settings == old_settings and key in previous and same_transform and geometry_hashes[mesh_id] == old_hashes.get(mesh_id):
                     contributions[key] = previous[key]
                 else:
+                    voxel_started = time.perf_counter()
                     contributions[key] = voxelize(
                         used_meshes[mesh_id], instance["transform"], scale, origin, anchor,
                         budget, with_triangles=True, cancel=cancel, deadline=deadline
                     )
+                    voxelize_ms += (time.perf_counter() - voxel_started) * 1000.0
                     recomputed += 1
                 contribution_count += len(contributions[key])
                 if contribution_count > MAX_CONTRIBUTION_CELLS:
@@ -668,6 +704,13 @@ class Engine:
                 self.last_request = (data["request_id"], fingerprint)
                 self.metrics["mesh_uploads"] += len(uploads)
                 self.metrics["recomputed_instances"] += recomputed
+                scene_ms = (time.perf_counter() - scene_started) * 1000.0
+                self.metrics["scene_ms"] = round(self.metrics.get("scene_ms", 0.0) + scene_ms, 3)
+                self.metrics["scene_calls"] = int(self.metrics.get("scene_calls", 0)) + 1
+                self.metrics["voxelize_ms"] = round(self.metrics.get("voxelize_ms", 0.0) + voxelize_ms, 3)
+                self.metrics["voxelize_calls"] = int(self.metrics.get("voxelize_calls", 0)) + recomputed
+                self.perf["scene_ms"] = round(scene_ms, 3)
+                self.perf["voxelize_ms"] = round(voxelize_ms, 3)
                 self.persist()
                 return self.status()
         finally:
@@ -853,6 +896,7 @@ class Engine:
             return {**status, 'next': self.batch(data['session_id'])}
 
     def requeue(self):
+        started = time.perf_counter()
         inflight_positions = set()
         if self.inflight:
             inflight_positions = {tuple(op["pos"]) for op in self.inflight["operations"]}
@@ -868,6 +912,12 @@ class Engine:
         self.dispatch_order = deque(sorted(
             changed,
             key=lambda p:(p[0]//16,p[2]//16,p[1],p[0],p[2])))
+        elapsed_ms = (time.perf_counter() - started) * 1000.0
+        self.metrics["requeue_ms"] = round(self.metrics.get("requeue_ms", 0.0) + elapsed_ms, 3)
+        self.metrics["requeue_calls"] = int(self.metrics.get("requeue_calls", 0)) + 1
+        self.metrics["requeue_changed"] = len(changed)
+        self.perf["requeue_ms"] = round(elapsed_ms, 3)
+        self.perf["requeue_changed"] = len(changed)
 
     def reverse_upload(self, data):
         session = data['session_id']
@@ -933,8 +983,9 @@ class Engine:
                     "ready": self.ready, "computing": self.computing.locked() or bool(self.scene_job and self.scene_job["state"] == "computing"), "scene_job": self.scene_job,
                     "target_blocks": len(self.desired), "owned_blocks": len(self.acknowledged),
                     "pending": pending, "skipped": self.skipped, "conflicts": len(self.conflicts), "metrics": dict(self.metrics),
+                    "perf": dict(self.perf),
                     "palette_version": PALETTE_VERSION, "candidate_count": self.candidate_count,
                     "catalog_count": len(CATALOG), "palette_categories": [{"id":key, "label":label, "count":len(CATEGORY_BLOCKS[key])} for key,label in CATEGORY_LABELS.items()],
                     "exclude": list(self.exclude), "color_count": self.color_count,
                     "color_matches": self.color_matches, "migration_warning": self.last_migration_warning,
-                    "revoke_epoch": self.revoke_epoch}
+                    "revoke_epoch": self.revoke_epoch, "bind_generation": self.bind_generation}

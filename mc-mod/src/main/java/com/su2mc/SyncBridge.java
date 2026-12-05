@@ -209,6 +209,8 @@ public final class SyncBridge {
     private String payloadRequestId, payloadKind;
     private JsonObject payloadCommit;
     private JsonObject payloadUndoNotice; // original notice while segmented undo is in flight
+    /** Terminal: oversized undo/bind must not reserialize every tick. */
+    private boolean payloadOversized;
     private long nextConnect;
     private long nextPairingCheck;
     private UUID referencePlayer;
@@ -398,6 +400,7 @@ public final class SyncBridge {
         automaticConnect = false;
         bindAfterRecovery = false;
         clearPayloadContext();
+        payloadOversized = false;
         if (reply.has("revoke_epoch")) revokeEpoch = reply.get("revoke_epoch").getAsInt();
         if (undoEpochResync && undoNotice != null) {
             undoNotice.addProperty("epoch", revokeEpoch);
@@ -415,13 +418,23 @@ public final class SyncBridge {
     }
 
     private void startPayloadUpload(String kind, String assembledJson, JsonObject commitMeta) {
+        if (payloadOversized) {
+            status = "模型数据超过 " + (MAX_PAYLOAD_BYTES / 1024 / 1024) + " MiB 上限，已停止自动重试";
+            return;
+        }
         int bytes = assembledJson.getBytes(StandardCharsets.UTF_8).length;
         if (bytes > MAX_PAYLOAD_BYTES) {
             clearPayloadContext();
-            if ("undo".equals(kind)) payloadUndoNotice = null;
-            status = "模型数据超过 " + (MAX_PAYLOAD_BYTES / 1024 / 1024) + " MiB 上限，无法上传";
+            payloadOversized = true;
+            if ("undo".equals(kind)) {
+                // Keep notice on disk for forensics but stop the send loop.
+                payloadUndoNotice = null;
+                if (undoNotice != null) quarantineUndoNotice("payload exceeds " + (MAX_PAYLOAD_BYTES / 1024 / 1024) + " MiB");
+            }
+            status = "模型数据超过 " + (MAX_PAYLOAD_BYTES / 1024 / 1024) + " MiB 上限，已停止自动重试";
             return;
         }
+        payloadOversized = false;
         payloadKind = kind;
         payloadRequestId = UUID.randomUUID().toString();
         payloadParts = splitPayloadText(assembledJson);
@@ -437,6 +450,21 @@ public final class SyncBridge {
         payloadKind = null;
         payloadRequestId = null;
         payloadPartIndex = 0;
+    }
+
+    private void payloadSessionMismatch(String detail) {
+        if (payloadUndoNotice != null) {
+            undoNotice = payloadUndoNotice;
+            payloadUndoNotice = null;
+        }
+        clearPayloadContext();
+        connected = false;
+        automaticConnect = true;
+        nextConnect = 0;
+        status = "服务会话已变化，正在自动重新连接并保留所有权…";
+        reachable = true;
+        nextPoll = 0;
+        SU2MC.LOGGER.warn("SU2MC payload session mismatch: {}", detail);
     }
 
     private void sendNextPayloadPart() {
@@ -541,7 +569,7 @@ public final class SyncBridge {
         }
         server=target; level=player.getEntityWorld(); anchorDimension=dimension();
         stateFile=target.getSavePath(WorldSavePath.ROOT).resolve("su2mc-state.json");
-        owned.clear(); undoBlocks.clear(); undoLogPending.clear(); resetUndoLog=false; undoStamp=null; undoCount=0; anchor=null; anchorLocked=false; undoNotice=null; undoNoticePersistedCount=0; undoNoticeDirty=0; undoNoticeFileCleanupPending=false; undoEpochResync=false; lastConfirmedUndoId=null; pendingBatch=null; pendingRecovered=false; bindAfterRecovery=false; recoveryWalReplayed=false; recoveryFocusChunk=null; pendingResultWal.clear(); clearPayloadContext(); payloadUndoNotice=null;
+        owned.clear(); undoBlocks.clear(); undoLogPending.clear(); resetUndoLog=false; undoStamp=null; undoCount=0; anchor=null; anchorLocked=false; undoNotice=null; undoNoticePersistedCount=0; undoNoticeDirty=0; undoNoticeFileCleanupPending=false; undoEpochResync=false; lastConfirmedUndoId=null; pendingBatch=null; pendingRecovered=false; bindAfterRecovery=false; recoveryWalReplayed=false; recoveryFocusChunk=null; pendingResultWal.clear(); clearPayloadContext(); payloadUndoNotice=null; payloadOversized=false;
         if (Files.exists(stateFile)) {
             JsonObject saved=JsonParser.parseString(Files.readString(stateFile)).getAsJsonObject();
             if (!saved.get("dimension").getAsString().equals(dimension())) throw new IOException("请回到首次绑定的维度");
@@ -661,6 +689,7 @@ public final class SyncBridge {
             return;
         }
         if (undoNotice != null) throw new IOException("请等待上一份撤销确认后再移动参考点");
+        if (payloadParts != null) throw new IOException("请等待分段上传完成后再移动参考点");
         if (undoRunning || undoRequested || busy || batch!=null || ack!=null) throw new IOException("当前批次尚未完成，请稍后重试");
         BlockPos previous=anchor; anchor=selected.toImmutable();
         try { saveWorldMetadata(); } catch(IOException e) { anchor=previous; throw e; }
@@ -693,7 +722,7 @@ public final class SyncBridge {
         releaseImportChunk();
         reverseScanning=false; reverseBlocks=null; reverseUpload=null; reverseSentId=null;
         generation++; connected = false; reachable = false; busy = false; paused = false; bindCleanupPending=false; pendingRecovered=false; bindAfterRecovery=false; recoveryWalReplayed=false; recoveryFocusChunk=null;
-        clearPayloadContext(); payloadUndoNotice=null;
+        clearPayloadContext(); payloadUndoNotice=null; payloadOversized=false;
         pendingResultWal.clear();
         // The write-ahead journal already describes an unfinished batch.
         server = null; level = null; batch = null; ack = null; pendingBatch=null;
@@ -722,9 +751,26 @@ public final class SyncBridge {
         }
         if(undoRunning || undoRequested) { undoTick(); keepAlive(); return; }
         if (reverseScanning) scanReverseTick();
-        // In-flight segmented bind/undo resumes from tick — not only from success callbacks.
-        if (payloadParts != null && !busy && System.currentTimeMillis() >= nextPoll) {
-            sendNextPayloadPart();
+        // In-flight segmented bind/undo owns the communication lifecycle until cleared.
+        if (payloadParts != null) {
+            if (!busy && System.currentTimeMillis() >= nextPairingCheck) {
+                nextPairingCheck = System.currentTimeMillis() + 3000;
+                try {
+                    Path file = findPairingFile();
+                    if (file == null) throw new IOException("未找到配对文件");
+                    JsonObject pairing = JsonParser.parseString(Files.readString(file)).getAsJsonObject();
+                    if (pairing.get("port").getAsInt() != port || !pairing.get("token").getAsString().equals(token)) {
+                        pairingFile = file;
+                        if (payloadUndoNotice != null) { undoNotice = payloadUndoNotice; payloadUndoNotice = null; }
+                        clearPayloadContext();
+                        connected = false; automaticConnect = true; generation++; nextConnect = 0;
+                        ack = null; ackFailures = 0;
+                        status = "核心服务已更新，正在自动重新连接…";
+                        return;
+                    }
+                } catch (Exception ignored) { /* Retry after atomic pairing publication finishes. */ }
+            }
+            if (!busy && System.currentTimeMillis() >= nextPoll) sendNextPayloadPart();
             return;
         }
         if (connected && !busy && System.currentTimeMillis()>=nextPairingCheck) {
@@ -788,7 +834,7 @@ public final class SyncBridge {
         if (undoNoticeFileCleanupPending) {
             tryRetryUndoNoticeFileCleanup();
         }
-        if (undoNotice != null && payloadKind == null) {
+        if (undoNotice != null && payloadKind == null && !payloadOversized) {
             JsonArray noticePositions = undoNotice.has("positions") ? undoNotice.getAsJsonArray("positions") : null;
             if (noticePositions == null || noticePositions.isEmpty()) {
                 clearUndoNotice();
@@ -1469,6 +1515,7 @@ public final class SyncBridge {
 
     private void ensureUndoNoticeTransaction() {
         if (undoNotice != null) return;
+        payloadOversized = false;
         undoNotice = new JsonObject();
         undoNotice.addProperty("undo_id", UUID.randomUUID().toString());
         undoNotice.addProperty("epoch", revokeEpoch);
@@ -1791,10 +1838,13 @@ public final class SyncBridge {
                     return;
                 }
                 if (path.equals("/v1/payload/part") || path.equals("/v1/bind/commit") || path.equals("/v1/undo/commit")) {
+                    String lowerPayload = detail.toLowerCase(Locale.ROOT);
                     if (detail.startsWith("HTTP 413")) {
                         clearPayloadContext();
                         payloadUndoNotice = null;
-                        status = "分段上传被拒绝（超过单请求上限）: " + detail;
+                        payloadOversized = true;
+                        if (undoNotice != null) quarantineUndoNotice(detail);
+                        status = "分段上传被拒绝（超过容量上限），已停止自动重试: " + detail;
                         reachable = true;
                         nextPoll = 0;
                         return;
@@ -1807,9 +1857,14 @@ public final class SyncBridge {
                         status = "配对失效，正在重新连接…";
                         return;
                     }
-                    String lowerPayload = detail.toLowerCase(Locale.ROOT);
+                    if (detail.startsWith("HTTP 409") && (lowerPayload.contains("binding changed")
+                            || lowerPayload.contains("reconnect and synchronize"))) {
+                        payloadSessionMismatch(detail);
+                        return;
+                    }
                     if (detail.startsWith("HTTP 409") && (lowerPayload.contains("segment zero")
-                            || lowerPayload.contains("expired"))) {
+                            || lowerPayload.contains("expired")
+                            || lowerPayload.contains("incomplete"))) {
                         // Core staging gone — restart from part 0 with the same request_id/parts.
                         payloadPartIndex = 0;
                         status = "分段暂存已过期，正在从头重传…";
@@ -1817,17 +1872,17 @@ public final class SyncBridge {
                         nextPoll = System.currentTimeMillis() + 2000;
                         return;
                     }
-                    if (path.equals("/v1/undo/commit") && detail.startsWith("HTTP 409")) {
-                        // Undo session mismatch — reconnect while keeping notice.
-                        if (payloadUndoNotice != null) {
-                            undoNotice = payloadUndoNotice;
-                            payloadUndoNotice = null;
-                        }
+                    if (detail.startsWith("HTTP 409") && (lowerPayload.contains("segment changed")
+                            || lowerPayload.contains("commit changed"))) {
                         clearPayloadContext();
-                        connected = false;
-                        automaticConnect = true;
-                        nextConnect = 0;
-                        status = "服务会话已变化，正在自动重新连接并保留所有权…";
+                        payloadUndoNotice = null;
+                        status = "分段协议冲突，已终止上传: " + detail;
+                        reachable = true;
+                        nextPoll = 0;
+                        return;
+                    }
+                    if (path.equals("/v1/undo/commit") && detail.startsWith("HTTP 409")) {
+                        payloadSessionMismatch(detail);
                         return;
                     }
                     if (path.equals("/v1/bind/commit") && detail.startsWith("HTTP 409")) {
@@ -1836,6 +1891,14 @@ public final class SyncBridge {
                         automaticConnect = true;
                         nextConnect = 0;
                         status = "分段绑定被拒绝，正在重新连接: " + detail;
+                        return;
+                    }
+                    if (detail.startsWith("HTTP 400")) {
+                        clearPayloadContext();
+                        payloadUndoNotice = null;
+                        status = "分段上传被永久拒绝: " + detail;
+                        reachable = true;
+                        nextPoll = 0;
                         return;
                     }
                     // timeout / 5xx / other: keep payload context for tick-driven retry

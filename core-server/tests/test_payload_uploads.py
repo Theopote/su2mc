@@ -233,39 +233,58 @@ class PayloadUploadTests(unittest.TestCase):
         with self.assertRaises(Conflict):
             self.payloads.commit_bind({**commit, "anchor": [1, 80, 0]})
 
-    def test_stale_bind_upload_rejected_after_newer_bind(self):
+    def test_direct_bind_invalidates_stale_segmented_commit(self):
         text_a = json.dumps(owned_entries(2), separators=(",", ":"))
+        gen_before = self.engine.bind_generation
         self.payloads.part({
             "session_id": "old", "request_id": "stale", "kind": "bind", "index": 0, "text": text_a,
         })
-        # Complete a newer bind before the stale staging commits.
-        text_b = json.dumps(owned_entries(3), separators=(",", ":"))
-        self.payloads.part({
-            "session_id": "new", "request_id": "fresh", "kind": "bind", "index": 0, "text": text_b,
-        })
-        self.payloads.commit_bind({
+        self.assertEqual(self.payloads.staging_bind_generation, gen_before)
+        # Direct /v1/bind path bumps Engine.bind_generation.
+        self.engine.bind({
             "session_id": "new",
-            "request_id": "fresh",
-            "parts": 1,
             "world_id": "w",
             "dimension": "minecraft:overworld",
             "anchor": [0, 80, 0],
+            "owned": owned_entries(3),
         })
-        # Re-stage the abandoned upload under the old request after generation bump.
-        self.payloads.part({
-            "session_id": "old", "request_id": "stale2", "kind": "bind", "index": 0, "text": text_a,
-        })
-        # Manually mark staging as from a prior generation.
-        self.payloads.staging_bind_generation = self.payloads.bind_generation - 1
-        with self.assertRaises(Conflict):
+        self.assertGreater(self.engine.bind_generation, gen_before)
+        with self.assertRaises(Conflict) as raised:
             self.payloads.commit_bind({
                 "session_id": "old",
-                "request_id": "stale2",
+                "request_id": "stale",
                 "parts": 1,
                 "world_id": "w",
                 "dimension": "minecraft:overworld",
                 "anchor": [0, 80, 0],
             })
+        self.assertIn("superseded", str(raised.exception).lower())
+        self.assertEqual(self.engine.binding["session_id"], "new")
+
+    def test_bind_receipt_rejected_after_session_replaced(self):
+        text = json.dumps(owned_entries(2), separators=(",", ":"))
+        self.payloads.part({
+            "session_id": "s1", "request_id": "recv", "kind": "bind", "index": 0, "text": text,
+        })
+        commit = {
+            "session_id": "s1",
+            "request_id": "recv",
+            "parts": 1,
+            "world_id": "w",
+            "dimension": "minecraft:overworld",
+            "anchor": [0, 80, 0],
+        }
+        self.payloads.commit_bind(commit)
+        self.engine.bind({
+            "session_id": "s2",
+            "world_id": "w",
+            "dimension": "minecraft:overworld",
+            "anchor": [0, 80, 0],
+            "owned": owned_entries(1),
+        })
+        with self.assertRaises(Conflict) as raised:
+            self.payloads.commit_bind(commit)
+        self.assertIn("binding changed", str(raised.exception).lower())
 
     def test_expired_staging_requires_resend_from_zero(self):
         text = json.dumps(owned_entries(2), separators=(",", ":"))
@@ -289,6 +308,18 @@ class PayloadUploadTests(unittest.TestCase):
             "anchor": [0, 80, 0],
         })
         self.assertIn("pending", status)
+
+    def test_commit_without_staging_or_receipt_asks_restart(self):
+        with self.assertRaises(Conflict) as raised:
+            self.payloads.commit_bind({
+                "session_id": "ghost",
+                "request_id": "none",
+                "parts": 1,
+                "world_id": "w",
+                "dimension": "minecraft:overworld",
+                "anchor": [0, 80, 0],
+            })
+        self.assertIn("segment zero", str(raised.exception).lower())
 
 
 if __name__ == "__main__":

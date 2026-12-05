@@ -1,3 +1,9 @@
+## 最新状态（2026-12-04 · Phase 2.1 收尾 + 2.2.1 基线）
+
+- 通信收尾：`Engine.bind_generation` 覆盖普通/分段 Bind；payload tick 独占；Part Session 409→重绑；Bind 回执校验当前 Session；超限 `payloadOversized` 终止态；错误分类（暂存丢失/永久/可重试）。
+- 回归：Core `test_direct_bind_invalidates_stale_segmented_commit` / 回执失效；GameTest 覆盖 payload 独占 tick、part 409 binding-changed 保 notice 重绑、oversized 终止不重序列化；`unittest` 122 通过；`runPanelGameTest` 通过。
+- Phase 2.2.1：`requeue`/`persist`/`scene`/`voxelize` 耗时与体积计入 `metrics`/`perf`；离线基准见 `docs/phase22-perf-baseline.md`（10k/100k 全量 ACK；大 N 可选）。
+
 ## 最新状态（2026-12-04 · Phase 2.1.1 分段生命周期）
 
 - P1：bind 分段允许新 Session（undo 仍校验当前绑定）；`bind_generation` 拒绝迟到 commit；tick 驱动分段重试；commit 回执缓存；`last_confirmed_undo_id` 避免误删未确认 notice。
