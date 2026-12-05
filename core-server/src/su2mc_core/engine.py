@@ -2,7 +2,6 @@
 
 from collections import ChainMap, deque
 from collections.abc import Mapping
-from itertools import islice
 import copy
 import hashlib
 import json
@@ -79,6 +78,7 @@ class Engine:
         self.acknowledged = {}
         self.conflicts = {}
         self.dispatch_order = deque()
+        self._in_dispatch = set()  # membership for dispatch_order (lazy tombstones allowed)
         self.scene_job = None
         self.remaining = set()
         self.blocked = set()
@@ -108,6 +108,9 @@ class Engine:
             "requeue_ms": 0.0,
             "requeue_calls": 0,
             "requeue_changed": 0,
+            "queue_update_ms": 0.0,
+            "queue_update_calls": 0,
+            "queue_update_changed": 0,
             "persist_ms": 0.0,
             "persist_calls": 0,
             "persist_bytes": 0,
@@ -451,9 +454,10 @@ class Engine:
                 self.acknowledged = states
                 self.conflicts.clear()
                 self.blocked.clear()
+                # Generation is part of the bind mutation; persist only after it advances.
+                self.bind_generation += 1
                 self.requeue()
                 self.persist()
-                self.bind_generation += 1
                 return self.status()
             if self.computing.locked() or (self.scene_job and self.scene_job["state"] == "computing"):
                 raise Conflict("Scene computing; retry binding shortly")
@@ -485,8 +489,9 @@ class Engine:
             self.dispatch_order.clear()
             self.color_matches, self.color_count = [], 0
             self.exclude = ()
-            self.persist()
+            # Generation is part of the bind mutation; persist only after it advances.
             self.bind_generation += 1
+            self.persist()
             return self.status()
 
     def check(self, session):
@@ -790,7 +795,7 @@ class Engine:
                         self.blocked.discard(item)
             if undo_id is not None:
                 self._remember_undo(undo_id, fingerprint)
-            self.requeue()
+            self.update_positions(coords)
             self.last_mc_seen = self.clock()
             self.persist()
             return self.status()
@@ -803,18 +808,23 @@ class Engine:
                 return copy.deepcopy(self.inflight)
             operations = []
             if self.ready:
-                for p in list(islice(self.dispatch_order,512)):
+                while len(operations) < 512 and self.dispatch_order:
+                    p = self.dispatch_order.popleft()
+                    self._in_dispatch.discard(p)
+                    # Lazy tombstones: skip stale/blocked/already-converged entries.
+                    if p not in self.remaining or p in self.blocked:
+                        continue
+                    if not self._position_needs_dispatch(p, set()):
+                        self.remaining.discard(p)
+                        continue
                     operation = {"pos": list(p)}
                     if p in self.desired:
                         operation.update(op="set", block=self.desired[p])
                     else:
                         operation["op"] = "release"
                     operations.append(operation)
-                    if len(operations) == 512:
-                        break
             if not operations:
                 return {"type": "idle", **self.status()}
-            for _ in operations: self.dispatch_order.popleft()
             self.sequence += 1
             self.inflight = {"type": "batch", "batch_id": str(uuid.uuid4()), "sequence": self.sequence,
                              "session_id": session, "revision": self.revision, "operations": operations}
@@ -849,20 +859,22 @@ class Engine:
             operations = batch["operations"]
             if len(results) != len(operations) or any(r not in ("ok", "skipped", "conflict") for r in results):
                 raise ValueError("One ok/skipped/conflict result required for every operation")
+            touched = []
             for op, result in zip(operations, results):
+                p = tuple(op["pos"])
+                touched.append(p)
                 if stale:
                     if result == "ok":
                         if op.get("op") == "set":
                             # Old set may still be in the world; force reconvergence
                             # against the latest desired without rewriting acknowledged
                             # from the retired batch payload.
-                            self.forced.add(tuple(op["pos"]))
+                            self.forced.add(p)
                         elif op.get("op") == "release":
                             # World already cleared this cell; drop ownership so a
                             # recreated desired position can emit a fresh set.
-                            self.acknowledged.pop(tuple(op["pos"]), None)
+                            self.acknowledged.pop(p, None)
                     continue
-                p = tuple(op["pos"])
                 if result == "ok":
                     if op["op"] == "release":
                         self.acknowledged.pop(p, None)
@@ -884,7 +896,8 @@ class Engine:
                 self._trim_retired()
             else:
                 self.inflight = None
-            self.requeue()
+            # Normal / late ACK: local queue update only — no full desired scan.
+            self.update_positions(touched)
             self.persist()
             return self.status()
 
@@ -895,11 +908,78 @@ class Engine:
             status = self.ack(data)
             return {**status, 'next': self.batch(data['session_id'])}
 
-    def requeue(self):
+    @staticmethod
+    def _queue_key(p):
+        return (p[0] // 16, p[2] // 16, p[1], p[0], p[2])
+
+    def _inflight_positions(self):
+        if not self.inflight:
+            return set()
+        return {tuple(op["pos"]) for op in self.inflight["operations"]}
+
+    def _position_needs_dispatch(self, p, inflight_positions):
+        if p in self.blocked or p in inflight_positions:
+            return False
+        if p in self.forced:
+            return True
+        block = self.desired.get(p)
+        if block is not None:
+            return self.acknowledged.get(p) != block
+        return p in self.acknowledged
+
+    def _merge_into_dispatch(self, added):
+        fresh = [p for p in added if p not in self._in_dispatch]
+        if not fresh:
+            return
+        fresh.sort(key=self._queue_key)
+        if not self.dispatch_order:
+            self.dispatch_order = deque(fresh)
+            self._in_dispatch.update(fresh)
+            return
+        merged = deque()
+        existing = iter(self.dispatch_order)
+        current = next(existing, None)
+        for item in fresh:
+            key = self._queue_key(item)
+            while current is not None and self._queue_key(current) <= key:
+                merged.append(current)
+                current = next(existing, None)
+            merged.append(item)
+            self._in_dispatch.add(item)
+        while current is not None:
+            merged.append(current)
+            current = next(existing, None)
+        self.dispatch_order = merged
+
+    def rebuild_queue(self):
+        """Full remaining + dispatch_order rebuild (scene / bind / restore)."""
+        return self.requeue()
+
+    def update_positions(self, positions):
+        """Local queue update for ACK / undo / forced / blocked deltas."""
         started = time.perf_counter()
-        inflight_positions = set()
-        if self.inflight:
-            inflight_positions = {tuple(op["pos"]) for op in self.inflight["operations"]}
+        inflight_positions = self._inflight_positions()
+        added = []
+        for raw in positions:
+            p = tuple(raw)
+            if self._position_needs_dispatch(p, inflight_positions):
+                if p not in self.remaining:
+                    self.remaining.add(p)
+                    added.append(p)
+            else:
+                self.remaining.discard(p)
+        self._merge_into_dispatch(added)
+        elapsed_ms = (time.perf_counter() - started) * 1000.0
+        self.metrics["queue_update_ms"] = round(self.metrics.get("queue_update_ms", 0.0) + elapsed_ms, 3)
+        self.metrics["queue_update_calls"] = int(self.metrics.get("queue_update_calls", 0)) + 1
+        self.metrics["queue_update_changed"] = len(added)
+        self.perf["queue_update_ms"] = round(elapsed_ms, 3)
+        self.perf["queue_update_changed"] = len(added)
+
+    def requeue(self):
+        """Full rebuild of remaining + dispatch_order (scene/bind/restore)."""
+        started = time.perf_counter()
+        inflight_positions = self._inflight_positions()
         changed = {
             p for p, block in self.desired.items()
             if self.acknowledged.get(p) != block
@@ -909,9 +989,9 @@ class Engine:
         changed.difference_update(self.blocked)
         changed.difference_update(inflight_positions)
         self.remaining = changed
-        self.dispatch_order = deque(sorted(
-            changed,
-            key=lambda p:(p[0]//16,p[2]//16,p[1],p[0],p[2])))
+        ordered = sorted(changed, key=self._queue_key)
+        self.dispatch_order = deque(ordered)
+        self._in_dispatch = set(ordered)
         elapsed_ms = (time.perf_counter() - started) * 1000.0
         self.metrics["requeue_ms"] = round(self.metrics.get("requeue_ms", 0.0) + elapsed_ms, 3)
         self.metrics["requeue_calls"] = int(self.metrics.get("requeue_calls", 0)) + 1

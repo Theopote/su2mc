@@ -211,6 +211,10 @@ public final class SyncBridge {
     private JsonObject payloadUndoNotice; // original notice while segmented undo is in flight
     /** Terminal: oversized undo/bind must not reserialize every tick. */
     private boolean payloadOversized;
+    /** Terminal: permanent protocol/HTTP reject — keep notice, stop auto-send. */
+    private boolean payloadSendTerminal;
+    /** Owned size when bind oversized terminal was set; unchanged size skips reserialize. */
+    private int payloadTerminalOwnedCount = -1;
     private long nextConnect;
     private long nextPairingCheck;
     private UUID referencePlayer;
@@ -373,6 +377,11 @@ public final class SyncBridge {
     }
 
     private void requestBind() {
+        // Oversized terminal: skip full owned serialization until owned size changes or bind succeeds.
+        if (payloadOversized && payloadTerminalOwnedCount >= 0 && ownedCount == payloadTerminalOwnedCount) {
+            status = "模型数据超过 " + (MAX_PAYLOAD_BYTES / 1024 / 1024) + " MiB 上限，已停止自动重试";
+            return;
+        }
         JsonArray ownedPayload = ownedJson();
         String ownedText = ownedPayload.toString();
         status = "正在连接本机服务…";
@@ -401,6 +410,8 @@ public final class SyncBridge {
         bindAfterRecovery = false;
         clearPayloadContext();
         payloadOversized = false;
+        payloadSendTerminal = false;
+        payloadTerminalOwnedCount = -1;
         if (reply.has("revoke_epoch")) revokeEpoch = reply.get("revoke_epoch").getAsInt();
         if (undoEpochResync && undoNotice != null) {
             undoNotice.addProperty("epoch", revokeEpoch);
@@ -418,14 +429,18 @@ public final class SyncBridge {
     }
 
     private void startPayloadUpload(String kind, String assembledJson, JsonObject commitMeta) {
-        if (payloadOversized) {
-            status = "模型数据超过 " + (MAX_PAYLOAD_BYTES / 1024 / 1024) + " MiB 上限，已停止自动重试";
+        if (payloadOversized || payloadSendTerminal) {
+            status = payloadOversized
+                    ? ("模型数据超过 " + (MAX_PAYLOAD_BYTES / 1024 / 1024) + " MiB 上限，已停止自动重试")
+                    : "分段上传已终止，保留记录等待处理";
             return;
         }
         int bytes = assembledJson.getBytes(StandardCharsets.UTF_8).length;
         if (bytes > MAX_PAYLOAD_BYTES) {
             clearPayloadContext();
             payloadOversized = true;
+            payloadSendTerminal = true;
+            if ("bind".equals(kind)) payloadTerminalOwnedCount = ownedCount;
             if ("undo".equals(kind)) {
                 // Keep notice on disk for forensics but stop the send loop.
                 payloadUndoNotice = null;
@@ -442,6 +457,19 @@ public final class SyncBridge {
         payloadCommit = commitMeta;
         status = kind.equals("bind") ? "正在分段上传所有权…" : "正在分段提交撤销…";
         sendNextPayloadPart();
+    }
+
+    /** Permanent reject: stop auto-send, keep unconfirmed undo notice for the user. */
+    private void terminatePayloadSend(String detail) {
+        if (payloadUndoNotice != null) {
+            undoNotice = payloadUndoNotice;
+            payloadUndoNotice = null;
+        }
+        clearPayloadContext();
+        payloadSendTerminal = true;
+        status = "分段上传被永久拒绝，已保留撤销记录: " + detail;
+        reachable = true;
+        nextPoll = 0;
     }
 
     private void clearPayloadContext() {
@@ -569,7 +597,7 @@ public final class SyncBridge {
         }
         server=target; level=player.getEntityWorld(); anchorDimension=dimension();
         stateFile=target.getSavePath(WorldSavePath.ROOT).resolve("su2mc-state.json");
-        owned.clear(); undoBlocks.clear(); undoLogPending.clear(); resetUndoLog=false; undoStamp=null; undoCount=0; anchor=null; anchorLocked=false; undoNotice=null; undoNoticePersistedCount=0; undoNoticeDirty=0; undoNoticeFileCleanupPending=false; undoEpochResync=false; lastConfirmedUndoId=null; pendingBatch=null; pendingRecovered=false; bindAfterRecovery=false; recoveryWalReplayed=false; recoveryFocusChunk=null; pendingResultWal.clear(); clearPayloadContext(); payloadUndoNotice=null; payloadOversized=false;
+        owned.clear(); undoBlocks.clear(); undoLogPending.clear(); resetUndoLog=false; undoStamp=null; undoCount=0; anchor=null; anchorLocked=false; undoNotice=null; undoNoticePersistedCount=0; undoNoticeDirty=0; undoNoticeFileCleanupPending=false; undoEpochResync=false; lastConfirmedUndoId=null; pendingBatch=null; pendingRecovered=false; bindAfterRecovery=false; recoveryWalReplayed=false; recoveryFocusChunk=null; pendingResultWal.clear(); clearPayloadContext(); payloadUndoNotice=null; payloadOversized=false; payloadSendTerminal=false; payloadTerminalOwnedCount=-1;
         if (Files.exists(stateFile)) {
             JsonObject saved=JsonParser.parseString(Files.readString(stateFile)).getAsJsonObject();
             if (!saved.get("dimension").getAsString().equals(dimension())) throw new IOException("请回到首次绑定的维度");
@@ -722,7 +750,7 @@ public final class SyncBridge {
         releaseImportChunk();
         reverseScanning=false; reverseBlocks=null; reverseUpload=null; reverseSentId=null;
         generation++; connected = false; reachable = false; busy = false; paused = false; bindCleanupPending=false; pendingRecovered=false; bindAfterRecovery=false; recoveryWalReplayed=false; recoveryFocusChunk=null;
-        clearPayloadContext(); payloadUndoNotice=null; payloadOversized=false;
+        clearPayloadContext(); payloadUndoNotice=null; payloadOversized=false; payloadSendTerminal=false; payloadTerminalOwnedCount=-1;
         pendingResultWal.clear();
         // The write-ahead journal already describes an unfinished batch.
         server = null; level = null; batch = null; ack = null; pendingBatch=null;
@@ -834,7 +862,7 @@ public final class SyncBridge {
         if (undoNoticeFileCleanupPending) {
             tryRetryUndoNoticeFileCleanup();
         }
-        if (undoNotice != null && payloadKind == null && !payloadOversized) {
+        if (undoNotice != null && payloadKind == null && !payloadOversized && !payloadSendTerminal) {
             JsonArray noticePositions = undoNotice.has("positions") ? undoNotice.getAsJsonArray("positions") : null;
             if (noticePositions == null || noticePositions.isEmpty()) {
                 clearUndoNotice();
@@ -1516,6 +1544,7 @@ public final class SyncBridge {
     private void ensureUndoNoticeTransaction() {
         if (undoNotice != null) return;
         payloadOversized = false;
+        payloadSendTerminal = false;
         undoNotice = new JsonObject();
         undoNotice.addProperty("undo_id", UUID.randomUUID().toString());
         undoNotice.addProperty("epoch", revokeEpoch);
@@ -1840,9 +1869,12 @@ public final class SyncBridge {
                 if (path.equals("/v1/payload/part") || path.equals("/v1/bind/commit") || path.equals("/v1/undo/commit")) {
                     String lowerPayload = detail.toLowerCase(Locale.ROOT);
                     if (detail.startsWith("HTTP 413")) {
+                        boolean wasBind = "bind".equals(payloadKind);
                         clearPayloadContext();
                         payloadUndoNotice = null;
                         payloadOversized = true;
+                        payloadSendTerminal = true;
+                        if (wasBind) payloadTerminalOwnedCount = ownedCount;
                         if (undoNotice != null) quarantineUndoNotice(detail);
                         status = "分段上传被拒绝（超过容量上限），已停止自动重试: " + detail;
                         reachable = true;
@@ -1874,11 +1906,7 @@ public final class SyncBridge {
                     }
                     if (detail.startsWith("HTTP 409") && (lowerPayload.contains("segment changed")
                             || lowerPayload.contains("commit changed"))) {
-                        clearPayloadContext();
-                        payloadUndoNotice = null;
-                        status = "分段协议冲突，已终止上传: " + detail;
-                        reachable = true;
-                        nextPoll = 0;
+                        terminatePayloadSend(detail);
                         return;
                     }
                     if (path.equals("/v1/undo/commit") && detail.startsWith("HTTP 409")) {
@@ -1894,11 +1922,7 @@ public final class SyncBridge {
                         return;
                     }
                     if (detail.startsWith("HTTP 400")) {
-                        clearPayloadContext();
-                        payloadUndoNotice = null;
-                        status = "分段上传被永久拒绝: " + detail;
-                        reachable = true;
-                        nextPoll = 0;
+                        terminatePayloadSend(detail);
                         return;
                     }
                     // timeout / 5xx / other: keep payload context for tick-driven retry

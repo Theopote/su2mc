@@ -1,3 +1,9 @@
+## 最新状态（2026-12-05 · Phase 2.2.2 增量差异队列）
+
+- 通信残留：`bind_generation` 先于 `persist`；`payloadSendTerminal` + oversized 跳过重复序列化；永久拒绝保留 notice 不再自动重发。
+- 队列：`rebuild_queue`/`requeue` 仅用于 scene/bind/restore；正常 ACK/undo 走 `update_positions`；`batch` 懒跳过失效项；10 万方块 ACK 全量重建 197→0，队列计算 ~6.2s→~44ms（持久化仍占主导，见 `docs/phase222-queue-baseline.md`）。
+- 测试：增量 vs 全量 oracle、随机混合操作与 restore；perf unittest 只写 `.su2mc/perf-baseline-latest.json`，不再改写冻结的 `phase22-perf-baseline.md`。
+
 ## 最新状态（2026-12-04 · Phase 2.1 收尾 + 2.2.1 基线）
 
 - 通信收尾：`Engine.bind_generation` 覆盖普通/分段 Bind；payload tick 独占；Part Session 409→重绑；Bind 回执校验当前 Session；超限 `payloadOversized` 终止态；错误分类（暂存丢失/永久/可重试）。

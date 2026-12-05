@@ -261,6 +261,32 @@ class PayloadUploadTests(unittest.TestCase):
         self.assertIn("superseded", str(raised.exception).lower())
         self.assertEqual(self.engine.binding["session_id"], "new")
 
+    def test_bind_generation_persisted_with_binding(self):
+        self.engine.bind({
+            "session_id": "gen-persist",
+            "world_id": "w",
+            "dimension": "minecraft:overworld",
+            "anchor": [0, 80, 0],
+            "owned": [],
+        })
+        gen = self.engine.bind_generation
+        self.assertGreater(gen, 0)
+        snapshot = json.loads(self.engine.state_path.read_text("utf-8"))
+        self.assertEqual(snapshot["bind_generation"], gen)
+        # Same-session rebind also persists the advanced generation.
+        self.engine.bind({
+            "session_id": "gen-persist",
+            "world_id": "w",
+            "dimension": "minecraft:overworld",
+            "anchor": [0, 80, 0],
+            "owned": owned_entries(1),
+        })
+        self.assertEqual(self.engine.bind_generation, gen + 1)
+        snapshot = json.loads(self.engine.state_path.read_text("utf-8"))
+        self.assertEqual(snapshot["bind_generation"], gen + 1)
+        restored = Engine(state_path=self.engine.state_path)
+        self.assertEqual(restored.bind_generation, gen + 1)
+
     def test_bind_receipt_rejected_after_session_replaced(self):
         text = json.dumps(owned_entries(2), separators=(",", ":"))
         self.payloads.part({
