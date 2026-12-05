@@ -180,6 +180,63 @@ def fixture_large_campus():
     )
 
 
+def fixture_high_triangle_shared(instances=64, grid=8):
+    """Many instances sharing one high-triangle mesh (for material-map reuse measurement)."""
+    # Subdivide a plane into grid*grid quads → 2 triangles each.
+    vertices = []
+    triangles = []
+    colors = []
+    for z in range(grid + 1):
+        for x in range(grid + 1):
+            vertices.append([x / grid, 0.0, z / grid])
+    for z in range(grid):
+        for x in range(grid):
+            i0 = z * (grid + 1) + x
+            i1 = i0 + 1
+            i2 = i0 + (grid + 1)
+            i3 = i2 + 1
+            triangles.append([i0, i1, i3])
+            triangles.append([i0, i3, i2])
+            shade = int(40 + 180 * ((x + z) % 3) / 2)
+            colors.append([shade, shade, 200])
+            colors.append([shade, shade, 200])
+    meshes = {"panel": {"vertices": vertices, "triangles": triangles, "colors": colors}}
+    placed = {}
+    cols = int(instances ** 0.5) + 1
+    for i in range(instances):
+        placed[f"p-{i}"] = translated((i % cols) * 1.5, 0, (i // cols) * 1.5, "panel")
+    return {"name": "H_shared_panel", "meshes": meshes, "instances": placed}
+
+
+def estimate_scene_memory_bytes(engine):
+    """Rough deep sizeof for scene-related structures (decision metric, not exact RSS)."""
+    import sys
+    from collections import deque as _deque
+
+    seen = set()
+
+    def walk(obj):
+        oid = id(obj)
+        if oid in seen:
+            return 0
+        seen.add(oid)
+        size = sys.getsizeof(obj)
+        if isinstance(obj, dict):
+            size += sum(walk(k) + walk(v) for k, v in obj.items())
+        elif isinstance(obj, (list, tuple, set, frozenset, _deque)):
+            size += sum(walk(item) for item in obj)
+        return size
+
+    return {
+        "desired_bytes": walk(engine.desired),
+        "contributions_bytes": walk(engine.contributions),
+        "mesh_hash_bytes": walk(engine.mesh_geometry_hashes),
+        "material_cache_bytes": walk(engine._material_match_cache),
+        "meshes_bytes": walk(engine.meshes),
+        "instances_bytes": walk(engine.instances),
+    }
+
+
 def scene_payload(session, request_id, revision, fixture, **overrides):
     data = {
         "session_id": session,

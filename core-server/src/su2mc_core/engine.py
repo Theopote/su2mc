@@ -1,6 +1,6 @@
 """One world binding, repeatable air-only stamps and incremental geometry cache."""
 
-from collections import ChainMap, deque
+from collections import ChainMap, OrderedDict, deque
 from collections.abc import Mapping
 import copy
 import hashlib
@@ -149,7 +149,9 @@ class Engine:
             "cached_instances": 0,
             "contribution_cells": 0,
             "target_blocks": 0,
-            "geometry_hash_misses": 0,
+            "geometry_hash_hits": 0,
+            "geometry_hash_computes": 0,
+            "geometry_hash_changed": 0,
             "material_cache_hits": 0,
             "material_cache_misses": 0,
             "voxel_probe_cells": 0,
@@ -159,8 +161,8 @@ class Engine:
         self.direct_cancel_events = {}
         self.recovery_error = None
         self.mesh_geometry_hashes = {}
-        self._material_match_cache = {}
-        self._material_match_order = deque()
+        # Bounded LRU: hit moves to end; evict from front.
+        self._material_match_cache = OrderedDict()
         self.state_path = Path(state_path) if state_path else None
         # Defer WAL repair to bootstrap so corrupt complete records become recovery_error.
         self.store = Persistence(self.state_path, repair=False)
@@ -183,31 +185,46 @@ class Engine:
             for mesh_id, mesh in self.meshes.items()
         }
 
-    def _mesh_geometry_hash(self, mesh_id, mesh, *, force=False):
-        if not force and mesh_id in self.mesh_geometry_hashes:
-            return self.mesh_geometry_hashes[mesh_id], False
+    def _mesh_geometry_hash(self, mesh_id, mesh, *, force=False, store=None, committed=None):
+        """Resolve geometry digest into ``store`` without mutating committed state.
+
+        Returns (value, hit, computed, changed) where hit means served from
+        committed/store without digest, computed means digest ran, changed means
+        content differs from committed.
+        """
+        store = self.mesh_geometry_hashes if store is None else store
+        committed = self.mesh_geometry_hashes if committed is None else committed
+        if not force and mesh_id in store:
+            return store[mesh_id], True, False, False
+        if not force and mesh_id in committed:
+            value = committed[mesh_id]
+            store[mesh_id] = value
+            return value, True, False, False
         value = digest({"vertices": mesh["vertices"], "triangles": mesh["triangles"]})
-        previous = self.mesh_geometry_hashes.get(mesh_id)
-        self.mesh_geometry_hashes[mesh_id] = value
-        return value, previous != value
+        previous = committed.get(mesh_id)
+        store[mesh_id] = value
+        return value, False, True, previous != value
 
     def _remember_material_match(self, key, entry):
-        if key in self._material_match_cache:
-            return
         self._material_match_cache[key] = entry
-        self._material_match_order.append(key)
-        while len(self._material_match_order) > MATERIAL_CACHE_LIMIT:
-            old = self._material_match_order.popleft()
-            self._material_match_cache.pop(old, None)
+        self._material_match_cache.move_to_end(key)
+        while len(self._material_match_cache) > MATERIAL_CACHE_LIMIT:
+            self._material_match_cache.popitem(last=False)
+
+    def _material_cache_get(self, key):
+        hit = self._material_match_cache.get(key)
+        if hit is not None:
+            self._material_match_cache.move_to_end(key)
+        return hit
 
     def _resolve_material_color(self, color, families, exclude, mode, block, matches):
-        """Map one triangle/instance color; uses cross-scene material cache."""
+        """Map one triangle/instance color; uses cross-scene material LRU cache."""
         if color is None:
             return block
         if isinstance(color, str):
             mapped = color_or_block(color, BLOCKS)
             cache_key = ("id", mapped, families, exclude, mode, block, PALETTE_VERSION)
-            hit = self._material_match_cache.get(cache_key)
+            hit = self._material_cache_get(cache_key)
             if hit is None:
                 hit = {
                     "rgb": list(PALETTE.get(mapped, (0, 0, 0))),
@@ -223,7 +240,7 @@ class Engine:
             return mapped
         source = rgb(color)
         cache_key = ("rgb", source, families, exclude, mode, block, PALETTE_VERSION)
-        hit = self._material_match_cache.get(cache_key)
+        hit = self._material_cache_get(cache_key)
         if hit is None:
             mapped, distance = nearest(source, families, exclude)
             hit = {
@@ -512,7 +529,6 @@ class Engine:
         self._wal_seen.clear()
         self.mesh_geometry_hashes.clear()
         self._material_match_cache.clear()
-        self._material_match_order.clear()
         self.store = Persistence(self.state_path, repair=False)
         self.store.checkpoint_lsn = 0
         self.store.next_lsn = 1
@@ -669,7 +685,6 @@ class Engine:
         self.color_matches = value.get("color_matches", [])
         self._rebuild_mesh_geometry_hashes()
         self._material_match_cache.clear()
-        self._material_match_order.clear()
         removed = self._sanitize_snapshot_blocks()
         if removed:
             self.last_migration_warning = (
@@ -994,7 +1009,6 @@ class Engine:
             self.meshes, self.instances, self.contributions = {}, {}, {}
             self.mesh_geometry_hashes.clear()
             self._material_match_cache.clear()
-            self._material_match_order.clear()
             self.settings, self.last_request, self.last_ack = None, None, None
             self.desired, self.acknowledged, self.conflicts = {}, states, {}
             self.inflight, self.sequence, self.ready = None, 0, False
@@ -1149,14 +1163,24 @@ class Engine:
 
             used_meshes = {}
             geometry_hashes = {}
-            geometry_hash_misses = 0
+            next_hashes = {}
+            committed_hashes = dict(self.mesh_geometry_hashes)
+            geometry_hash_hits = 0
+            geometry_hash_computes = 0
+            geometry_hash_changed = 0
             hash_started = time.perf_counter()
             old_hashes = {}
             for key, mesh in old_meshes.items():
-                value, missed = self._mesh_geometry_hash(key, mesh, force=False)
+                value, hit, computed, changed = self._mesh_geometry_hash(
+                    key, mesh, force=False, store=next_hashes, committed=committed_hashes
+                )
                 old_hashes[key] = value
-                if missed:
-                    geometry_hash_misses += 1
+                if hit:
+                    geometry_hash_hits += 1
+                if computed:
+                    geometry_hash_computes += 1
+                if changed:
+                    geometry_hash_changed += 1
             geometry_hash_ms += (time.perf_counter() - hash_started) * 1000.0
             settings = (scale, origin)
             contributions = {}
@@ -1177,12 +1201,17 @@ class Engine:
                     mesh = {**mesh, 'colors': patches[mesh_id]} if mesh_id in patches else mesh
                     used_meshes[mesh_id] = mesh
                     hash_started = time.perf_counter()
-                    value, missed = self._mesh_geometry_hash(
-                        mesh_id, mesh, force=mesh_id in uploads
+                    value, hit, computed, changed = self._mesh_geometry_hash(
+                        mesh_id, mesh, force=mesh_id in uploads,
+                        store=next_hashes, committed=committed_hashes,
                     )
                     geometry_hashes[mesh_id] = value
-                    if missed:
-                        geometry_hash_misses += 1
+                    if hit:
+                        geometry_hash_hits += 1
+                    if computed:
+                        geometry_hash_computes += 1
+                    if changed:
+                        geometry_hash_changed += 1
                     geometry_hash_ms += (time.perf_counter() - hash_started) * 1000.0
                 if instance.get('color') is not None:
                     color_or_block(instance['color'], BLOCKS)
@@ -1215,11 +1244,11 @@ class Engine:
                         'reduce the model or scale'
                     )
             meshes = used_meshes
-            # Drop hashes for meshes no longer referenced.
-            self.mesh_geometry_hashes = {
-                mesh_id: self.mesh_geometry_hashes[mesh_id]
+            # Pending hashes for used meshes only; committed on success below.
+            committed_next_hashes = {
+                mesh_id: next_hashes[mesh_id]
                 for mesh_id in meshes
-                if mesh_id in self.mesh_geometry_hashes
+                if mesh_id in next_hashes
             }
             desired = {}
             matches = {}
@@ -1258,6 +1287,7 @@ class Engine:
                 desired = {p: block for p, block in desired.items() if p not in self.revoked}
                 self.meshes = {i["mesh_id"]: meshes[i["mesh_id"]] for i in instances.values()}
                 self.instances, self.contributions = instances, contributions
+                self.mesh_geometry_hashes = committed_next_hashes
                 self.settings, self.desired = settings, desired
                 self.color_count = len(matches)
                 self.candidate_count = candidate_count
@@ -1310,13 +1340,21 @@ class Engine:
                 self.perf["triangle_count"] = triangle_count
                 self.perf["contribution_cells"] = contribution_count
                 self.perf["target_blocks"] = len(desired)
-                self.metrics["geometry_hash_misses"] = int(
-                    self.metrics.get("geometry_hash_misses", 0)
-                ) + geometry_hash_misses
+                self.metrics["geometry_hash_hits"] = int(
+                    self.metrics.get("geometry_hash_hits", 0)
+                ) + geometry_hash_hits
+                self.metrics["geometry_hash_computes"] = int(
+                    self.metrics.get("geometry_hash_computes", 0)
+                ) + geometry_hash_computes
+                self.metrics["geometry_hash_changed"] = int(
+                    self.metrics.get("geometry_hash_changed", 0)
+                ) + geometry_hash_changed
                 self.metrics["voxel_probe_cells"] = int(
                     self.metrics.get("voxel_probe_cells", 0)
                 ) + probes[0]
-                self.perf["geometry_hash_misses"] = geometry_hash_misses
+                self.perf["geometry_hash_hits"] = geometry_hash_hits
+                self.perf["geometry_hash_computes"] = geometry_hash_computes
+                self.perf["geometry_hash_changed"] = geometry_hash_changed
                 self.perf["voxel_probe_cells"] = probes[0]
                 self.perf["material_cache_hits"] = int(
                     self.metrics.get("material_cache_hits", 0)

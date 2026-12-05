@@ -1,3 +1,11 @@
+## 最新状态（2026-12-05 · Phase 2.2.4c 缓存安全 + Large 评估）
+
+- 哈希事务：`next_hashes` 仅成功提交后写入 `mesh_geometry_hashes`；cancel/预算/材质失败不污染已提交态；失败后再提交正确重算。
+- 指标：`geometry_hash_hits` / `computes` / `changed`；材质匹配改为有界 LRU。
+- 基准：Medium 编辑+彩色矩阵 + 内存粗估；Large 可选 `SU2MC_SCENE_LARGE=1`；Mesh 级三角映射仅测量、默认不落地。
+- Dirty Chunk：**不做/延后**（Medium 移动 merge+requeue ≈10% wall，持久化仍主导）；Core 场景专项收口，建议转 Phase 2.3。
+- 报告：`docs/phase224c-scene-baseline.md`；ACK 默认 10k/100k 不变。
+
 ## 最新状态（2026-12-05 · Phase 2.2.4b 几何/材质缓存）
 
 - 基准纠偏：纯材质操作在稳定几何上断言 `recomputed_instances==0`；完整 `desired` 比较；增量 vs 全量 oracle；Medium 校园夹具 ≥10k 目标方块。

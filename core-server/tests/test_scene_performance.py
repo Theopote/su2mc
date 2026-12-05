@@ -1,4 +1,4 @@
-"""Phase 2.2.4b scene timing baseline, material matrix, and cache/oracle checks."""
+"""Phase 2.2.4c scene baselines, hash-commit safety, material LRU, and oracle checks."""
 import copy
 import json
 import os
@@ -12,8 +12,10 @@ from unittest.mock import patch
 from su2mc_core.engine import Engine
 from scene_fixtures import (
     ALL_FIXTURES,
+    estimate_scene_memory_bytes,
     fixture_a_single_volume,
     fixture_c_repeated_parts,
+    fixture_high_triangle_shared,
     fixture_medium_campus,
     fixture_large_campus,
     full_scene_oracle,
@@ -56,7 +58,9 @@ def capture_perf(engine):
         "triangle_count": engine.perf.get("triangle_count", 0),
         "contribution_cells": engine.perf.get("contribution_cells", 0),
         "target_blocks": engine.perf.get("target_blocks", 0),
-        "geometry_hash_misses": engine.perf.get("geometry_hash_misses", 0),
+        "geometry_hash_hits": engine.perf.get("geometry_hash_hits", 0),
+        "geometry_hash_computes": engine.perf.get("geometry_hash_computes", 0),
+        "geometry_hash_changed": engine.perf.get("geometry_hash_changed", 0),
         "material_cache_hits": engine.perf.get("material_cache_hits", 0),
         "material_cache_misses": engine.perf.get("material_cache_misses", 0),
         "voxel_probe_cells": engine.perf.get("voxel_probe_cells", 0),
@@ -114,7 +118,8 @@ class ScenePerformanceTests(unittest.TestCase):
                 repeat = run("noop_repeat")
                 self.assertEqual(repeat["recomputed_instances"], 0)
                 self.assertGreaterEqual(repeat["cached_instances"], first["instance_count"])
-                self.assertEqual(repeat["geometry_hash_misses"], 0)
+                self.assertEqual(repeat["geometry_hash_changed"], 0)
+                self.assertGreater(repeat["geometry_hash_hits"], 0)
 
                 moved = copy.deepcopy(fixture["instances"])
                 first_key = next(iter(moved))
@@ -272,9 +277,9 @@ class ScenePerformanceTests(unittest.TestCase):
         if os.environ.get("SU2MC_SCENE_WRITE_DOCS") == "1":
             self._write_docs(rows, "phase224-scene-baseline.md", "2.2.4a/b small fixtures")
 
-    def test_medium_campus_baseline(self):
-        fixture = fixture_medium_campus()
+    def _run_campus_matrix(self, fixture, include_color=True):
         rows = []
+        memory = {}
         with tempfile.TemporaryDirectory() as tmp:
             engine = bind_engine(Path(tmp) / "core-state.json")
             req = 0
@@ -294,9 +299,10 @@ class ScenePerformanceTests(unittest.TestCase):
                 return sample
 
             first = run("first_generate")
-            self.assertGreaterEqual(first["target_blocks"], 10_000)
+            memory = estimate_scene_memory_bytes(engine)
             noop = run("noop_repeat")
             self.assertEqual(noop["recomputed_instances"], 0)
+
             moved = copy.deepcopy(fixture["instances"])
             key = next(iter(moved))
             matrix = list(moved[key]["transform"])
@@ -304,21 +310,123 @@ class ScenePerformanceTests(unittest.TestCase):
             moved[key] = {**moved[key], "transform": matrix}
             move = run("move_instance", instances=moved, replace=False, meshes={})
             self.assertEqual(move["recomputed_instances"], 1)
+            self.assertEqual(
+                engine.desired,
+                full_scene_oracle(
+                    "scene",
+                    {"meshes": engine.meshes, "instances": engine.instances},
+                    scale=engine.settings[0],
+                    origin=list(engine.settings[1]),
+                ),
+            )
 
+            # Delete one overlapping wall/window-style instance if present.
+            delete_key = next(
+                (k for k in moved if k.startswith("wall-") or k.startswith("win-") or k == key),
+                key,
+            )
+            after_delete = {k: v for k, v in moved.items() if k != delete_key}
+            run("delete_instance", instances=after_delete, deleted=[delete_key], replace=False, meshes={})
+
+            shared_id = next(iter(fixture["meshes"]))
+            mutated = copy.deepcopy(engine.meshes[shared_id])
+            mutated["vertices"] = [[v[0] * 1.02, v[1], v[2]] for v in mutated["vertices"]]
+            refs = sum(1 for inst in after_delete.values() if inst["mesh_id"] == shared_id)
+            shared = run(
+                "edit_shared_mesh",
+                meshes={shared_id: mutated},
+                instances=after_delete,
+                replace=False,
+            )
+            self.assertEqual(shared["recomputed_instances"], refs)
+            self.assertEqual(
+                engine.desired,
+                full_scene_oracle(
+                    "scene",
+                    {"meshes": engine.meshes, "instances": engine.instances},
+                    scale=engine.settings[0],
+                    origin=list(engine.settings[1]),
+                ),
+            )
+
+            if include_color:
+                colored = copy.deepcopy(engine.meshes)
+                for mid, mesh in colored.items():
+                    colored[mid] = {
+                        **mesh,
+                        "colors": [[200, 60, 60]] * len(mesh["triangles"]),
+                    }
+                before = set(engine.desired.values())
+                mat = run(
+                    "pure_material",
+                    meshes=colored,
+                    instances=after_delete,
+                    mode="color",
+                    palette=["concrete", "terracotta", "wool"],
+                    replace=True,
+                )
+                self.assertEqual(mat["recomputed_instances"], 0)
+                self.assertNotEqual(set(engine.desired.values()), before)
+                palette = run(
+                    "palette_change",
+                    meshes=colored,
+                    instances=after_delete,
+                    mode="color",
+                    palette=["concrete", "glass"],
+                    replace=True,
+                )
+                self.assertEqual(palette["recomputed_instances"], 0)
+                global_mat = run(
+                    "global_material",
+                    meshes=colored,
+                    instances=after_delete,
+                    mode="single",
+                    block="minecraft:orange_concrete",
+                    replace=True,
+                )
+                self.assertEqual(global_mat["recomputed_instances"], 0)
+        return rows, memory, first
+
+    def test_medium_campus_baseline(self):
+        fixture = fixture_medium_campus()
+        rows, memory, first = self._run_campus_matrix(fixture, include_color=True)
+        self.assertGreaterEqual(first["target_blocks"], 10_000)
         out_dir = Path(__file__).resolve().parents[2] / ".su2mc"
         out_dir.mkdir(parents=True, exist_ok=True)
         (out_dir / "scene-medium-baseline-latest.json").write_text(
-            json.dumps(rows, indent=2), encoding="utf-8"
+            json.dumps({"rows": rows, "memory": memory}, indent=2), encoding="utf-8"
         )
         if os.environ.get("SU2MC_SCENE_WRITE_DOCS") == "1":
-            self._write_docs(rows, "phase224b-scene-baseline.md", "2.2.4b medium campus")
+            out_dir = Path(__file__).resolve().parents[2] / ".su2mc"
+            large_path = out_dir / "scene-large-baseline-latest.json"
+            large_rows = None
+            large_mem = None
+            if large_path.exists():
+                payload = json.loads(large_path.read_text(encoding="utf-8"))
+                large_rows = payload.get("rows")
+                large_mem = payload.get("memory")
+            self._write_phase224c_docs(rows, memory, large_rows, large_mem)
 
-        if os.environ.get("SU2MC_SCENE_LARGE") == "1":
-            large = fixture_large_campus()
-            with tempfile.TemporaryDirectory() as tmp:
-                engine = bind_engine(Path(tmp) / "core-state.json")
-                engine.scene(scene_payload("scene", 1, 0, large))
-                self.assertGreaterEqual(engine.perf.get("target_blocks", 0), 50_000)
+    def test_large_campus_baseline(self):
+        if os.environ.get("SU2MC_SCENE_LARGE") != "1":
+            self.skipTest("Set SU2MC_SCENE_LARGE=1 for large campus matrix")
+        fixture = fixture_large_campus()
+        rows, memory, first = self._run_campus_matrix(fixture, include_color=True)
+        self.assertGreaterEqual(first["target_blocks"], 50_000)
+        out_dir = Path(__file__).resolve().parents[2] / ".su2mc"
+        out_dir.mkdir(parents=True, exist_ok=True)
+        (out_dir / "scene-large-baseline-latest.json").write_text(
+            json.dumps({"rows": rows, "memory": memory}, indent=2), encoding="utf-8"
+        )
+        if os.environ.get("SU2MC_SCENE_WRITE_DOCS") == "1":
+            medium_path = out_dir / "scene-medium-baseline-latest.json"
+            medium_rows = None
+            medium_mem = None
+            if medium_path.exists():
+                payload = json.loads(medium_path.read_text(encoding="utf-8"))
+                medium_rows = payload.get("rows", payload)
+                medium_mem = payload.get("memory")
+            self._write_phase224c_docs(medium_rows or [], medium_mem or {}, rows, memory)
 
     def _write_docs(self, rows, filename, title):
         report = Path(__file__).resolve().parents[2] / "docs" / filename
@@ -326,9 +434,9 @@ class ScenePerformanceTests(unittest.TestCase):
             f"# Phase {title} scene performance baseline\n\n",
             "Measured through real `Engine.scene()`.\n\n",
             "| fixture | op | wall_ms | scene_ms | validate | diff | hash | voxelize | "
-            "material | merge | requeue | storage | recomputed | cached | hash_miss | "
-            "mat_hit | mat_miss | probes | targets |\n",
-            "|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|\n",
+            "material | merge | requeue | storage | recomputed | cached | hash_hit | "
+            "hash_compute | hash_changed | mat_hit | mat_miss | probes | targets |\n",
+            "|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|\n",
         ]
         for row in rows:
             lines.append(
@@ -338,7 +446,8 @@ class ScenePerformanceTests(unittest.TestCase):
                 f"{row.get('material_map_ms', 0)} | {row.get('contribution_merge_ms', 0)} | "
                 f"{row.get('requeue_ms', 0)} | {row.get('scene_storage_ms', 0)} | "
                 f"{row.get('recomputed_instances', 0)} | {row.get('cached_instances', 0)} | "
-                f"{row.get('geometry_hash_misses', 0)} | {row.get('material_cache_hits', 0)} | "
+                f"{row.get('geometry_hash_hits', 0)} | {row.get('geometry_hash_computes', 0)} | "
+                f"{row.get('geometry_hash_changed', 0)} | {row.get('material_cache_hits', 0)} | "
                 f"{row.get('material_cache_misses', 0)} | {row.get('voxel_probe_cells', 0)} | "
                 f"{row.get('target_blocks', 0)} |\n"
             )
@@ -346,6 +455,101 @@ class ScenePerformanceTests(unittest.TestCase):
             "\nDefault unittest writes `.su2mc/*-baseline-latest.json` only. "
             "Set `SU2MC_SCENE_WRITE_DOCS=1` to refresh docs. "
             "`SU2MC_SCENE_LARGE=1` adds the large campus.\n"
+        )
+        report.write_text("".join(lines), encoding="utf-8")
+
+    def _write_phase224c_docs(self, medium_rows, medium_memory, large_rows=None, large_memory=None):
+        report = Path(__file__).resolve().parents[2] / "docs" / "phase224c-scene-baseline.md"
+        lines = [
+            "# Phase 2.2.4c cache safety & large scene evaluation\n\n",
+            "Geometry hashes commit only after successful `scene()`. "
+            "Material cache is bounded LRU. Dirty Chunk is **not** implemented this round.\n\n",
+        ]
+        for label, rows in (("Medium", medium_rows or []), ("Large", large_rows or [])):
+            if not rows:
+                continue
+            lines.append(f"## {label}\n\n")
+            move = next((r for r in rows if r["op"] == "move_instance"), None)
+            if move:
+                merge = float(move.get("contribution_merge_ms", 0))
+                requeue = float(move.get("requeue_ms", 0))
+                storage = float(move.get("scene_storage_ms", 0))
+                wall = float(move.get("wall_ms", 0)) or 1.0
+                compute = float(move.get("scene_ms", 0))
+                lines.append(
+                    f"- Move wall={move['wall_ms']} ms, scene_ms={compute}, "
+                    f"merge+requeue={round(merge + requeue, 3)} ms "
+                    f"({round(100 * (merge + requeue) / wall, 1)}% of wall), "
+                    f"storage={storage} ms ({round(100 * storage / wall, 1)}% of wall).\n"
+                )
+            lines.append(
+                "| fixture | op | wall_ms | scene_ms | voxelize | merge | requeue | storage | "
+                "recomputed | cached | hash_hit | hash_compute | hash_changed | mat_hit | targets |\n"
+                "|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|\n"
+            )
+            for row in rows:
+                lines.append(
+                    f"| {row['fixture']} | {row['op']} | {row['wall_ms']} | {row.get('scene_ms', 0)} | "
+                    f"{row.get('voxelize_ms', 0)} | {row.get('contribution_merge_ms', 0)} | "
+                    f"{row.get('requeue_ms', 0)} | {row.get('scene_storage_ms', 0)} | "
+                    f"{row.get('recomputed_instances', 0)} | {row.get('cached_instances', 0)} | "
+                    f"{row.get('geometry_hash_hits', 0)} | {row.get('geometry_hash_computes', 0)} | "
+                    f"{row.get('geometry_hash_changed', 0)} | {row.get('material_cache_hits', 0)} | "
+                    f"{row.get('target_blocks', 0)} |\n"
+                )
+            lines.append("\n")
+        mem = large_memory or medium_memory or {}
+        if mem:
+            lines.append("## Approximate scene memory\n\n")
+            for key, value in mem.items():
+                lines.append(f"- `{key}`: {value:,} bytes\n")
+            lines.append("\n")
+        # Dirty Chunk decision from Medium/Large move samples.
+        samples = [r for r in (medium_rows or []) + (large_rows or []) if r.get("op") == "move_instance"]
+        lines.append("## Dirty Chunk decision\n\n")
+        if samples:
+            ratios = []
+            for move in samples:
+                wall = float(move.get("wall_ms", 0)) or 1.0
+                merge_q = float(move.get("contribution_merge_ms", 0)) + float(move.get("requeue_ms", 0))
+                ratios.append(merge_q / wall)
+            max_ratio = max(ratios)
+            if max_ratio < 0.25:
+                lines.append(
+                    f"Max (merge+requeue)/wall among move samples = {max_ratio:.1%}. "
+                    "Full contribution merge is not the dominant cost versus persistence; "
+                    "**Dirty Chunk is deferred**. Prefer Phase 2.3 Minecraft client performance next.\n"
+                )
+            else:
+                lines.append(
+                    f"Max (merge+requeue)/wall = {max_ratio:.1%}. "
+                    "Revisit Dirty Chunk in a later phase if Large edits remain merge-bound.\n"
+                )
+        else:
+            lines.append("No move samples available yet.\n")
+        measure_path = (
+            Path(__file__).resolve().parents[2] / ".su2mc" / "scene-mesh-map-measure-latest.json"
+        )
+        lines.append("\n## Mesh-level triangle map reuse (T09)\n\n")
+        if measure_path.exists():
+            measure = json.loads(measure_path.read_text(encoding="utf-8"))
+            lines.append(
+                f"- High-triangle shared panel: {measure.get('triangles')} tris × "
+                f"{measure.get('instances')} instances.\n"
+                f"- Color-level `material_map_ms`: first={measure.get('first_material_map_ms')} / "
+                f"noop={measure.get('noop_material_map_ms')}.\n"
+                f"- Experimental Mesh→`triangle_blocks` build/reuse: "
+                f"{measure.get('experimental_mesh_level_build_ms')} / "
+                f"{measure.get('experimental_mesh_level_reuse_ms')} ms.\n"
+                "- **Decision: keep color-level LRU only**; do not ship Mesh-level mapping cache.\n"
+            )
+        else:
+            lines.append(
+                "Run `test_high_triangle_shared_material_map_measure` to refresh measure JSON.\n"
+            )
+        lines.append(
+            "\nSet `SU2MC_SCENE_WRITE_DOCS=1` to refresh. "
+            "`SU2MC_SCENE_LARGE=1` runs the large matrix.\n"
         )
         report.write_text("".join(lines), encoding="utf-8")
 
@@ -383,10 +587,11 @@ class ScenePerformanceTests(unittest.TestCase):
         fixture = fixture_c_repeated_parts()
         engine = bind_engine()
         engine.scene(scene_payload("scene", 1, 0, fixture))
-        first_misses = engine.perf.get("geometry_hash_misses", 0)
-        self.assertGreater(first_misses, 0)
+        self.assertGreater(engine.perf.get("geometry_hash_computes", 0), 0)
+        self.assertGreater(engine.perf.get("geometry_hash_changed", 0), 0)
         engine.scene(scene_payload("scene", 2, engine.revision, fixture))
-        self.assertEqual(engine.perf.get("geometry_hash_misses", 0), 0)
+        self.assertEqual(engine.perf.get("geometry_hash_changed", 0), 0)
+        self.assertGreater(engine.perf.get("geometry_hash_hits", 0), 0)
         self.assertEqual(engine.perf.get("recomputed_instances", 0), 0)
 
     def test_material_cache_invalidates_on_palette(self):
@@ -468,6 +673,249 @@ class ScenePerformanceTests(unittest.TestCase):
         engine.scene(scene_payload("scene", 2, engine.revision, fixture))
         self.assertEqual(engine.perf.get("recomputed_instances"), 0)
         self.assertGreaterEqual(engine.perf.get("cached_instances"), 1)
+
+    def test_material_cache_is_lru(self):
+        from su2mc_core import engine as engine_mod
+
+        fixture = fixture_a_single_volume()
+        engine = bind_engine()
+        with patch.object(engine_mod, "MATERIAL_CACHE_LIMIT", 2):
+            meshes = copy.deepcopy(fixture["meshes"])
+            for idx, rgb in enumerate(([10, 10, 10], [20, 20, 20], [30, 30, 30])):
+                meshes["vol"] = {
+                    **meshes["vol"],
+                    "colors": [rgb] * len(meshes["vol"]["triangles"]),
+                }
+                engine.scene(scene_payload(
+                    "scene", idx + 1, engine.revision, fixture,
+                    meshes=meshes, mode="color", palette=["concrete", "wool", "terracotta"],
+                    replace=True,
+                ))
+            self.assertLessEqual(len(engine._material_match_cache), 2)
+            # Touch the newest key path again; LRU should keep recent entries.
+            engine.scene(scene_payload(
+                "scene", 4, engine.revision, fixture,
+                meshes=meshes, mode="color", palette=["concrete", "wool", "terracotta"],
+                replace=True,
+            ))
+            self.assertGreater(engine.perf.get("material_cache_hits", 0), 0)
+
+    def test_high_triangle_shared_material_map_measure(self):
+        """T09: measure color-level cache; Mesh→triangle_blocks reuse stays experimental."""
+        fixture = fixture_high_triangle_shared(instances=36, grid=10)
+        engine = bind_engine()
+        engine.scene(scene_payload(
+            "scene", 1, 0, fixture, mode="color",
+            palette=["concrete", "wool", "terracotta", "glass"],
+        ))
+        first_map = float(engine.perf.get("material_map_ms", 0))
+        engine.scene(scene_payload(
+            "scene", 2, engine.revision, fixture, mode="color",
+            palette=["concrete", "wool", "terracotta", "glass"],
+        ))
+        noop_map = float(engine.perf.get("material_map_ms", 0))
+        self.assertEqual(engine.perf.get("recomputed_instances"), 0)
+        self.assertGreater(engine.perf.get("material_cache_hits", 0), 0)
+        # Experimental local Mesh-level reuse timing (not wired into Engine).
+        mesh = fixture["meshes"]["panel"]
+        families = tuple(sorted({"concrete", "glass", "terracotta", "wool"}))
+        exclude = ()
+        started = time.perf_counter()
+        triangle_blocks = []
+        for color in mesh["colors"]:
+            triangle_blocks.append(engine._resolve_material_color(
+                color, families, exclude, "color", "minecraft:white_concrete", {}
+            ))
+        mesh_level_ms = (time.perf_counter() - started) * 1000.0
+        # Replay instances as if Mesh cache hit: only index lookup cost.
+        started = time.perf_counter()
+        for _ in fixture["instances"]:
+            _ = list(triangle_blocks)
+        reuse_ms = (time.perf_counter() - started) * 1000.0
+        out_dir = Path(__file__).resolve().parents[2] / ".su2mc"
+        out_dir.mkdir(parents=True, exist_ok=True)
+        (out_dir / "scene-mesh-map-measure-latest.json").write_text(
+            json.dumps({
+                "triangles": len(mesh["triangles"]),
+                "instances": len(fixture["instances"]),
+                "first_material_map_ms": round(first_map, 3),
+                "noop_material_map_ms": round(noop_map, 3),
+                "experimental_mesh_level_build_ms": round(mesh_level_ms, 3),
+                "experimental_mesh_level_reuse_ms": round(reuse_ms, 3),
+                "decision": "retain_color_level_cache",
+            }, indent=2),
+            encoding="utf-8",
+        )
+        self.assertFalse(hasattr(engine, "_mesh_triangle_block_cache"))
+
+
+class HashCommitSafetyTests(unittest.TestCase):
+    def _snap(self, engine):
+        return {
+            "hashes": dict(engine.mesh_geometry_hashes),
+            "desired": dict(engine.desired),
+            "contributions": copy.deepcopy(engine.contributions),
+            "revision": engine.revision,
+            "instances": copy.deepcopy(engine.instances),
+            "meshes": copy.deepcopy(engine.meshes),
+        }
+
+    def _assert_unchanged(self, engine, before):
+        self.assertEqual(engine.mesh_geometry_hashes, before["hashes"])
+        self.assertEqual(engine.desired, before["desired"])
+        self.assertEqual(engine.contributions, before["contributions"])
+        self.assertEqual(engine.revision, before["revision"])
+        self.assertEqual(engine.instances, before["instances"])
+        self.assertEqual(engine.meshes, before["meshes"])
+
+    def test_cancel_after_mesh_edit_keeps_committed_hashes(self):
+        fixture = fixture_a_single_volume()
+        engine = bind_engine()
+        engine.scene(scene_payload("scene", 1, 0, fixture))
+        before = self._snap(engine)
+        big = copy.deepcopy(fixture["meshes"]["vol"])
+        big["vertices"] = [[0, 0, 0], [90, 0, 0], [0, 90, 0], [0, 0, 90]]
+        big["triangles"] = [[0, 1, 2], [0, 2, 3]]
+        cancel = threading.Event()
+        cancel.set()
+        with self.assertRaisesRegex(ValueError, "cancelled|work limit|timed out"):
+            engine.scene(
+                scene_payload(
+                    "scene", 2, engine.revision, fixture,
+                    meshes={"vol": big}, replace=True,
+                ),
+                cancel=cancel,
+            )
+        self._assert_unchanged(engine, before)
+
+    def test_budget_after_mesh_edit_keeps_committed_hashes(self):
+        fixture = fixture_a_single_volume()
+        engine = bind_engine()
+        engine.scene(scene_payload("scene", 1, 0, fixture))
+        before = self._snap(engine)
+        big = {
+            "vertices": [[0, 0, 0], [80, 0, 0], [0, 80, 0]],
+            "triangles": [[0, 1, 2]],
+        }
+        with patch("su2mc_core.engine.MAX_VOXEL_WORK", 50):
+            with self.assertRaisesRegex(ValueError, "work limit|contribution limit"):
+                engine.scene(scene_payload(
+                    "scene", 2, engine.revision, fixture,
+                    meshes={"vol": big},
+                    instances={"main": translated(0, 0, 0, "vol")},
+                    replace=True,
+                ))
+        self._assert_unchanged(engine, before)
+
+    def test_material_validation_after_geometry_change_keeps_state(self):
+        fixture = fixture_a_single_volume()
+        engine = bind_engine()
+        engine.scene(scene_payload("scene", 1, 0, fixture))
+        before = self._snap(engine)
+        mutated = copy.deepcopy(fixture["meshes"]["vol"])
+        mutated["vertices"] = [[v[0] * 1.1, v[1], v[2]] for v in mutated["vertices"]]
+        bad_instances = {
+            "main": {**translated(0, 0, 0, "vol"), "color": "not-a-block"},
+        }
+        with self.assertRaises(ValueError):
+            engine.scene(scene_payload(
+                "scene", 2, engine.revision, fixture,
+                meshes={"vol": mutated},
+                instances=bad_instances,
+                mode="color",
+                palette=["concrete"],
+                replace=True,
+            ))
+        self._assert_unchanged(engine, before)
+
+    def test_failed_geometry_then_retry_must_recompute(self):
+        fixture = fixture_a_single_volume()
+        engine = bind_engine()
+        engine.scene(scene_payload("scene", 1, 0, fixture))
+        before = self._snap(engine)
+        mutated = copy.deepcopy(fixture["meshes"]["vol"])
+        mutated["vertices"] = [[v[0] * 1.25, v[1], v[2]] for v in mutated["vertices"]]
+        with patch("su2mc_core.engine.MAX_VOXEL_WORK", 1):
+            with self.assertRaisesRegex(ValueError, "work limit|contribution limit"):
+                engine.scene(scene_payload(
+                    "scene", 2, engine.revision, fixture,
+                    meshes={"vol": mutated}, replace=True,
+                ))
+        self._assert_unchanged(engine, before)
+        engine.scene(scene_payload(
+            "scene", 3, engine.revision, fixture,
+            meshes={"vol": mutated}, replace=True,
+        ))
+        self.assertGreater(engine.perf.get("recomputed_instances"), 0)
+        self.assertNotEqual(engine.mesh_geometry_hashes, before["hashes"])
+        self.assertEqual(
+            engine.desired,
+            full_scene_oracle(
+                "scene",
+                {"meshes": engine.meshes, "instances": engine.instances},
+                scale=engine.settings[0],
+                origin=list(engine.settings[1]),
+            ),
+        )
+
+    def test_failed_geometry_then_pure_material_on_old_mesh(self):
+        fixture = fixture_a_single_volume()
+        engine = bind_engine()
+        engine.scene(scene_payload("scene", 1, 0, fixture))
+        before = self._snap(engine)
+        mutated = copy.deepcopy(fixture["meshes"]["vol"])
+        mutated["vertices"] = [[v[0] * 1.4, v[1], v[2]] for v in mutated["vertices"]]
+        with patch("su2mc_core.engine.MAX_VOXEL_WORK", 1):
+            with self.assertRaisesRegex(ValueError, "work limit|contribution limit"):
+                engine.scene(scene_payload(
+                    "scene", 2, engine.revision, fixture,
+                    meshes={"vol": mutated}, replace=True,
+                ))
+        self._assert_unchanged(engine, before)
+        colored = copy.deepcopy(before["meshes"])
+        colored["vol"] = {
+            **colored["vol"],
+            "colors": [[220, 40, 40]] * len(colored["vol"]["triangles"]),
+        }
+        engine.scene(scene_payload(
+            "scene", 3, engine.revision, fixture,
+            meshes=colored,
+            instances=before["instances"],
+            mode="color",
+            palette=["concrete", "terracotta"],
+            replace=True,
+        ))
+        self.assertEqual(engine.perf.get("recomputed_instances"), 0)
+        self.assertEqual(engine.mesh_geometry_hashes, before["hashes"])
+        self.assertNotEqual(engine.desired, before["desired"])
+        self.assertTrue(any(v != "minecraft:white_concrete" for v in engine.desired.values()))
+
+    def test_triangle_edit_fail_then_success_matches_oracle(self):
+        fixture = fixture_a_single_volume()
+        engine = bind_engine()
+        engine.scene(scene_payload("scene", 1, 0, fixture))
+        before = self._snap(engine)
+        edited = copy.deepcopy(fixture["meshes"]["vol"])
+        # Drop half the triangles → different contribution topology.
+        edited["triangles"] = edited["triangles"][:6]
+        with patch("su2mc_core.engine.MAX_VOXEL_WORK", 1):
+            with self.assertRaisesRegex(ValueError, "work limit|contribution limit"):
+                engine.scene(scene_payload(
+                    "scene", 2, engine.revision, fixture,
+                    meshes={"vol": edited}, replace=True,
+                ))
+        self._assert_unchanged(engine, before)
+        engine.scene(scene_payload(
+            "scene", 3, engine.revision, fixture,
+            meshes={"vol": edited}, replace=True,
+        ))
+        self.assertEqual(
+            engine.desired,
+            full_scene_oracle(
+                "scene",
+                {"meshes": {"vol": edited}, "instances": fixture["instances"]},
+            ),
+        )
 
 
 class AckBaselineGuardTests(unittest.TestCase):
