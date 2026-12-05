@@ -48,9 +48,10 @@ jobs:
           python tools/check_package.py
 
   game-test:
-    # Parallel with core/package. Fail fast: 3m step / 5m job. Capture diagnostics on hang.
+    # Parallel with core/package. Fail fast: 5m step / 8m job. Capture diagnostics on hang.
+    # World-load mixin allows 2700 ticks (~2+ min on laggy runners); leave room for the suite.
     runs-on: ubuntu-latest
-    timeout-minutes: 5
+    timeout-minutes: 8
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-java@v4
@@ -70,7 +71,7 @@ jobs:
           exit 1
       - name: Run Minecraft client GameTest
         id: gametest
-        timeout-minutes: 3
+        timeout-minutes: 5
         working-directory: mc-mod
         shell: bash
         run: |

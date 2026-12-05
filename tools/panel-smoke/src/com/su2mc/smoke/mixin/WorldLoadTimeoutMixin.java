@@ -14,11 +14,12 @@ public abstract class WorldLoadTimeoutMixin {
     @Unique
     private static int su2mc$worldLoadTicks;
 
-    // Healthy loads finish in seconds. Keep only a small buffer over Fabric's 1200
-    // so a stuck runner fails in ~90s instead of burning 5–10 minutes on retries.
+    // Healthy loads finish in seconds. Fabric default is 1200; CI runners that
+    // "Can't keep up!" may still be at ~16% spawn then. Allow ~135s of wait ticks
+    // so transient lag fails the step timeout rather than a premature AssertionError.
     @ModifyConstant(method = "waitForWorldLoad", constant = @Constant(intValue = 1200), require = 1)
     private static int allowSlowWorldStartup(int original) {
-        return 1800;
+        return 2700;
     }
 
     @Redirect(
