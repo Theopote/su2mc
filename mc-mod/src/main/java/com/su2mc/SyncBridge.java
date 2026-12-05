@@ -1624,8 +1624,10 @@ public final class SyncBridge {
             } catch (IOException ignored) { /* memory already cleared from send queue */ }
         }
         undoNoticeFileCleanupPending = false;
-        try { saveWorldMetadata(); }
-        catch (IOException e) { SU2MC.LOGGER.warn("Could not persist undo reconcile pending: {}", concise(e)); }
+        if (stateFile != null) {
+            try { saveWorldMetadata(); }
+            catch (IOException e) { SU2MC.LOGGER.warn("Could not persist undo reconcile pending: {}", concise(e)); }
+        }
     }
 
     private void loadUndoNotice(boolean stateHasUndoNotice) throws IOException {
