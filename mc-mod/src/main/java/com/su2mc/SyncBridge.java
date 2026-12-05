@@ -611,6 +611,8 @@ public final class SyncBridge {
             anchorLocked=saved.has("anchor_locked") && saved.get("anchor_locked").getAsBoolean();
             boolean stateHasUndoNotice=saved.has("undo_notice");
             if(stateHasUndoNotice) undoNotice=saved.getAsJsonObject("undo_notice");
+            boolean savedUndoReconcilePending=saved.has("undo_reconcile_pending")
+                    && saved.get("undo_reconcile_pending").getAsBoolean();
             if(saved.has("last_confirmed_undo_id")) lastConfirmedUndoId=saved.get("last_confirmed_undo_id").getAsString();
             for (JsonElement element:saved.getAsJsonArray("owned")) {
                 JsonObject entry=element.getAsJsonObject(); String id=entry.get("block").getAsString();
@@ -644,6 +646,8 @@ public final class SyncBridge {
                 undoCount=undoBlocks.size();
             }
             loadUndoNotice(stateHasUndoNotice);
+            // Quarantine may clear undoNotice while leaving reconcile pending across restarts.
+            if (savedUndoReconcilePending) undoReconcilePending = true;
             if (saved.has("pending")) {
                 pendingBatch=saved.getAsJsonObject("pending").deepCopy();
                 pendingRecovered=saved.has("pending_recovered") && saved.get("pending_recovered").getAsBoolean();
@@ -1620,6 +1624,8 @@ public final class SyncBridge {
             } catch (IOException ignored) { /* memory already cleared from send queue */ }
         }
         undoNoticeFileCleanupPending = false;
+        try { saveWorldMetadata(); }
+        catch (IOException e) { SU2MC.LOGGER.warn("Could not persist undo reconcile pending: {}", concise(e)); }
     }
 
     private void loadUndoNotice(boolean stateHasUndoNotice) throws IOException {
@@ -1811,6 +1817,7 @@ public final class SyncBridge {
             if(pendingRecovered && pending==pendingBatch) value.addProperty("pending_recovered",true);
         }
         if(undoNotice!=null) value.add("undo_notice",undoNotice);
+        if(undoReconcilePending) value.addProperty("undo_reconcile_pending", true);
         if(lastConfirmedUndoId!=null) value.addProperty("last_confirmed_undo_id", lastConfirmedUndoId);
         flushUndoLog();
         if(undoStamp!=null) {

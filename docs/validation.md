@@ -1,3 +1,10 @@
+## 最新状态（2026-12-05 · Phase 2.2.3c WAL 性能与恢复收尾）
+
+- 热路径：正常 WAL 追加不再全量 `repair_wal_tail`（仅启动/长度异常时扫描）；`wal_scan_*` / `wal_encode_ms` / `wal_write_ms` / `wal_fsync_ms` / `compact_*` 拆分计量。
+- 一致性：任意 `persist()` / checkpoint 都将 `checkpoint_lsn` 推进到 `last_applied_lsn`；主快照损坏恢复使用 `preserve_backup` 保护健康 `.bak`；Scene/Bind 双写提升 bak；跨 revision WAL 拒绝静默重放。
+- MC：`undo_reconcile_pending` 写入世界状态并在重载后继续阻断 `/v1/batch`。
+- 基准：drain 前场景检查点 + 结束后重启状态全量比对；见 `docs/phase223-wal-baseline.md`。
+
 ## 最新状态（2026-12-05 · Phase 2.2.3b Batch/ACK WAL）
 
 - WAL 硬化：torn tail 截断后才追加；write/flush/fsync 失败回滚到 `pre_len`；严格 LSN 连续与内容指纹；`checkpoint` 必须在 `[checkpoint_lsn, last_applied_lsn]`；compact 不越过 primary/bak/调用方上限。

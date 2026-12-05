@@ -1,10 +1,10 @@
-# Phase 2.2.3b Batch/ACK WAL baseline
+# Phase 2.2.3c WAL performance baseline
 
-Synthetic bind + full ACK drain with production `batch_issued` / `batch_ack` WAL. `persist_bytes` here is snapshot+backup+wal (not apples-to-apples with Phase 2.2.1 full-snapshot-only `persist_bytes`). Prefer `snapshot_bytes` / `wal_bytes` deltas.
+Synthetic bind + scene checkpoint + full ACK drain. `persist_bytes` = snapshot+backup+wal. Hot-path `wal_scan_calls` must stay 0 during drain.
 
-| N | batches | wall_ms | requeue_ms | queue_update_ms | snapshot_calls | snapshot_bytes | wal_calls | wal_bytes | persist_ms | persist_bytes |
-|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
-| 10,000 | 20 | 1219.9 | 0.0 | 6.08 | 0 | 0 | 40 | 720,332 | 1136.073 | 720,332 |
-| 100,000 | 196 | 39659.5 | 0.0 | 59.916 | 3 | 20,794,585 | 392 | 7,301,962 | 37453.021 | 40,584,414 |
+| N | batches | wall_ms | snapshot_calls | wal_calls | wal_scan_calls | wal_fsync_ms | wal_encode_ms | wal_write_ms | compact_ms | persist_ms | persist_bytes |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| 10,000 | 20 | 324.4 | 0 | 40 | 0 | 82.729 | 55.738 | 4.142 | 0.0 | 197.733 | 720,332 |
+| 100,000 | 196 | 5603.7 | 3 | 392 | 0 | 811.069 | 232.793 | 43.078 | 2376.473 | 1931.152 | 44,774,910 |
 
-Default unittest writes `.su2mc/perf-baseline-latest.json` only. Set `SU2MC_PERF_WRITE_DOCS=1` to refresh this comparison document.
+Default unittest writes `.su2mc/perf-baseline-latest.json` only. Set `SU2MC_PERF_WRITE_DOCS=1` to refresh this document. `SU2MC_PERF_LARGE=1` adds a 500k full ACK drain.

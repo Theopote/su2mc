@@ -113,6 +113,18 @@ class Engine:
             "wal_bytes": 0,
             "wal_ms": 0.0,
             "wal_calls": 0,
+            "wal_scan_ms": 0.0,
+            "wal_scan_calls": 0,
+            "wal_scan_bytes": 0,
+            "wal_encode_ms": 0.0,
+            "wal_write_ms": 0.0,
+            "wal_fsync_ms": 0.0,
+            "checkpoint_encode_ms": 0.0,
+            "checkpoint_write_ms": 0.0,
+            "compact_ms": 0.0,
+            "compact_bytes": 0,
+            "compact_calls": 0,
+            "restore_ms": 0.0,
             "scene_ms": 0.0,
             "scene_calls": 0,
             "voxelize_ms": 0.0,
@@ -208,6 +220,18 @@ class Engine:
         self.metrics["backup_ms"] = round(
             self.metrics.get("backup_ms", 0.0) + stats.get("backup_ms", 0.0), 3
         )
+        for key in (
+            "wal_encode_ms", "wal_write_ms", "wal_fsync_ms",
+            "checkpoint_encode_ms", "checkpoint_write_ms",
+            "compact_ms", "wal_scan_ms",
+        ):
+            if key in stats:
+                self.metrics[key] = round(self.metrics.get(key, 0.0) + stats.get(key, 0.0), 3)
+        if "compact_bytes" in stats:
+            self.metrics["compact_bytes"] = int(self.metrics.get("compact_bytes", 0)) + int(
+                stats.get("compact_bytes", 0)
+            )
+            self.metrics["compact_calls"] = int(self.metrics.get("compact_calls", 0)) + 1
         if stats.get("wal_bytes") is not None and (
             stats.get("wal_bytes", 0) or stats.get("wal_ms", 0) or "lsn" in stats
         ):
@@ -218,11 +242,20 @@ class Engine:
                 self.metrics.get("wal_ms", 0.0) + stats.get("wal_ms", 0.0), 3
             )
             self.metrics["wal_calls"] = int(self.metrics.get("wal_calls", 0)) + 1
+        # Pull cumulative scan counters from store when present.
+        if hasattr(self, "store") and self.store is not None:
+            for key in ("wal_scan_ms", "wal_scan_calls", "wal_scan_bytes",
+                        "wal_encode_ms", "wal_write_ms", "wal_fsync_ms",
+                        "compact_ms", "compact_bytes", "compact_calls"):
+                if key in self.store.metrics:
+                    self.metrics[key] = self.store.metrics[key]
         self.perf["persist_ms"] = round(stats.get("persist_ms", 0.0), 3)
         self.perf["persist_bytes"] = int(stats.get("persist_bytes", 0))
         self.perf["snapshot_bytes"] = int(stats.get("snapshot_bytes", 0))
         self.perf["backup_bytes"] = int(stats.get("backup_bytes", 0))
         self.perf["wal_bytes"] = int(stats.get("wal_bytes", 0))
+        self.perf["wal_scan_ms"] = float(self.metrics.get("wal_scan_ms", 0.0))
+        self.perf["wal_fsync_ms"] = float(self.metrics.get("wal_fsync_ms", 0.0))
 
     def _sync_store(self):
         if not self.state_path:
@@ -232,16 +265,43 @@ class Engine:
         self.store.checkpoint_lsn = self.checkpoint_lsn
         self.store.next_lsn = max(self.store.next_lsn, self.last_applied_lsn + 1)
 
-    def persist(self):
-        """Full snapshot write (undo / reverse / failed-scene paths). Does not compact WAL."""
+    def _prune_wal_seen(self):
+        """Drop idempotency keys no longer needed after checkpoint (best-effort)."""
+        floor = self.checkpoint_lsn
+        if floor <= 0 or not self._wal_seen:
+            return
+        # Keys are (type, id); fingerprints don't embed LSN — clear all after compacting boundary.
+        # Safer: clear entirely when checkpoint catches up to last_applied.
+        if self.checkpoint_lsn >= self.last_applied_lsn:
+            self._wal_seen.clear()
+
+    def _write_full_snapshot(self, *, compact: bool, preserve_backup: bool = False):
+        """Write full snapshot stamped with last_applied_lsn. Optionally compact WAL."""
         if not self.state_path:
             return
         self._sync_store()
+        up_to = self.last_applied_lsn
         value = self._snapshot_value()
-        stats = self.store.write_snapshot(value)
-        self.checkpoint_lsn = int(value.get("checkpoint_lsn", self.checkpoint_lsn))
-        self.store.checkpoint_lsn = self.checkpoint_lsn
+        value["checkpoint_lsn"] = up_to
+        if compact:
+            stats = self.store.checkpoint(
+                value,
+                up_to_lsn=up_to,
+                last_applied_lsn=self.last_applied_lsn,
+                preserve_backup=preserve_backup,
+                compact=True,
+            )
+        else:
+            stats = self.store.write_snapshot(value, preserve_backup=preserve_backup)
+            self.store.checkpoint_lsn = up_to
+        self.checkpoint_lsn = up_to
+        self.store.checkpoint_lsn = up_to
+        self._prune_wal_seen()
         self._apply_persist_stats(stats)
+
+    def persist(self):
+        """Full snapshot write (undo / reverse / failed-scene). Advances LSN; no compact."""
+        self._write_full_snapshot(compact=False)
 
     def _append_durable_transaction(self, record):
         """Append one WAL record before applying memory. No-op store when ephemeral."""
@@ -254,28 +314,23 @@ class Engine:
         self._apply_persist_stats({
             "wal_bytes": self.store.last.get("wal_bytes", 0),
             "wal_ms": self.store.last.get("wal_ms", 0.0),
+            "wal_encode_ms": self.store.last.get("wal_encode_ms", 0.0),
+            "wal_write_ms": self.store.last.get("wal_write_ms", 0.0),
+            "wal_fsync_ms": self.store.last.get("wal_fsync_ms", 0.0),
             "persist_bytes": self.store.last.get("persist_bytes", 0),
             "persist_ms": self.store.last.get("persist_ms", 0.0),
             "snapshot_bytes": 0,
             "backup_bytes": 0,
+            "lsn": body.get("lsn"),
         })
         return body
 
-    def _durable_checkpoint(self):
-        """Write snapshot at last_applied_lsn and compact under T04 rules."""
-        if not self.state_path:
-            return
-        self._sync_store()
-        up_to = self.last_applied_lsn
-        stats = self.store.checkpoint(
-            self._snapshot_value(),
-            up_to_lsn=up_to,
-            last_applied_lsn=self.last_applied_lsn,
-        )
-        self.checkpoint_lsn = up_to
-        self.store.checkpoint_lsn = up_to
-        # Checkpoint stats are snapshot-centric; fold store wal metrics already counted on append.
-        self._apply_persist_stats(stats)
+    def _durable_checkpoint(self, *, preserve_backup: bool = False, promote_bak: bool = False):
+        """Write snapshot at last_applied_lsn and compact. Optionally promote bak via second write."""
+        self._write_full_snapshot(compact=True, preserve_backup=preserve_backup)
+        if promote_bak and self.state_path:
+            # Second snapshot promotes .bak to the new scene/bind base, then compact can drop old WAL.
+            self._write_full_snapshot(compact=True, preserve_backup=False)
 
     def _maybe_checkpoint(self):
         if not self.state_path:
@@ -308,8 +363,11 @@ class Engine:
                 self.store = Persistence(self.state_path)
                 self.store.checkpoint_lsn = self.checkpoint_lsn
                 self.store.next_lsn = max(self.store.next_lsn, self.last_applied_lsn + 1)
+                if self.store.wal_path and self.store.wal_path.exists():
+                    self.store.valid_end_offset = self.store.wal_path.stat().st_size
                 try:
-                    self._durable_checkpoint()
+                    # Do not copy corrupt primary over the healthy bak.
+                    self._durable_checkpoint(preserve_backup=True)
                 except OSError as persist_error:
                     logging.error(
                         "Recovered core state from %s but could not repair primary snapshot: %s",
@@ -329,6 +387,7 @@ class Engine:
         self.__init__(clock=clock, state_path=state_path)
 
     def restore(self):
+        restore_started = time.perf_counter()
         if self.state_path and (not hasattr(self, "store") or self.store.state_path != self.state_path):
             self.store = Persistence(self.state_path)
         value = self.store.load_snapshot() if self.state_path else load_snapshot(self.state_path)
@@ -432,6 +491,11 @@ class Engine:
         # Replay WAL after snapshot, then rebuild queue once.
         self._replay_wal()
         self.requeue()
+        self.metrics["restore_ms"] = round(
+            self.metrics.get("restore_ms", 0.0) + (time.perf_counter() - restore_started) * 1000.0,
+            3,
+        )
+        self.perf["restore_ms"] = round((time.perf_counter() - restore_started) * 1000.0, 3)
 
     def _replay_wal(self):
         if not self.state_path:
@@ -439,39 +503,58 @@ class Engine:
         self._sync_store()
         session_id = self.binding["session_id"] if self.binding else None
         bind_generation = self.bind_generation
+        revision = self.revision
 
         def handler(record):
             kind = record.get("type")
             if kind in ("batch_issued", "batch_ack"):
                 if session_id and record.get("session_id") not in (None, session_id):
-                    self._mark_applied(record["lsn"])
-                    return
+                    raise PersistenceError(
+                        f"WAL {kind} session {record.get('session_id')} does not match "
+                        f"snapshot session {session_id}; rebind required"
+                    )
                 if record.get("bind_generation") is not None and int(record["bind_generation"]) != bind_generation:
-                    self._mark_applied(record["lsn"])
-                    return
+                    raise PersistenceError(
+                        f"WAL {kind} bind_generation {record.get('bind_generation')} does not match "
+                        f"snapshot generation {bind_generation}; rebind required"
+                    )
+                if record.get("revision") is not None and int(record["revision"]) != revision:
+                    raise PersistenceError(
+                        f"WAL {kind} revision {record.get('revision')} does not match "
+                        f"snapshot revision {revision}; resync scene required"
+                    )
             if kind == "batch_issued":
                 self._apply_batch_issued_transaction(record)
             elif kind == "batch_ack":
                 batch = None
                 stale = bool(record.get("stale"))
+                fingerprint = record.get("fingerprint") or digest({
+                    "batch_id": record["batch_id"],
+                    "results": record["results"],
+                })
                 if self.inflight and self.inflight["batch_id"] == record["batch_id"]:
                     batch = self.inflight
                     stale = False
                 elif record["batch_id"] in self.retired:
                     batch = self.retired[record["batch_id"]]
                     stale = True
-                if batch is None:
-                    # Already reflected in snapshot (checkpoint raced ahead of compact).
+                elif self.retired_acks.get(record["batch_id"]) == fingerprint:
+                    # Idempotent evidence already in snapshot.
                     self._mark_applied(record["lsn"])
                     return
+                elif self.last_ack and self.last_ack[0] == record["batch_id"] and self.last_ack[1] == fingerprint:
+                    self._mark_applied(record["lsn"])
+                    return
+                if batch is None:
+                    raise PersistenceError(
+                        f"WAL batch_ack for unknown batch {record['batch_id']} without "
+                        "idempotent snapshot evidence; recovery refused"
+                    )
                 self._apply_ack_transaction({
                     "idempotent": False,
                     "batch_id": record["batch_id"],
                     "results": record["results"],
-                    "fingerprint": record.get("fingerprint") or digest({
-                        "batch_id": record["batch_id"],
-                        "results": record["results"],
-                    }),
+                    "fingerprint": fingerprint,
                     "stale": stale,
                     "operations": batch["operations"],
                 })
@@ -693,7 +776,7 @@ class Engine:
                 # Generation is part of the bind mutation; checkpoint after it advances.
                 self.bind_generation += 1
                 self.requeue()
-                self._durable_checkpoint()
+                self._durable_checkpoint(promote_bak=True)
                 return self.status()
             if self.computing.locked() or (self.scene_job and self.scene_job["state"] == "computing"):
                 raise Conflict("Scene computing; retry binding shortly")
@@ -728,7 +811,7 @@ class Engine:
             self._wal_seen.clear()
             # Generation is part of the bind mutation; checkpoint after it advances.
             self.bind_generation += 1
-            self._durable_checkpoint()
+            self._durable_checkpoint(promote_bak=True)
             return self.status()
 
     def check(self, session):
@@ -763,10 +846,9 @@ class Engine:
                     **state,
                 }
                 try:
-                    if state["state"] == "complete":
-                        self._durable_checkpoint()
-                    else:
+                    if state["state"] != "complete":
                         self.persist()
+                    # complete path already promoted bak inside scene()
                 except Exception:
                     if state["state"] != "failed":
                         raise
@@ -791,7 +873,7 @@ class Engine:
             if self.last_request and data["request_id"] == self.last_request[0]:
                 if fingerprint != self.last_request[1]:
                     raise Conflict("Request ID reused with different content")
-                self._durable_checkpoint()
+                self._durable_checkpoint(promote_bak=True)
                 return self.status()
             if type(data["base_revision"]) is not int or data["base_revision"] != self.revision:
                 raise Conflict("Scene revision mismatch; synchronize selection again")
@@ -956,7 +1038,7 @@ class Engine:
                 self.metrics["voxelize_calls"] = int(self.metrics.get("voxelize_calls", 0)) + recomputed
                 self.perf["scene_ms"] = round(scene_ms, 3)
                 self.perf["voxelize_ms"] = round(voxelize_ms, 3)
-                self._durable_checkpoint()
+                self._durable_checkpoint(promote_bak=True)
                 return self.status()
         finally:
             self.computing.release()

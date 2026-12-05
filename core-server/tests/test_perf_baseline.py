@@ -7,6 +7,7 @@ import unittest
 from pathlib import Path
 
 from su2mc_core.engine import Engine
+from test_persistence import assert_engine_state_equal
 
 
 def fill_desired(engine, count, block="minecraft:white_concrete"):
@@ -22,6 +23,8 @@ def metric_snapshot(engine):
         "persist_ms", "persist_calls", "persist_bytes",
         "snapshot_bytes", "snapshot_calls", "backup_bytes",
         "wal_bytes", "wal_calls", "wal_ms",
+        "wal_scan_calls", "wal_scan_ms", "wal_fsync_ms", "wal_encode_ms", "wal_write_ms",
+        "compact_ms", "compact_bytes",
     )
     return {key: engine.metrics.get(key, 0) for key in keys}
 
@@ -32,6 +35,8 @@ def metric_delta(before, after):
 
 def drain_ack(engine, session, count):
     before = metric_snapshot(engine)
+    # Hot-path repair scans should stay flat across the drain.
+    scans_before = engine.store.metrics.get("wal_scan_calls", 0) if engine.store else 0
     started = time.perf_counter()
     batches = 0
     while engine.remaining or engine.inflight:
@@ -51,15 +56,21 @@ def drain_ack(engine, session, count):
             raise AssertionError("batch loop did not converge")
     wall_ms = (time.perf_counter() - started) * 1000.0
     delta = metric_delta(before, metric_snapshot(engine))
+    scans_after = engine.store.metrics.get("wal_scan_calls", 0) if engine.store else 0
+    delta["wal_scan_calls_drain"] = scans_after - scans_before
     return batches, wall_ms, delta
 
 
 class PerfBaselineTests(unittest.TestCase):
     def test_ack_drain_metrics_and_convergence(self):
         rows = []
-        for count in (10_000, 100_000):
+        counts = [10_000, 100_000]
+        if os.environ.get("SU2MC_PERF_LARGE") == "1":
+            counts.append(500_000)
+        for count in counts:
             with tempfile.TemporaryDirectory() as tmp:
-                engine = Engine(state_path=Path(tmp) / "core-state.json")
+                path = Path(tmp) / "core-state.json"
+                engine = Engine(state_path=path)
                 session = f"perf-{count}"
                 engine.bind({
                     "session_id": session,
@@ -69,22 +80,31 @@ class PerfBaselineTests(unittest.TestCase):
                     "owned": [],
                 })
                 fill_desired(engine, count)
+                # Scene-equivalent durable base before timing.
+                engine._durable_checkpoint(promote_bak=True)
                 rebuilds_before_drain = engine.metrics.get("requeue_calls", 0)
                 batches, wall_ms, delta = drain_ack(engine, session, count)
                 self.assertEqual(engine.desired, engine.acknowledged)
                 self.assertFalse(engine.remaining)
                 self.assertIsNone(engine.inflight)
-                # Normal ACK must not full-rebuild the queue.
                 self.assertEqual(engine.metrics.get("requeue_calls", 0), rebuilds_before_drain)
                 self.assertGreater(delta.get("queue_update_calls", 0), 0)
                 self.assertLessEqual(delta.get("requeue_calls", 0), 0)
-                # Accept goals (not guarantees): full snapshots ≪ batch count; wall much lower than 2.2.1.
                 self.assertLessEqual(
                     delta.get("snapshot_calls", 0),
                     20,
                     f"expected ≤20 full snapshots during {count} ACK drain, got {delta.get('snapshot_calls')}",
                 )
                 self.assertGreater(delta.get("wal_calls", 0), 0)
+                # Hot append must not full-rescan WAL history.
+                self.assertEqual(
+                    delta.get("wal_scan_calls_drain", 0),
+                    0,
+                    f"hot-path WAL repair scans during {count} drain: {delta.get('wal_scan_calls_drain')}",
+                )
+                # Restart must restore identical business state.
+                restored = Engine(state_path=path)
+                assert_engine_state_equal(self, engine, restored, f"perf-{count}")
                 rows.append({
                     "n": count,
                     "batches": batches,
@@ -101,37 +121,12 @@ class PerfBaselineTests(unittest.TestCase):
                     "backup_bytes": int(delta.get("backup_bytes", 0)),
                     "wal_bytes": int(delta.get("wal_bytes", 0)),
                     "wal_calls": int(delta.get("wal_calls", 0)),
+                    "wal_scan_calls": int(delta.get("wal_scan_calls_drain", 0)),
+                    "wal_fsync_ms": round(delta.get("wal_fsync_ms", 0), 3),
+                    "wal_encode_ms": round(delta.get("wal_encode_ms", 0), 3),
+                    "wal_write_ms": round(delta.get("wal_write_ms", 0), 3),
+                    "compact_ms": round(delta.get("compact_ms", 0), 3),
                 })
-
-        # Optional larger scales when SU2MC_PERF_LARGE=1 (sample only).
-        if os.environ.get("SU2MC_PERF_LARGE") == "1":
-            for count in (500_000, 1_000_000):
-                with tempfile.TemporaryDirectory() as tmp:
-                    engine = Engine(state_path=Path(tmp) / "core-state.json")
-                    engine.bind({
-                        "session_id": f"perf-{count}",
-                        "world_id": "w",
-                        "dimension": "minecraft:overworld",
-                        "anchor": [0, 80, 0],
-                        "owned": [],
-                    })
-                    fill_desired(engine, count)
-                    started = time.perf_counter()
-                    engine.requeue()
-                    engine.persist()
-                    wall_ms = (time.perf_counter() - started) * 1000.0
-                    rows.append({
-                        "n": count,
-                        "batches": "sample-only",
-                        "wall_ms": round(wall_ms, 1),
-                        "requeue_ms": engine.perf.get("requeue_ms", 0),
-                        "requeue_calls": 1,
-                        "queue_update_ms": 0,
-                        "queue_update_calls": 0,
-                        "persist_ms": engine.perf.get("persist_ms", 0),
-                        "persist_calls": 1,
-                        "persist_bytes": engine.perf.get("persist_bytes", 0),
-                    })
 
         out_dir = Path(__file__).resolve().parents[2] / ".su2mc"
         out_dir.mkdir(parents=True, exist_ok=True)
@@ -139,28 +134,28 @@ class PerfBaselineTests(unittest.TestCase):
         out_path.write_text(json.dumps(rows, indent=2), encoding="utf-8")
         self.assertTrue(out_path.is_file())
 
-        # Explicit capture only — never rewrite frozen baselines from default unittest.
         if os.environ.get("SU2MC_PERF_WRITE_DOCS") == "1":
             report = Path(__file__).resolve().parents[2] / "docs" / "phase223-wal-baseline.md"
             lines = [
-                "# Phase 2.2.3b Batch/ACK WAL baseline\n\n",
-                "Synthetic bind + full ACK drain with production `batch_issued` / `batch_ack` WAL. "
-                "`persist_bytes` here is snapshot+backup+wal (not apples-to-apples with Phase 2.2.1 "
-                "full-snapshot-only `persist_bytes`). Prefer `snapshot_bytes` / `wal_bytes` deltas.\n\n",
-                "| N | batches | wall_ms | requeue_ms | queue_update_ms | snapshot_calls | "
-                "snapshot_bytes | wal_calls | wal_bytes | persist_ms | persist_bytes |\n",
-                "|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|\n",
+                "# Phase 2.2.3c WAL performance baseline\n\n",
+                "Synthetic bind + scene checkpoint + full ACK drain. "
+                "`persist_bytes` = snapshot+backup+wal. Hot-path `wal_scan_calls` must stay 0 during drain.\n\n",
+                "| N | batches | wall_ms | snapshot_calls | wal_calls | wal_scan_calls | "
+                "wal_fsync_ms | wal_encode_ms | wal_write_ms | compact_ms | persist_ms | persist_bytes |\n",
+                "|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|\n",
             ]
             for row in rows:
                 lines.append(
-                    f"| {row['n']:,} | {row['batches']} | {row['wall_ms']} | {row['requeue_ms']} | "
-                    f"{row['queue_update_ms']} | {row.get('snapshot_calls', 0)} | "
-                    f"{row.get('snapshot_bytes', 0):,} | {row.get('wal_calls', 0)} | "
-                    f"{row.get('wal_bytes', 0):,} | {row['persist_ms']} | {row['persist_bytes']:,} |\n"
+                    f"| {row['n']:,} | {row['batches']} | {row['wall_ms']} | "
+                    f"{row.get('snapshot_calls', 0)} | {row.get('wal_calls', 0)} | "
+                    f"{row.get('wal_scan_calls', 0)} | {row.get('wal_fsync_ms', 0)} | "
+                    f"{row.get('wal_encode_ms', 0)} | {row.get('wal_write_ms', 0)} | "
+                    f"{row.get('compact_ms', 0)} | {row['persist_ms']} | {row['persist_bytes']:,} |\n"
                 )
             lines.append(
                 "\nDefault unittest writes `.su2mc/perf-baseline-latest.json` only. "
-                "Set `SU2MC_PERF_WRITE_DOCS=1` to refresh this comparison document.\n"
+                "Set `SU2MC_PERF_WRITE_DOCS=1` to refresh this document. "
+                "`SU2MC_PERF_LARGE=1` adds a 500k full ACK drain.\n"
             )
             report.write_text("".join(lines), encoding="utf-8")
 

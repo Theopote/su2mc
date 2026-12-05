@@ -60,23 +60,28 @@ def load_snapshot(path: Path) -> dict:
     return value
 
 
-def write_snapshot(path: Path, value: dict) -> dict:
-    """Atomically write a format-1 snapshot with .bak backup."""
+def write_snapshot(path: Path, value: dict, preserve_backup: bool = False) -> dict:
+    """Atomically write a format-1 snapshot with optional .bak backup."""
     path = Path(path)
     started = time.perf_counter()
+    encode_started = time.perf_counter()
     path.parent.mkdir(parents=True, exist_ok=True)
     payload = json.dumps(value, ensure_ascii=False, allow_nan=False, separators=(",", ":"))
     payload_bytes = len(payload.encode("utf-8"))
+    encode_ms = (time.perf_counter() - encode_started) * 1000.0
     temporary = path.with_suffix(path.suffix + ".tmp")
+    write_started = time.perf_counter()
     with temporary.open("w", encoding="utf-8") as stream:
         stream.write(payload)
         stream.flush()
         os.fsync(stream.fileno())
+    write_ms = (time.perf_counter() - write_started) * 1000.0
 
     backup = path.with_name(path.name + ".bak")
     backup_bytes = 0
     backup_ms = 0.0
-    if path.exists():
+    # Only promote current primary → bak when it is known-good (not recovery).
+    if path.exists() and not preserve_backup:
         backup_started = time.perf_counter()
         backup_temporary = backup.with_suffix(backup.suffix + ".tmp")
         with path.open("rb") as source, backup_temporary.open("wb") as target:
@@ -93,6 +98,8 @@ def write_snapshot(path: Path, value: dict) -> dict:
     return {
         "snapshot_bytes": payload_bytes,
         "snapshot_ms": round(elapsed_ms - backup_ms, 3),
+        "checkpoint_encode_ms": round(encode_ms, 3),
+        "checkpoint_write_ms": round(write_ms, 3),
         "backup_bytes": backup_bytes,
         "backup_ms": round(backup_ms, 3),
         "persist_bytes": payload_bytes + backup_bytes,
@@ -157,6 +164,17 @@ class Persistence:
             "wal_bytes": 0,
             "wal_ms": 0.0,
             "wal_calls": 0,
+            "wal_scan_ms": 0.0,
+            "wal_scan_calls": 0,
+            "wal_scan_bytes": 0,
+            "wal_encode_ms": 0.0,
+            "wal_write_ms": 0.0,
+            "wal_fsync_ms": 0.0,
+            "checkpoint_encode_ms": 0.0,
+            "checkpoint_write_ms": 0.0,
+            "compact_ms": 0.0,
+            "compact_bytes": 0,
+            "compact_calls": 0,
         }
         self.last = {}
         if self.wal_path and self.wal_path.exists() and repair:
@@ -167,6 +185,12 @@ class Persistence:
             return 0
         return self.wal_path.stat().st_size
 
+    def _record_scan_stats(self, raw_len: int, started: float):
+        elapsed_ms = (time.perf_counter() - started) * 1000.0
+        self.metrics["wal_scan_ms"] = round(self.metrics["wal_scan_ms"] + elapsed_ms, 3)
+        self.metrics["wal_scan_calls"] += 1
+        self.metrics["wal_scan_bytes"] += raw_len
+
     def _scan_records(
         self,
         raw: bytes,
@@ -176,9 +200,8 @@ class Persistence:
     ):
         """Parse WAL bytes. Returns (records, valid_end_offset, torn_tail).
 
-        Mid-file corruption raises PersistenceError when strict=True.
-        After compaction the first retained LSN may be > 1; use allow_any_start
-        for full-file repair scans. Replay/read uses after_lsn continuity.
+        Torn = incomplete trailing record (no newline / truncated JSON at EOF).
+        Complete line with bad checksum/fields at EOF raises when strict=True.
         """
         records = []
         offset = 0
@@ -188,19 +211,26 @@ class Persistence:
         while offset < length:
             nl = raw.find(b"\n", offset)
             if nl < 0:
-                # Trailing incomplete record (no newline).
+                # Trailing incomplete record (no newline) — torn.
                 return records, offset, True
             line_bytes = raw[offset:nl]
             line_end = nl + 1
             if not line_bytes.strip():
                 offset = line_end
                 continue
+            at_eof = line_end >= length or not raw[line_end:].strip()
             try:
                 text = line_bytes.decode("utf-8")
                 record = json.loads(text)
             except (UnicodeDecodeError, json.JSONDecodeError) as error:
-                # If nothing follows this bad line, treat as torn/corrupt tail.
-                if line_end >= length or not raw[line_end:].strip():
+                if at_eof:
+                    # Complete line that fails to parse is corrupt, not torn.
+                    # Incomplete UTF-8/JSON without newline already handled above;
+                    # a newline-terminated garbage line at EOF is hard corruption.
+                    if strict:
+                        raise PersistenceError(
+                            f"WAL corrupt complete record at offset {offset}: {error}"
+                        ) from error
                     return records, offset, True
                 if strict:
                     raise PersistenceError(
@@ -208,7 +238,9 @@ class Persistence:
                     ) from error
                 return records, offset, True
             if not isinstance(record, dict) or "lsn" not in record or "type" not in record:
-                if line_end >= length or not raw[line_end:].strip():
+                if at_eof and strict:
+                    raise PersistenceError(f"WAL corrupt complete record at offset {offset}")
+                if at_eof:
                     return records, offset, True
                 if strict:
                     raise PersistenceError(f"WAL invalid record at offset {offset}")
@@ -216,7 +248,9 @@ class Persistence:
             checksum = record.get("checksum")
             body = {key: value for key, value in record.items() if key != "checksum"}
             if checksum != record_checksum(body):
-                if line_end >= length or not raw[line_end:].strip():
+                if at_eof and strict:
+                    raise PersistenceError(f"WAL checksum mismatch at offset {offset}")
+                if at_eof:
                     return records, offset, True
                 if strict:
                     raise PersistenceError(f"WAL checksum mismatch at offset {offset}")
@@ -224,7 +258,9 @@ class Persistence:
             try:
                 _validate_record_fields(record)
             except PersistenceError:
-                if line_end >= length or not raw[line_end:].strip():
+                if at_eof and strict:
+                    raise
+                if at_eof:
                     return records, offset, True
                 raise
             lsn = int(record["lsn"])
@@ -237,7 +273,6 @@ class Persistence:
                     raise PersistenceError(
                         f"WAL duplicate LSN {lsn} with conflicting content"
                     )
-                # Identical duplicate — skip but advance offset.
                 offset = line_end
                 continue
             if expected_lsn is None:
@@ -253,22 +288,27 @@ class Persistence:
         return records, offset, False
 
     def repair_wal_tail(self):
-        """Truncate incomplete trailing record; refuse mid-file corruption."""
+        """Truncate incomplete trailing record; refuse mid-file / complete-record corruption."""
         if not self.wal_path or not self.wal_path.exists():
             self.valid_end_offset = 0
             self.next_lsn = max(self.next_lsn, self.checkpoint_lsn + 1)
             return
+        scan_started = time.perf_counter()
         raw = self.wal_path.read_bytes()
+        self._record_scan_stats(len(raw), scan_started)
         if not raw:
             self.valid_end_offset = 0
             self.next_lsn = max(self.next_lsn, self.checkpoint_lsn + 1)
             return
-        # Full-file repair: first retained LSN may be >1 after compaction.
         records, valid_end, torn = self._scan_records(
             raw, after_lsn=0, strict=True, allow_any_start=True
         )
         size = len(raw)
         if size > valid_end:
+            if not torn:
+                raise PersistenceError(
+                    f"WAL length {size} exceeds valid end {valid_end} without torn tail"
+                )
             logging.warning(
                 "Truncating torn WAL tail in %s from %s to %s bytes",
                 self.wal_path, size, valid_end,
@@ -294,11 +334,13 @@ class Persistence:
             self.repair_wal_tail()
         return value
 
-    def write_snapshot(self, value: dict) -> dict:
+    def write_snapshot(self, value: dict, preserve_backup: bool = False) -> dict:
         if not self.state_path:
             return {
                 "snapshot_bytes": 0,
                 "snapshot_ms": 0.0,
+                "checkpoint_encode_ms": 0.0,
+                "checkpoint_write_ms": 0.0,
                 "backup_bytes": 0,
                 "backup_ms": 0.0,
                 "persist_bytes": 0,
@@ -306,7 +348,7 @@ class Persistence:
             }
         value = dict(value)
         value.setdefault("checkpoint_lsn", self.checkpoint_lsn)
-        stats = write_snapshot(self.state_path, value)
+        stats = write_snapshot(self.state_path, value, preserve_backup=preserve_backup)
         self._record_snapshot_stats(stats)
         return stats
 
@@ -320,10 +362,27 @@ class Persistence:
         self.metrics["backup_ms"] = round(
             self.metrics["backup_ms"] + stats.get("backup_ms", 0.0), 3
         )
+        self.metrics["checkpoint_encode_ms"] = round(
+            self.metrics["checkpoint_encode_ms"] + stats.get("checkpoint_encode_ms", 0.0), 3
+        )
+        self.metrics["checkpoint_write_ms"] = round(
+            self.metrics["checkpoint_write_ms"] + stats.get("checkpoint_write_ms", 0.0), 3
+        )
         self.last = dict(stats)
 
+    def _ensure_wal_ready_for_append(self):
+        """Hot path: skip full scan when size matches known valid_end_offset."""
+        if not self.wal_path.exists():
+            self.valid_end_offset = 0
+            return
+        size = self.wal_path.stat().st_size
+        if size == self.valid_end_offset:
+            return
+        # Unexpected length: prior crash, external edit, or first append after open.
+        self.repair_wal_tail()
+
     def append_transaction(self, record: dict) -> dict:
-        """Append one JSONL WAL record. Assigns lsn if missing."""
+        """Append one JSONL WAL record. Assigns lsn if missing (after any repair)."""
         if not self.wal_path:
             raise PersistenceError("No WAL path configured")
         if self.append_blocked:
@@ -331,6 +390,15 @@ class Persistence:
         started = time.perf_counter()
         body = dict(record)
         _validate_record_fields(body)
+
+        self.wal_path.parent.mkdir(parents=True, exist_ok=True)
+        created = not self.wal_path.exists()
+        self._ensure_wal_ready_for_append()
+        if created and self.wal_path.exists():
+            # File may still be missing until first open; directory fsync after create below.
+            pass
+
+        # Assign LSN only after repair so next_lsn cannot be stale.
         if "lsn" in body:
             lsn = int(body["lsn"])
             if lsn != self.next_lsn:
@@ -338,36 +406,50 @@ class Persistence:
         else:
             lsn = self.next_lsn
             body["lsn"] = lsn
+
+        encode_started = time.perf_counter()
         checksum_body = {key: value for key, value in body.items() if key != "checksum"}
         body["checksum"] = record_checksum(checksum_body)
         line = json.dumps(body, ensure_ascii=False, allow_nan=False, separators=(",", ":")) + "\n"
         encoded = line.encode("utf-8")
+        encode_ms = (time.perf_counter() - encode_started) * 1000.0
 
-        created = not self.wal_path.exists()
-        self.wal_path.parent.mkdir(parents=True, exist_ok=True)
-        if created:
-            _fsync_directory(self.wal_path)
-        # Ensure torn tail is repaired before append.
-        if self.wal_path.exists():
-            self.repair_wal_tail()
         pre_len = self.wal_path.stat().st_size if self.wal_path.exists() else 0
-        wrote = False
+        if pre_len != self.valid_end_offset and self.wal_path.exists():
+            # Race: size changed after ensure; repair again.
+            self.repair_wal_tail()
+            pre_len = self.wal_path.stat().st_size if self.wal_path.exists() else 0
+            lsn = self.next_lsn
+            body["lsn"] = lsn
+            checksum_body = {key: value for key, value in body.items() if key != "checksum"}
+            body["checksum"] = record_checksum(checksum_body)
+            line = json.dumps(body, ensure_ascii=False, allow_nan=False, separators=(",", ":")) + "\n"
+            encoded = line.encode("utf-8")
+
+        entered_write = False
+        write_ms = 0.0
+        fsync_ms = 0.0
         try:
             with self.wal_path.open("ab") as stream:
+                entered_write = True
+                write_started = time.perf_counter()
                 stream.write(encoded)
-                wrote = True
                 stream.flush()
+                write_ms = (time.perf_counter() - write_started) * 1000.0
+                fsync_started = time.perf_counter()
                 os.fsync(stream.fileno())
+                fsync_ms = (time.perf_counter() - fsync_started) * 1000.0
+            if created:
+                _fsync_directory(self.wal_path)
         except Exception:
-            if wrote:
+            if entered_write or (
+                self.wal_path.exists() and self.wal_path.stat().st_size > pre_len
+            ):
                 try:
                     with self.wal_path.open("r+b") as stream:
                         stream.truncate(pre_len)
                         stream.flush()
-                        try:
-                            os.fsync(stream.fileno())
-                        except OSError:
-                            pass
+                        os.fsync(stream.fileno())
                     if self.wal_path.stat().st_size != pre_len:
                         self.append_blocked = True
                 except OSError:
@@ -379,9 +461,15 @@ class Persistence:
         self.metrics["wal_bytes"] += len(encoded)
         self.metrics["wal_ms"] = round(self.metrics["wal_ms"] + elapsed_ms, 3)
         self.metrics["wal_calls"] += 1
+        self.metrics["wal_encode_ms"] = round(self.metrics["wal_encode_ms"] + encode_ms, 3)
+        self.metrics["wal_write_ms"] = round(self.metrics["wal_write_ms"] + write_ms, 3)
+        self.metrics["wal_fsync_ms"] = round(self.metrics["wal_fsync_ms"] + fsync_ms, 3)
         self.last = {
             "wal_bytes": len(encoded),
             "wal_ms": round(elapsed_ms, 3),
+            "wal_encode_ms": round(encode_ms, 3),
+            "wal_write_ms": round(write_ms, 3),
+            "wal_fsync_ms": round(fsync_ms, 3),
             "lsn": lsn,
             "persist_bytes": len(encoded),
             "persist_ms": round(elapsed_ms, 3),
@@ -433,8 +521,10 @@ class Persistence:
         snapshot_value: dict,
         up_to_lsn: int | None = None,
         last_applied_lsn: int | None = None,
+        preserve_backup: bool = False,
+        compact: bool = True,
     ) -> dict:
-        """Write snapshot with checkpoint_lsn, then compact WAL through that LSN."""
+        """Write snapshot with checkpoint_lsn; optionally compact WAL."""
         if up_to_lsn is None:
             up_to_lsn = self.next_lsn - 1
         up_to_lsn = int(up_to_lsn)
@@ -451,15 +541,18 @@ class Persistence:
             )
         value = dict(snapshot_value)
         value["checkpoint_lsn"] = up_to_lsn
-        stats = self.write_snapshot(value)
+        stats = self.write_snapshot(value, preserve_backup=preserve_backup)
         self.checkpoint_lsn = up_to_lsn
-        self.compact_wal(up_to_lsn)
+        if compact:
+            compact_stats = self.compact_wal(up_to_lsn)
+            stats = {**stats, **compact_stats}
         return stats
 
-    def compact_wal(self, up_to_lsn: int):
+    def compact_wal(self, up_to_lsn: int) -> dict:
         """Drop WAL records with lsn <= retain floor after a durable snapshot."""
         if not self.wal_path or not self.state_path:
-            return
+            return {"compact_ms": 0.0, "compact_bytes": 0}
+        started = time.perf_counter()
         up_to_lsn = int(up_to_lsn)
         primary_lsn = 0
         if self.state_path.exists():
@@ -481,10 +574,13 @@ class Persistence:
         retain_after = min(primary_lsn, bak_lsn, up_to_lsn)
         keep = list(self.read_transactions(after_lsn=retain_after, strict=True))
         temporary = self.wal_path.with_suffix(self.wal_path.suffix + ".tmp")
+        written = 0
         with temporary.open("wb") as stream:
             for record in keep:
                 line = json.dumps(record, ensure_ascii=False, allow_nan=False, separators=(",", ":")) + "\n"
-                stream.write(line.encode("utf-8"))
+                data = line.encode("utf-8")
+                stream.write(data)
+                written += len(data)
             stream.flush()
             os.fsync(stream.fileno())
         replace_snapshot_file(temporary, self.wal_path)
@@ -492,3 +588,8 @@ class Persistence:
         self.checkpoint_lsn = max(self.checkpoint_lsn, retain_after)
         self.next_lsn = max(self.next_lsn, (keep[-1]["lsn"] + 1) if keep else retain_after + 1)
         self.valid_end_offset = self.wal_path.stat().st_size if self.wal_path.exists() else 0
+        compact_ms = (time.perf_counter() - started) * 1000.0
+        self.metrics["compact_ms"] = round(self.metrics["compact_ms"] + compact_ms, 3)
+        self.metrics["compact_bytes"] += written
+        self.metrics["compact_calls"] += 1
+        return {"compact_ms": round(compact_ms, 3), "compact_bytes": written}

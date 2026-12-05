@@ -1279,6 +1279,24 @@ public final class PanelGameTest implements FabricClientGameTest {
                     int batchesAfterQuarantine=batchHits.get();
                     distant[0].tick(server);
                     check(batchHits.get()==batchesAfterQuarantine,"quarantined undo still requested /v1/batch");
+                    // Persisted flag must survive metadata reload without undoNotice.
+                    try {
+                        saveMeta(distant[0]);
+                        var stateFileField=com.su2mc.SyncBridge.class.getDeclaredField("stateFile");
+                        stateFileField.setAccessible(true);
+                        var statePath=(java.nio.file.Path)stateFileField.get(distant[0]);
+                        check(statePath!=null && Files.isRegularFile(statePath),"missing state after quarantine");
+                        var saved=com.google.gson.JsonParser.parseString(Files.readString(statePath)).getAsJsonObject();
+                        check(saved.has("undo_reconcile_pending") && saved.get("undo_reconcile_pending").getAsBoolean(),
+                                "undo_reconcile_pending not persisted after quarantine");
+                        pendingField.set(distant[0], false);
+                        noticeField.set(distant[0], null);
+                        if (saved.has("undo_reconcile_pending") && saved.get("undo_reconcile_pending").getAsBoolean())
+                            pendingField.set(distant[0], true);
+                    } catch (Exception e) { throw new RuntimeException(e); }
+                    int batchesAfterReload=batchHits.get();
+                    distant[0].tick(server);
+                    check(batchHits.get()==batchesAfterReload,"reloaded undo reconcile pending still requested /v1/batch");
                     distant[0].stop(server);
                 });
             } finally { peer.stop(0); }

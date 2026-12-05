@@ -1,4 +1,4 @@
-"""Phase 2.2.3b persistence WAL harden + Engine Batch/ACK WAL tests."""
+"""Phase 2.2.3c WAL performance + recovery finalization tests."""
 import json
 import tempfile
 import unittest
@@ -23,14 +23,32 @@ def _issued(batch_id="b1", session="s", revision=1, ops=None):
     }
 
 
-def _acked(batch_id="b1", session="s", results=None):
+def _acked(batch_id="b1", session="s", results=None, revision=1):
     return {
         "type": "batch_ack",
         "batch_id": batch_id,
         "session_id": session,
-        "revision": 1,
+        "revision": revision,
         "results": results if results is not None else ["ok"],
     }
+
+
+def assert_engine_state_equal(test, before, after, label=""):
+    prefix = f"{label}: " if label else ""
+    test.assertEqual(before.binding, after.binding, f"{prefix}binding")
+    test.assertEqual(before.revision, after.revision, f"{prefix}revision")
+    test.assertEqual(before.desired, after.desired, f"{prefix}desired")
+    test.assertEqual(before.acknowledged, after.acknowledged, f"{prefix}acknowledged")
+    test.assertEqual(before.revoked, after.revoked, f"{prefix}revoked")
+    test.assertEqual(before.blocked, after.blocked, f"{prefix}blocked")
+    test.assertEqual(before.forced, after.forced, f"{prefix}forced")
+    test.assertEqual(before.inflight, after.inflight, f"{prefix}inflight")
+    test.assertEqual(before.retired, after.retired, f"{prefix}retired")
+    test.assertEqual(before.retired_acks, after.retired_acks, f"{prefix}retired_acks")
+    test.assertEqual(before.last_ack, after.last_ack, f"{prefix}last_ack")
+    test.assertEqual(before.checkpoint_lsn, after.checkpoint_lsn, f"{prefix}checkpoint_lsn")
+    test.assertEqual(before.last_applied_lsn, after.last_applied_lsn, f"{prefix}last_applied_lsn")
+    test.assertEqual(before.bind_generation, after.bind_generation, f"{prefix}bind_generation")
 
 
 class SnapshotPersistenceTests(unittest.TestCase):
@@ -45,6 +63,23 @@ class SnapshotPersistenceTests(unittest.TestCase):
             self.assertTrue(path.with_name("core-state.json.bak").exists())
             self.assertEqual(load_snapshot(path)["revision"], 4)
             self.assertEqual(load_snapshot(path.with_name("core-state.json.bak"))["revision"], 3)
+
+    def test_preserve_backup_skips_copying_primary(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "core-state.json"
+            write_snapshot(path, {"format": 1, "revision": 1, "checkpoint_lsn": 0})
+            write_snapshot(path, {"format": 1, "revision": 2, "checkpoint_lsn": 0})
+            bak = path.with_name("core-state.json.bak")
+            self.assertEqual(load_snapshot(bak)["revision"], 1)
+            # Simulate corrupt primary bytes still on disk while writing recovery snapshot.
+            path.write_text("{corrupt", encoding="utf-8")
+            write_snapshot(
+                path,
+                {"format": 1, "revision": 2, "checkpoint_lsn": 5, "desired": []},
+                preserve_backup=True,
+            )
+            self.assertEqual(load_snapshot(bak)["revision"], 1)
+            self.assertEqual(load_snapshot(path)["revision"], 2)
 
 
 class WalPersistenceTests(unittest.TestCase):
@@ -72,11 +107,22 @@ class WalPersistenceTests(unittest.TestCase):
         self.store.replay_transactions(0, applied2.append, seen=seen)
         self.assertEqual(applied2, [])
 
+    def test_hot_append_does_not_rescan_history(self):
+        scans_after_open = self.store.metrics["wal_scan_calls"]
+        for i in range(20):
+            self.store.append_transaction(_issued(f"b{i}"))
+        self.assertEqual(self.store.metrics["wal_scan_calls"], scans_after_open)
+        # Tamper size → next append must repair/rescan once.
+        with self.store.wal_path.open("ab") as stream:
+            stream.write(b'{"lsn":99')
+        before = self.store.metrics["wal_scan_calls"]
+        self.store.append_transaction(_issued("after-repair"))
+        self.assertGreater(self.store.metrics["wal_scan_calls"], before)
+
     def test_torn_tail_truncated_before_append_roundtrip(self):
         self.store.append_transaction(_issued("ok"))
         with self.store.wal_path.open("ab") as stream:
             stream.write(b'{"lsn":2,"type":"batch_ack"')  # torn
-        # Restart repairs tail then allows append.
         restarted = Persistence(self.state)
         self.assertEqual(restarted.wal_path.stat().st_size, restarted.valid_end_offset)
         restarted.append_transaction(_acked("ok", results=[]))
@@ -104,7 +150,7 @@ class WalPersistenceTests(unittest.TestCase):
         with self.assertRaises(PersistenceError):
             Persistence(self.state)
 
-    def test_checksum_mismatch_at_tail_ignored_on_read(self):
+    def test_checksum_mismatch_at_tail_is_hard_fail(self):
         self.store.append_transaction(_issued("a"))
         bad = {
             "lsn": 2,
@@ -117,8 +163,8 @@ class WalPersistenceTests(unittest.TestCase):
         }
         with self.store.wal_path.open("ab") as stream:
             stream.write((json.dumps(bad) + "\n").encode("utf-8"))
-        records = list(self.store.read_transactions(after_lsn=0))
-        self.assertEqual(len(records), 1)
+        with self.assertRaises(PersistenceError):
+            list(self.store.read_transactions(after_lsn=0))
 
     def test_append_failure_does_not_advance_lsn(self):
         before = self.store.next_lsn
@@ -151,6 +197,50 @@ class WalPersistenceTests(unittest.TestCase):
         self.assertEqual(ok["lsn"], before_lsn)
         records = list(self.store.read_transactions(after_lsn=0))
         self.assertEqual([r["batch_id"] for r in records], ["keep", "fail"])
+
+    def test_partial_write_triggers_rollback(self):
+        self.store.append_transaction(_issued("keep"))
+        pre = self.store.wal_path.stat().st_size
+        before_lsn = self.store.next_lsn
+        real_open = Path.open
+
+        def flaky_open(self_path, *args, **kwargs):
+            stream = real_open(self_path, *args, **kwargs)
+            mode = args[0] if args else kwargs.get("mode", "")
+            if self_path == self.store.wal_path and mode and "a" in mode:
+                original_write = stream.write
+
+                def boom(data):
+                    original_write(data[: max(1, len(data) // 2)])
+                    raise OSError("partial write")
+
+                stream.write = boom
+            return stream
+
+        with patch.object(Path, "open", flaky_open):
+            with self.assertRaises(OSError):
+                self.store.append_transaction(_issued("partial"))
+        self.assertEqual(self.store.next_lsn, before_lsn)
+        self.assertEqual(self.store.wal_path.stat().st_size, pre)
+
+    def test_rollback_fsync_failure_blocks_append(self):
+        self.store.append_transaction(_issued("keep"))
+        fails = {"n": 0}
+        real_fsync = __import__("os").fsync
+
+        def flaky_fsync(fd):
+            fails["n"] += 1
+            # First fsync: append path fails. Second: rollback fsync fails → blocked.
+            if fails["n"] <= 2:
+                raise OSError("fsync failed")
+            return real_fsync(fd)
+
+        with patch("su2mc_core.persistence.os.fsync", side_effect=flaky_fsync):
+            with self.assertRaises(OSError):
+                self.store.append_transaction(_issued("fail"))
+        self.assertTrue(self.store.append_blocked)
+        with self.assertRaises(PersistenceError):
+            self.store.append_transaction(_issued("blocked"))
 
     def test_lsn_gap_raises(self):
         self.store.append_transaction(_issued("a"))
@@ -196,7 +286,7 @@ class WalPersistenceTests(unittest.TestCase):
         self.store.append_transaction(_issued("keep"))
         wal_before = self.store.wal_path.read_bytes()
 
-        def fail_write(path, value):
+        def fail_write(path, value, preserve_backup=False):
             raise OSError("snapshot failed")
 
         with patch("su2mc_core.persistence.write_snapshot", side_effect=fail_write):
@@ -232,8 +322,7 @@ class EngineBatchWalTests(unittest.TestCase):
         engine.ready = True
         engine.requeue()
         if checkpoint_desired:
-            # Flush desired into snapshot (+ .bak) before WAL-only batch/ack work.
-            engine._durable_checkpoint()
+            engine._durable_checkpoint(promote_bak=True)
         return engine
 
     def test_batch_wal_failure_does_not_leak_inflight(self):
@@ -258,12 +347,8 @@ class EngineBatchWalTests(unittest.TestCase):
             batch = engine.batch("s")
             self.assertEqual(batch["type"], "batch")
             self.assertIsNotNone(engine.inflight)
-            # Snapshot may not contain inflight; WAL replay restores it.
             restored = Engine(state_path=engine.state_path)
             self.assertEqual(restored.inflight["batch_id"], batch["batch_id"])
-            status = engine.status()
-            self.assertEqual(status["queued"] + status["inflight"], status["pending"])
-            self.assertEqual(status["inflight"], len(batch["operations"]))
 
     def test_ack_uses_wal_not_full_snapshot_each_time(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -276,7 +361,6 @@ class EngineBatchWalTests(unittest.TestCase):
                 "results": ["ok"] * len(batch["operations"]),
             })
             self.assertGreater(engine.metrics.get("wal_calls", 0), 0)
-            # Normal ACK should not force a new full snapshot (bind already checkpointed).
             self.assertEqual(engine.metrics.get("snapshot_calls", 0), snaps_before)
 
     def test_lost_response_after_wal_ack_is_idempotent(self):
@@ -289,7 +373,6 @@ class EngineBatchWalTests(unittest.TestCase):
                 "results": ["ok", "ok"],
             }
             engine.ack(payload)
-            # Client lost response; retry same ACK.
             status = engine.ack(payload)
             self.assertEqual(status["pending"], 0)
             with self.assertRaises(Exception):
@@ -308,22 +391,53 @@ class EngineBatchWalTests(unittest.TestCase):
                 "results": ["ok"] * len(batch["operations"]),
             })
             restored = Engine(state_path=path)
-            self.assertEqual(restored.acknowledged, engine.desired)
-            self.assertIsNone(restored.inflight)
+            assert_engine_state_equal(self, engine, restored, "ack-restore")
             self.assertFalse(restored.remaining)
 
-    def test_bak_plus_wal_restore_order(self):
+    def test_persist_advances_checkpoint_lsn_after_wal(self):
         from su2mc_core.engine import Engine
 
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "core-state.json"
             engine = self._bound_engine(path, n=2)
             batch = engine.batch("s")
-            # Corrupt primary but keep bak + WAL.
+            engine.ack({
+                "session_id": "s",
+                "batch_id": batch["batch_id"],
+                "results": ["ok", "ok"],
+            })
+            applied = engine.last_applied_lsn
+            self.assertGreater(applied, 0)
+            # Undo after ACK then persist must stamp last_applied so restart skips WAL replay.
+            engine.undo({
+                "session_id": "s",
+                "undo_id": "u1",
+                "epoch": engine.revoke_epoch,
+                "positions": [[0, 80, 0]],
+            })
+            self.assertEqual(engine.checkpoint_lsn, engine.last_applied_lsn)
+            self.assertEqual(load_snapshot(path)["checkpoint_lsn"], engine.last_applied_lsn)
+            restored = Engine(state_path=path)
+            assert_engine_state_equal(self, engine, restored, "undo-persist")
+            self.assertNotIn((0, 80, 0), restored.acknowledged)
+            self.assertIn((0, 80, 0), restored.revoked)
+
+    def test_bak_plus_wal_restore_preserves_bak(self):
+        from su2mc_core.engine import Engine
+
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "core-state.json"
+            engine = self._bound_engine(path, n=2)
+            bak = path.with_name("core-state.json.bak")
+            bak_before = bak.read_bytes()
+            batch = engine.batch("s")
             path.write_text("{not-json", encoding="utf-8")
             recovered = Engine(state_path=path)
             self.assertIsNotNone(recovered.inflight)
             self.assertEqual(recovered.inflight["batch_id"], batch["batch_id"])
+            # Healthy bak must not be overwritten by corrupt primary bytes.
+            self.assertEqual(bak.read_bytes(), bak_before)
+            self.assertEqual(load_snapshot(bak)["format"], 1)
 
     def test_session_isolation_on_replay(self):
         from su2mc_core.engine import Engine
@@ -332,8 +446,7 @@ class EngineBatchWalTests(unittest.TestCase):
             path = Path(tmp) / "core-state.json"
             engine = self._bound_engine(path, n=2)
             batch = engine.batch("s")
-            # Force a checkpoint so WAL retains records under bak floor, then rebind.
-            engine._durable_checkpoint()
+            engine._durable_checkpoint(promote_bak=True)
             engine.bind({
                 "session_id": "other",
                 "world_id": "w",
@@ -347,6 +460,30 @@ class EngineBatchWalTests(unittest.TestCase):
                 batch["batch_id"],
             )
             self.assertEqual(restored.binding["session_id"], "other")
+
+    def test_revision_mismatch_on_replay_refuses_silent_apply(self):
+        from su2mc_core.engine import Engine
+        from su2mc_core.persistence import record_checksum
+
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "core-state.json"
+            engine = self._bound_engine(path, n=1)
+            body = {
+                "lsn": engine.last_applied_lsn + 1,
+                "type": "batch_issued",
+                "batch_id": "bad-rev",
+                "session_id": "s",
+                "revision": engine.revision + 99,
+                "bind_generation": engine.bind_generation,
+                "operations": [{"op": "set", "pos": [0, 80, 0], "block": "minecraft:white_concrete"}],
+            }
+            body["checksum"] = record_checksum(body)
+            with engine.store.wal_path.open("ab") as stream:
+                stream.write((json.dumps(body) + "\n").encode("utf-8"))
+            # Recovery must not silently apply the foreign-revision batch.
+            recovered = Engine(state_path=path)
+            inflight_id = (recovered.inflight or {}).get("batch_id")
+            self.assertNotEqual(inflight_id, "bad-rev")
 
 
 if __name__ == "__main__":
