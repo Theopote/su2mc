@@ -73,6 +73,11 @@ public final class SyncBridge {
     private volatile String undoStatus="";
     public String undoStatus() { return undoStatus; }
     public boolean canUndo() { return undoCount>0 && !undoRunning && !undoRequested; }
+    /** Phase 2.3a: enable tick/persistence timing collection. */
+    public void enablePerfStats() { perf.enable(); }
+    public void resetPerfStats() { perf.reset(); }
+    public JsonObject perfSnapshot() { return perf.snapshot(); }
+    public McPerfStats perfStats() { return perf; }
 
     public void undoImport(MinecraftServer target, UUID playerId) {
         if(target!=server || !worldLoaded) { undoStatus=status="请先连接当前世界"; return; }
@@ -196,6 +201,7 @@ public final class SyncBridge {
     private ChunkPos recoveryFocusChunk;
     private boolean recoveryProgressed;
     private final List<JsonObject> pendingResultWal = new ArrayList<>();
+    private final McPerfStats perf = new McPerfStats();
     private int revokeEpoch;
     private int undoNoticeDirty; // positions added since last notice persist
     private boolean undoNoticeFileCleanupPending;
@@ -256,6 +262,7 @@ public final class SyncBridge {
     }
     private boolean ensureImportChunk(BlockPos p) {
         if(hasLoadedChunk(p)) return true;
+        perf.addChunkWaitTick();
         ChunkPos chunk=new ChunkPos(ChunkSectionPos.getSectionCoord(p.getX()),ChunkSectionPos.getSectionCoord(p.getZ()));
         if(!chunk.equals(importChunk)) {
             releaseImportChunk(); importChunk=chunk; chunkLoadFailed=false;
@@ -1001,6 +1008,7 @@ public final class SyncBridge {
         if (reply.get("type").getAsString().equals("batch")) {
             try {
                 validateBatch(reply);
+                perf.recordAckAccepted();
                 JsonArray operations = reply.getAsJsonArray("operations");
                 JsonArray states = new JsonArray();
                 JsonArray beforeBlocks = new JsonArray();
@@ -1055,6 +1063,7 @@ public final class SyncBridge {
             batch = null; results = null; cursor = 0;
             return;
         }
+        long tickStarted = System.nanoTime();
         JsonArray operations = batch.getAsJsonArray("operations");
         JsonArray states = batch.getAsJsonArray("op_states");
         JsonArray beforeBlocks = batch.getAsJsonArray("before_blocks");
@@ -1064,11 +1073,12 @@ public final class SyncBridge {
         // Flush queued result evidence before preparing/applying anything new.
         if (!pendingResultWal.isEmpty()) {
             try {
-                appendBatchWalGroup(pendingResultWal);
+                appendBatchWalGroup(pendingResultWal, true);
                 pendingResultWal.clear();
             } catch (IOException e) {
                 paused = true;
                 status = "批次结果写入失败，已暂停：" + concise(e);
+                perf.recordNanos(McPerfStats.APPLY_TICK, System.nanoTime() - tickStarted);
                 return;
             }
         }
@@ -1078,6 +1088,7 @@ public final class SyncBridge {
         List<JsonObject> prepareRows = new ArrayList<>();
         List<JsonObject> earlyResultRows = new ArrayList<>();
         int grouped = 0;
+        long scanStarted = System.nanoTime();
         // Scan by op_states — never rely on a single cursor that can skip WAITING after WAL failure.
         for (int i = 0; i < operations.size() && grouped < WAL_GROUP && System.nanoTime() < deadline; i++) {
             String stateName = states.get(i).getAsString();
@@ -1096,6 +1107,11 @@ public final class SyncBridge {
                 continue;
             }
             if (OP_PREPARED.equals(stateName)) {
+                // PREPARED is durable intent, not a permanent chunk-loaded guarantee.
+                if (!hasLoadedChunk(workPos)) {
+                    ensureImportChunk(workPos);
+                    break;
+                }
                 prepared.add(i);
                 grouped++;
                 continue;
@@ -1113,12 +1129,13 @@ public final class SyncBridge {
             prepared.add(i);
             grouped++;
         }
+        perf.recordNanos(McPerfStats.PREPARE_SCAN, System.nanoTime() - scanStarted);
         // One WAL group for early skips + prepares; any failure rolls back every unproven index.
         if (!earlyResultRows.isEmpty() || !prepareRows.isEmpty()) {
             List<JsonObject> prewrite = new ArrayList<>(earlyResultRows.size() + prepareRows.size());
             prewrite.addAll(earlyResultRows);
             prewrite.addAll(prepareRows);
-            try { appendBatchWalGroup(prewrite); }
+            try { appendBatchWalGroup(prewrite, false); }
             catch (IOException e) {
                 for (JsonObject row : earlyResultRows) {
                     int index = row.get("index").getAsInt();
@@ -1127,14 +1144,23 @@ public final class SyncBridge {
                 }
                 for (JsonObject row : prepareRows)
                     states.set(row.get("index").getAsInt(), new JsonPrimitive(OP_WAITING));
-                paused = true; status = "批次预写失败，已暂停：" + concise(e); return;
+                paused = true; status = "批次预写失败，已暂停：" + concise(e);
+                perf.recordNanos(McPerfStats.APPLY_TICK, System.nanoTime() - tickStarted);
+                return;
             }
         }
         List<JsonObject> resultRows = new ArrayList<>();
+        int appliedThisTick = 0;
+        long applyStarted = System.nanoTime();
         for (int index : prepared) {
             if (System.nanoTime() >= deadline) break;
             if (!OP_PREPARED.equals(states.get(index).getAsString())) continue;
             JsonObject operation = operations.get(index).getAsJsonObject();
+            BlockPos workPos = pos(operation.getAsJsonArray("pos"));
+            if (!hasLoadedChunk(workPos)) {
+                ensureImportChunk(workPos);
+                break;
+            }
             boolean air = beforeAir.get(index).getAsBoolean();
             boolean ownedHere = beforeOwned.get(index).getAsBoolean();
             boolean ok = false;
@@ -1144,24 +1170,33 @@ public final class SyncBridge {
             if (ok) {
                 states.set(index, new JsonPrimitive(OP_APPLIED));
                 result = "ok";
+                appliedThisTick++;
             } else {
                 states.set(index, new JsonPrimitive(OP_SKIPPED));
-                result = level.getBlockState(pos(operation.getAsJsonArray("pos"))).isAir() ? "conflict" : "skipped";
+                result = level.getBlockState(workPos).isAir() ? "conflict" : "skipped";
             }
             setResult(index, result);
             resultRows.add(resultRow(index, states.get(index).getAsString(), result));
         }
+        perf.recordNanos(McPerfStats.BLOCK_APPLY, System.nanoTime() - applyStarted);
+        perf.addBlocksApplied(appliedThisTick);
         if (!resultRows.isEmpty()) {
-            try { appendBatchWalGroup(resultRows); }
+            try { appendBatchWalGroup(resultRows, true); }
             catch (IOException e) {
                 // Keep APPLIED/SKIPPED + results in memory; only retry durable WAL later.
                 pendingResultWal.addAll(resultRows);
-                paused = true; status = "批次结果写入失败，已暂停：" + concise(e); return;
+                paused = true; status = "批次结果写入失败，已暂停：" + concise(e);
+                perf.recordNanos(McPerfStats.APPLY_TICK, System.nanoTime() - tickStarted);
+                return;
             }
         }
         ownedCount = owned.size();
         try { flushUndoLog(); }
-        catch (IOException e) { paused = true; status = "撤销日志保存失败，已暂停：" + concise(e); return; }
+        catch (IOException e) {
+            paused = true; status = "撤销日志保存失败，已暂停：" + concise(e);
+            perf.recordNanos(McPerfStats.APPLY_TICK, System.nanoTime() - tickStarted);
+            return;
+        }
         boolean allTerminal = true;
         for (int i = 0; i < states.size(); i++) {
             String stateName = states.get(i).getAsString();
@@ -1183,9 +1218,11 @@ public final class SyncBridge {
                 ack.addProperty("batch_id", batch.get("batch_id").getAsString()); ack.add("results", results);
                 status = "批次已执行 · 等待确认";
                 nextPoll = 0;
+                perf.markAckReady();
             } catch (IOException e) { paused = true; status = "保存所有权失败，已暂停：" + concise(e); }
             catch (IllegalStateException e) { paused = true; status = "批次结果不完整，已暂停：" + concise(e); }
         }
+        perf.recordNanos(McPerfStats.APPLY_TICK, System.nanoTime() - tickStarted);
     }
 
     private static JsonArray emptyResults(int size) {
@@ -1245,13 +1282,25 @@ public final class SyncBridge {
     }
 
     private void appendBatchWalGroup(List<JsonObject> rows) throws IOException {
+        appendBatchWalGroup(rows, true);
+    }
+
+    private void appendBatchWalGroup(List<JsonObject> rows, boolean resultWal) throws IOException {
         if (rows == null || rows.isEmpty()) return;
+        long started = System.nanoTime();
         Path journal = batchWalFile();
         StringBuilder text = new StringBuilder();
         for (JsonObject row : rows) text.append(row).append('\n');
         Files.writeString(journal, text.toString(), StandardCharsets.UTF_8,
                 StandardOpenOption.CREATE, StandardOpenOption.APPEND);
         try (var channel = FileChannel.open(journal, StandardOpenOption.WRITE)) { channel.force(true); }
+        if (resultWal) {
+            perf.addResultWalCall();
+            perf.recordNanos(McPerfStats.RESULT_WAL, System.nanoTime() - started);
+        } else {
+            perf.addPrepareWalCall();
+            perf.recordNanos(McPerfStats.PREPARE_WAL, System.nanoTime() - started);
+        }
     }
 
     private void clearBatchWal() throws IOException {
@@ -1537,11 +1586,14 @@ public final class SyncBridge {
             undoLogPending.clear(); undoLogPending.addAll(rebuilt); resetUndoLog=true;
         }
         if(undoLogPending.isEmpty()) return;
+        long started = System.nanoTime();
         StringBuilder text=new StringBuilder(); for(var row:undoLogPending) text.append(row.toString()).append('\n');
         if(resetUndoLog) Files.writeString(log,text,StandardCharsets.UTF_8,StandardOpenOption.CREATE,StandardOpenOption.TRUNCATE_EXISTING);
         else Files.writeString(log,text,StandardCharsets.UTF_8,StandardOpenOption.CREATE,StandardOpenOption.APPEND);
         try(var channel=FileChannel.open(log,StandardOpenOption.WRITE)) { channel.force(true); }
         undoLogPending.clear(); resetUndoLog=false;
+        perf.addUndoForceCall();
+        perf.recordNanos(McPerfStats.UNDO_LOG, System.nanoTime() - started);
     }
 
     private Path undoNoticeFile() {
@@ -1831,6 +1883,7 @@ public final class SyncBridge {
     }
 
     private void writeState(JsonObject pending) throws IOException {
+        long started = System.nanoTime();
         JsonObject value = new JsonObject(); value.addProperty("world_id", worldId); value.addProperty("dimension", dimension());
         value.add("anchor", xyz(anchor)); value.add("owned", ownedJson()); value.addProperty("paused",paused);
         value.addProperty("anchor_locked",anchorLocked);
@@ -1851,23 +1904,30 @@ public final class SyncBridge {
             undo.addProperty("checkpoint",checkpoint); value.add("undo",undo);
         }
         Path temp = stateFile.resolveSibling("su2mc-state.json.tmp");
-        Files.writeString(temp, JSON.toJson(value), StandardCharsets.UTF_8);
+        String payload = JSON.toJson(value);
+        Files.writeString(temp, payload, StandardCharsets.UTF_8);
         try { Files.move(temp,stateFile,StandardCopyOption.ATOMIC_MOVE,StandardCopyOption.REPLACE_EXISTING); }
         catch (AtomicMoveNotSupportedException e) { Files.move(temp,stateFile,StandardCopyOption.REPLACE_EXISTING); }
+        perf.addStateWrite(payload.getBytes(StandardCharsets.UTF_8).length);
+        perf.recordNanos(McPerfStats.STATE_WRITE, System.nanoTime() - started);
     }
 
     private JsonArray ownedJson() {
-        JsonArray entries=new JsonArray();
-        owned.entrySet().stream()
-                .sorted(Comparator.comparingInt((Map.Entry<BlockPos,String> entry) -> entry.getKey().getX())
-                        .thenComparingInt(entry -> entry.getKey().getY())
-                        .thenComparingInt(entry -> entry.getKey().getZ()))
-                .forEach(entry -> {
-                    JsonObject row=new JsonObject();
-                    row.add("pos",xyz(entry.getKey()));
-                    row.addProperty("block",entry.getValue());
-                    entries.add(row);
-                });
+        long sortStarted = System.nanoTime();
+        List<Map.Entry<BlockPos, String>> ordered = new ArrayList<>(owned.entrySet());
+        ordered.sort(Comparator.comparingInt((Map.Entry<BlockPos,String> entry) -> entry.getKey().getX())
+                .thenComparingInt(entry -> entry.getKey().getY())
+                .thenComparingInt(entry -> entry.getKey().getZ()));
+        perf.recordNanos(McPerfStats.OWNED_SORT, System.nanoTime() - sortStarted);
+        long encodeStarted = System.nanoTime();
+        JsonArray entries = new JsonArray();
+        for (Map.Entry<BlockPos, String> entry : ordered) {
+            JsonObject row = new JsonObject();
+            row.add("pos", xyz(entry.getKey()));
+            row.addProperty("block", entry.getValue());
+            entries.add(row);
+        }
+        perf.recordNanos(McPerfStats.OWNED_ENCODE, System.nanoTime() - encodeStarted);
         return entries;
     }
     private void request(String path, JsonObject body, Consumer<JsonObject> success) {

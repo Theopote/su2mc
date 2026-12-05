@@ -1491,6 +1491,16 @@ public final class PanelGameTest implements FabricClientGameTest {
             c.runOnClient(mc->{check(!SyncPanelOverlay.isOpen(),"escape did not close sidebar"); check(mc.options.pauseOnLostFocus,"focus pause setting not restored"); check(mc.mouse.isCursorLocked(),"cursor not restored");check(mc.currentScreen==null,"escape leaked to pause menu");});
             input.releaseKey(InputUtil.GLFW_KEY_ESCAPE); c.waitTick();
             c.runOnClient(mc->check(mc.currentScreen==null,"escape release opened pause menu"));
+            // Phase 2.3a: synthetic batch baseline (S1 + PREPARED recheck; larger via env).
+            world.getServer().runOnServer(server -> {
+                try {
+                    var player = server.getPlayerManager().getPlayerList().getFirst();
+                    var origin = player.getBlockPos().withY(Math.max(player.getBlockPos().getY(), 80));
+                    McPerfBaseline.run(server, origin);
+                } catch (Exception e) {
+                    throw new RuntimeException(e);
+                }
+            });
             world.getServer().runOnServer(server->check(
                     server.getPlayerManager().getPlayerList().getFirst().changeGameMode(net.minecraft.world.GameMode.SURVIVAL),
                     "could not enter survival mode"));
@@ -1501,7 +1511,7 @@ public final class PanelGameTest implements FabricClientGameTest {
             world.getServer().runOnServer(server->check(
                     server.getPlayerManager().getPlayerList().getFirst().changeGameMode(net.minecraft.world.GameMode.CREATIVE),
                     "could not restore creative mode"));
-            try { Files.writeString(Path.of("panel-gametest-result.json"),"{\"ok\":true,\"checks\":[\"512-block distant chunk load and placement; compact undo-log reload; undo and air-only placement protection\",\"HUD-only sidebar and free cursor\",\"middle-only camera movement\",\"UI/game keyboard routing and held-key release\",\"slider capture outside sidebar without world attack\",\"escape close and cursor restoration\"]}"); } catch(Exception e) { throw new RuntimeException(e); }
+            try { Files.writeString(Path.of("panel-gametest-result.json"),"{\"ok\":true,\"checks\":[\"512-block distant chunk load and placement; compact undo-log reload; undo and air-only placement protection\",\"HUD-only sidebar and free cursor\",\"middle-only camera movement\",\"UI/game keyboard routing and held-key release\",\"slider capture outside sidebar without world attack\",\"escape close and cursor restoration\",\"phase23a mc perf S1 baseline\"]}"); } catch(Exception e) { throw new RuntimeException(e); }
         } catch(ReflectiveOperationException e) { throw new RuntimeException(e); }
     }
 }

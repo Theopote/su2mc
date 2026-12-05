@@ -679,26 +679,25 @@ class ScenePerformanceTests(unittest.TestCase):
 
         fixture = fixture_a_single_volume()
         engine = bind_engine()
+        families = ("concrete", "terracotta", "wool")
+        exclude = ()
+        block = "minecraft:white_concrete"
         with patch.object(engine_mod, "MATERIAL_CACHE_LIMIT", 2):
-            meshes = copy.deepcopy(fixture["meshes"])
-            for idx, rgb in enumerate(([10, 10, 10], [20, 20, 20], [30, 30, 30])):
-                meshes["vol"] = {
-                    **meshes["vol"],
-                    "colors": [rgb] * len(meshes["vol"]["triangles"]),
-                }
-                engine.scene(scene_payload(
-                    "scene", idx + 1, engine.revision, fixture,
-                    meshes=meshes, mode="color", palette=["concrete", "wool", "terracotta"],
-                    replace=True,
-                ))
-            self.assertLessEqual(len(engine._material_match_cache), 2)
-            # Touch the newest key path again; LRU should keep recent entries.
-            engine.scene(scene_payload(
-                "scene", 4, engine.revision, fixture,
-                meshes=meshes, mode="color", palette=["concrete", "wool", "terracotta"],
-                replace=True,
-            ))
-            self.assertGreater(engine.perf.get("material_cache_hits", 0), 0)
+            # A → B → A → C: LRU retains A,C; FIFO would retain B,C.
+            a = (10, 10, 10)
+            b = (20, 20, 20)
+            c = (30, 30, 30)
+            matches = {}
+            engine._resolve_material_color(list(a), families, exclude, "color", block, matches)
+            engine._resolve_material_color(list(b), families, exclude, "color", block, matches)
+            engine._resolve_material_color(list(a), families, exclude, "color", block, matches)
+            engine._resolve_material_color(list(c), families, exclude, "color", block, matches)
+            self.assertEqual(len(engine._material_match_cache), 2)
+            keys = list(engine._material_match_cache.keys())
+            rgb_keys = {key[1] for key in keys if key[0] == "rgb"}
+            self.assertIn(a, rgb_keys)
+            self.assertIn(c, rgb_keys)
+            self.assertNotIn(b, rgb_keys)
 
     def test_high_triangle_shared_material_map_measure(self):
         """T09: measure color-level cache; Mesh→triangle_blocks reuse stays experimental."""
@@ -786,6 +785,62 @@ class HashCommitSafetyTests(unittest.TestCase):
                 ),
                 cancel=cancel,
             )
+        self._assert_unchanged(engine, before)
+
+    def test_mid_voxelize_cancel_after_hash_keeps_committed_hashes(self):
+        fixture = fixture_a_single_volume()
+        engine = bind_engine()
+        engine.scene(scene_payload("scene", 1, 0, fixture))
+        before = self._snap(engine)
+        cancel = threading.Event()
+        big = {
+            "vertices": [[0, 0, 0], [100, 0, 0], [0, 100, 0]],
+            "triangles": [[0, 1, 2]],
+        }
+        errors = []
+
+        def worker():
+            try:
+                engine.scene(
+                    scene_payload(
+                        "scene", 2, engine.revision, fixture,
+                        meshes={"vol": big},
+                        instances={"main": translated(0, 0, 0, "vol")},
+                        replace=True,
+                    ),
+                    cancel=cancel,
+                )
+            except Exception as exc:
+                errors.append(exc)
+
+        thread = threading.Thread(target=worker)
+        thread.start()
+        # Let geometry hashing start, then cancel during voxelize.
+        time.sleep(0.02)
+        cancel.set()
+        thread.join(timeout=30)
+        self.assertFalse(thread.is_alive())
+        self.assertTrue(errors)
+        self.assertRegex(str(errors[0]), "cancelled|work limit|timed out")
+        self._assert_unchanged(engine, before)
+
+    def test_scene_timeout_keeps_committed_hashes(self):
+        fixture = fixture_a_single_volume()
+        engine = bind_engine()
+        engine.scene(scene_payload("scene", 1, 0, fixture))
+        before = self._snap(engine)
+        big = {
+            "vertices": [[0, 0, 0], [80, 0, 0], [0, 80, 0]],
+            "triangles": [[0, 1, 2]],
+        }
+        with patch("su2mc_core.engine.MAX_SCENE_SECONDS", 0):
+            with self.assertRaisesRegex((TimeoutError, ValueError), "timed out|work limit|cancelled"):
+                engine.scene(scene_payload(
+                    "scene", 2, engine.revision, fixture,
+                    meshes={"vol": big},
+                    instances={"main": translated(0, 0, 0, "vol")},
+                    replace=True,
+                ))
         self._assert_unchanged(engine, before)
 
     def test_budget_after_mesh_edit_keeps_committed_hashes(self):

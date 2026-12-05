@@ -1,3 +1,13 @@
+## 最新状态（2026-12-05 · Phase 2.3a Minecraft 客户端性能基准）
+
+- Core 2.2 专项收口；Dirty Chunk / Mesh 级材质缓存继续延后。
+- MC：`McPerfStats` 拆分 applyTick / WAL / owned sort·encode / state_write（含 P95/P99/max）；合成 Batch 基准 S1 默认进 GameTest。
+- `SU2MC_MC_PERF=1`：S2 10k、S5 材质替换、S6 撤销子集、S4 近距未加载（`chunk_wait_ticks`）；默认 CI 仅 S1 + PREPARED 复查。
+- 实测：1k tick max ≈12.5 ms、10k ≈20 ms ≫ 2 ms；10k `state_write_bytes` ≈25 MiB（全量 owned）；未加载相对已加载有 chunk wait。
+- T08：`PREPARED` 执行前复查区块加载，未加载则等待且不重写 prepare WAL。
+- T12：**下一阶段 2.3b = 所有权增量持久化**；有序异步写盘 → 2.3c。
+- 报告：`docs/phase23a-mc-baseline.md`；ACK 默认 10k/100k 不变。
+
 ## 最新状态（2026-12-05 · Phase 2.2.4c 缓存安全 + Large 评估）
 
 - 哈希事务：`next_hashes` 仅成功提交后写入 `mesh_geometry_hashes`；cancel/预算/材质失败不污染已提交态；失败后再提交正确重算。
