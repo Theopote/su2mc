@@ -64,6 +64,8 @@ public final class SyncBridge {
     private volatile int undoCount;
     private volatile boolean undoRunning, undoRequested;
     private JsonObject undoNotice;
+    /** Survives quarantineUndoNotice(nulling undoNotice); cleared only on Core confirm or explicit discard. */
+    private boolean undoReconcilePending;
     private int undoNoticePersistedCount;
     private Iterator<Map.Entry<BlockPos,String>> undoIterator;
     private Map.Entry<BlockPos,String> undoCurrent;
@@ -467,6 +469,7 @@ public final class SyncBridge {
         }
         clearPayloadContext();
         payloadSendTerminal = true;
+        undoReconcilePending = true;
         status = "分段上传被永久拒绝，已保留撤销记录: " + detail;
         reachable = true;
         nextPoll = 0;
@@ -541,9 +544,11 @@ public final class SyncBridge {
         catch (IOException e) {
             undoNotice = notice;
             if (notice != null) undoNoticePersistedCount = notice.getAsJsonArray("positions").size();
+            undoReconcilePending = true;
             status = "撤销已确认但状态保存失败：" + concise(e);
             return;
         }
+        undoReconcilePending = false;
         try {
             Files.deleteIfExists(undoNoticeFile());
             undoNoticeFileCleanupPending = false;
@@ -597,7 +602,7 @@ public final class SyncBridge {
         }
         server=target; level=player.getEntityWorld(); anchorDimension=dimension();
         stateFile=target.getSavePath(WorldSavePath.ROOT).resolve("su2mc-state.json");
-        owned.clear(); undoBlocks.clear(); undoLogPending.clear(); resetUndoLog=false; undoStamp=null; undoCount=0; anchor=null; anchorLocked=false; undoNotice=null; undoNoticePersistedCount=0; undoNoticeDirty=0; undoNoticeFileCleanupPending=false; undoEpochResync=false; lastConfirmedUndoId=null; pendingBatch=null; pendingRecovered=false; bindAfterRecovery=false; recoveryWalReplayed=false; recoveryFocusChunk=null; pendingResultWal.clear(); clearPayloadContext(); payloadUndoNotice=null; payloadOversized=false; payloadSendTerminal=false; payloadTerminalOwnedCount=-1;
+        owned.clear(); undoBlocks.clear(); undoLogPending.clear(); resetUndoLog=false; undoStamp=null; undoCount=0; anchor=null; anchorLocked=false; undoNotice=null; undoReconcilePending=false; undoNoticePersistedCount=0; undoNoticeDirty=0; undoNoticeFileCleanupPending=false; undoEpochResync=false; lastConfirmedUndoId=null; pendingBatch=null; pendingRecovered=false; bindAfterRecovery=false; recoveryWalReplayed=false; recoveryFocusChunk=null; pendingResultWal.clear(); clearPayloadContext(); payloadUndoNotice=null; payloadOversized=false; payloadSendTerminal=false; payloadTerminalOwnedCount=-1;
         if (Files.exists(stateFile)) {
             JsonObject saved=JsonParser.parseString(Files.readString(stateFile)).getAsJsonObject();
             if (!saved.get("dimension").getAsString().equals(dimension())) throw new IOException("请回到首次绑定的维度");
@@ -849,8 +854,8 @@ public final class SyncBridge {
             keepAlive();
             return;
         }
-        // Outstanding undo (including terminal send failure) blocks world generation only.
-        boolean undoOutstanding = undoNotice != null;
+        // Outstanding undo (including terminal/quarantine) blocks world generation only.
+        boolean undoOutstanding = undoReconcilePending;
         if (batch != null && ack == null && !paused && !undoOutstanding) applyTick();
         if (busy || System.currentTimeMillis() < nextPoll) return;
         if (reverseScanning) { keepAlive(); return; }
@@ -1555,6 +1560,7 @@ public final class SyncBridge {
         if (undoNotice != null) return;
         payloadOversized = false;
         payloadSendTerminal = false;
+        undoReconcilePending = true;
         undoNotice = new JsonObject();
         undoNotice.addProperty("undo_id", UUID.randomUUID().toString());
         undoNotice.addProperty("epoch", revokeEpoch);
@@ -1568,6 +1574,7 @@ public final class SyncBridge {
         undoNoticePersistedCount = 0;
         undoNoticeDirty = 0;
         undoEpochResync = false;
+        undoReconcilePending = false;
         try {
             if (stateFile != null) Files.deleteIfExists(undoNoticeFile());
             undoNoticeFileCleanupPending = false;
@@ -1592,6 +1599,8 @@ public final class SyncBridge {
         undoNoticePersistedCount = 0;
         undoNoticeDirty = 0;
         undoEpochResync = false;
+        // Keep generation blocked until Core confirms a later successful undo.
+        undoReconcilePending = true;
         if (journal != null && Files.isRegularFile(journal)) {
             try {
                 Path isolated = journal.resolveSibling("su2mc-undo-notice.quarantine." + System.currentTimeMillis() + ".jsonl");
@@ -1649,6 +1658,7 @@ public final class SyncBridge {
                     undoNotice = fromJournal.deepCopy();
                     if (!undoNotice.has("undo_id")) undoNotice.addProperty("undo_id", UUID.randomUUID().toString());
                     undoNoticePersistedCount = loaded.size();
+                    undoReconcilePending = true;
                     return;
                 }
             }
@@ -1663,6 +1673,7 @@ public final class SyncBridge {
             if (!undoNotice.has("undo_id")) undoNotice.addProperty("undo_id", UUID.randomUUID().toString());
             undoNoticePersistedCount = loaded.size();
             undoNoticeDirty = 0;
+            undoReconcilePending = true;
             return;
         }
         JsonArray positions = new JsonArray();
@@ -1693,6 +1704,7 @@ public final class SyncBridge {
             undoNotice.addProperty("dimension", fromState.get("dimension").getAsString());
         undoNotice.add("positions", positions);
         undoNoticePersistedCount = positions.size();
+        undoReconcilePending = true;
     }
 
     private void finishBindCleanup() {

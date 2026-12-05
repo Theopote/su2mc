@@ -16,7 +16,14 @@ from pathlib import Path
 from .geometry import validate_mesh, vector, voxelize
 from .colors import FAMILIES, DEFAULT_PALETTE, candidates, nearest, normalize_exclude, rgb, color_or_block
 from .palette import PALETTE, PALETTE_VERSION, CATALOG, CATEGORY_LABELS, CATEGORY_BLOCKS, BLOCK_ALLOWLIST
-from .persistence import Persistence, load_snapshot
+from .persistence import (
+    CHECKPOINT_TX_INTERVAL,
+    CHECKPOINT_WAL_BYTES,
+    Persistence,
+    PersistenceError,
+    business_fingerprint,
+    load_snapshot,
+)
 from .reverse import mesh_area
 
 IDENTITY = [1,0,0,0, 0,1,0,0, 0,0,1,0, 0,0,0,1]
@@ -117,10 +124,12 @@ class Engine:
         self.state_path = Path(state_path) if state_path else None
         self.store = Persistence(self.state_path)
         self.checkpoint_lsn = 0
+        self.last_applied_lsn = 0
+        self._wal_seen = {}
         if self.state_path and self.state_path.exists():
             try:
                 self.restore()
-            except (OSError, ValueError, TypeError, KeyError, AttributeError, json.JSONDecodeError) as error:
+            except (OSError, ValueError, TypeError, KeyError, AttributeError, json.JSONDecodeError, PersistenceError) as error:
                 self._recover_invalid_snapshot(error)
 
     @staticmethod
@@ -181,6 +190,7 @@ class Engine:
             self.metrics.get("persist_ms", 0.0) + stats.get("persist_ms", 0.0), 3
         )
         self.metrics["persist_calls"] = int(self.metrics.get("persist_calls", 0)) + 1
+        # persist_bytes = snapshot + backup + wal for this call (documented alias / sum).
         self.metrics["persist_bytes"] = int(self.metrics.get("persist_bytes", 0)) + int(
             stats.get("persist_bytes", 0)
         )
@@ -190,29 +200,93 @@ class Engine:
         self.metrics["snapshot_ms"] = round(
             self.metrics.get("snapshot_ms", 0.0) + stats.get("snapshot_ms", 0.0), 3
         )
-        self.metrics["snapshot_calls"] = int(self.metrics.get("snapshot_calls", 0)) + 1
+        if stats.get("snapshot_bytes", 0) or stats.get("snapshot_ms", 0) or stats.get("backup_bytes", 0):
+            self.metrics["snapshot_calls"] = int(self.metrics.get("snapshot_calls", 0)) + 1
         self.metrics["backup_bytes"] = int(self.metrics.get("backup_bytes", 0)) + int(
             stats.get("backup_bytes", 0)
         )
         self.metrics["backup_ms"] = round(
             self.metrics.get("backup_ms", 0.0) + stats.get("backup_ms", 0.0), 3
         )
+        if stats.get("wal_bytes") is not None and (
+            stats.get("wal_bytes", 0) or stats.get("wal_ms", 0) or "lsn" in stats
+        ):
+            self.metrics["wal_bytes"] = int(self.metrics.get("wal_bytes", 0)) + int(
+                stats.get("wal_bytes", 0)
+            )
+            self.metrics["wal_ms"] = round(
+                self.metrics.get("wal_ms", 0.0) + stats.get("wal_ms", 0.0), 3
+            )
+            self.metrics["wal_calls"] = int(self.metrics.get("wal_calls", 0)) + 1
         self.perf["persist_ms"] = round(stats.get("persist_ms", 0.0), 3)
         self.perf["persist_bytes"] = int(stats.get("persist_bytes", 0))
         self.perf["snapshot_bytes"] = int(stats.get("snapshot_bytes", 0))
         self.perf["backup_bytes"] = int(stats.get("backup_bytes", 0))
+        self.perf["wal_bytes"] = int(stats.get("wal_bytes", 0))
 
-    def persist(self):
+    def _sync_store(self):
         if not self.state_path:
             return
         if self.store.state_path != self.state_path:
             self.store = Persistence(self.state_path)
-            self.store.checkpoint_lsn = self.checkpoint_lsn
+        self.store.checkpoint_lsn = self.checkpoint_lsn
+        self.store.next_lsn = max(self.store.next_lsn, self.last_applied_lsn + 1)
+
+    def persist(self):
+        """Full snapshot write (undo / reverse / failed-scene paths). Does not compact WAL."""
+        if not self.state_path:
+            return
+        self._sync_store()
         value = self._snapshot_value()
         stats = self.store.write_snapshot(value)
-        self.checkpoint_lsn = int(value.get("checkpoint_lsn", 0))
+        self.checkpoint_lsn = int(value.get("checkpoint_lsn", self.checkpoint_lsn))
         self.store.checkpoint_lsn = self.checkpoint_lsn
         self._apply_persist_stats(stats)
+
+    def _append_durable_transaction(self, record):
+        """Append one WAL record before applying memory. No-op store when ephemeral."""
+        if not self.state_path:
+            body = dict(record)
+            body.setdefault("lsn", self.last_applied_lsn + 1)
+            return body
+        self._sync_store()
+        body = self.store.append_transaction(record)
+        self._apply_persist_stats({
+            "wal_bytes": self.store.last.get("wal_bytes", 0),
+            "wal_ms": self.store.last.get("wal_ms", 0.0),
+            "persist_bytes": self.store.last.get("persist_bytes", 0),
+            "persist_ms": self.store.last.get("persist_ms", 0.0),
+            "snapshot_bytes": 0,
+            "backup_bytes": 0,
+        })
+        return body
+
+    def _durable_checkpoint(self):
+        """Write snapshot at last_applied_lsn and compact under T04 rules."""
+        if not self.state_path:
+            return
+        self._sync_store()
+        up_to = self.last_applied_lsn
+        stats = self.store.checkpoint(
+            self._snapshot_value(),
+            up_to_lsn=up_to,
+            last_applied_lsn=self.last_applied_lsn,
+        )
+        self.checkpoint_lsn = up_to
+        self.store.checkpoint_lsn = up_to
+        # Checkpoint stats are snapshot-centric; fold store wal metrics already counted on append.
+        self._apply_persist_stats(stats)
+
+    def _maybe_checkpoint(self):
+        if not self.state_path:
+            return
+        self._sync_store()
+        tx_since = self.last_applied_lsn - self.checkpoint_lsn
+        if tx_since >= CHECKPOINT_TX_INTERVAL or self.store.wal_size() >= CHECKPOINT_WAL_BYTES:
+            self._durable_checkpoint()
+
+    def _mark_applied(self, lsn):
+        self.last_applied_lsn = max(self.last_applied_lsn, int(lsn))
 
     def _recover_invalid_snapshot(self, error):
         backup_path = self.state_path.with_suffix(
@@ -223,15 +297,19 @@ class Engine:
         except OSError as backup_error:
             logging.error("Cannot back up invalid core state %s: %s", self.state_path, backup_error)
         bak = self.state_path.with_name(self.state_path.name + ".bak")
+        primary = bak.with_name("core-state.json") if bak.name.endswith(".bak") else self.state_path
         if bak.exists():
             try:
+                # Load bak + replay WAL from bak checkpoint_lsn before writing primary.
                 self.state_path = bak
-                self.restore()
-                self.state_path = bak.with_name("core-state.json")
                 self.store = Persistence(self.state_path)
+                self.restore()
+                self.state_path = primary
+                self.store = Persistence(self.state_path)
+                self.store.checkpoint_lsn = self.checkpoint_lsn
+                self.store.next_lsn = max(self.store.next_lsn, self.last_applied_lsn + 1)
                 try:
-                    shutil.copy2(bak, self.state_path)
-                    self.persist()
+                    self._durable_checkpoint()
                 except OSError as persist_error:
                     logging.error(
                         "Recovered core state from %s but could not repair primary snapshot: %s",
@@ -240,10 +318,10 @@ class Engine:
                 else:
                     logging.warning("Recovered core state from %s after invalid primary: %s", bak, error)
                 return
-            except (OSError, ValueError, TypeError, KeyError, AttributeError, json.JSONDecodeError) as backup_error:
+            except (OSError, ValueError, TypeError, KeyError, AttributeError, json.JSONDecodeError, PersistenceError) as backup_error:
                 logging.error("Core state backup is also invalid: %s", backup_error)
-                self.state_path = bak.with_name("core-state.json")
-        clock, state_path = self.clock, self.state_path
+                self.state_path = primary
+        clock, state_path = self.clock, primary
         try:
             state_path.unlink(missing_ok=True)
         except OSError as unlink_error:
@@ -274,8 +352,10 @@ class Engine:
         self.revoke_epoch = int(value.get("revoke_epoch", 0))
         self.bind_generation = int(value.get("bind_generation", 0))
         self.checkpoint_lsn = int(value.get("checkpoint_lsn", 0))
+        self.last_applied_lsn = self.checkpoint_lsn
         self.store.checkpoint_lsn = self.checkpoint_lsn
         self.store.next_lsn = max(self.store.next_lsn, self.checkpoint_lsn + 1)
+        self._wal_seen = {}
         self.processed_undo_ids = {}
         self.processed_undo_order = deque()
         for item in value.get("processed_undo_ids", []):
@@ -349,7 +429,162 @@ class Engine:
                 "not supported by the current palette"
             )
             logging.warning(self.last_migration_warning)
+        # Replay WAL after snapshot, then rebuild queue once.
+        self._replay_wal()
         self.requeue()
+
+    def _replay_wal(self):
+        if not self.state_path:
+            return
+        self._sync_store()
+        session_id = self.binding["session_id"] if self.binding else None
+        bind_generation = self.bind_generation
+
+        def handler(record):
+            kind = record.get("type")
+            if kind in ("batch_issued", "batch_ack"):
+                if session_id and record.get("session_id") not in (None, session_id):
+                    self._mark_applied(record["lsn"])
+                    return
+                if record.get("bind_generation") is not None and int(record["bind_generation"]) != bind_generation:
+                    self._mark_applied(record["lsn"])
+                    return
+            if kind == "batch_issued":
+                self._apply_batch_issued_transaction(record)
+            elif kind == "batch_ack":
+                batch = None
+                stale = bool(record.get("stale"))
+                if self.inflight and self.inflight["batch_id"] == record["batch_id"]:
+                    batch = self.inflight
+                    stale = False
+                elif record["batch_id"] in self.retired:
+                    batch = self.retired[record["batch_id"]]
+                    stale = True
+                if batch is None:
+                    # Already reflected in snapshot (checkpoint raced ahead of compact).
+                    self._mark_applied(record["lsn"])
+                    return
+                self._apply_ack_transaction({
+                    "idempotent": False,
+                    "batch_id": record["batch_id"],
+                    "results": record["results"],
+                    "fingerprint": record.get("fingerprint") or digest({
+                        "batch_id": record["batch_id"],
+                        "results": record["results"],
+                    }),
+                    "stale": stale,
+                    "operations": batch["operations"],
+                })
+            self._mark_applied(record["lsn"])
+
+        self.store.replay_transactions(self.checkpoint_lsn, handler, seen=self._wal_seen)
+
+    def _apply_batch_issued_transaction(self, record):
+        operations = record["operations"]
+        batch = {
+            "type": "batch",
+            "batch_id": record["batch_id"],
+            "sequence": int(record.get("sequence", self.sequence + 1)),
+            "session_id": record["session_id"],
+            "revision": int(record["revision"]),
+            "operations": operations,
+        }
+        for operation in operations:
+            p = tuple(operation["pos"])
+            self.remaining.discard(p)
+            self._in_dispatch.discard(p)
+        self.inflight = batch
+        self.sequence = max(self.sequence, batch["sequence"])
+
+    def _validate_ack(self, data):
+        """Validate ACK payload; return txn dict or raise. Idempotent hits return status-only marker."""
+        fingerprint = digest(data)
+        if self.last_ack and data["batch_id"] == self.last_ack[0]:
+            if fingerprint != self.last_ack[1]:
+                raise Conflict("ACK changed")
+            return {"idempotent": True, "fingerprint": fingerprint, "batch_id": data["batch_id"]}
+        retired_ack = self.retired_acks.get(data["batch_id"])
+        if retired_ack is not None:
+            if fingerprint != retired_ack:
+                raise Conflict("ACK changed")
+            return {"idempotent": True, "fingerprint": fingerprint, "batch_id": data["batch_id"], "retired": True}
+        batch = self.inflight
+        stale = False
+        if not batch or batch["batch_id"] != data["batch_id"]:
+            batch = self.retired.get(data["batch_id"])
+            stale = batch is not None
+        if not batch:
+            raise Conflict("Unknown batch")
+        if batch.get("_invalidated"):
+            raise Conflict("Batch invalidated by palette migration; reconnect")
+        results = data["results"]
+        operations = batch["operations"]
+        if len(results) != len(operations) or any(r not in ("ok", "skipped", "conflict") for r in results):
+            raise ValueError("One ok/skipped/conflict result required for every operation")
+        return {
+            "idempotent": False,
+            "batch_id": data["batch_id"],
+            "session_id": data["session_id"],
+            "revision": self.revision,
+            "bind_generation": self.bind_generation,
+            "results": list(results),
+            "fingerprint": fingerprint,
+            "stale": stale,
+            "operations": operations,
+        }
+
+    def _apply_ack_transaction(self, txn):
+        """Apply a validated batch_ack to memory (no WAL). Used by ack() and restore replay."""
+        if txn.get("idempotent"):
+            return
+        fingerprint = txn["fingerprint"]
+        results = txn["results"]
+        operations = txn["operations"]
+        stale = bool(txn.get("stale"))
+        # Late ACK across restore: locate batch if operations not embedded.
+        if not operations:
+            batch = self.inflight if self.inflight and self.inflight["batch_id"] == txn["batch_id"] else None
+            if batch is None:
+                batch = self.retired.get(txn["batch_id"])
+                stale = batch is not None
+            if not batch:
+                raise PersistenceError(f"Cannot apply batch_ack for unknown batch {txn['batch_id']}")
+            operations = batch["operations"]
+            if len(results) != len(operations):
+                raise PersistenceError("batch_ack results length mismatch on replay")
+        touched = []
+        for op, result in zip(operations, results):
+            p = tuple(op["pos"])
+            touched.append(p)
+            if stale:
+                if result == "ok":
+                    if op.get("op") == "set":
+                        self.forced.add(p)
+                    elif op.get("op") == "release":
+                        self.acknowledged.pop(p, None)
+                continue
+            if result == "ok":
+                if op["op"] == "release":
+                    self.acknowledged.pop(p, None)
+                else:
+                    self.acknowledged[p] = op["block"]
+                self.metrics["applied"] += 1
+                self.blocked.discard(p)
+                self.forced.discard(p)
+            elif result == "skipped":
+                self.skipped += 1
+                self.blocked.add(p)
+            else:
+                self.conflicts[p] = "Location unavailable or block placement failed"
+                self.blocked.add(p)
+        self.last_ack = (txn["batch_id"], fingerprint)
+        if stale:
+            self.retired.pop(txn["batch_id"], None)
+            self.retired_acks[txn["batch_id"]] = fingerprint
+            self._trim_retired()
+        else:
+            self.inflight = None
+        self.update_positions(touched)
 
     @staticmethod
     def _valid_batch(batch):
@@ -455,10 +690,10 @@ class Engine:
                 self.acknowledged = states
                 self.conflicts.clear()
                 self.blocked.clear()
-                # Generation is part of the bind mutation; persist only after it advances.
+                # Generation is part of the bind mutation; checkpoint after it advances.
                 self.bind_generation += 1
                 self.requeue()
-                self.persist()
+                self._durable_checkpoint()
                 return self.status()
             if self.computing.locked() or (self.scene_job and self.scene_job["state"] == "computing"):
                 raise Conflict("Scene computing; retry binding shortly")
@@ -490,9 +725,10 @@ class Engine:
             self.dispatch_order.clear()
             self.color_matches, self.color_count = [], 0
             self.exclude = ()
-            # Generation is part of the bind mutation; persist only after it advances.
+            self._wal_seen.clear()
+            # Generation is part of the bind mutation; checkpoint after it advances.
             self.bind_generation += 1
-            self.persist()
+            self._durable_checkpoint()
             return self.status()
 
     def check(self, session):
@@ -527,7 +763,10 @@ class Engine:
                     **state,
                 }
                 try:
-                    self.persist()
+                    if state["state"] == "complete":
+                        self._durable_checkpoint()
+                    else:
+                        self.persist()
                 except Exception:
                     if state["state"] != "failed":
                         raise
@@ -552,7 +791,7 @@ class Engine:
             if self.last_request and data["request_id"] == self.last_request[0]:
                 if fingerprint != self.last_request[1]:
                     raise Conflict("Request ID reused with different content")
-                self.persist()
+                self._durable_checkpoint()
                 return self.status()
             if type(data["base_revision"]) is not int or data["base_revision"] != self.revision:
                 raise Conflict("Scene revision mismatch; synchronize selection again")
@@ -717,7 +956,7 @@ class Engine:
                 self.metrics["voxelize_calls"] = int(self.metrics.get("voxelize_calls", 0)) + recomputed
                 self.perf["scene_ms"] = round(scene_ms, 3)
                 self.perf["voxelize_ms"] = round(voxelize_ms, 3)
-                self.persist()
+                self._durable_checkpoint()
                 return self.status()
         finally:
             self.computing.release()
@@ -805,7 +1044,7 @@ class Engine:
         with self.lock:
             self.check(session)
             self.last_mc_seen = self.clock()
-            # Only return a batch that was already durable (prior successful persist).
+            # Only return a batch that was already durable (prior successful WAL).
             if self.inflight:
                 return copy.deepcopy(self.inflight)
             operations = []
@@ -831,100 +1070,58 @@ class Engine:
                 return {"type": "idle", **self.status()}
             previous_sequence = self.sequence
             self.sequence += 1
-            batch = {
-                "type": "batch",
-                "batch_id": str(uuid.uuid4()),
+            batch_id = str(uuid.uuid4())
+            record = {
+                "type": "batch_issued",
+                "batch_id": batch_id,
                 "sequence": self.sequence,
                 "session_id": session,
                 "revision": self.revision,
+                "bind_generation": self.bind_generation,
                 "operations": operations,
             }
-            # remaining = queued only; inflight owns dispatched coords.
-            for p in taken:
-                self.remaining.discard(p)
-            self.inflight = batch
             try:
-                self.persist()
+                durable = self._append_durable_transaction(record)
             except Exception:
-                # Never expose an undurable batch: roll queue state back.
-                self.inflight = None
                 self.sequence = previous_sequence
                 for p in taken:
                     if self._position_needs_dispatch(p, set()):
                         self.remaining.add(p)
                 self._merge_into_dispatch(taken)
                 raise
+            # Durable first, then memory.
+            self._apply_batch_issued_transaction(durable)
+            self._mark_applied(durable["lsn"])
+            self._wal_seen[("batch_issued", batch_id)] = business_fingerprint(durable)
             return copy.deepcopy(self.inflight)
 
     def ack(self, data):
         with self.lock:
             self.check(data["session_id"])
             self.last_mc_seen = self.clock()
-            fingerprint = digest(data)
-            if self.last_ack and data["batch_id"] == self.last_ack[0]:
-                if fingerprint != self.last_ack[1]:
-                    raise Conflict("ACK changed")
-                # Idempotent ACK still requires a durable flush before success.
-                self.persist()
+            txn = self._validate_ack(data)
+            if txn.get("idempotent"):
+                # Durable no-op: optional WAL fsync already implied by prior record.
                 return self.status()
-            retired_ack = self.retired_acks.get(data["batch_id"])
-            if retired_ack is not None:
-                if fingerprint != retired_ack:
-                    raise Conflict("ACK changed")
-                return self.status()
-            batch = self.inflight
-            stale = False
-            if not batch or batch["batch_id"] != data["batch_id"]:
-                batch = self.retired.get(data["batch_id"])
-                stale = batch is not None
-            if not batch:
-                raise Conflict("Unknown batch")
-            if batch.get("_invalidated"):
-                raise Conflict("Batch invalidated by palette migration; reconnect")
-            results = data["results"]
-            operations = batch["operations"]
-            if len(results) != len(operations) or any(r not in ("ok", "skipped", "conflict") for r in results):
-                raise ValueError("One ok/skipped/conflict result required for every operation")
-            touched = []
-            for op, result in zip(operations, results):
-                p = tuple(op["pos"])
-                touched.append(p)
-                if stale:
-                    if result == "ok":
-                        if op.get("op") == "set":
-                            # Old set may still be in the world; force reconvergence
-                            # against the latest desired without rewriting acknowledged
-                            # from the retired batch payload.
-                            self.forced.add(p)
-                        elif op.get("op") == "release":
-                            # World already cleared this cell; drop ownership so a
-                            # recreated desired position can emit a fresh set.
-                            self.acknowledged.pop(p, None)
-                    continue
-                if result == "ok":
-                    if op["op"] == "release":
-                        self.acknowledged.pop(p, None)
-                    else:
-                        self.acknowledged[p] = op["block"]
-                    self.metrics["applied"] += 1
-                    self.blocked.discard(p)
-                    self.forced.discard(p)
-                elif result == "skipped":
-                    self.skipped += 1
-                    self.blocked.add(p)
-                else:
-                    self.conflicts[p] = "Location unavailable or block placement failed"
-                    self.blocked.add(p)
-            self.last_ack = (data["batch_id"], fingerprint)
-            if stale:
-                self.retired.pop(data["batch_id"], None)
-                self.retired_acks[data["batch_id"]] = fingerprint
-                self._trim_retired()
-            else:
-                self.inflight = None
-            # Normal / late ACK: local queue update only — no full desired scan.
-            self.update_positions(touched)
-            self.persist()
+            record = {
+                "type": "batch_ack",
+                "batch_id": txn["batch_id"],
+                "session_id": txn["session_id"],
+                "revision": txn["revision"],
+                "bind_generation": txn["bind_generation"],
+                "results": txn["results"],
+                "fingerprint": txn["fingerprint"],
+                "stale": txn["stale"],
+            }
+            durable = self._append_durable_transaction(record)
+            apply_txn = {
+                **txn,
+                "lsn": durable["lsn"],
+            }
+            self._apply_ack_transaction(apply_txn)
+            self._mark_applied(durable["lsn"])
+            self._wal_seen[("batch_ack", txn["batch_id"])] = business_fingerprint(durable)
+            self._maybe_checkpoint()
             return self.status()
 
     def ack_next(self, data):

@@ -18,6 +18,8 @@ _MOVEFILE_REPLACE_EXISTING = 0x1
 _MOVEFILE_WRITE_THROUGH = 0x8
 
 WAL_RECORD_TYPES = frozenset({"batch_issued", "batch_ack", "undo_applied", "checkpoint"})
+CHECKPOINT_TX_INTERVAL = 128
+CHECKPOINT_WAL_BYTES = 16 * 1024 * 1024
 
 
 class PersistenceError(OSError):
@@ -42,7 +44,7 @@ def replace_snapshot_file(source, destination):
 def _fsync_directory(path: Path):
     if os.name == "nt":
         return
-    directory = os.open(path.parent, os.O_RDONLY)
+    directory = os.open(Path(path).parent, os.O_RDONLY)
     try:
         os.fsync(directory)
     finally:
@@ -59,10 +61,7 @@ def load_snapshot(path: Path) -> dict:
 
 
 def write_snapshot(path: Path, value: dict) -> dict:
-    """Atomically write a format-1 snapshot with .bak backup.
-
-    Returns timing/byte metrics for the caller to merge into Engine metrics.
-    """
+    """Atomically write a format-1 snapshot with .bak backup."""
     path = Path(path)
     started = time.perf_counter()
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -84,8 +83,6 @@ def write_snapshot(path: Path, value: dict) -> dict:
             shutil.copyfileobj(source, target)
             target.flush()
             os.fsync(target.fileno())
-            backup_bytes = target.tell() if hasattr(target, "tell") else path.stat().st_size
-        # Prefer measured size from primary when tell is unreliable after copy.
         backup_bytes = path.stat().st_size
         replace_snapshot_file(backup_temporary, backup)
         backup_ms = (time.perf_counter() - backup_started) * 1000.0
@@ -108,16 +105,49 @@ def record_checksum(body: dict) -> str:
     return hashlib.sha256(encoded).hexdigest()
 
 
+def business_fingerprint(record: dict) -> str:
+    """Stable fingerprint of business payload (excludes lsn/checksum)."""
+    body = {
+        key: value
+        for key, value in record.items()
+        if key not in ("lsn", "checksum")
+    }
+    return record_checksum(body)
+
+
+def _validate_record_fields(record: dict):
+    kind = record.get("type")
+    if kind not in WAL_RECORD_TYPES:
+        raise PersistenceError(f"Unsupported WAL record type: {kind}")
+    if kind == "batch_issued":
+        if not isinstance(record.get("batch_id"), str) or not record["batch_id"]:
+            raise PersistenceError("batch_issued requires batch_id")
+        if not isinstance(record.get("operations"), list):
+            raise PersistenceError("batch_issued requires operations list")
+        if "session_id" not in record or "revision" not in record:
+            raise PersistenceError("batch_issued requires session_id and revision")
+    elif kind == "batch_ack":
+        if not isinstance(record.get("batch_id"), str) or not record["batch_id"]:
+            raise PersistenceError("batch_ack requires batch_id")
+        if not isinstance(record.get("results"), list):
+            raise PersistenceError("batch_ack requires results list")
+    elif kind == "undo_applied":
+        if not isinstance(record.get("undo_id"), str) or not record["undo_id"]:
+            raise PersistenceError("undo_applied requires undo_id")
+
+
 class Persistence:
     """Snapshot + WAL store next to a core-state.json path."""
 
-    def __init__(self, state_path: Path | None):
+    def __init__(self, state_path: Path | None, repair: bool = True):
         self.state_path = Path(state_path) if state_path else None
         self.wal_path = (
             self.state_path.with_name("core-runtime.wal") if self.state_path else None
         )
         self.checkpoint_lsn = 0
         self.next_lsn = 1
+        self.valid_end_offset = 0
+        self.append_blocked = False
         self.metrics = {
             "snapshot_bytes": 0,
             "snapshot_ms": 0.0,
@@ -129,13 +159,129 @@ class Persistence:
             "wal_calls": 0,
         }
         self.last = {}
-        if self.wal_path and self.wal_path.exists():
-            self._scan_wal_lsn()
+        if self.wal_path and self.wal_path.exists() and repair:
+            self.repair_wal_tail()
 
-    def _scan_wal_lsn(self):
+    def wal_size(self) -> int:
+        if not self.wal_path or not self.wal_path.exists():
+            return 0
+        return self.wal_path.stat().st_size
+
+    def _scan_records(
+        self,
+        raw: bytes,
+        after_lsn: int = 0,
+        strict: bool = True,
+        allow_any_start: bool = False,
+    ):
+        """Parse WAL bytes. Returns (records, valid_end_offset, torn_tail).
+
+        Mid-file corruption raises PersistenceError when strict=True.
+        After compaction the first retained LSN may be > 1; use allow_any_start
+        for full-file repair scans. Replay/read uses after_lsn continuity.
+        """
+        records = []
+        offset = 0
+        expected_lsn = None if allow_any_start else after_lsn + 1
+        seen_lsn = {}
+        length = len(raw)
+        while offset < length:
+            nl = raw.find(b"\n", offset)
+            if nl < 0:
+                # Trailing incomplete record (no newline).
+                return records, offset, True
+            line_bytes = raw[offset:nl]
+            line_end = nl + 1
+            if not line_bytes.strip():
+                offset = line_end
+                continue
+            try:
+                text = line_bytes.decode("utf-8")
+                record = json.loads(text)
+            except (UnicodeDecodeError, json.JSONDecodeError) as error:
+                # If nothing follows this bad line, treat as torn/corrupt tail.
+                if line_end >= length or not raw[line_end:].strip():
+                    return records, offset, True
+                if strict:
+                    raise PersistenceError(
+                        f"WAL mid-file corruption at offset {offset}: {error}"
+                    ) from error
+                return records, offset, True
+            if not isinstance(record, dict) or "lsn" not in record or "type" not in record:
+                if line_end >= length or not raw[line_end:].strip():
+                    return records, offset, True
+                if strict:
+                    raise PersistenceError(f"WAL invalid record at offset {offset}")
+                return records, offset, True
+            checksum = record.get("checksum")
+            body = {key: value for key, value in record.items() if key != "checksum"}
+            if checksum != record_checksum(body):
+                if line_end >= length or not raw[line_end:].strip():
+                    return records, offset, True
+                if strict:
+                    raise PersistenceError(f"WAL checksum mismatch at offset {offset}")
+                return records, offset, True
+            try:
+                _validate_record_fields(record)
+            except PersistenceError:
+                if line_end >= length or not raw[line_end:].strip():
+                    return records, offset, True
+                raise
+            lsn = int(record["lsn"])
+            if lsn <= after_lsn:
+                offset = line_end
+                continue
+            if lsn in seen_lsn:
+                prev = seen_lsn[lsn]
+                if business_fingerprint(prev) != business_fingerprint(record):
+                    raise PersistenceError(
+                        f"WAL duplicate LSN {lsn} with conflicting content"
+                    )
+                # Identical duplicate — skip but advance offset.
+                offset = line_end
+                continue
+            if expected_lsn is None:
+                expected_lsn = lsn
+            elif strict and lsn != expected_lsn:
+                raise PersistenceError(
+                    f"WAL LSN gap: expected {expected_lsn}, got {lsn} at offset {offset}"
+                )
+            seen_lsn[lsn] = record
+            records.append(record)
+            expected_lsn = lsn + 1
+            offset = line_end
+        return records, offset, False
+
+    def repair_wal_tail(self):
+        """Truncate incomplete trailing record; refuse mid-file corruption."""
+        if not self.wal_path or not self.wal_path.exists():
+            self.valid_end_offset = 0
+            self.next_lsn = max(self.next_lsn, self.checkpoint_lsn + 1)
+            return
+        raw = self.wal_path.read_bytes()
+        if not raw:
+            self.valid_end_offset = 0
+            self.next_lsn = max(self.next_lsn, self.checkpoint_lsn + 1)
+            return
+        # Full-file repair: first retained LSN may be >1 after compaction.
+        records, valid_end, torn = self._scan_records(
+            raw, after_lsn=0, strict=True, allow_any_start=True
+        )
+        size = len(raw)
+        if size > valid_end:
+            logging.warning(
+                "Truncating torn WAL tail in %s from %s to %s bytes",
+                self.wal_path, size, valid_end,
+            )
+            with self.wal_path.open("r+b") as stream:
+                stream.truncate(valid_end)
+                stream.flush()
+                os.fsync(stream.fileno())
+            _fsync_directory(self.wal_path)
+        self.valid_end_offset = valid_end
         last = self.checkpoint_lsn
-        for record in self.read_transactions(after_lsn=0, include_corrupt_stop=True):
-            last = max(last, int(record.get("lsn", 0)))
+        if records:
+            last = max(last, int(records[-1]["lsn"]))
         self.next_lsn = last + 1
 
     def load_snapshot(self) -> dict:
@@ -144,6 +290,8 @@ class Persistence:
         value = load_snapshot(self.state_path)
         self.checkpoint_lsn = int(value.get("checkpoint_lsn", 0))
         self.next_lsn = max(self.next_lsn, self.checkpoint_lsn + 1)
+        if self.wal_path and self.wal_path.exists():
+            self.repair_wal_tail()
         return value
 
     def write_snapshot(self, value: dict) -> dict:
@@ -178,15 +326,13 @@ class Persistence:
         """Append one JSONL WAL record. Assigns lsn if missing."""
         if not self.wal_path:
             raise PersistenceError("No WAL path configured")
+        if self.append_blocked:
+            raise PersistenceError("WAL append blocked after unverified write failure")
         started = time.perf_counter()
         body = dict(record)
-        record_type = body.get("type")
-        if record_type not in WAL_RECORD_TYPES:
-            raise ValueError(f"Unsupported WAL record type: {record_type}")
+        _validate_record_fields(body)
         if "lsn" in body:
             lsn = int(body["lsn"])
-            if lsn < self.next_lsn:
-                raise PersistenceError(f"WAL LSN {lsn} is not after {self.next_lsn - 1}")
             if lsn != self.next_lsn:
                 raise PersistenceError(f"WAL LSN gap: expected {self.next_lsn}, got {lsn}")
         else:
@@ -196,68 +342,80 @@ class Persistence:
         body["checksum"] = record_checksum(checksum_body)
         line = json.dumps(body, ensure_ascii=False, allow_nan=False, separators=(",", ":")) + "\n"
         encoded = line.encode("utf-8")
+
+        created = not self.wal_path.exists()
         self.wal_path.parent.mkdir(parents=True, exist_ok=True)
-        with self.wal_path.open("ab") as stream:
-            stream.write(encoded)
-            stream.flush()
-            os.fsync(stream.fileno())
+        if created:
+            _fsync_directory(self.wal_path)
+        # Ensure torn tail is repaired before append.
+        if self.wal_path.exists():
+            self.repair_wal_tail()
+        pre_len = self.wal_path.stat().st_size if self.wal_path.exists() else 0
+        wrote = False
+        try:
+            with self.wal_path.open("ab") as stream:
+                stream.write(encoded)
+                wrote = True
+                stream.flush()
+                os.fsync(stream.fileno())
+        except Exception:
+            if wrote:
+                try:
+                    with self.wal_path.open("r+b") as stream:
+                        stream.truncate(pre_len)
+                        stream.flush()
+                        try:
+                            os.fsync(stream.fileno())
+                        except OSError:
+                            pass
+                    if self.wal_path.stat().st_size != pre_len:
+                        self.append_blocked = True
+                except OSError:
+                    self.append_blocked = True
+            raise
         self.next_lsn = lsn + 1
+        self.valid_end_offset = pre_len + len(encoded)
         elapsed_ms = (time.perf_counter() - started) * 1000.0
         self.metrics["wal_bytes"] += len(encoded)
         self.metrics["wal_ms"] = round(self.metrics["wal_ms"] + elapsed_ms, 3)
         self.metrics["wal_calls"] += 1
-        self.last = {"wal_bytes": len(encoded), "wal_ms": round(elapsed_ms, 3), "lsn": lsn}
+        self.last = {
+            "wal_bytes": len(encoded),
+            "wal_ms": round(elapsed_ms, 3),
+            "lsn": lsn,
+            "persist_bytes": len(encoded),
+            "persist_ms": round(elapsed_ms, 3),
+        }
         return body
 
-    def read_transactions(self, after_lsn: int = 0, include_corrupt_stop: bool = True):
-        """Yield valid WAL records with lsn > after_lsn. Stops at torn/corrupt tail."""
+    def read_transactions(self, after_lsn: int = 0, strict: bool = True):
+        """Yield valid WAL records with lsn > after_lsn."""
         if not self.wal_path or not self.wal_path.exists():
             return
-        with self.wal_path.open("rb") as stream:
-            raw = stream.read()
+        raw = self.wal_path.read_bytes()
         if not raw:
             return
-        text = raw.decode("utf-8", errors="replace")
-        lines = text.split("\n")
-        # If file does not end with newline, last fragment is a torn write.
-        if not text.endswith("\n"):
-            lines = lines[:-1]
+        records, valid_end, torn = self._scan_records(raw, after_lsn=after_lsn, strict=strict)
+        if torn and valid_end < len(raw):
             logging.warning("Ignoring torn WAL tail in %s", self.wal_path)
-        for line in lines:
-            if not line.strip():
-                continue
-            try:
-                record = json.loads(line)
-            except json.JSONDecodeError:
-                logging.warning("Stopping WAL replay at corrupt line in %s", self.wal_path)
-                if include_corrupt_stop:
-                    return
-                raise
-            if not isinstance(record, dict) or "lsn" not in record or "type" not in record:
-                logging.warning("Stopping WAL replay at invalid record in %s", self.wal_path)
-                return
-            checksum = record.get("checksum")
-            body = {key: value for key, value in record.items() if key != "checksum"}
-            if checksum != record_checksum(body):
-                logging.warning("Stopping WAL replay at checksum mismatch in %s", self.wal_path)
-                return
-            if int(record["lsn"]) <= after_lsn:
-                continue
+        for record in records:
             yield record
 
     def replay_transactions(self, after_lsn: int, handler, seen=None):
-        """Replay records after after_lsn. handler(record) -> None.
-
-        Duplicate detection uses (type, batch_id|undo_id|lsn) when present.
-        """
-        seen = seen if seen is not None else set()
+        """Replay records after after_lsn. handler(record) -> None."""
+        seen = seen if seen is not None else {}
         applied = []
-        for record in self.read_transactions(after_lsn=after_lsn):
+        for record in self.read_transactions(after_lsn=after_lsn, strict=True):
             key = self._idempotency_key(record)
+            fingerprint = business_fingerprint(record)
             if key in seen:
+                if seen[key] != fingerprint:
+                    raise PersistenceError(
+                        f"WAL idempotent key {key} reused with different content"
+                    )
                 continue
             handler(record)
-            seen.add(key)
+            seen[key] = fingerprint
             applied.append(record)
         return applied
 
@@ -270,14 +428,27 @@ class Persistence:
             return (kind, record["undo_id"])
         return (kind, record.get("lsn"))
 
-    def checkpoint(self, snapshot_value: dict, up_to_lsn: int | None = None) -> dict:
-        """Write snapshot with checkpoint_lsn, then compact WAL through that LSN.
-
-        If snapshot write fails, WAL is left untouched.
-        """
+    def checkpoint(
+        self,
+        snapshot_value: dict,
+        up_to_lsn: int | None = None,
+        last_applied_lsn: int | None = None,
+    ) -> dict:
+        """Write snapshot with checkpoint_lsn, then compact WAL through that LSN."""
         if up_to_lsn is None:
             up_to_lsn = self.next_lsn - 1
-        up_to_lsn = max(0, int(up_to_lsn))
+        up_to_lsn = int(up_to_lsn)
+        if last_applied_lsn is None:
+            last_applied_lsn = up_to_lsn
+        last_applied_lsn = int(last_applied_lsn)
+        if up_to_lsn < self.checkpoint_lsn:
+            raise PersistenceError(
+                f"Checkpoint LSN {up_to_lsn} is before current checkpoint {self.checkpoint_lsn}"
+            )
+        if up_to_lsn > last_applied_lsn:
+            raise PersistenceError(
+                f"Checkpoint LSN {up_to_lsn} exceeds last applied LSN {last_applied_lsn}"
+            )
         value = dict(snapshot_value)
         value["checkpoint_lsn"] = up_to_lsn
         stats = self.write_snapshot(value)
@@ -286,12 +457,7 @@ class Persistence:
         return stats
 
     def compact_wal(self, up_to_lsn: int):
-        """Drop WAL records with lsn <= up_to_lsn after a durable snapshot.
-
-        Refuses to compact past the LSN stored in the primary snapshot, and
-        never deletes a range still required by the .bak checkpoint_lsn when
-        present.
-        """
+        """Drop WAL records with lsn <= retain floor after a durable snapshot."""
         if not self.wal_path or not self.state_path:
             return
         up_to_lsn = int(up_to_lsn)
@@ -312,8 +478,8 @@ class Persistence:
                 bak_lsn = int(load_snapshot(bak).get("checkpoint_lsn", 0))
             except (OSError, ValueError, json.JSONDecodeError, TypeError):
                 bak_lsn = 0
-        retain_after = min(primary_lsn, bak_lsn)
-        keep = list(self.read_transactions(after_lsn=retain_after))
+        retain_after = min(primary_lsn, bak_lsn, up_to_lsn)
+        keep = list(self.read_transactions(after_lsn=retain_after, strict=True))
         temporary = self.wal_path.with_suffix(self.wal_path.suffix + ".tmp")
         with temporary.open("wb") as stream:
             for record in keep:
@@ -325,3 +491,4 @@ class Persistence:
         _fsync_directory(self.wal_path)
         self.checkpoint_lsn = max(self.checkpoint_lsn, retain_after)
         self.next_lsn = max(self.next_lsn, (keep[-1]["lsn"] + 1) if keep else retain_after + 1)
+        self.valid_end_offset = self.wal_path.stat().st_size if self.wal_path.exists() else 0

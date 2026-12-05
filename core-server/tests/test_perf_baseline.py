@@ -20,6 +20,8 @@ def metric_snapshot(engine):
     keys = (
         "requeue_ms", "requeue_calls", "queue_update_ms", "queue_update_calls",
         "persist_ms", "persist_calls", "persist_bytes",
+        "snapshot_bytes", "snapshot_calls", "backup_bytes",
+        "wal_bytes", "wal_calls", "wal_ms",
     )
     return {key: engine.metrics.get(key, 0) for key in keys}
 
@@ -76,6 +78,13 @@ class PerfBaselineTests(unittest.TestCase):
                 self.assertEqual(engine.metrics.get("requeue_calls", 0), rebuilds_before_drain)
                 self.assertGreater(delta.get("queue_update_calls", 0), 0)
                 self.assertLessEqual(delta.get("requeue_calls", 0), 0)
+                # Accept goals (not guarantees): full snapshots ≪ batch count; wall much lower than 2.2.1.
+                self.assertLessEqual(
+                    delta.get("snapshot_calls", 0),
+                    20,
+                    f"expected ≤20 full snapshots during {count} ACK drain, got {delta.get('snapshot_calls')}",
+                )
+                self.assertGreater(delta.get("wal_calls", 0), 0)
                 rows.append({
                     "n": count,
                     "batches": batches,
@@ -87,6 +96,11 @@ class PerfBaselineTests(unittest.TestCase):
                     "persist_ms": round(delta.get("persist_ms", 0), 3),
                     "persist_calls": int(delta.get("persist_calls", 0)),
                     "persist_bytes": int(delta.get("persist_bytes", 0)),
+                    "snapshot_bytes": int(delta.get("snapshot_bytes", 0)),
+                    "snapshot_calls": int(delta.get("snapshot_calls", 0)),
+                    "backup_bytes": int(delta.get("backup_bytes", 0)),
+                    "wal_bytes": int(delta.get("wal_bytes", 0)),
+                    "wal_calls": int(delta.get("wal_calls", 0)),
                 })
 
         # Optional larger scales when SU2MC_PERF_LARGE=1 (sample only).
@@ -125,22 +139,24 @@ class PerfBaselineTests(unittest.TestCase):
         out_path.write_text(json.dumps(rows, indent=2), encoding="utf-8")
         self.assertTrue(out_path.is_file())
 
-        # Explicit capture only — never rewrite the frozen Phase 2.2.1 doc from unittest.
+        # Explicit capture only — never rewrite frozen baselines from default unittest.
         if os.environ.get("SU2MC_PERF_WRITE_DOCS") == "1":
-            report = Path(__file__).resolve().parents[2] / "docs" / "phase222-queue-baseline.md"
+            report = Path(__file__).resolve().parents[2] / "docs" / "phase223-wal-baseline.md"
             lines = [
-                "# Phase 2.2.2 incremental queue baseline\n\n",
-                "Synthetic bind + full ACK drain after incremental dispatch queue. "
-                "Compared against frozen Phase 2.2.1 numbers in `phase22-perf-baseline.md`.\n\n",
-                "| N | batches | wall_ms | requeue_ms | requeue_calls | queue_update_ms | "
-                "queue_update_calls | persist_ms | persist_calls | persist_bytes |\n",
-                "|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|\n",
+                "# Phase 2.2.3b Batch/ACK WAL baseline\n\n",
+                "Synthetic bind + full ACK drain with production `batch_issued` / `batch_ack` WAL. "
+                "`persist_bytes` here is snapshot+backup+wal (not apples-to-apples with Phase 2.2.1 "
+                "full-snapshot-only `persist_bytes`). Prefer `snapshot_bytes` / `wal_bytes` deltas.\n\n",
+                "| N | batches | wall_ms | requeue_ms | queue_update_ms | snapshot_calls | "
+                "snapshot_bytes | wal_calls | wal_bytes | persist_ms | persist_bytes |\n",
+                "|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|\n",
             ]
             for row in rows:
                 lines.append(
                     f"| {row['n']:,} | {row['batches']} | {row['wall_ms']} | {row['requeue_ms']} | "
-                    f"{row['requeue_calls']} | {row['queue_update_ms']} | {row['queue_update_calls']} | "
-                    f"{row['persist_ms']} | {row['persist_calls']} | {row['persist_bytes']:,} |\n"
+                    f"{row['queue_update_ms']} | {row.get('snapshot_calls', 0)} | "
+                    f"{row.get('snapshot_bytes', 0):,} | {row.get('wal_calls', 0)} | "
+                    f"{row.get('wal_bytes', 0):,} | {row['persist_ms']} | {row['persist_bytes']:,} |\n"
                 )
             lines.append(
                 "\nDefault unittest writes `.su2mc/perf-baseline-latest.json` only. "

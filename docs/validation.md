@@ -1,9 +1,16 @@
+## 最新状态（2026-12-05 · Phase 2.2.3b Batch/ACK WAL）
+
+- WAL 硬化：torn tail 截断后才追加；write/flush/fsync 失败回滚到 `pre_len`；严格 LSN 连续与内容指纹；`checkpoint` 必须在 `[checkpoint_lsn, last_applied_lsn]`；compact 不越过 primary/bak/调用方上限。
+- 生产路径：`batch()`/`ack()` 先写 `batch_issued`/`batch_ack` WAL 再改内存；正常 ACK 不再每次全量快照；周期检查点每 128 条或 WAL≥16MiB；Scene/Bind 强制检查点；启动从快照 + WAL 重放恢复（bak 先重放再写 primary）。
+- MC：`undoReconcilePending` 在 quarantine/terminal 后仍阻断 `/v1/batch`，仅 Core 确认或显式 discard 清除。
+- 指标：`snapshot_bytes` / `backup_bytes` / `wal_bytes`；`persist_bytes`=三者之和（与 2.2.1 全量快照口径不可直接对比）。基准见 `docs/phase223-wal-baseline.md`（`SU2MC_PERF_WRITE_DOCS=1` 刷新）。
+
 ## 最新状态（2026-12-05 · Phase 2.2.3a 持久化基础）
 
-- 可靠性：`batch()` 仅在快照持久化成功后暴露 inflight；失败回滚队列；未确认撤销（含 `payloadSendTerminal`）禁止 `applyTick`/`/v1/batch`。
+- 可靠性：`batch()` 仅在持久化成功后暴露 inflight；失败回滚队列；未确认撤销（含 `payloadSendTerminal`）禁止 `applyTick`/`/v1/batch`。
 - 语义：`remaining`=未派发，`status.queued`/`inflight`/`pending=queued+inflight`。
-- 模块：新增 `persistence.py`（format-1 快照原子写 + `.bak`；`core-runtime.wal` 追加/重放/校验和/损坏尾部；检查点后才 compact，且不越过 `.bak` LSN）。生产 Batch/ACK 仍走全量快照（2.2.3b 再迁 WAL）。
-- 指标：`snapshot_*` / `backup_*` / `wal_*`；本阶段不以 wall-time 大幅下降为验收目标。
+- 模块：`persistence.py`（format-1 快照 + `.bak` + `core-runtime.wal`）。2.2.3b 已将生产 Batch/ACK 迁到 WAL。
+- 指标：`snapshot_*` / `backup_*` / `wal_*`。
 
 ## 最新状态（2026-12-05 · Phase 2.2.2 增量差异队列）
 

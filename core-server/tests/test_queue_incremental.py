@@ -63,8 +63,9 @@ def seed_scene(engine, positions, block=BLOCK_A):
 class IncrementalQueueTests(unittest.TestCase):
     def test_normal_ack_matches_rebuild_oracle(self):
         with tempfile.TemporaryDirectory() as tmp:
-            incremental = bind_engine(Path(tmp) / "inc.json")
-            oracle = bind_engine(Path(tmp) / "oracle.json")
+            # Separate dirs: both would otherwise share core-runtime.wal via with_name().
+            incremental = bind_engine(Path(tmp) / "inc" / "core-state.json")
+            oracle = bind_engine(Path(tmp) / "oracle" / "core-state.json")
             positions = [(i, 80, i % 3) for i in range(1200)]
             seed_scene(incremental, positions)
             seed_scene(oracle, positions)
@@ -103,8 +104,8 @@ class IncrementalQueueTests(unittest.TestCase):
     def test_mixed_results_late_ack_undo_and_restore(self):
         rng = random.Random(222)
         with tempfile.TemporaryDirectory() as tmp:
-            path_inc = Path(tmp) / "inc.json"
-            path_oracle = Path(tmp) / "oracle.json"
+            path_inc = Path(tmp) / "inc" / "core-state.json"
+            path_oracle = Path(tmp) / "oracle" / "core-state.json"
             incremental = bind_engine(path_inc)
             oracle = bind_engine(path_oracle)
             # Spread across chunks for ordering checks.
@@ -190,6 +191,8 @@ class IncrementalQueueTests(unittest.TestCase):
                             oracle.retired[batch["batch_id"]] = retired
                             oracle.inflight = None
                             incremental.update_positions([tuple(op["pos"]) for op in ops])
+                            # Fold retire into snapshot like scene does so WAL replay won't revive inflight.
+                            incremental._durable_checkpoint()
                             oracle.requeue()
                             continue
                         incremental.ack(payload)
@@ -210,7 +213,7 @@ class IncrementalQueueTests(unittest.TestCase):
                 assert_queues_equal(self, incremental, oracle, f"step {step} kind={kind}")
 
             # Restart restore must match full rebuild oracle.
-            incremental.persist()
+            incremental._durable_checkpoint()
             restored = Engine(state_path=path_inc)
             oracle.requeue()
             assert_queues_equal(self, restored, oracle, "restore")

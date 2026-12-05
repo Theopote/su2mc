@@ -1268,6 +1268,17 @@ public final class PanelGameTest implements FabricClientGameTest {
                     check(payloadParts.get()==partsBefore,"permanent reject tick resent payload part");
                     check(partsField.get(distant[0])==null,"permanent reject tick recreated payload");
                     check(batchHits.get()==batchesBefore,"undo terminal still requested /v1/batch");
+                    // Quarantine clears undoNotice but must keep undoReconcilePending blocking /v1/batch.
+                    var quarantine=com.su2mc.SyncBridge.class.getDeclaredMethod("quarantineUndoNotice",String.class);
+                    quarantine.setAccessible(true);
+                    quarantine.invoke(distant[0],"gametest-quarantine");
+                    check(noticeField.get(distant[0])==null,"quarantine did not clear undoNotice");
+                    var pendingField=com.su2mc.SyncBridge.class.getDeclaredField("undoReconcilePending");
+                    pendingField.setAccessible(true);
+                    check((boolean)pendingField.get(distant[0]),"quarantine cleared undoReconcilePending");
+                    int batchesAfterQuarantine=batchHits.get();
+                    distant[0].tick(server);
+                    check(batchHits.get()==batchesAfterQuarantine,"quarantined undo still requested /v1/batch");
                     distant[0].stop(server);
                 });
             } finally { peer.stop(0); }
