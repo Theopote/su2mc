@@ -125,7 +125,7 @@ public final class BatchRecovery {
 
         Map<String, JsonObject> latest = new LinkedHashMap<>();
         for (JsonObject row : rows) {
-            if (!row.has("type") || !row.has("index") || !row.has("batch_id") || !row.has("session_id"))
+            if (!row.has("type") || !row.has("batch_id") || !row.has("session_id"))
                 throw new IllegalArgumentException("WAL row missing required fields");
             String batchId = row.get("batch_id").getAsString();
             String sessionId = row.get("session_id").getAsString();
@@ -133,10 +133,14 @@ public final class BatchRecovery {
                 return new WalMerge(true, "WAL batch_id mismatch", 0, 0);
             if (pendingSession != null && !pendingSession.equals(sessionId))
                 return new WalMerge(true, "WAL session_id mismatch", 0, 0);
+            String type = row.get("type").getAsString();
+            // Phase 2.3b transaction markers — identity only, no op_states merge.
+            if ("batch_begin".equals(type) || "batch_commit".equals(type)) continue;
+            if (!row.has("index"))
+                throw new IllegalArgumentException("WAL row missing index for type " + type);
             int index = row.get("index").getAsInt();
             if (index < 0 || index >= opCount)
                 throw new IllegalArgumentException("WAL index out of range: " + index);
-            String type = row.get("type").getAsString();
             if (!"prepare".equals(type) && !"result".equals(type))
                 throw new IllegalArgumentException("Unknown WAL type: " + type);
             if ("prepare".equals(type)) {

@@ -6,8 +6,9 @@ import java.util.LinkedHashMap;
 import java.util.Map;
 
 /**
- * Optional Minecraft-side timing histogram for Phase 2.3a baselines.
+ * Optional Minecraft-side timing histogram for Phase 2.3 baselines.
  * Disabled by default; enable via {@link #enable()} or {@code SU2MC_MC_PERF=1}.
+ * P95/P99 use a bounded ring of the last {@link #SAMPLE_CAP} samples; avg/max cover all samples.
  */
 public final class McPerfStats {
     private static final int SAMPLE_CAP = 1024;
@@ -19,8 +20,16 @@ public final class McPerfStats {
     public static final String RESULT_WAL = "result_wal_ms";
     public static final String UNDO_LOG = "undo_log_ms";
     public static final String OWNED_SORT = "owned_sort_ms";
-    public static final String OWNED_ENCODE = "owned_encode_ms";
+    /** JSON object construction for owned entries (not full state string encode). */
+    public static final String OWNED_JSON_BUILD = "owned_json_build_ms";
+    /** Alias for older call sites / report keys. */
+    @Deprecated
+    public static final String OWNED_ENCODE = OWNED_JSON_BUILD;
+    public static final String STATE_JSON_ENCODE = "state_json_encode_ms";
+    public static final String STATE_FILE_WRITE = "state_file_write_ms";
+    public static final String STATE_REPLACE = "state_replace_ms";
     public static final String STATE_WRITE = "state_write_ms";
+    public static final String OWNED_CHECKPOINT = "owned_checkpoint_ms";
     public static final String ACK_RTT = "ack_rtt_ms";
 
     private boolean enabled = "1".equals(System.getenv("SU2MC_MC_PERF"))
@@ -28,6 +37,7 @@ public final class McPerfStats {
     private final Map<String, Metric> metrics = new LinkedHashMap<>();
     private long stateWriteBytes;
     private long stateWriteCalls;
+    private long fullOwnedSnapshots;
     private long prepareWalCalls;
     private long resultWalCalls;
     private long undoForceCalls;
@@ -44,6 +54,7 @@ public final class McPerfStats {
         metrics.clear();
         stateWriteBytes = 0;
         stateWriteCalls = 0;
+        fullOwnedSnapshots = 0;
         prepareWalCalls = 0;
         resultWalCalls = 0;
         undoForceCalls = 0;
@@ -69,6 +80,10 @@ public final class McPerfStats {
         stateWriteBytes += Math.max(0, bytes);
     }
 
+    public void addFullOwnedSnapshot() {
+        if (enabled) fullOwnedSnapshots++;
+    }
+
     public void addPrepareWalCall() { if (enabled) prepareWalCalls++; }
     public void addResultWalCall() { if (enabled) resultWalCalls++; }
     public void addUndoForceCall() { if (enabled) undoForceCalls++; }
@@ -90,17 +105,20 @@ public final class McPerfStats {
     }
 
     public long stateWriteCalls() { return stateWriteCalls; }
+    public long fullOwnedSnapshots() { return fullOwnedSnapshots; }
     public long chunkWaitTicks() { return chunkWaitTicks; }
     public long blocksApplied() { return blocksApplied; }
 
     public JsonObject snapshot() {
         JsonObject out = new JsonObject();
         out.addProperty("enabled", enabled);
+        out.addProperty("percentile_sample_cap", SAMPLE_CAP);
         for (var entry : metrics.entrySet()) {
             out.add(entry.getKey(), entry.getValue().toJson());
         }
         out.addProperty("state_write_bytes", stateWriteBytes);
         out.addProperty("state_write_calls", stateWriteCalls);
+        out.addProperty("full_owned_snapshots", fullOwnedSnapshots);
         out.addProperty("prepare_wal_calls", prepareWalCalls);
         out.addProperty("result_wal_calls", resultWalCalls);
         out.addProperty("undo_force_calls", undoForceCalls);
@@ -141,6 +159,7 @@ public final class McPerfStats {
             o.addProperty("max", round3(max));
             o.addProperty("p95", round3(percentile(0.95)));
             o.addProperty("p99", round3(percentile(0.99)));
+            o.addProperty("percentile_window", sampleCount);
             return o;
         }
 

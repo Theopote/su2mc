@@ -217,6 +217,10 @@ public final class PanelGameTest implements FabricClientGameTest {
                     Files.delete(invalidTarget);
                     Files.deleteIfExists(journal);
                     Files.deleteIfExists(undoDir.resolve("su2mc-undo.jsonl"));
+                    Files.deleteIfExists(undoDir.resolve("su2mc-owned.json"));
+                    Files.deleteIfExists(undoDir.resolve("su2mc-owned.json.bak"));
+                    Files.deleteIfExists(undoDir.resolve("su2mc-owned.json.tmp"));
+                    Files.deleteIfExists(undoDir.resolve("su2mc-batch.jsonl"));
                     Files.deleteIfExists(undoState);
                     Files.delete(undoDir);
                     level.setBlockState(edited,net.minecraft.block.Blocks.AIR.getDefaultState(),3);
@@ -379,6 +383,58 @@ public final class PanelGameTest implements FabricClientGameTest {
                     } catch(IllegalArgumentException expected) {
                         check(expected.getMessage().contains("before_"),"strict prepare WAL did not require before_air");
                     }
+                    // Phase 2.3b: batch_begin/commit markers merge as no-ops; owned deltas reconstruct map.
+                    var markers=java.util.List.of(
+                            com.google.gson.JsonParser.parseString("{\"type\":\"batch_begin\",\"batch_id\":\"b1\",\"session_id\":\"s1\",\"revision\":1,\"operations\":[]}").getAsJsonObject(),
+                            com.google.gson.JsonParser.parseString("{\"type\":\"result\",\"batch_id\":\"b1\",\"session_id\":\"s1\",\"index\":0,\"state\":\"APPLIED\",\"result\":\"ok\",\"owned_set\":\"minecraft:white_concrete\",\"pos\":[1,2,3]}").getAsJsonObject(),
+                            com.google.gson.JsonParser.parseString("{\"type\":\"batch_commit\",\"batch_id\":\"b1\",\"session_id\":\"s1\",\"revision\":1}").getAsJsonObject());
+                    var markMerge=com.su2mc.BatchRecovery.mergeWalIntoPending(walPending,markers);
+                    check(!markMerge.identityMismatch,"batch_begin/commit should not identity-mismatch");
+                    Path incDir=Files.createTempDirectory("su2mc-inc-");
+                    Path incState=incDir.resolve("su2mc-state.json");
+                    var incBridge=new com.su2mc.SyncBridge();
+                    for(String name:new String[]{"server","level","session","worldId","anchor","stateFile","worldLoaded","connected"}) {
+                        var f=com.su2mc.SyncBridge.class.getDeclaredField(name); f.setAccessible(true);
+                        f.set(incBridge,switch(name){
+                            case "server"->server; case "level"->level; case "session"->"inc-session";
+                            case "worldId"->"inc-world"; case "anchor"->pos; case "stateFile"->incState;
+                            default->true;
+                        });
+                    }
+                    var incCp=com.su2mc.SyncBridge.class.getDeclaredField("ownedCheckpoint"); incCp.setAccessible(true);
+                    incCp.set(incBridge,new com.su2mc.OwnedCheckpoint(incState));
+                    var applyOwned=com.su2mc.SyncBridge.class.getDeclaredMethod("applyOwnedDeltasFromWal",java.util.List.class); applyOwned.setAccessible(true);
+                    applyOwned.invoke(incBridge,markers);
+                    check(((java.util.Map<?,?>)ownedField.get(incBridge)).containsKey(new net.minecraft.util.math.BlockPos(1,2,3)),"owned_set delta was not applied");
+                    // Lean state: acceptBatch must not embed full owned array in su2mc-state.json.
+                    var incPos=pos.add(12,2,0);
+                    level.setBlockState(incPos,net.minecraft.block.Blocks.AIR.getDefaultState(),3);
+                    var incOp=new com.google.gson.JsonObject();
+                    var incCoords=new com.google.gson.JsonArray(); incCoords.add(incPos.getX()); incCoords.add(incPos.getY()); incCoords.add(incPos.getZ());
+                    incOp.add("pos",incCoords); incOp.addProperty("op","set"); incOp.addProperty("block","minecraft:orange_concrete");
+                    var incBatch=new com.google.gson.JsonObject();
+                    incBatch.addProperty("type","batch"); incBatch.addProperty("session_id","inc-session");
+                    incBatch.addProperty("batch_id","inc-batch"); incBatch.addProperty("revision",1);
+                    var incOps=new com.google.gson.JsonArray(); incOps.add(incOp); incBatch.add("operations",incOps);
+                    var acceptInc=com.su2mc.SyncBridge.class.getDeclaredMethod("acceptBatch",com.google.gson.JsonObject.class); acceptInc.setAccessible(true);
+                    check((boolean)acceptInc.invoke(incBridge,incBatch),"incremental acceptBatch failed");
+                    check(Files.isRegularFile(incState),"lean state missing after batch_begin");
+                    var lean=com.google.gson.JsonParser.parseString(Files.readString(incState)).getAsJsonObject();
+                    check(!lean.has("owned") || !lean.get("owned").isJsonArray() || lean.getAsJsonArray("owned").isEmpty(),"routine state still embeds full owned");
+                    check(lean.has("owned_checkpoint_lsn"),"lean state missing owned_checkpoint_lsn");
+                    check(Files.isRegularFile(incDir.resolve("su2mc-batch.jsonl")),"batch_begin WAL missing");
+                    String walText=Files.readString(incDir.resolve("su2mc-batch.jsonl"));
+                    check(walText.contains("\"type\":\"batch_begin\""),"batch_begin row missing from WAL");
+                    // Result WAL failure must not ACK: force pendingResultWal path via pause after apply.
+                    var incApply=com.su2mc.SyncBridge.class.getDeclaredMethod("applyTick"); incApply.setAccessible(true);
+                    var incAck=com.su2mc.SyncBridge.class.getDeclaredField("ack"); incAck.setAccessible(true);
+                    for(int i=0;i<64 && incAck.get(incBridge)==null;i++) incApply.invoke(incBridge);
+                    check(incAck.get(incBridge)!=null,"incremental batch did not reach ACK");
+                    check(level.getBlockState(incPos).isOf(net.minecraft.block.Blocks.ORANGE_CONCRETE),"incremental apply did not place block");
+                    // Checkpoint + restart reconstruction via OwnedCheckpoint file.
+                    var forceCp=com.su2mc.SyncBridge.class.getDeclaredMethod("maybeOwnedCheckpoint",boolean.class); forceCp.setAccessible(true);
+                    forceCp.invoke(incBridge,true);
+                    check(Files.isRegularFile(incDir.resolve("su2mc-owned.json")),"owned checkpoint missing after force");
                     // Production lifecycle: active batch must never enter ownership recovery cleanup.
                     var lifeBridge=new com.su2mc.SyncBridge();
                     var lifeLevel=com.su2mc.SyncBridge.class.getDeclaredField("level"); lifeLevel.setAccessible(true); lifeLevel.set(lifeBridge,level);
@@ -1491,16 +1547,25 @@ public final class PanelGameTest implements FabricClientGameTest {
             c.runOnClient(mc->{check(!SyncPanelOverlay.isOpen(),"escape did not close sidebar"); check(mc.options.pauseOnLostFocus,"focus pause setting not restored"); check(mc.mouse.isCursorLocked(),"cursor not restored");check(mc.currentScreen==null,"escape leaked to pause menu");});
             input.releaseKey(InputUtil.GLFW_KEY_ESCAPE); c.waitTick();
             c.runOnClient(mc->check(mc.currentScreen==null,"escape release opened pause menu"));
-            // Phase 2.3a: synthetic batch baseline (S1 + PREPARED recheck; larger via env).
+            // Phase 2.3: Fast Drain baseline (S1 + PREPARED; larger via env).
+            final net.minecraft.util.math.BlockPos[] perfOrigin = {null};
             world.getServer().runOnServer(server -> {
                 try {
                     var player = server.getPlayerManager().getPlayerList().getFirst();
-                    var origin = player.getBlockPos().withY(Math.max(player.getBlockPos().getY(), 80));
-                    McPerfBaseline.run(server, origin);
+                    perfOrigin[0] = player.getBlockPos().withY(Math.max(player.getBlockPos().getY(), 80));
+                    McPerfBaseline.run(server, perfOrigin[0]);
                 } catch (Exception e) {
                     throw new RuntimeException(e);
                 }
             });
+            // Real Tick sample must pace via waitTick on the GameTest thread.
+            if ("1".equals(System.getenv("SU2MC_MC_PERF")) || "1".equals(System.getenv("SU2MC_MC_PERF_LARGE"))) {
+                try {
+                    McPerfBaseline.runRealTickSample(c, world, perfOrigin[0].withY(perfOrigin[0].getY() + 14), 1000);
+                } catch (Exception e) {
+                    throw new RuntimeException(e);
+                }
+            }
             world.getServer().runOnServer(server->check(
                     server.getPlayerManager().getPlayerList().getFirst().changeGameMode(net.minecraft.world.GameMode.SURVIVAL),
                     "could not enter survival mode"));

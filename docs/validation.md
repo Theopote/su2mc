@@ -1,3 +1,10 @@
+## 最新状态（2026-12-05 · Phase 2.3b 所有权增量持久化）
+
+- 热路径：`su2mc-state.json` 不再嵌入完整 `owned`；Batch WAL 增加 `batch_begin` / `batch_commit`，`result` 携带 `owned_set`/`owned_remove`；周期性 `su2mc-owned.json` 检查点（128 批或 16 MiB）。
+- 基准纠正：S6 真实 `undoImport`/`undoTick`；S5 仅计量材质替换；Fast Drain / Real Tick 分模式；统计字节仅在 perf 开启时用 `Files.size`。
+- 目标：常规批次完整 owned 快照 **0** 次；10k 累计持久化写入量较 2.3a 降 ≥80%（含 WAL）。同步 `force` 保留 → 异步写盘 **2.3c**。
+- 报告：`docs/phase23b-mc-baseline.md`；ACK 默认 10k/100k 不变。
+
 ## 最新状态（2026-12-05 · Phase 2.3a Minecraft 客户端性能基准）
 
 - Core 2.2 专项收口；Dirty Chunk / Mesh 级材质缓存继续延后。
@@ -5,7 +12,7 @@
 - `SU2MC_MC_PERF=1`：S2 10k、S5 材质替换、S6 撤销子集、S4 近距未加载（`chunk_wait_ticks`）；默认 CI 仅 S1 + PREPARED 复查。
 - 实测：1k tick max ≈12.5 ms、10k ≈20 ms ≫ 2 ms；10k `state_write_bytes` ≈25 MiB（全量 owned）；未加载相对已加载有 chunk wait。
 - T08：`PREPARED` 执行前复查区块加载，未加载则等待且不重写 prepare WAL。
-- T12：**下一阶段 2.3b = 所有权增量持久化**；有序异步写盘 → 2.3c。
+- T12：进入 2.3b 所有权增量持久化；有序异步写盘 → 2.3c。
 - 报告：`docs/phase23a-mc-baseline.md`；ACK 默认 10k/100k 不变。
 
 ## 最新状态（2026-12-05 · Phase 2.2.4c 缓存安全 + Large 评估）

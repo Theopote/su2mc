@@ -5,7 +5,10 @@ import com.google.gson.JsonArray;
 import com.google.gson.JsonObject;
 import com.google.gson.JsonPrimitive;
 import com.su2mc.SyncBridge;
+import net.fabricmc.fabric.api.client.gametest.v1.context.ClientGameTestContext;
+import net.fabricmc.fabric.api.client.gametest.v1.context.TestSingleplayerContext;
 import net.minecraft.block.Blocks;
+import net.minecraft.registry.Registries;
 import net.minecraft.server.MinecraftServer;
 import net.minecraft.server.world.ServerWorld;
 import net.minecraft.util.math.BlockPos;
@@ -19,10 +22,16 @@ import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.UUID;
 
 /**
- * Phase 2.3a synthetic batch benchmarks. Default CI runs S1 (~1k). Larger scenes
- * require {@code SU2MC_MC_PERF=1} / {@code SU2MC_MC_PERF_LARGE=1}.
+ * Phase 2.3 synthetic batch benchmarks.
+ * Default CI: S1 Fast Drain (~1k) + PREPARED recheck.
+ * {@code SU2MC_MC_PERF=1} adds 10k / material / real undo / nearby unloaded / Real Tick 1k.
+ * {@code SU2MC_MC_PERF_LARGE=1} adds 100k / distant / larger undo.
+ *
+ * <p>{@code blocks_per_second} under {@code mode=fast_drain} is synthetic throughput
+ * (tight applyTick loop), not in-game generation speed.
  */
 final class McPerfBaseline {
     private McPerfBaseline() {}
@@ -32,6 +41,7 @@ final class McPerfBaseline {
                 || "1".equals(System.getenv("SU2MC_MC_PERF_LARGE"));
         boolean large = "1".equals(System.getenv("SU2MC_MC_PERF_LARGE"));
         Map<String, JsonObject> rows = new LinkedHashMap<>();
+        UUID playerId = server.getPlayerManager().getPlayerList().getFirst().getUuid();
 
         rows.put("S1_1k_loaded", drainScene(server, anchor, 1000, "S1", false, true, true));
         assertMetric(rows.get("S1_1k_loaded"));
@@ -39,24 +49,134 @@ final class McPerfBaseline {
         runPreparedChunkRecheck(server, anchor);
 
         if (perf) {
-            // Keep large grids centered on the player so the harness can preload chunks.
             rows.put("S2_10k_loaded", drainScene(server, anchor.withY(anchor.getY() + 2), 10_000, "S2", false, true, true));
             rows.put("S5_material_replace", materialReplace(server, anchor.withY(anchor.getY() + 4), 1000));
-            rows.put("S6_undo_subset", drainScene(server, anchor.withY(anchor.getY() + 6), 512, "S6", false, true, true));
-            // T06: modest unloaded region (no preload) vs S1 preloaded — chunk_wait_ticks.
-            rows.put("S4_nearby_unloaded", drainScene(server, anchor.add(128, 0, 128), 256, "S4n", true, true, false));
+            rows.put("S6_undo_subset", undoScene(server, anchor.withY(anchor.getY() + 6), 512, playerId, "S6"));
+            // Cold nearby: no preload; force-load via driveUntilAck so chunk_wait_ticks > 0.
+            rows.put("S4_nearby_unloaded", drainScene(server, anchor.add(48, 2, 48), 64, "S4n", false, true, false));
         }
         if (large) {
             rows.put("S3_100k_loaded", drainScene(server, anchor.withY(anchor.getY() + 8), 100_000, "S3", false, true, true));
             rows.put("S4_distant_chunks", drainScene(server, anchor.add(512, 0, 512), 2048, "S4", true, true, false));
+            rows.put("S6_undo_large", undoScene(server, anchor.withY(anchor.getY() + 12), 2048, playerId, "S6L"));
         }
 
-        Path repoRoot = Path.of("").toAbsolutePath();
-        // GameTest cwd is typically .su2mc/panel-gametest — walk up to the repo root.
-        while (repoRoot != null && !Files.isRegularFile(repoRoot.resolve("docs").resolve("validation.md"))) {
-            repoRoot = repoRoot.getParent();
+        writeReport(rows, "phase23a-mc-baseline.md");
+    }
+
+    /**
+     * Real Tick sample: one applyTick per client waitTick. Must run on the GameTest thread
+     * (not inside a nested runOnServer Fast Drain loop).
+     */
+    static JsonObject runRealTickSample(ClientGameTestContext c, TestSingleplayerContext world, BlockPos origin, int count)
+            throws Exception {
+        Path dir = Files.createTempDirectory("su2mc-mcperf-RT-");
+        List<BlockPos> positions = grid(origin, count);
+        SyncBridge[] bridgeHolder = new SyncBridge[1];
+        ServerWorld[] levelHolder = new ServerWorld[1];
+        world.getServer().runOnServer(server -> {
+            try {
+                ServerWorld level = server.getOverworld();
+                levelHolder[0] = level;
+                SyncBridge bridge = newBridge(server, level, origin, dir);
+                preloadChunks(level, positions);
+                bridge.enablePerfStats();
+                bridge.resetPerfStats();
+                bridge.perfStats().markWallStart();
+                bridgeHolder[0] = bridge;
+            } catch (Exception e) { throw new RuntimeException(e); }
+        });
+        SyncBridge bridge = bridgeHolder[0];
+        ServerWorld level = levelHolder[0];
+        Method accept = SyncBridge.class.getDeclaredMethod("acceptBatch", JsonObject.class);
+        accept.setAccessible(true);
+        Method applyTick = SyncBridge.class.getDeclaredMethod("applyTick");
+        applyTick.setAccessible(true);
+        Field ackField = SyncBridge.class.getDeclaredField("ack");
+        ackField.setAccessible(true);
+        Field pausedField = SyncBridge.class.getDeclaredField("paused");
+        pausedField.setAccessible(true);
+
+        int batchSize = 512;
+        int batchId = 0;
+        int[] realTicks = {0};
+        long wallStart = System.nanoTime();
+        for (int offset = 0; offset < positions.size(); ) {
+            int end = Math.min(positions.size(), offset + batchSize);
+            final int acceptId = batchId++;
+            final List<BlockPos> slice = positions.subList(offset, end);
+            Boolean accepted = world.getServer().computeOnServer(s -> {
+                try {
+                    return (Boolean) accept.invoke(bridge, syntheticBatch("perf-RT-" + acceptId, slice, "minecraft:white_concrete"));
+                } catch (Exception e) { throw new RuntimeException(e); }
+            });
+            if (!Boolean.TRUE.equals(accepted))
+                throw new AssertionError("Real Tick acceptBatch failed");
+            for (int guard = 0; guard < 20_000; guard++) {
+                Object ack = world.getServer().computeOnServer(s -> {
+                    try { return ackField.get(bridge); }
+                    catch (Exception e) { throw new RuntimeException(e); }
+                });
+                if (ack != null) break;
+                Boolean paused = world.getServer().computeOnServer(s -> {
+                    try { return (Boolean) pausedField.get(bridge); }
+                    catch (Exception e) { throw new RuntimeException(e); }
+                });
+                if (Boolean.TRUE.equals(paused))
+                    throw new AssertionError("bridge paused during real-tick drain: " + bridge.status());
+                world.getServer().runOnServer(s -> {
+                    try { applyTick.invoke(bridge); }
+                    catch (Exception e) { throw new RuntimeException(e); }
+                });
+                c.waitTick();
+                realTicks[0]++;
+            }
+            Boolean hasAck = world.getServer().computeOnServer(s -> {
+                try { return ackField.get(bridge) != null; }
+                catch (Exception e) { throw new RuntimeException(e); }
+            });
+            if (!Boolean.TRUE.equals(hasAck))
+                throw new AssertionError("Real Tick timed out waiting for ack");
+            world.getServer().runOnServer(s -> {
+                try { clearAck(bridge); }
+                catch (Exception e) { throw new RuntimeException(e); }
+            });
+            offset = end;
         }
-        if (repoRoot == null) repoRoot = Path.of("").toAbsolutePath();
+        double wallSec = (System.nanoTime() - wallStart) / 1_000_000_000.0;
+        final int tickCount = realTicks[0];
+        final double wallSeconds = wallSec;
+        JsonObject[] snapHolder = new JsonObject[1];
+        world.getServer().runOnServer(s -> {
+            try {
+                JsonObject snap = bridge.perfSnapshot();
+                snap.addProperty("scene", "RT1k");
+                snap.addProperty("target_blocks", count);
+                snap.addProperty("mode", "real_tick");
+                snap.addProperty("real_tick_count", tickCount);
+                snap.addProperty("blocks_per_real_second", wallSeconds > 0 ? Math.round(count / wallSeconds * 1000.0) / 1000.0 : 0.0);
+                snap.addProperty("note", "apply_tick_ms is apply-path cost only, not full server MSPT");
+                for (BlockPos p : positions) {
+                    if (level.isChunkLoaded(p)) level.setBlockState(p, Blocks.AIR.getDefaultState(), 3);
+                }
+                snapHolder[0] = snap;
+            } catch (Exception e) { throw new RuntimeException(e); }
+        });
+        JsonObject snap = snapHolder[0];
+        Path repoRoot = findRepoRoot();
+        Path latest = repoRoot.resolve(".su2mc").resolve("mc-baseline-latest.json");
+        JsonObject report = new JsonObject();
+        if (Files.isRegularFile(latest)) {
+            report = com.google.gson.JsonParser.parseString(Files.readString(latest)).getAsJsonObject();
+        }
+        report.add("RT_1k_real_tick", snap);
+        Files.createDirectories(latest.getParent());
+        Files.writeString(latest, new GsonBuilder().setPrettyPrinting().create().toJson(report), StandardCharsets.UTF_8);
+        return snap;
+    }
+
+    private static void writeReport(Map<String, JsonObject> rows, String docName) throws Exception {
+        Path repoRoot = findRepoRoot();
         Path outDir = repoRoot.resolve(".su2mc");
         Files.createDirectories(outDir);
         JsonObject report = new JsonObject();
@@ -64,13 +184,22 @@ final class McPerfBaseline {
         Files.writeString(outDir.resolve("mc-baseline-latest.json"),
                 new GsonBuilder().setPrettyPrinting().create().toJson(report), StandardCharsets.UTF_8);
         if ("1".equals(System.getenv("SU2MC_MC_PERF_WRITE_DOCS"))) {
-            writeDocs(repoRoot.resolve("docs").resolve("phase23a-mc-baseline.md"), report);
+            writeDocs(repoRoot.resolve("docs").resolve(docName), report);
+            // phase23b-mc-baseline.md is maintained as the old/new comparison narrative; do not clobber.
         }
     }
 
+    private static Path findRepoRoot() {
+        Path repoRoot = Path.of("").toAbsolutePath();
+        while (repoRoot != null && !Files.isRegularFile(repoRoot.resolve("docs").resolve("validation.md"))) {
+            repoRoot = repoRoot.getParent();
+        }
+        return repoRoot != null ? repoRoot : Path.of("").toAbsolutePath();
+    }
+
     private static void assertMetric(JsonObject sample) {
-        if (sample.get("state_write_calls").getAsLong() < 2)
-            throw new AssertionError("expected >=2 state writes per scene (prepare+clear)");
+        if (sample.get("state_write_calls").getAsLong() < 1)
+            throw new AssertionError("expected >=1 state writes per scene");
         if (!sample.has("apply_tick_ms"))
             throw new AssertionError("missing apply_tick_ms");
     }
@@ -104,6 +233,7 @@ final class McPerfBaseline {
         snap.addProperty("target_blocks", count);
         snap.addProperty("distant", distant);
         snap.addProperty("preloaded", preload);
+        snap.addProperty("mode", "fast_drain");
         if (cleanup) {
             for (BlockPos p : positions) {
                 if (level.isChunkLoaded(p)) level.setBlockState(p, Blocks.AIR.getDefaultState(), 3);
@@ -112,18 +242,15 @@ final class McPerfBaseline {
         return snap;
     }
 
+    /** Seed then recolor; perf stats cover recolor only. */
     private static JsonObject materialReplace(MinecraftServer server, BlockPos origin, int count) throws Exception {
         ServerWorld level = server.getOverworld();
         Path dir = Files.createTempDirectory("su2mc-mcperf-S5-");
         SyncBridge bridge = newBridge(server, level, origin, dir);
         List<BlockPos> positions = grid(origin, count);
         preloadChunks(level, positions);
-        bridge.enablePerfStats();
-        bridge.resetPerfStats();
-        bridge.perfStats().markWallStart();
         Method accept = SyncBridge.class.getDeclaredMethod("acceptBatch", JsonObject.class);
         accept.setAccessible(true);
-        // validateBatch caps at 512 ops — seed then recolor in the same sized chunks.
         int batchSize = 512;
         int batchId = 0;
         for (int offset = 0; offset < positions.size(); ) {
@@ -133,6 +260,16 @@ final class McPerfBaseline {
                 throw new AssertionError("S5 seed acceptBatch failed at offset " + offset);
             driveUntilAck(bridge, server, 8_000);
             clearAck(bridge);
+            batchId++;
+            offset = end;
+        }
+        bridge.enablePerfStats();
+        bridge.resetPerfStats();
+        bridge.perfStats().markWallStart();
+        batchId = 0;
+        for (int offset = 0; offset < positions.size(); ) {
+            int end = Math.min(positions.size(), offset + batchSize);
+            List<BlockPos> slice = positions.subList(offset, end);
             if (!(boolean) accept.invoke(bridge, syntheticBatch("perf-S5-recolor-" + batchId, slice, "minecraft:orange_concrete")))
                 throw new AssertionError("S5 recolor acceptBatch failed at offset " + offset);
             driveUntilAck(bridge, server, 8_000);
@@ -140,13 +277,96 @@ final class McPerfBaseline {
             batchId++;
             offset = end;
         }
+        @SuppressWarnings("unchecked")
+        Map<BlockPos, String> owned = (Map<BlockPos, String>) field(bridge, "owned");
+        for (BlockPos p : positions) {
+            if (!level.getBlockState(p).isOf(Blocks.ORANGE_CONCRETE))
+                throw new AssertionError("S5 world block not orange at " + p);
+            if (!"minecraft:orange_concrete".equals(owned.get(p)))
+                throw new AssertionError("S5 owned not orange at " + p);
+        }
         JsonObject snap = bridge.perfSnapshot();
         snap.addProperty("scene", "S5");
         snap.addProperty("target_blocks", count);
+        snap.addProperty("mode", "fast_drain");
+        snap.addProperty("measured", "material_replace_only");
         for (BlockPos p : positions) {
             if (level.isChunkLoaded(p)) level.setBlockState(p, Blocks.AIR.getDefaultState(), 3);
         }
         return snap;
+    }
+
+    /** Build via production path, reset perf, then real undoImport/undoTick. */
+    private static JsonObject undoScene(MinecraftServer server, BlockPos origin, int count, UUID playerId, String label)
+            throws Exception {
+        ServerWorld level = server.getOverworld();
+        Path dir = Files.createTempDirectory("su2mc-mcperf-" + label + "-");
+        SyncBridge bridge = newBridge(server, level, origin, dir);
+        List<BlockPos> positions = grid(origin, count);
+        preloadChunks(level, positions);
+        Method accept = SyncBridge.class.getDeclaredMethod("acceptBatch", JsonObject.class);
+        accept.setAccessible(true);
+        int batchSize = 512;
+        int batchId = 0;
+        for (int offset = 0; offset < positions.size(); ) {
+            int end = Math.min(positions.size(), offset + batchSize);
+            if (!(boolean) accept.invoke(bridge, syntheticBatch("perf-" + label + "-build-" + batchId++,
+                    positions.subList(offset, end), "minecraft:white_concrete")))
+                throw new AssertionError(label + " build acceptBatch failed");
+            driveUntilAck(bridge, server, 8_000);
+            clearAck(bridge);
+            offset = end;
+        }
+        @SuppressWarnings("unchecked")
+        Map<BlockPos, String> undoBlocks = (Map<BlockPos, String>) field(bridge, "undoBlocks");
+        if (undoBlocks.isEmpty())
+            throw new AssertionError(label + " undoBlocks empty after build");
+
+        bridge.enablePerfStats();
+        bridge.resetPerfStats();
+        bridge.perfStats().markWallStart();
+        bridge.undoImport(server, playerId);
+        Method undoTick = SyncBridge.class.getDeclaredMethod("undoTick");
+        undoTick.setAccessible(true);
+        Field undoRunning = SyncBridge.class.getDeclaredField("undoRunning");
+        undoRunning.setAccessible(true);
+        Field undoRequested = SyncBridge.class.getDeclaredField("undoRequested");
+        undoRequested.setAccessible(true);
+        for (int i = 0; i < 50_000; i++) {
+            undoTick.invoke(bridge);
+            if (!(boolean) undoRunning.get(bridge) && !(boolean) undoRequested.get(bridge)) break;
+            Object future = field(bridge, "importChunkFuture");
+            if (future instanceof java.util.concurrent.CompletableFuture<?> cf && !cf.isDone()) {
+                Object ticket = field(bridge, "importChunk");
+                if (ticket instanceof net.minecraft.util.math.ChunkPos chunk) level.getChunk(chunk.x, chunk.z);
+                level.getChunkManager().tick(() -> true, true);
+            }
+        }
+        if ((boolean) undoRunning.get(bridge) || (boolean) undoRequested.get(bridge))
+            throw new AssertionError(label + " undo timed out; status=" + bridge.status());
+
+        @SuppressWarnings("unchecked")
+        Map<BlockPos, String> owned = (Map<BlockPos, String>) field(bridge, "owned");
+        int stillOwned = 0;
+        for (BlockPos p : positions) {
+            if (owned.containsKey(p)) stillOwned++;
+            else if (level.isChunkLoaded(p) && !level.getBlockState(p).isAir()
+                    && Registries.BLOCK.getId(level.getBlockState(p).getBlock()).toString().equals("minecraft:white_concrete"))
+                throw new AssertionError(label + " white concrete left without owned at " + p);
+        }
+        JsonObject snap = bridge.perfSnapshot();
+        snap.addProperty("scene", label);
+        snap.addProperty("target_blocks", count);
+        snap.addProperty("mode", "fast_drain");
+        snap.addProperty("measured", "undo_only");
+        snap.addProperty("remaining_owned", stillOwned);
+        return snap;
+    }
+
+    private static Object field(SyncBridge bridge, String name) throws Exception {
+        Field f = SyncBridge.class.getDeclaredField(name);
+        f.setAccessible(true);
+        return f.get(bridge);
     }
 
     private static void runPreparedChunkRecheck(MinecraftServer server, BlockPos anchor) throws Exception {
@@ -178,11 +398,13 @@ final class McPerfBaseline {
         long walAfter = Files.exists(wal) ? Files.size(wal) : 0;
         if (walAfter > walBefore + 8)
             throw new AssertionError("PREPARED wait should not rewrite prepare WAL");
+        release.invoke(bridge);
     }
 
     private static SyncBridge newBridge(MinecraftServer server, ServerWorld level, BlockPos anchor, Path dir)
             throws Exception {
         SyncBridge bridge = new SyncBridge();
+        Path state = dir.resolve("su2mc-state.json");
         for (String name : new String[]{"server", "level", "session", "worldId", "anchor", "stateFile", "worldLoaded", "connected", "paused"}) {
             Field f = SyncBridge.class.getDeclaredField(name);
             f.setAccessible(true);
@@ -192,11 +414,14 @@ final class McPerfBaseline {
                 case "session" -> "mc-perf";
                 case "worldId" -> "mc-perf-world";
                 case "anchor" -> anchor;
-                case "stateFile" -> dir.resolve("su2mc-state.json");
+                case "stateFile" -> state;
                 case "worldLoaded", "connected" -> true;
                 default -> false;
             });
         }
+        Field cp = SyncBridge.class.getDeclaredField("ownedCheckpoint");
+        cp.setAccessible(true);
+        cp.set(bridge, new com.su2mc.OwnedCheckpoint(state));
         return bridge;
     }
 
@@ -214,7 +439,6 @@ final class McPerfBaseline {
         return out;
     }
 
-    /** Test-only: force-load target chunks so optional 10k/100k baselines stay deterministic. */
     private static void preloadChunks(ServerWorld level, List<BlockPos> positions) {
         java.util.HashSet<Long> seen = new java.util.HashSet<>();
         for (BlockPos p : positions) {
@@ -269,26 +493,26 @@ final class McPerfBaseline {
                 throw new AssertionError("batch cleared without ack; status=" + bridge.status());
             applyTick.invoke(bridge);
             Object future = futureField.get(bridge);
+            Object ticket = importChunkField.get(bridge);
+            // Fast Drain: force-generate the ticketed chunk so GameTest does not wait on async load.
+            if (ticket instanceof net.minecraft.util.math.ChunkPos chunk && !level.getChunkManager().isChunkLoaded(chunk.x, chunk.z)) {
+                level.getChunk(chunk.x, chunk.z);
+            }
             if (future instanceof java.util.concurrent.CompletableFuture<?> cf && !cf.isDone()) {
-                // GameTest runOnServer cannot waitTick the full server loop; nudge the manager,
-                // then force-generate the ticketed chunk so ensureImportChunk can proceed.
-                for (int spin = 0; spin < 20 && !cf.isDone(); spin++) {
-                    level.getChunkManager().tick(() -> true, true);
-                    try { cf.get(1, java.util.concurrent.TimeUnit.MILLISECONDS); }
-                    catch (Exception ignored) { /* keep ticking */ }
-                }
-                if (!cf.isDone()) {
-                    Object ticket = importChunkField.get(bridge);
-                    if (ticket instanceof net.minecraft.util.math.ChunkPos chunk) {
-                        level.getChunk(chunk.x, chunk.z);
-                        level.getChunkManager().tick(() -> true, true);
-                    }
-                }
+                level.getChunkManager().tick(() -> true, true);
+                try { cf.get(5, java.util.concurrent.TimeUnit.MILLISECONDS); }
+                catch (Exception ignored) { /* keep ticking */ }
             } else {
                 level.getChunkManager().tick(() -> true, true);
             }
         }
-        throw new AssertionError("timed out waiting for batch ack");
+        String op0 = "?";
+        try {
+            Object batchObj = batchField.get(bridge);
+            if (batchObj instanceof JsonObject bo && bo.has("op_states") && bo.getAsJsonArray("op_states").size() > 0)
+                op0 = bo.getAsJsonArray("op_states").get(0).getAsString();
+        } catch (Exception ignored) { /* best-effort */ }
+        throw new AssertionError("timed out waiting for batch ack; status=" + bridge.status() + " op0=" + op0);
     }
 
     private static void clearAck(SyncBridge bridge) throws Exception {
@@ -305,15 +529,17 @@ final class McPerfBaseline {
 
     private static void writeDocs(Path report, JsonObject rows) throws Exception {
         StringBuilder md = new StringBuilder();
-        md.append("# Phase 2.3a Minecraft client performance baseline\n\n");
-        md.append("Synthetic batches through production `SyncBridge.acceptBatch` / `applyTick`.\n\n");
-        md.append("| scene | targets | wall_s | blocks/s | state_writes | state_bytes | tick_max_ms | tick_p95 | owned_encode_sum | prepare_wal_calls | chunk_waits |\n");
-        md.append("|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|\n");
+        md.append("# Minecraft client performance baseline (Phase 2.3)\n\n");
+        md.append("Fast Drain = tight `applyTick` loop (not in-game blocks/s). ");
+        md.append("Real Tick = one `applyTick` per client `waitTick`. ");
+        md.append("P95/P99 use the last ≤1024 samples; avg/max cover the full scene.\n\n");
+        md.append("| scene | mode | targets | wall_s | blocks/s | state_writes | state_bytes | tick_max | tick_p95 | tick_p99 | prepare_wal | result_wal | undo_force | chunk_waits |\n");
+        md.append("|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|\n");
         for (var e : rows.entrySet()) {
             JsonObject r = e.getValue().getAsJsonObject();
             JsonObject tick = r.has("apply_tick_ms") ? r.getAsJsonObject("apply_tick_ms") : new JsonObject();
-            JsonObject encode = r.has("owned_encode_ms") ? r.getAsJsonObject("owned_encode_ms") : new JsonObject();
             md.append("| ").append(e.getKey())
+                    .append(" | ").append(r.has("mode") ? r.get("mode").getAsString() : "fast_drain")
                     .append(" | ").append(r.has("target_blocks") ? r.get("target_blocks").getAsInt() : 0)
                     .append(" | ").append(r.has("wall_seconds") ? r.get("wall_seconds").getAsDouble() : 0)
                     .append(" | ").append(r.has("blocks_per_second") ? r.get("blocks_per_second").getAsDouble() : 0)
@@ -321,31 +547,17 @@ final class McPerfBaseline {
                     .append(" | ").append(r.has("state_write_bytes") ? r.get("state_write_bytes").getAsLong() : 0)
                     .append(" | ").append(tick.has("max") ? tick.get("max").getAsDouble() : 0)
                     .append(" | ").append(tick.has("p95") ? tick.get("p95").getAsDouble() : 0)
-                    .append(" | ").append(encode.has("sum") ? encode.get("sum").getAsDouble() : 0)
+                    .append(" | ").append(tick.has("p99") ? tick.get("p99").getAsDouble() : 0)
                     .append(" | ").append(r.has("prepare_wal_calls") ? r.get("prepare_wal_calls").getAsLong() : 0)
+                    .append(" | ").append(r.has("result_wal_calls") ? r.get("result_wal_calls").getAsLong() : 0)
+                    .append(" | ").append(r.has("undo_force_calls") ? r.get("undo_force_calls").getAsLong() : 0)
                     .append(" | ").append(r.has("chunk_wait_ticks") ? r.get("chunk_wait_ticks").getAsLong() : 0)
                     .append(" |\n");
         }
-        md.append("\n## Decision (T12)\n\n");
-        boolean tickOverBudget = false;
-        for (var e : rows.entrySet()) {
-            JsonObject r = e.getValue().getAsJsonObject();
-            if (r.has("apply_tick_ms") && r.getAsJsonObject("apply_tick_ms").has("max")
-                    && r.getAsJsonObject("apply_tick_ms").get("max").getAsDouble() > 2.0) {
-                tickOverBudget = true;
-                break;
-            }
-        }
-        if (tickOverBudget) {
-            md.append("Measured `apply_tick_ms` max exceeds the nominal 2 ms budget; ");
-            md.append("WAL/undo/state disk work is not interruptible. ");
-        }
-        md.append("Phase **2.3b** should implement ownership incremental persistence ");
-        md.append("(eliminate full `ownedJson` on every batch boundary). ");
-        md.append("Ordered async disk I/O remains Phase **2.3c**.\n\n");
-        md.append("Default CI runs S1 (~1k) + PREPARED chunk recheck. ");
-        md.append("`SU2MC_MC_PERF=1` adds 10k / material replace / undo subset / nearby unloaded (`chunk_wait_ticks`); ");
-        md.append("`SU2MC_MC_PERF_LARGE=1` adds 100k / far distant.\n");
+        md.append("\nIdeal scheduling upper bound (WAL_GROUP=64 × 20 TPS) ≈ 1280 ops/s if every tick completes a full group.\n\n");
+        md.append("## Decision\n\n");
+        md.append("Phase **2.3b**: ownership incremental persistence (0 full owned snapshots on routine batch boundaries). ");
+        md.append("Sync disk `force` retained; ordered async I/O → **2.3c**.\n");
         Files.createDirectories(report.getParent());
         Files.writeString(report, md.toString(), StandardCharsets.UTF_8);
     }
