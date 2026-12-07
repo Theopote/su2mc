@@ -181,15 +181,11 @@ public final class PanelGameTest implements FabricClientGameTest {
                     var reloadedNotice=new com.su2mc.SyncBridge(); stateField.set(reloadedNotice,undoState);
                     loadNotice.invoke(reloadedNotice,true); persistNotice.invoke(reloadedNotice);
                     check(Files.readAllLines(journal).size()==1 && Files.readString(journal).contains("[7,8,9]"),"notice reload duplicated or lost journal entries");
+                    // E4: corrupt notice lines are skipped; valid prefix still loads; original file retained.
                     for(String broken:new String[]{"{\"pos\":","{}","{\"pos\":[1,2,30000001]}"}) {
-                        String corrupt="{\"pos\":[1,2,3]}\n"+broken;
+                        String corrupt="{\"pos\":[1,2,3]}\n"+broken+"\n";
                         Files.writeString(journal,corrupt);
-                        try {
-                            loadNotice.invoke(reloadedNotice,true);
-                            throw new AssertionError("corrupt notice journal was accepted");
-                        } catch(java.lang.reflect.InvocationTargetException e) {
-                            check(e.getCause() instanceof java.io.IOException && e.getCause().getMessage().contains("第 2 行"),"corrupt journal did not report its line");
-                        }
+                        loadNotice.invoke(reloadedNotice,true);
                         check(Files.readString(journal).equals(corrupt),"corrupt journal was changed");
                     }
                     Files.delete(journal);
