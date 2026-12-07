@@ -20,4 +20,14 @@ auto2 = SU2MC::SyncJob.resolve_job(
 raise 'explicit automatic job leaked manual grant' if SU2MC::SyncJob.prepare_clear_revoked?(auto2)
 raise 'explicit automatic intent wrong' unless auto2[:intent] == :automatic
 
+# J-06: stale job generation is refreshed to the current generation.
+stale = SU2MC::SyncJob.resolve_job(
+  SU2MC::SyncJob.begin_job(:automatic, generation: 5),
+  SU2MC::SyncJob.begin_job(:manual_full, generation: 2)
+)
+raise 'stale generation not refreshed' unless stale[:generation] == 5
+raise 'stale intent should be preserved' unless stale[:intent] == :manual_full
+raise 'generation_current? false negative' unless SU2MC::SyncJob.generation_current?(stale, 5)
+raise 'generation_current? false positive' if SU2MC::SyncJob.generation_current?(stale, 4)
+
 puts 'ruby_sync_job_test: ok'

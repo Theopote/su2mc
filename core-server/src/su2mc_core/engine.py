@@ -374,7 +374,8 @@ class Engine:
         if not self.state_path:
             return
         if self.store.state_path != self.state_path:
-            self.store = Persistence(self.state_path)
+            # C-08: match restore/bind paths — never flip repair=True by default.
+            self.store = Persistence(self.state_path, repair=False)
         self.store.checkpoint_lsn = self.checkpoint_lsn
         self.store.next_lsn = max(self.store.next_lsn, self.last_applied_lsn + 1)
 
@@ -439,11 +440,12 @@ class Engine:
         return body
 
     def _durable_checkpoint(self, *, preserve_backup: bool = False, promote_bak: bool = False):
-        """Write snapshot at last_applied_lsn and compact. Optionally promote bak via second write."""
+        """Write snapshot at last_applied_lsn and compact. Optionally promote bak via copy."""
         self._write_full_snapshot(compact=True, preserve_backup=preserve_backup)
         if promote_bak and self.state_path:
-            # Second snapshot promotes .bak to the new scene/bind base, then compact can drop old WAL.
-            self._write_full_snapshot(compact=True, preserve_backup=False)
+            # C-16: promote bak by copying primary — avoid a second full encode/compact cycle.
+            self._sync_store()
+            self.store.promote_primary_to_bak()
 
     def _maybe_checkpoint(self):
         if not self.state_path:
@@ -769,7 +771,8 @@ class Engine:
                 })
             self._mark_applied(record["lsn"])
 
-        self.store.replay_transactions(self.checkpoint_lsn, handler, seen=self._wal_seen)
+        # C-11: idempotency ledger is local to one replay pass — not a process-lifetime cache.
+        self.store.replay_transactions(self.checkpoint_lsn, handler, seen={})
 
     def _apply_batch_issued_transaction(self, record):
         # C-04: never silently drop a different in-flight batch during WAL replay.
@@ -1267,9 +1270,11 @@ class Engine:
                     recomputed += 1
                 contribution_count += len(contributions[key])
                 if contribution_count > MAX_CONTRIBUTION_CELLS:
+                    # C-01: per-selection conversion cap (contribution cells). Split the
+                    # SketchUp selection into parts and sync multiple times for larger models.
                     raise ValueError(
                         f'Model contribution limit exceeded ({MAX_CONTRIBUTION_CELLS:,} cells); '
-                        'reduce the model or scale'
+                        'select a smaller group/component (or lower scale) and sync in parts'
                     )
             meshes = used_meshes
             # Pending hashes for used meshes only; committed on success below.
@@ -1553,7 +1558,6 @@ class Engine:
             # Durable first, then memory.
             self._apply_batch_issued_transaction(durable)
             self._mark_applied(durable["lsn"])
-            self._wal_seen[("batch_issued", batch_id)] = business_fingerprint(durable)
             return copy.deepcopy(self.inflight)
 
     def ack(self, data):
@@ -1581,7 +1585,6 @@ class Engine:
             }
             self._apply_ack_transaction(apply_txn)
             self._mark_applied(durable["lsn"])
-            self._wal_seen[("batch_ack", txn["batch_id"])] = business_fingerprint(durable)
             self._maybe_checkpoint()
             return self.status()
 

@@ -1,15 +1,21 @@
+## 最新状态（2026-12-07 · 第六轮复审跟进）
+
+- 已修：J-08 `clearAppendBlock` + `wal_append_blocked`；J-03 owned 主备双坏隔离并暂停；J-04/C-02 残留（不可解析行可 peek LSN 后按检查点跳过）；J-02 `HttpTimeout` 不再重试；J-07 队列满不再 sync force；C-08 `_sync_store(repair=False)`；C-10 拒绝死 WAL 类型写入；C-11 去掉进程内死账本写入；C-15 收据缓存 32；C-16 bak 提升改为拷贝；J-05 禁止混用 LSN/legacy 行；J-06 SyncJob generation 校验。
+- **定夺落地**：C-01 = 单次选中 **100 万 contribution cells**（超限拆选同步）；E4 = 撤销/通知日志损坏行**逐行跳过**（原文件保留并打日志）。
+- **E6**：本机 Windows 已跑通 `runPanelGameTest`（0.10.9 / 2.3c.2 异步排空）；CI 仍以 Linux xvfb game-test 为主，未加 Windows runner 门禁。
+
 ## 最新状态（2026-12-07 · Phase 2.3c.2 Batch 热路径异步）
 
 - D01–D05：`ActivePersistenceTask`、Worker Future 取消、独占 IO、`WalDisk` 截断、APPENDED force-fail 中止 connect。
 - D06：Core scene/bind 检查点失败进入 `RECOVERY_REQUIRED`，后续 `batch()` 拒绝。
 - D07–D10：`BatchPersistPhase`；PREPARE/RESULT/COMMIT 经 Worker；`WORLD_APPLY_READY` 重检；仅 `ACK_READY` 后发 ACK。
 - D11–D13：GameTest `drainPersistenceForTest`；T0–T3 时序指标；`SU2MC_MC_PERF` / `_LARGE` 基线说明。报告：`docs/phase23c2-batch-async.md`。版本 **0.10.9**。
-- **仍待用户定夺**：E4 撤销日志损坏 fail-stop vs 逐行跳过；C-01 目标方块总量上限口径与数值。
+- C-01 / E4 定夺见上文「第六轮复审跟进」。
 
 ## 最新状态（2026-12-07 · 第五轮复审跟进）
 
-- 已修（不代定 E4/C-01）：检查点下损坏 WAL 跳过校验（C-02）；bind/scene 检查点失败回滚 generation/revision（C-03）；重放拒绝覆盖不同 inflight（C-04）；primary 校验失败不提升 bak（C-05）；`append_blocked` 经成功 `repair_wal_tail` 清除并在 `status.wal_append_blocked` 暴露（C-06）；异会话 payload part(0) 报 Conflict 而非静默清空（C-07）；batch_ack 强制 session_id（C-09）；恢复路径不再硬编码 `core-state.json`（C-12）；part 校验 session 类型并把 undo check 放进锁内（C-13/C-14）。
-- **仍待用户定夺**：E4 撤销日志损坏 fail-stop vs 逐行跳过；C-01 目标方块总量上限口径与数值。
+- 已修：检查点下损坏 WAL 跳过校验（C-02）；bind/scene 检查点失败回滚 generation/revision（C-03）；重放拒绝覆盖不同 inflight（C-04）；primary 校验失败不提升 bak（C-05）；`append_blocked` 经成功 `repair_wal_tail` 清除并在 `status.wal_append_blocked` 暴露（C-06）；异会话 payload part(0) 报 Conflict 而非静默清空（C-07）；batch_ack 强制 session_id（C-09）；恢复路径不再硬编码 `core-state.json`（C-12）；part 校验 session 类型并把 undo check 放进锁内（C-13/C-14）。
+- C-01 / E4 其后在第六轮定夺落地。
 - applyTick 同步 FORCE 修复已随 `54011d2` 推送（Fast Drain 不再被 `forceInFlight` 卡住）。
 
 ## 最新状态（2026-12-07 · Phase 2.3c.1 异步持久化基础）

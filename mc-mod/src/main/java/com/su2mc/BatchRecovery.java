@@ -136,21 +136,44 @@ public final class BatchRecovery {
 
     /**
      * Parse WAL text lines. Blank lines ignored; a trailing incomplete JSON line is skipped
-     * (crash mid-write). Earlier corrupt lines throw.
+     * (crash mid-write). Earlier corrupt lines throw unless covered by {@code afterLsn} (J-04).
      */
     public static List<JsonObject> parseWalLines(List<String> lines) {
+        return parseWalLines(lines, 0L);
+    }
+
+    /**
+     * @param afterLsn checkpoint floor — unparsable mid-file lines whose peekable {@code lsn}
+     *                 is {@code <= afterLsn} are skipped (same policy as Core C-02 residual).
+     */
+    public static List<JsonObject> parseWalLines(List<String> lines, long afterLsn) {
         List<JsonObject> rows = new ArrayList<>();
         for (int i = 0; i < lines.size(); i++) {
             String line = lines.get(i);
             if (line == null || line.isBlank()) continue;
             try {
-                rows.add(JsonParser.parseString(line).getAsJsonObject());
+                JsonObject row = JsonParser.parseString(line).getAsJsonObject();
+                if (row.has("lsn") && row.get("lsn").getAsLong() <= afterLsn) continue;
+                rows.add(row);
             } catch (RuntimeException e) {
                 if (i == lines.size() - 1) continue; // truncated tail after crash
+                Long peeked = peekLsn(line);
+                if (peeked != null && peeked <= afterLsn) continue; // J-04: covered by checkpoint
                 throw new IllegalArgumentException("Corrupt batch WAL line " + (i + 1), e);
             }
         }
         return rows;
+    }
+
+    /** Best-effort LSN extract from a corrupt JSON line ({@code "lsn": N}). */
+    static Long peekLsn(String line) {
+        if (line == null) return null;
+        java.util.regex.Matcher matcher = java.util.regex.Pattern
+                .compile("\"lsn\"\\s*:\\s*(\\d+)")
+                .matcher(line);
+        if (!matcher.find()) return null;
+        try { return Long.parseLong(matcher.group(1)); }
+        catch (NumberFormatException e) { return null; }
     }
 
     /**
@@ -376,9 +399,18 @@ public final class BatchRecovery {
         Map<Integer, JsonObject> results = new LinkedHashMap<>();
         long lastLsn = -1;
         Integer lastEqualIndex = null;
+        // J-05: legacy pre-LSN groups are all-or-nothing — refuse mixed LSN / no-LSN rows.
+        boolean anyLsn = false;
+        boolean allLsn = true;
+        for (JsonObject row : group.rows) {
+            if (row.has("lsn")) anyLsn = true;
+            else allLsn = false;
+        }
+        if (anyLsn && !allLsn)
+            return "mixed LSN and legacy rows in committed group";
         for (JsonObject row : group.rows) {
             String type = row.has("type") ? row.get("type").getAsString() : "";
-            if (row.has("lsn")) {
+            if (allLsn && row.has("lsn")) {
                 long lsn = row.get("lsn").getAsLong();
                 if (lsn < lastLsn)
                     return "WAL LSN decreased within group";

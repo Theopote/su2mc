@@ -2,6 +2,12 @@
 
 Version **0.10.9**. Lands Round-24 lifecycle fixes (D01–D06) and Batch hot-path async (D07–D11). Checkpoint full async remains **2.3c.3**. Undo crash-window rewrite remains **2.3d**. E4 / C-01 user decisions stay open.
 
+## Round-6 follow-ups (Java append block)
+
+- After truncate failure, `PersistenceWorker.appendBlocked` refuses further `APPEND_BYTES`.
+- **Recovery**: `prepareWorld` calls `clearAppendBlock()` (rebind / world reload path). Lean state exposes `wal_append_blocked` when set.
+- Closing the world (`SyncBridge.stop`) still replaces the Worker and clears the latch.
+
 ## Lifecycle gate (D01–D06)
 
 | ID | Change |
@@ -45,12 +51,14 @@ Existing GameTest harness:
 | `SU2MC_MC_PERF_LARGE=1` | Optional 10k/100k contrast — **not** required on default CI |
 
 Document results under validation notes when re-running large tiers; do not gate merge on 100k.
+Default CI stays on smaller Fast Drain scenarios. Product cap for one SketchUp selection is
+**1,000,000 contribution cells** (`MAX_CONTRIBUTION_CELLS`); larger models sync in parts.
 
 ## Out of scope
 
 - Checkpoint / owned-compact full async → **2.3c.3**
 - Undo crash window rewrite → **2.3d**
-- E4 undo corrupt fail-stop vs skip; C-01 total block cap decision
+- ~~E4 / C-01~~ decided 2026-12-07: undo corrupt lines skip; C-01 = 1M contribution cells per selection
 
 ## Verification
 

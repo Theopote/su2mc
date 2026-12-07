@@ -276,6 +276,28 @@ class WalPersistenceTests(unittest.TestCase):
         self.store.repair_wal_tail()
         self.assertFalse(self.store.append_blocked)
 
+    def test_checkpoint_covered_unparseable_json_is_skipped(self):
+        """C-02 residual: mid-file JSON failure with peekable LSN under checkpoint is skipped."""
+        from su2mc_core.persistence import record_checksum
+
+        good = self.store.append_transaction(_issued("a"))
+        with self.store.wal_path.open("ab") as stream:
+            stream.write(f'{{"lsn": {good["lsn"]}, "type": "batch_issued", NOT_JSON\n'.encode("utf-8"))
+        above = {
+            "lsn": good["lsn"] + 1,
+            "type": "batch_issued",
+            "batch_id": "b",
+            "session_id": "s",
+            "revision": 1,
+            "operations": [],
+        }
+        above["checksum"] = record_checksum(above)
+        with self.store.wal_path.open("ab") as stream:
+            stream.write((json.dumps(above) + "\n").encode("utf-8"))
+        rows = list(self.store.read_transactions(after_lsn=good["lsn"]))
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0]["batch_id"], "b")
+
     def test_write_snapshot_skips_bak_promote_when_primary_corrupt(self):
         """C-05: corrupt primary must not overwrite a healthy bak."""
         bak = self.state.with_name(self.state.name + ".bak")

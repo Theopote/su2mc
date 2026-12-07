@@ -10,6 +10,7 @@ import hashlib
 import json
 import logging
 import os
+import re
 import shutil
 import time
 from pathlib import Path
@@ -17,9 +18,22 @@ from pathlib import Path
 _MOVEFILE_REPLACE_EXISTING = 0x1
 _MOVEFILE_WRITE_THROUGH = 0x8
 
-WAL_RECORD_TYPES = frozenset({"batch_issued", "batch_ack", "undo_applied", "checkpoint"})
+# Live types only (C-10). Legacy dead types may still appear in old WAL files.
+WAL_RECORD_TYPES = frozenset({"batch_issued", "batch_ack"})
+DEAD_WAL_RECORD_TYPES = frozenset({"undo_applied", "checkpoint"})
 CHECKPOINT_TX_INTERVAL = 128
 CHECKPOINT_WAL_BYTES = 16 * 1024 * 1024
+
+
+def peek_wal_lsn(text: str):
+    """Best-effort LSN extract from a corrupt JSON line (C-02 residual / J-04)."""
+    match = re.search(r'"lsn"\s*:\s*(\d+)', text)
+    if not match:
+        return None
+    try:
+        return int(match.group(1))
+    except ValueError:
+        return None
 
 
 class PersistenceError(OSError):
@@ -134,6 +148,9 @@ def business_fingerprint(record: dict) -> str:
 
 def _validate_record_fields(record: dict):
     kind = record.get("type")
+    # C-10: reject dead types on write/validate before the live allow-list check.
+    if kind in DEAD_WAL_RECORD_TYPES:
+        raise PersistenceError(f"Dead WAL record type rejected on write: {kind}")
     if kind not in WAL_RECORD_TYPES:
         raise PersistenceError(f"Unsupported WAL record type: {kind}")
     if kind == "batch_issued":
@@ -151,9 +168,6 @@ def _validate_record_fields(record: dict):
         # C-09: require session_id so replay session gates cannot be bypassed.
         if "session_id" not in record:
             raise PersistenceError("batch_ack requires session_id")
-    elif kind == "undo_applied":
-        if not isinstance(record.get("undo_id"), str) or not record["undo_id"]:
-            raise PersistenceError("undo_applied requires undo_id")
 
 
 class Persistence:
@@ -244,6 +258,15 @@ class Persistence:
                 text = line_bytes.decode("utf-8")
                 record = json.loads(text)
             except (UnicodeDecodeError, json.JSONDecodeError) as error:
+                # C-02 residual: if we can peek LSN and it is checkpoint-covered, skip.
+                try:
+                    peek_text = line_bytes.decode("utf-8", errors="replace")
+                except Exception:
+                    peek_text = ""
+                peeked = peek_wal_lsn(peek_text)
+                if peeked is not None and peeked <= after_lsn:
+                    offset = line_end
+                    continue
                 if at_eof:
                     # Complete line that fails to parse is corrupt, not torn.
                     # Incomplete UTF-8/JSON without newline already handled above;
@@ -274,6 +297,15 @@ class Persistence:
                 return records, offset, True
             # C-02: checkpoint-covered rows are obsolete — skip without checksum/field checks.
             if lsn <= after_lsn:
+                offset = line_end
+                continue
+            kind = record.get("type")
+            # C-10: legacy dead types — skip with warning; do not accept on new appends.
+            if kind in DEAD_WAL_RECORD_TYPES:
+                logging.warning(
+                    "Skipping dead WAL record type %s at lsn %s in %s",
+                    kind, lsn, self.wal_path,
+                )
                 offset = line_end
                 continue
             checksum = record.get("checksum")
@@ -383,6 +415,28 @@ class Persistence:
     def invalidate_lsn_cache(self):
         self._cached_primary_lsn = None
         self._cached_bak_lsn = None
+
+    def promote_primary_to_bak(self) -> None:
+        """C-16: copy validated primary → bak without a second snapshot encode."""
+        if not self.state_path or not self.state_path.exists():
+            return
+        backup = self.state_path.with_name(self.state_path.name + ".bak")
+        try:
+            load_snapshot(self.state_path)
+        except (OSError, ValueError, TypeError, json.JSONDecodeError) as error:
+            logging.warning(
+                "Skipping bak promote for %s; primary failed validation: %s",
+                self.state_path,
+                error,
+            )
+            return
+        backup_temporary = backup.with_suffix(backup.suffix + ".tmp")
+        with self.state_path.open("rb") as source, backup_temporary.open("wb") as target:
+            shutil.copyfileobj(source, target)
+            target.flush()
+            os.fsync(target.fileno())
+        replace_snapshot_file(backup_temporary, backup)
+        self._cached_bak_lsn = self._cached_primary_lsn
 
     def write_snapshot(self, value: dict, preserve_backup: bool = False) -> dict:
         if not self.state_path:
@@ -577,8 +631,6 @@ class Persistence:
         kind = record.get("type")
         if kind in ("batch_issued", "batch_ack") and record.get("batch_id"):
             return (kind, record["batch_id"])
-        if kind == "undo_applied" and record.get("undo_id"):
-            return (kind, record["undo_id"])
         return (kind, record.get("lsn"))
 
     def checkpoint(

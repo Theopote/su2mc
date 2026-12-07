@@ -27,7 +27,8 @@ from .lifecycle import process_alive
 MAX_PAYLOAD_BYTES = 64 * 1024 * 1024
 MAX_PAYLOAD_PARTS = 1024
 PAYLOAD_TTL_SECONDS = 300
-MAX_COMMIT_RECEIPTS = 4
+# C-15: keep enough receipts for segmented bind/undo retries under packet loss.
+MAX_COMMIT_RECEIPTS = 32
 
 
 def cleanup_abandoned_payloads(root):

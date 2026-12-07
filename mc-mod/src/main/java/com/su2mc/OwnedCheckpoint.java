@@ -38,11 +38,19 @@ public final class OwnedCheckpoint {
         this.backup = stateFile.resolveSibling("su2mc-owned.json.bak");
     }
 
-    public record Loaded(long lsn, Map<BlockPos, String> owned, Path source) {}
+    /**
+     * @param dualCorruptQuarantined true when both primary and bak were unreadable and isolated (J-03).
+     */
+    public record Loaded(long lsn, Map<BlockPos, String> owned, Path source, boolean dualCorruptQuarantined) {
+        public Loaded(long lsn, Map<BlockPos, String> owned, Path source) {
+            this(lsn, owned, source, false);
+        }
+    }
 
     /**
      * Load primary; on missing/invalid JSON try bak. Both missing → empty.
-     * Both present but unreadable → throws (caller must pause; never silent-empty owned).
+     * Both unreadable → quarantine each file and return empty with {@code dualCorruptQuarantined}
+     * so the caller can pause generation (J-03).
      */
     public Loaded load() throws IOException {
         IOException primaryError = null;
@@ -60,14 +68,34 @@ public final class OwnedCheckpoint {
             } catch (RuntimeException | IOException e) {
                 IOException bakError = e instanceof IOException io ? io
                         : new IOException("owned checkpoint bak corrupt: " + backup, e);
-                if (primaryError != null)
-                    throw new IOException("owned checkpoint primary and bak unreadable", bakError);
+                if (primaryError != null) {
+                    quarantineCorrupt(primary, primaryError);
+                    quarantineCorrupt(backup, bakError);
+                    return new Loaded(0, new LinkedHashMap<>(), null, true);
+                }
                 throw bakError;
             }
         }
-        if (primaryError != null)
-            throw primaryError;
-        return new Loaded(0, new LinkedHashMap<>(), null);
+        if (primaryError != null) {
+            // Primary alone corrupt and no bak — quarantine primary, empty start is safe.
+            quarantineCorrupt(primary, primaryError);
+            return new Loaded(0, new LinkedHashMap<>(), null, false);
+        }
+        return new Loaded(0, new LinkedHashMap<>(), null, false);
+    }
+
+    private static void quarantineCorrupt(Path file, IOException cause) {
+        if (!Files.isRegularFile(file)) return;
+        Path quarantine = file.resolveSibling(file.getFileName() + ".corrupt-" + System.currentTimeMillis());
+        try {
+            try {
+                Files.move(file, quarantine, StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING);
+            } catch (AtomicMoveNotSupportedException e) {
+                Files.move(file, quarantine, StandardCopyOption.REPLACE_EXISTING);
+            }
+        } catch (IOException moveError) {
+            cause.addSuppressed(moveError);
+        }
     }
 
     /** Peek LSN from a checkpoint file without requiring a full owned map rebuild. */

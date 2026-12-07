@@ -275,6 +275,8 @@ public final class SyncBridge {
     private long walBytesSinceCheckpoint;
     /** True when WAL/checkpoint recovery failed closed — blocks further generation. */
     private boolean walRecoveryBlocked;
+    /** J-03: both owned checkpoint files quarantined — pause until operator rebuilds ownership. */
+    private boolean ownedCheckpointBlocked;
     private String walRecoveryError;
     private String walQuarantinePath;
     /** COMMIT WAL stages (T04): append vs force are separate so force failure does not re-append. */
@@ -812,6 +814,7 @@ public final class SyncBridge {
         walRecoveryBlocked = false;
         walRecoveryError = null;
         walQuarantinePath = null;
+        ownedCheckpointBlocked = false;
         batchWalDirty = false;
         commitWalPhase = CommitWalPhase.NOT_WRITTEN;
         batchCommitMetaDurable = false;
@@ -835,7 +838,13 @@ public final class SyncBridge {
             // Prefer owned checkpoint file; empty owned map is a legal checkpoint (T02).
             boolean legacyOwnedMigration = false;
             OwnedCheckpoint.Loaded loadedCp = ownedCheckpoint.load();
-            if (loadedCp.source() != null) {
+            if (loadedCp.dualCorruptQuarantined()) {
+                // J-03: primary+bak isolated — do not invent ownership; pause generation.
+                ownedCheckpointBlocked = true;
+                paused = true;
+                status = "所有权检查点主备均损坏已隔离，请重新同步后再生成";
+                SU2MC.LOGGER.error("SU2MC owned checkpoint primary and bak quarantined; generation paused");
+            } else if (loadedCp.source() != null) {
                 ownedCheckpointLsn = loadedCp.lsn();
                 for (var e : loadedCp.owned().entrySet()) {
                     if (ALLOWED.contains(e.getValue())) owned.put(e.getKey(), e.getValue());
@@ -872,6 +881,12 @@ public final class SyncBridge {
                     walQuarantinePath = saved.get("wal_quarantine_path").getAsString();
                 status = walRecoveryError != null && !walRecoveryError.isBlank()
                         ? walRecoveryError : "所有权日志恢复失败，已暂停生成";
+            }
+            if (saved.has("owned_checkpoint_blocked") && saved.get("owned_checkpoint_blocked").getAsBoolean()) {
+                ownedCheckpointBlocked = true;
+                paused = true;
+                if (status == null || status.isBlank() || "已连接".equals(status))
+                    status = "所有权检查点主备均损坏已隔离，请重新同步后再生成";
             }
             boolean needPostLoadCheckpoint = legacyOwnedMigration;
             // Ownership timeline: checkpoint → WAL deltas (incl. undo owned_delta) → undo journal UI/reconcile.
@@ -939,6 +954,8 @@ public final class SyncBridge {
             paused=false;
         }
         worldLoaded=true; ownedCount=owned.size(); updateAnchorDescription();
+        // J-08: world reload is the repair/rebind path — clear append block like Core repair_wal_tail.
+        if (persistenceWorker != null) persistenceWorker.clearAppendBlock();
         return player;
     }
 
@@ -1376,6 +1393,10 @@ public final class SyncBridge {
         if (reply.get("type").getAsString().equals("batch")) {
             if (walRecoveryBlocked) {
                 status = "所有权日志恢复失败，已暂停生成";
+                return false;
+            }
+            if (ownedCheckpointBlocked) {
+                status = "所有权检查点主备均损坏已隔离，请重新同步后再生成";
                 return false;
             }
             if (persistBackpressured || (persistenceWorker != null && persistenceWorker.queueFull())) {
@@ -2197,14 +2218,11 @@ public final class SyncBridge {
             try {
                 submitted.join();
             } catch (CompletionException e) {
+                // J-07: Worker still owns the path when the queue is full — sync
+                // doForceBatchWal would hit requireDiskExclusive and fail. Back off only.
                 persistBackpressured = true;
                 busy = true;
                 status = "持久化队列已满，已暂停接收";
-                try { doForceBatchWal(); }
-                catch (IOException io) {
-                    paused = true;
-                    status = "刷盘失败：" + concise(io);
-                }
                 return;
             }
         }
@@ -2292,7 +2310,8 @@ public final class SyncBridge {
             Path journal = batchWalFile();
             if (!Files.isRegularFile(journal)) return false;
             BatchRecovery.WalGrouping grouping = BatchRecovery.groupWalTransactions(
-                    BatchRecovery.parseWalLines(Files.readAllLines(journal, StandardCharsets.UTF_8)));
+                    BatchRecovery.parseWalLines(
+                            Files.readAllLines(journal, StandardCharsets.UTF_8), ownedCheckpointLsn));
             if (!grouping.ok()) return false;
             // WAL batch_commit alone is not enough unless phase is already DURABLE (force done).
             return commitWalPhase == CommitWalPhase.DURABLE
@@ -2307,7 +2326,8 @@ public final class SyncBridge {
         if (pending == null || !pending.has("batch_id") || !pending.has("session_id")) return;
         Path journal = batchWalFile();
         if (Files.isRegularFile(journal)) {
-            List<JsonObject> rows = BatchRecovery.parseWalLines(Files.readAllLines(journal, StandardCharsets.UTF_8));
+            List<JsonObject> rows = BatchRecovery.parseWalLines(
+                    Files.readAllLines(journal, StandardCharsets.UTF_8), ownedCheckpointLsn);
             BatchRecovery.WalGrouping grouping = BatchRecovery.groupWalTransactions(rows);
             if (grouping.ok()) {
                 String terminal = BatchRecovery.terminalTypeForPending(grouping, pending);
@@ -2340,7 +2360,7 @@ public final class SyncBridge {
         List<String> lines = Files.readAllLines(journal, StandardCharsets.UTF_8);
         List<JsonObject> rows;
         try {
-            rows = BatchRecovery.parseWalLines(lines);
+            rows = BatchRecovery.parseWalLines(lines, ownedCheckpointLsn);
         } catch (IllegalArgumentException e) {
             // Mid-file corrupt: keep original WAL, fail closed.
             blockWalRecovery("批次 WAL 损坏，原文件已保留：" + concise(e));
@@ -2703,8 +2723,10 @@ public final class SyncBridge {
                 if(line.isBlank()) continue;
                 try { read.accept(JsonParser.parseString(line).getAsJsonObject()); }
                 catch(RuntimeException e) {
-                    SU2MC.LOGGER.warn("Invalid SU2MC journal {} at line {}; original retained",journal,number,e);
-                    throw new IOException("撤销日志 "+journal.getFileName()+" 第 "+number+" 行损坏，原文件已保留；请备份后修复");
+                    // E4: skip corrupt lines; keep reading valid tail. Original file retained.
+                    SU2MC.LOGGER.warn(
+                            "Invalid SU2MC journal {} at line {}; skipping line, original retained",
+                            journal, number, e);
                 }
             }
         }
@@ -3054,7 +3076,8 @@ public final class SyncBridge {
         List<String> lines = Files.readAllLines(journal, StandardCharsets.UTF_8);
         List<JsonObject> rows;
         try {
-            rows = BatchRecovery.parseWalLines(lines);
+            // Compact needs full group structure; only skip checkpoint-covered *unparsable* lines.
+            rows = BatchRecovery.parseWalLines(lines, ownedCheckpointLsn);
         } catch (IllegalArgumentException e) {
             blockWalRecovery("WAL 压缩时发现损坏行，已保留原文件：" + concise(e));
             throw new IOException(status, e);
@@ -3145,11 +3168,14 @@ public final class SyncBridge {
         value.addProperty("owned_checkpoint_lsn", ownedCheckpointLsn);
         value.addProperty("paused",paused);
         value.addProperty("anchor_locked",anchorLocked);
-        if (walRecoveryBlocked) {
+            if (walRecoveryBlocked) {
             value.addProperty("wal_recovery_blocked", true);
             if (walRecoveryError != null) value.addProperty("wal_recovery_error", walRecoveryError);
             if (walQuarantinePath != null) value.addProperty("wal_quarantine_path", walQuarantinePath);
         }
+        if (ownedCheckpointBlocked) value.addProperty("owned_checkpoint_blocked", true);
+        if (persistenceWorker != null && persistenceWorker.appendBlocked())
+            value.addProperty("wal_append_blocked", true);
         if(pending!=null) {
             value.add("pending",pending);
             if(pendingRecovered && pending==pendingBatch) value.addProperty("pending_recovered",true);
@@ -3364,7 +3390,8 @@ public final class SyncBridge {
     private static boolean isTransientTransport(Throwable e) {
         for(Throwable t=e; t!=null; t=t.getCause()) {
             String name=t.getClass().getSimpleName();
-            if(name.contains("ClosedChannel") || name.contains("ConnectionReset") || name.contains("HttpTimeout"))
+            // J-02: do not treat HttpTimeout as retryable — POST may have already applied.
+            if(name.contains("ClosedChannel") || name.contains("ConnectionReset"))
                 return true;
             String msg=t.getMessage();
             if(msg!=null) {
