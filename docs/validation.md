@@ -10,7 +10,7 @@
 - 分离 `replayFromLsn`（加载的检查点）与 `nextWalLsn`（追加序号）；空 owned 检查点合法。
 - `batch_recovered` 关闭已恢复的开放事务；undo `owned_delta` 纳入 WAL LSN 边界。
 - 历史事务 `validateWalGroup`；`wal_recovery_blocked` 持久化；COMMIT 步骤幂等；完整 `FileChannel.write`。
-- 报告：`docs/phase23b2-recovery.md`；异步写盘仍为 **2.3c**。版本 **0.10.5**。
+- 报告：`docs/phase23c-entry.md`（T01–T05 入口门槛）；异步写盘主体仍为 **2.3c**。版本 **0.10.7**。
 
 ## 最新状态（2026-12-07 · Phase 2.3b.1 所有权恢复与检查点安全）
 

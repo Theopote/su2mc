@@ -156,10 +156,8 @@ public final class SyncBridge {
         }
         if(!undoRunning) releaseImportChunk();
         try {
-            if (!pendingUndoOwnedWal.isEmpty()) {
-                appendBatchWalGroup(pendingUndoOwnedWal, true, true);
-                pendingUndoOwnedWal.clear();
-            }
+            if (!flushPendingUndoOwnedWal())
+                throw new IOException(status != null ? status : "undo owned_delta flush failed");
             if (undoNoticeDirty > 0 || (undoNotice != null && !undoNotice.getAsJsonArray("positions").isEmpty()
                     && undoNoticePersistedCount != undoNotice.getAsJsonArray("positions").size()))
                 persistUndoNoticeDelta();
@@ -171,10 +169,13 @@ public final class SyncBridge {
             }
         } catch(IOException e) {
             undoRunning=false; undoIterator=null;
+            // T05: keep pendingUndoOwnedWal for retry — do not clear on failure.
+            undoOwnedWalBlocked = !pendingUndoOwnedWal.isEmpty();
+            paused = true;
             if (batchWalDirty) {
                 try { forceBatchWal(); } catch (IOException ignored) { /* keep pause below */ }
             }
-            undoStatus=status="撤销记录保存失败："+concise(e);
+            undoStatus=status="撤销所有权尚未落盘，已暂停："+concise(e);
         }
         perf.recordNanos(McPerfStats.UNDO_TICK, System.nanoTime() - undoTickStarted);
     }
@@ -220,11 +221,14 @@ public final class SyncBridge {
     private boolean walRecoveryBlocked;
     private String walRecoveryError;
     private String walQuarantinePath;
-    /** Same-session COMMIT completion steps (T08) — avoid re-appending durable markers. */
-    private boolean batchCommitWalDurable;
+    /** COMMIT WAL stages (T04): append vs force are separate so force failure does not re-append. */
+    private enum CommitWalPhase { NOT_WRITTEN, APPENDED, DURABLE }
+    private CommitWalPhase commitWalPhase = CommitWalPhase.NOT_WRITTEN;
     private boolean batchCommitMetaDurable;
     /** Undo ownership deltas waiting for Batch WAL append. */
     private final List<JsonObject> pendingUndoOwnedWal = new ArrayList<>();
+    /** True while pendingUndoOwnedWal could not be flushed — blocks notice/bind/checkpoint. */
+    private boolean undoOwnedWalBlocked;
     private Path pairingFile;
     private String worldId, session, token;
     private int port, generation, cursor;
@@ -398,6 +402,12 @@ public final class SyncBridge {
             reverseScanning=false; reverseBlocks=null; reverseUpload=null; reverseSentId=null;
             JsonObject unfinished=batch!=null?batch:pendingBatch;
             if(batch!=null) pendingRecovered=false;
+            // T06 slice: ACK-waiting (COMMIT already terminal) must not re-enter ownership seal/recovery.
+            if (unfinished != null && isAckWaitingBatch(unfinished)) {
+                unfinished = null;
+                pendingBatch = null;
+                pendingRecovered = false;
+            }
             pendingBatch=unfinished==null?null:unfinished.deepCopy();
             // New session must never continue or ACK an old batch under the new UUID.
             batch = null; ack = null; cursor = 0; results = null;
@@ -407,6 +417,10 @@ public final class SyncBridge {
             recoveryWalReplayed = false;
             recoveryFocusChunk = null;
             pendingResultWal.clear();
+            if (!flushPendingUndoOwnedWal()) {
+                status = "撤销所有权尚未落盘，暂缓连接：" + status;
+                return;
+            }
             if (pendingBatch != null) {
                 // Snapshot + WAL → finish ownership recovery before formal bind.
                 replayBatchWal(pendingBatch);
@@ -433,6 +447,10 @@ public final class SyncBridge {
     }
 
     private void requestBind() {
+        if (!flushPendingUndoOwnedWal()) {
+            status = "撤销所有权尚未落盘，暂缓绑定：" + status;
+            return;
+        }
         // Oversized terminal: skip full owned serialization until owned size changes or bind succeeds.
         if (payloadOversized && payloadTerminalOwnedCount >= 0 && ownedCount == payloadTerminalOwnedCount) {
             status = "模型数据超过 " + (MAX_PAYLOAD_BYTES / 1024 / 1024) + " MiB 上限，已停止自动重试";
@@ -685,9 +703,10 @@ public final class SyncBridge {
         walRecoveryError = null;
         walQuarantinePath = null;
         batchWalDirty = false;
-        batchCommitWalDurable = false;
+        commitWalPhase = CommitWalPhase.NOT_WRITTEN;
         batchCommitMetaDurable = false;
         pendingUndoOwnedWal.clear();
+        undoOwnedWalBlocked = false;
         owned.clear(); undoBlocks.clear(); undoLogPending.clear(); resetUndoLog=false; undoStamp=null; undoCount=0; anchor=null; anchorLocked=false; undoNotice=null; undoReconcilePending=false; undoNoticePersistedCount=0; undoNoticeDirty=0; undoNoticeFileCleanupPending=false; undoEpochResync=false; lastConfirmedUndoId=null; pendingBatch=null; pendingRecovered=false; bindAfterRecovery=false; recoveryWalReplayed=false; recoveryFocusChunk=null; pendingResultWal.clear(); clearPayloadContext(); payloadUndoNotice=null; payloadOversized=false; payloadSendTerminal=false; payloadTerminalOwnedCount=-1;
         if (Files.exists(stateFile)) {
             JsonObject saved=JsonParser.parseString(Files.readString(stateFile)).getAsJsonObject();
@@ -751,7 +770,9 @@ public final class SyncBridge {
                 pendingBatch=saved.getAsJsonObject("pending").deepCopy();
                 pendingRecovered=saved.has("pending_recovered") && saved.get("pending_recovered").getAsBoolean();
                 if (saved.has("commit_durable") && saved.get("commit_durable").getAsBoolean())
-                    batchCommitWalDurable = true;
+                    commitWalPhase = CommitWalPhase.DURABLE;
+                else if (saved.has("commit_appended") && saved.get("commit_appended").getAsBoolean())
+                    commitWalPhase = CommitWalPhase.APPENDED;
                 replayBatchWal(pendingBatch);
                 recoveryWalReplayed=true;
                 if(!pendingRecovered) {
@@ -902,7 +923,8 @@ public final class SyncBridge {
         clearPayloadContext(); payloadUndoNotice=null; payloadOversized=false; payloadSendTerminal=false; payloadTerminalOwnedCount=-1;
         pendingResultWal.clear();
         pendingUndoOwnedWal.clear();
-        batchCommitWalDurable = false;
+        undoOwnedWalBlocked = false;
+        commitWalPhase = CommitWalPhase.NOT_WRITTEN;
         batchCommitMetaDurable = false;
         // The write-ahead journal already describes an unfinished batch.
         server = null; level = null; batch = null; ack = null; pendingBatch=null;
@@ -997,6 +1019,9 @@ public final class SyncBridge {
             }
             if(creativeParked) resumeFromCreativePark();
         }
+        if (undoOwnedWalBlocked || !pendingUndoOwnedWal.isEmpty()) {
+            flushPendingUndoOwnedWal();
+        }
         if(connected && bindCleanupPending) {
             if(System.currentTimeMillis()>=nextBindCleanup) finishBindCleanup();
             if(undoRunning || undoRequested) undoTick();
@@ -1072,6 +1097,11 @@ public final class SyncBridge {
             tryRetryUndoNoticeFileCleanup();
         }
         if (undoNotice != null && payloadKind == null && !payloadOversized && !payloadSendTerminal) {
+            if (!flushPendingUndoOwnedWal()) {
+                status = "撤销所有权尚未落盘，暂缓通知 Core：" + status;
+                keepAlive();
+                return;
+            }
             JsonArray noticePositions = undoNotice.has("positions") ? undoNotice.getAsJsonArray("positions") : null;
             if (noticePositions == null || noticePositions.isEmpty()) {
                 clearUndoNotice();
@@ -1405,13 +1435,28 @@ public final class SyncBridge {
                     if (OP_APPLIED.equals(states.get(i).getAsString()))
                         states.set(i, new JsonPrimitive(OP_COMMITTED));
                 }
-                // T08: RESULT_DURABLE → COMMIT_DURABLE → METADATA_DURABLE → ACK_READY
-                if (!batchCommitWalDurable) {
+                // T04: NOT_WRITTEN → APPENDED → DURABLE → METADATA → ACK (force fail must not re-append).
+                if (!flushPendingUndoOwnedWal()) {
+                    paused = true;
+                    status = "撤销所有权尚未落盘，已暂停批次提交：" + status;
+                    perf.recordNanos(McPerfStats.APPLY_TICK, System.nanoTime() - tickStarted);
+                    return;
+                }
+                if (commitWalPhase == CommitWalPhase.NOT_WRITTEN) {
                     appendBatchWalGroup(List.of(batchCommitRow(batch)), true, false);
+                    commitWalPhase = CommitWalPhase.APPENDED;
+                    if (pendingBatch != null) {
+                        pendingBatch.addProperty("commit_appended", true);
+                        pendingBatch.remove("commit_durable");
+                        writeState(pendingBatch);
+                    }
+                }
+                if (commitWalPhase == CommitWalPhase.APPENDED) {
                     forceBatchWal(); // one fsync for result+commit before ACK
-                    batchCommitWalDurable = true;
+                    commitWalPhase = CommitWalPhase.DURABLE;
                     if (pendingBatch != null) {
                         pendingBatch.addProperty("commit_durable", true);
+                        pendingBatch.remove("commit_appended");
                         writeState(pendingBatch);
                     }
                 }
@@ -1433,7 +1478,7 @@ public final class SyncBridge {
                 ack.addProperty("batch_id", batch.get("batch_id").getAsString()); ack.add("results", results);
                 status = "批次已执行 · 等待确认";
                 nextPoll = 0;
-                batchCommitWalDurable = false;
+                commitWalPhase = CommitWalPhase.NOT_WRITTEN;
                 batchCommitMetaDurable = false;
                 perf.markAckReady();
             } catch (IOException e) { paused = true; status = "保存所有权失败，已暂停：" + concise(e); }
@@ -1612,9 +1657,61 @@ public final class SyncBridge {
         }
     }
 
-    /** Close an open recovered batch without claiming a full successful commit (T03). */
+    /** Flush undo owned_delta rows; leave queue intact on failure (T05). */
+    private boolean flushPendingUndoOwnedWal() {
+        if (pendingUndoOwnedWal.isEmpty()) {
+            undoOwnedWalBlocked = false;
+            return true;
+        }
+        try {
+            appendBatchWalGroup(new ArrayList<>(pendingUndoOwnedWal), true, true);
+            pendingUndoOwnedWal.clear();
+            undoOwnedWalBlocked = false;
+            return true;
+        } catch (IOException e) {
+            undoOwnedWalBlocked = true;
+            paused = true;
+            status = "撤销所有权尚未落盘：" + concise(e);
+            return false;
+        }
+    }
+
+    /** True when pending already has COMMIT terminal / lean commit flags — ACK-wait only (T06 slice). */
+    private boolean isAckWaitingBatch(JsonObject pending) {
+        if (pending == null) return false;
+        if (pending.has("commit_durable") && pending.get("commit_durable").getAsBoolean()) return true;
+        if (commitWalPhase == CommitWalPhase.DURABLE || commitWalPhase == CommitWalPhase.APPENDED) return true;
+        try {
+            Path journal = batchWalFile();
+            if (!Files.isRegularFile(journal)) return false;
+            BatchRecovery.WalGrouping grouping = BatchRecovery.groupWalTransactions(
+                    BatchRecovery.parseWalLines(Files.readAllLines(journal, StandardCharsets.UTF_8)));
+            if (!grouping.ok()) return false;
+            return "batch_commit".equals(BatchRecovery.terminalTypeForPending(grouping, pending));
+        } catch (Exception e) {
+            return false;
+        }
+    }
+
+    /** Close an open recovered batch without claiming a full successful commit (T03). Idempotent. */
     private void sealRecoveredBatch(JsonObject pending) throws IOException {
         if (pending == null || !pending.has("batch_id") || !pending.has("session_id")) return;
+        Path journal = batchWalFile();
+        if (Files.isRegularFile(journal)) {
+            List<JsonObject> rows = BatchRecovery.parseWalLines(Files.readAllLines(journal, StandardCharsets.UTF_8));
+            BatchRecovery.WalGrouping grouping = BatchRecovery.groupWalTransactions(rows);
+            if (grouping.ok()) {
+                String terminal = BatchRecovery.terminalTypeForPending(grouping, pending);
+                if ("batch_commit".equals(terminal) || "batch_recovered".equals(terminal))
+                    return; // already closed — do not append a second terminal
+                boolean matchedOpen = grouping.open != null
+                        && pending.get("batch_id").getAsString().equals(grouping.open.batchId)
+                        && pending.get("session_id").getAsString().equals(grouping.open.sessionId);
+                boolean matchedCommitted = terminal != null;
+                if (!matchedOpen && !matchedCommitted && !rows.isEmpty())
+                    return; // no matching group — do not blind-append
+            }
+        }
         JsonObject row = new JsonObject();
         row.addProperty("type", "batch_recovered");
         row.addProperty("batch_id", pending.get("batch_id").getAsString());
@@ -1650,9 +1747,6 @@ public final class SyncBridge {
             return;
         }
 
-        Map<BlockPos, String> deltaSets = new LinkedHashMap<>();
-        List<BlockPos> deltaRemoves = new ArrayList<>();
-        BatchRecovery.collectOwnedDeltas(grouping.ownershipDeltas, ownedCheckpointLsn, ALLOWED::contains, deltaSets, deltaRemoves);
         for (BatchRecovery.WalGroup group : grouping.committed) {
             String validation = BatchRecovery.validateWalGroup(group);
             if (validation != null) {
@@ -1660,27 +1754,22 @@ public final class SyncBridge {
                 blockWalRecovery("批次日志内容校验失败，已隔离：" + validation);
                 return;
             }
-            BatchRecovery.collectOwnedDeltas(group.rows, ownedCheckpointLsn, ALLOWED::contains, deltaSets, deltaRemoves);
         }
-        if (grouping.open != null) {
-            if (pending != null) {
-                String pendingId = pending.has("batch_id") ? pending.get("batch_id").getAsString() : null;
-                String pendingSession = pending.has("session_id") ? pending.get("session_id").getAsString() : null;
-                if (pendingId == null || !pendingId.equals(grouping.open.batchId)
-                        || pendingSession == null || !pendingSession.equals(grouping.open.sessionId)) {
-                    quarantineBatchWal("open WAL batch does not match pending");
-                    blockWalRecovery("批次日志与快照不一致，已隔离保留日志");
-                    return;
-                }
-            }
-            BatchRecovery.collectOwnedDeltas(grouping.open.rows, ownedCheckpointLsn, ALLOWED::contains, deltaSets, deltaRemoves);
-        } else if (pending != null) {
-            // Pending without an open group: allow merge from a matching committed group (ACK-lost case).
-            List<JsonObject> pendingRows = BatchRecovery.rowsForPending(grouping, pending);
-            if (pendingRows.isEmpty() && !grouping.committed.isEmpty()) {
-                // History-only WAL with stale pending is handled by merge identity below.
+        if (grouping.open != null && pending != null) {
+            String pendingId = pending.has("batch_id") ? pending.get("batch_id").getAsString() : null;
+            String pendingSession = pending.has("session_id") ? pending.get("session_id").getAsString() : null;
+            if (pendingId == null || !pendingId.equals(grouping.open.batchId)
+                    || pendingSession == null || !pendingSession.equals(grouping.open.sessionId)) {
+                quarantineBatchWal("open WAL batch does not match pending");
+                blockWalRecovery("批次日志与快照不一致，已隔离保留日志");
+                return;
             }
         }
+
+        // T01: ownership events follow original WAL order (batch result interleaved with undo deltas).
+        Map<BlockPos, String> deltaSets = new LinkedHashMap<>();
+        List<BlockPos> deltaRemoves = new ArrayList<>();
+        BatchRecovery.collectOwnedDeltasInWalOrder(rows, ownedCheckpointLsn, ALLOWED::contains, deltaSets, deltaRemoves);
 
         if (pending != null) {
             List<JsonObject> pendingRows = BatchRecovery.rowsForPending(grouping, pending);
@@ -2232,10 +2321,12 @@ public final class SyncBridge {
         if (needsOwnershipRecovery())
             throw new IOException("所有权恢复未完成，拒绝覆盖未恢复批次");
         // Fail closed: batch_begin must hit disk before any world apply.
+        if (!flushPendingUndoOwnedWal())
+            throw new IOException("撤销所有权尚未落盘，拒绝新批次");
         appendBatchWalGroup(List.of(batchBeginRow(pending)), false, true);
         pendingBatch = pending;
         pendingRecovered = false;
-        batchCommitWalDurable = false;
+        commitWalPhase = CommitWalPhase.NOT_WRITTEN;
         batchCommitMetaDurable = false;
         writeState(pending);
     }
@@ -2278,6 +2369,8 @@ public final class SyncBridge {
     }
 
     private void maybeOwnedCheckpoint(boolean force) throws IOException {
+        if (!flushPendingUndoOwnedWal())
+            throw new IOException("撤销所有权尚未落盘，禁止检查点");
         if (!force
                 && completedBatchesSinceCheckpoint < OwnedCheckpoint.BATCH_INTERVAL
                 && walBytesSinceCheckpoint < OwnedCheckpoint.WAL_BYTES_THRESHOLD)
@@ -2387,6 +2480,8 @@ public final class SyncBridge {
             // Always retain open / pending group regardless of LSN.
             keepRows.addAll(grouping.open.rows);
         }
+        // T02: rewrite in LSN order so undo deltas stay interleaved with batch history.
+        keepRows = new ArrayList<>(BatchRecovery.sortRowsByLsnStable(keepRows));
         if (keepRows.isEmpty()) {
             clearBatchWal();
             walBytesSinceCheckpoint = 0;
@@ -2407,6 +2502,8 @@ public final class SyncBridge {
 
     private void persistUndoNoticeDelta() throws IOException {
         if (undoNotice == null) return;
+        if (!flushPendingUndoOwnedWal())
+            throw new IOException("撤销所有权尚未落盘，禁止写入撤销通知");
         ensureUndoNoticeTransaction();
         if (!undoNotice.has("epoch")) undoNotice.addProperty("epoch", revokeEpoch);
         if (!undoNotice.has("undo_id")) undoNotice.addProperty("undo_id", UUID.randomUUID().toString());
@@ -2445,7 +2542,8 @@ public final class SyncBridge {
         if(pending!=null) {
             value.add("pending",pending);
             if(pendingRecovered && pending==pendingBatch) value.addProperty("pending_recovered",true);
-            if (batchCommitWalDurable) value.addProperty("commit_durable", true);
+            if (commitWalPhase == CommitWalPhase.DURABLE) value.addProperty("commit_durable", true);
+            else if (commitWalPhase == CommitWalPhase.APPENDED) value.addProperty("commit_appended", true);
         }
         if(undoNotice!=null) value.add("undo_notice",undoNotice);
         if(undoReconcilePending) value.addProperty("undo_reconcile_pending", true);

@@ -267,8 +267,24 @@ public final class BatchRecovery {
      * Collect ownership SET/REMOVE evidence from {@code result} / {@code owned_delta} rows with
      * {@code lsn > checkpointLsn}. Rows without {@code lsn} are treated as unreclaimed history
      * (always included) for upgrade safety. Does not mutate caller-owned maps until apply.
+     * <p>
+     * Callers that need correct cross-type ordering (batch result vs undo {@code owned_delta})
+     * must pass the <em>original WAL row list</em> — never ownershipDeltas then committed groups.
      */
     public static void collectOwnedDeltas(
+            List<JsonObject> rows,
+            long checkpointLsn,
+            Predicate<String> allowBlock,
+            Map<BlockPos, String> sets,
+            List<BlockPos> removes) {
+        collectOwnedDeltasInWalOrder(rows, checkpointLsn, allowBlock, sets, removes);
+    }
+
+    /**
+     * Single-pass ownership replay in original WAL order (T01). Same semantics as
+     * {@link #collectOwnedDeltas}; named explicitly so callers do not reintroduce type-ordered replay.
+     */
+    public static void collectOwnedDeltasInWalOrder(
             List<JsonObject> rows,
             long checkpointLsn,
             Predicate<String> allowBlock,
@@ -295,6 +311,55 @@ public final class BatchRecovery {
                 }
             }
         }
+    }
+
+    /**
+     * Stable LSN order for compact rewrite (T02). Missing LSN sorts last; equal LSN keeps
+     * input relative order via {@code index}.
+     */
+    public static List<JsonObject> sortRowsByLsnStable(List<JsonObject> rows) {
+        if (rows == null || rows.isEmpty()) return List.of();
+        List<IndexedRow> indexed = new ArrayList<>(rows.size());
+        for (int i = 0; i < rows.size(); i++) indexed.add(new IndexedRow(i, rows.get(i)));
+        indexed.sort((a, b) -> {
+            long la = a.row.has("lsn") ? a.row.get("lsn").getAsLong() : Long.MAX_VALUE;
+            long lb = b.row.has("lsn") ? b.row.get("lsn").getAsLong() : Long.MAX_VALUE;
+            int cmp = Long.compare(la, lb);
+            return cmp != 0 ? cmp : Integer.compare(a.index, b.index);
+        });
+        List<JsonObject> out = new ArrayList<>(indexed.size());
+        for (IndexedRow item : indexed) out.add(item.row);
+        return out;
+    }
+
+    private static final class IndexedRow {
+        final int index;
+        final JsonObject row;
+        IndexedRow(int index, JsonObject row) { this.index = index; this.row = row; }
+    }
+
+    /**
+     * Terminal marker type for a pending identity in a grouping, or null if open/absent.
+     * Used by sealRecoveredBatch idempotency (T03).
+     */
+    public static String terminalTypeForPending(WalGrouping grouping, JsonObject pending) {
+        if (grouping == null || pending == null || !pending.has("batch_id") || !pending.has("session_id"))
+            return null;
+        String batchId = pending.get("batch_id").getAsString();
+        String sessionId = pending.get("session_id").getAsString();
+        if (grouping.open != null
+                && batchId.equals(grouping.open.batchId)
+                && sessionId.equals(grouping.open.sessionId))
+            return null; // still open
+        for (WalGroup group : grouping.committed) {
+            if (!batchId.equals(group.batchId) || !sessionId.equals(group.sessionId)) continue;
+            for (int i = group.rows.size() - 1; i >= 0; i--) {
+                JsonObject row = group.rows.get(i);
+                String type = row.has("type") ? row.get("type").getAsString() : "";
+                if (TERMINAL_MARKERS.contains(type)) return type;
+            }
+        }
+        return null;
     }
 
     /**

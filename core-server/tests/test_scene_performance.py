@@ -1000,6 +1000,35 @@ class AckBaselineGuardTests(unittest.TestCase):
             bridge.index('path.equals("/v1/payload/part")'),
         )
 
+    def test_syncbridge_lsn_ordered_ownership_replay(self):
+        root = Path(__file__).resolve().parents[2]
+        bridge = (root / "mc-mod/src/main/java/com/su2mc/SyncBridge.java").read_text(encoding="utf-8")
+        recovery = (root / "mc-mod/src/main/java/com/su2mc/BatchRecovery.java").read_text(encoding="utf-8")
+        self.assertIn("collectOwnedDeltasInWalOrder", recovery)
+        self.assertIn("collectOwnedDeltasInWalOrder(rows,", bridge)
+        self.assertIn("sortRowsByLsnStable", recovery)
+        self.assertIn("sortRowsByLsnStable(keepRows)", bridge)
+        self.assertIn("CommitWalPhase", bridge)
+        self.assertIn("commit_appended", bridge)
+        self.assertIn("flushPendingUndoOwnedWal", bridge)
+        self.assertIn("terminalTypeForPending", recovery)
+
+    def test_ownership_event_order_matrix(self):
+        """Mirror T01 last-write-wins semantics for same-coordinate events."""
+
+        def apply(events):
+            owned = {}
+            for kind, block in events:
+                if kind == "remove":
+                    owned.pop("A", None)
+                else:
+                    owned["A"] = block
+            return owned.get("A")
+
+        self.assertIsNone(apply([("set", "red"), ("remove", None)]))
+        self.assertEqual(apply([("remove", None), ("set", "lime")]), "lime")
+        self.assertEqual(apply([("set", "red"), ("remove", None), ("set", "lime")]), "lime")
+
 
 if __name__ == "__main__":
     unittest.main()

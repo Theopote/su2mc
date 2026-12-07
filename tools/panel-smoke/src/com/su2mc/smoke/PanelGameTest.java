@@ -770,7 +770,11 @@ public final class PanelGameTest implements FabricClientGameTest {
                     }
                     var commitCp=com.su2mc.SyncBridge.class.getDeclaredField("ownedCheckpoint"); commitCp.setAccessible(true);
                     commitCp.set(commitBridge,new com.su2mc.OwnedCheckpoint(worldState));
-                    var fCommitWal=com.su2mc.SyncBridge.class.getDeclaredField("batchCommitWalDurable"); fCommitWal.setAccessible(true);
+                    var fCommitPhase=com.su2mc.SyncBridge.class.getDeclaredField("commitWalPhase"); fCommitPhase.setAccessible(true);
+                    var commitPhaseClass=fCommitPhase.getType();
+                    Object phaseDurable=java.lang.Enum.valueOf((Class)commitPhaseClass.asSubclass(Enum.class),"DURABLE");
+                    Object phaseAppended=java.lang.Enum.valueOf((Class)commitPhaseClass.asSubclass(Enum.class),"APPENDED");
+                    Object phaseNotWritten=java.lang.Enum.valueOf((Class)commitPhaseClass.asSubclass(Enum.class),"NOT_WRITTEN");
                     var fCommitMeta=com.su2mc.SyncBridge.class.getDeclaredField("batchCommitMetaDurable"); fCommitMeta.setAccessible(true);
                     var fBatch=com.su2mc.SyncBridge.class.getDeclaredField("batch"); fBatch.setAccessible(true);
                     var fResults=com.su2mc.SyncBridge.class.getDeclaredField("results"); fResults.setAccessible(true);
@@ -783,7 +787,7 @@ public final class PanelGameTest implements FabricClientGameTest {
                     check(fAck.get(commitBridge)!=null,"commit-idempotency batch did not ACK");
                     long commitsBefore=Files.readAllLines(worldWal).stream().filter(l->l.contains("\"type\":\"batch_commit\"")).count();
                     fAck.set(commitBridge,null);
-                    fCommitWal.setBoolean(commitBridge,true);
+                    fCommitPhase.set(commitBridge,phaseDurable);
                     fCommitMeta.setBoolean(commitBridge,false);
                     var doneBatch=((com.google.gson.JsonObject)fBatch.get(commitBridge));
                     if(doneBatch!=null) {
@@ -794,6 +798,86 @@ public final class PanelGameTest implements FabricClientGameTest {
                     applyMb.invoke(commitBridge);
                     long commitsAfter=Files.readAllLines(worldWal).stream().filter(l->l.contains("\"type\":\"batch_commit\"")).count();
                     check(commitsAfter==commitsBefore,"COMMIT was re-appended after COMMIT_DURABLE");
+                    // T04: APPENDED without DURABLE must not re-append on retry.
+                    fCommitPhase.set(commitBridge,phaseAppended);
+                    fCommitMeta.setBoolean(commitBridge,false);
+                    fAck.set(commitBridge,null);
+                    applyMb.invoke(commitBridge);
+                    long commitsAfterAppended=Files.readAllLines(worldWal).stream().filter(l->l.contains("\"type\":\"batch_commit\"")).count();
+                    check(commitsAfterAppended==commitsBefore,"COMMIT was re-appended from APPENDED phase");
+                    // Phase 2.3c entry T01: same-coordinate SET → REMOVE → SET order.
+                    var samePos=pos.add(29,1,0);
+                    level.setBlockState(samePos,net.minecraft.block.Blocks.AIR.getDefaultState(),3);
+                    String sameWal=
+                            "{\"type\":\"batch_begin\",\"batch_id\":\"same-a\",\"session_id\":\"mb-session\",\"revision\":1,\"operations\":["
+                            +"{\"pos\":["+samePos.getX()+","+samePos.getY()+","+samePos.getZ()+"],\"op\":\"set\",\"block\":\"minecraft:red_concrete\"}],\"lsn\":201}\n"
+                            +"{\"type\":\"result\",\"batch_id\":\"same-a\",\"session_id\":\"mb-session\",\"index\":0,\"state\":\"APPLIED\",\"result\":\"ok\",\"owned_set\":\"minecraft:red_concrete\",\"pos\":["+samePos.getX()+","+samePos.getY()+","+samePos.getZ()+"],\"lsn\":202}\n"
+                            +"{\"type\":\"batch_commit\",\"batch_id\":\"same-a\",\"session_id\":\"mb-session\",\"revision\":1,\"lsn\":203}\n"
+                            +"{\"type\":\"owned_delta\",\"cause\":\"undo\",\"owned_remove\":true,\"pos\":["+samePos.getX()+","+samePos.getY()+","+samePos.getZ()+"],\"lsn\":204}\n";
+                    Files.writeString(worldWal,sameWal);
+                    Files.writeString(worldOwned,"{\"lsn\":200,\"owned\":[]}");
+                    Files.writeString(worldOwnedBak,"{\"lsn\":200,\"owned\":[]}");
+                    var leanSame=com.google.gson.JsonParser.parseString(Files.readString(worldState)).getAsJsonObject();
+                    leanSame.addProperty("owned_checkpoint_lsn",200);
+                    leanSame.remove("pending"); leanSame.remove("pending_recovered");
+                    leanSame.remove("wal_recovery_blocked"); leanSame.remove("wal_recovery_error"); leanSame.remove("wal_quarantine_path");
+                    Files.writeString(worldState,new com.google.gson.GsonBuilder().disableHtmlEscaping().create().toJson(leanSame));
+                    var reloadSame=new com.su2mc.SyncBridge();
+                    prepare.invoke(reloadSame,server,playerId);
+                    @SuppressWarnings("unchecked")
+                    var ownedSame=(java.util.Map<net.minecraft.util.math.BlockPos,String>)ownedReloadAb.get(reloadSame);
+                    check(!ownedSame.containsKey(samePos),"SET→REMOVE same-coord incorrectly re-owned");
+                    String sameWalRes=
+                            sameWal
+                            +"{\"type\":\"batch_begin\",\"batch_id\":\"same-b\",\"session_id\":\"mb-session\",\"revision\":1,\"operations\":["
+                            +"{\"pos\":["+samePos.getX()+","+samePos.getY()+","+samePos.getZ()+"],\"op\":\"set\",\"block\":\"minecraft:lime_concrete\"}],\"lsn\":205}\n"
+                            +"{\"type\":\"result\",\"batch_id\":\"same-b\",\"session_id\":\"mb-session\",\"index\":0,\"state\":\"APPLIED\",\"result\":\"ok\",\"owned_set\":\"minecraft:lime_concrete\",\"pos\":["+samePos.getX()+","+samePos.getY()+","+samePos.getZ()+"],\"lsn\":206}\n"
+                            +"{\"type\":\"batch_commit\",\"batch_id\":\"same-b\",\"session_id\":\"mb-session\",\"revision\":1,\"lsn\":207}\n";
+                    Files.writeString(worldWal,sameWalRes);
+                    Files.writeString(worldState,new com.google.gson.GsonBuilder().disableHtmlEscaping().create().toJson(leanSame));
+                    var reloadSame2=new com.su2mc.SyncBridge();
+                    prepare.invoke(reloadSame2,server,playerId);
+                    @SuppressWarnings("unchecked")
+                    var ownedSame2=(java.util.Map<net.minecraft.util.math.BlockPos,String>)ownedReloadAb.get(reloadSame2);
+                    check(ownedSame2.containsKey(samePos) && "minecraft:lime_concrete".equals(ownedSame2.get(samePos)),
+                            "SET→REMOVE→SET same-coord did not keep last SET");
+                    // T02: compact must preserve LSN order (undo between batches stays interleaved).
+                    var sortIn=java.util.List.of(
+                            com.google.gson.JsonParser.parseString("{\"type\":\"owned_delta\",\"lsn\":204}").getAsJsonObject(),
+                            com.google.gson.JsonParser.parseString("{\"type\":\"batch_commit\",\"lsn\":203}").getAsJsonObject(),
+                            com.google.gson.JsonParser.parseString("{\"type\":\"result\",\"lsn\":202}").getAsJsonObject());
+                    var sorted=com.su2mc.BatchRecovery.sortRowsByLsnStable(sortIn);
+                    check(sorted.get(0).get("lsn").getAsLong()==202 && sorted.get(1).get("lsn").getAsLong()==203
+                                    && sorted.get(2).get("lsn").getAsLong()==204,
+                            "sortRowsByLsnStable did not restore LSN order");
+                    // T03: sealRecoveredBatch must not append when COMMIT already present.
+                    var sealBridge=new com.su2mc.SyncBridge();
+                    for(String name:new String[]{"server","level","session","worldId","anchor","stateFile","worldLoaded"}) {
+                        var f=com.su2mc.SyncBridge.class.getDeclaredField(name); f.setAccessible(true);
+                        f.set(sealBridge,switch(name){
+                            case "server"->server; case "level"->level; case "session"->"mb-session";
+                            case "worldId"->"mb-world"; case "anchor"->pos; case "stateFile"->worldState;
+                            default->true;
+                        });
+                    }
+                    var sealCp=com.su2mc.SyncBridge.class.getDeclaredField("ownedCheckpoint"); sealCp.setAccessible(true);
+                    sealCp.set(sealBridge,new com.su2mc.OwnedCheckpoint(worldState));
+                    var sealNext=com.su2mc.SyncBridge.class.getDeclaredField("nextWalLsn"); sealNext.setAccessible(true);
+                    sealNext.setLong(sealBridge,300);
+                    Files.writeString(worldWal,
+                            "{\"type\":\"batch_begin\",\"batch_id\":\"seal-x\",\"session_id\":\"mb-session\",\"revision\":1,\"operations\":[],\"lsn\":210}\n"
+                            +"{\"type\":\"batch_commit\",\"batch_id\":\"seal-x\",\"session_id\":\"mb-session\",\"revision\":1,\"lsn\":211}\n");
+                    var sealPending=new com.google.gson.JsonObject();
+                    sealPending.addProperty("batch_id","seal-x");
+                    sealPending.addProperty("session_id","mb-session");
+                    sealPending.addProperty("revision",1);
+                    var sealMethod=com.su2mc.SyncBridge.class.getDeclaredMethod("sealRecoveredBatch",com.google.gson.JsonObject.class);
+                    sealMethod.setAccessible(true);
+                    long sealsBefore=Files.readAllLines(worldWal).stream().filter(l->l.contains("\"type\":\"batch_recovered\"")).count();
+                    sealMethod.invoke(sealBridge,sealPending);
+                    long sealsAfter=Files.readAllLines(worldWal).stream().filter(l->l.contains("\"type\":\"batch_recovered\"")).count();
+                    check(sealsAfter==sealsBefore,"sealRecoveredBatch appended RECOVERED onto COMMITTED group");
+                    fCommitPhase.set(commitBridge,phaseNotWritten);
                     // Mid-file WAL corrupt → keep file, block generation, persist block flag.
                     Files.writeString(worldWal,"{\"type\":\"batch_begin\",\"batch_id\":\"x\",\"session_id\":\"mb-session\",\"revision\":1,\"operations\":[],\"lsn\":1}\n{not-json-mid}\n{\"type\":\"batch_commit\",\"batch_id\":\"x\",\"session_id\":\"mb-session\",\"revision\":1,\"lsn\":2}\n");
                     var leanPending=com.google.gson.JsonParser.parseString(Files.readString(worldState)).getAsJsonObject();
