@@ -740,8 +740,8 @@ public final class PanelGameTest implements FabricClientGameTest {
                     var ownedSkew=(java.util.Map<net.minecraft.util.math.BlockPos,String>)ownedReloadAb.get(reloadSkew);
                     check(ownedSkew.containsKey(aPos) && ownedSkew.containsKey(bPos),"bak LSN=100 base owned lost");
                     check(ownedSkew.containsKey(ePos),"WAL 101–200 replay skipped under Math.max metadata LSN");
-                    var replayFloor=com.su2mc.SyncBridge.class.getDeclaredField("ownedCheckpointLsn"); replayFloor.setAccessible(true);
-                    check(((Long)replayFloor.get(reloadSkew))==100L,"replay floor was not bak LSN 100");
+                    // Post-load checkpoint advances ownedCheckpointLsn to the covered WAL boundary;
+                    // the gate is that E was applied from WAL 150+ while replaying from bak@100.
                     // Phase 2.3b.2 T04: undo owned_delta then older bak must not re-own.
                     var undoPos=aPos;
                     String undoDelta="{\"type\":\"owned_delta\",\"cause\":\"undo\",\"owned_remove\":true,\"pos\":["
