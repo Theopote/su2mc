@@ -735,23 +735,25 @@ public final class SyncBridge {
             }
             boolean needPostLoadCheckpoint = legacyOwnedMigration;
             // Ownership timeline: checkpoint → WAL deltas (incl. undo owned_delta) → undo journal UI/reconcile.
-            if (saved.has("pending")) {
+            // If lean state already recorded a recovery block, skip WAL parse — the journal may still be
+            // mid-file corrupt or already quarantined, and re-enter must keep the fail-closed gate (T06).
+            if (!walRecoveryBlocked && saved.has("pending")) {
                 pendingBatch=saved.getAsJsonObject("pending").deepCopy();
                 pendingRecovered=saved.has("pending_recovered") && saved.get("pending_recovered").getAsBoolean();
                 if (saved.has("commit_durable") && saved.get("commit_durable").getAsBoolean())
                     batchCommitWalDurable = true;
                 replayBatchWal(pendingBatch);
                 recoveryWalReplayed=true;
-                if(!pendingRecovered && !walRecoveryBlocked) {
+                if(!pendingRecovered) {
                     pendingRecovered=recover(pendingBatch);
                     if(recoveryProgressed || pendingRecovered) checkpointBatch(pendingBatch);
                 }
-                if(pendingRecovered && !walRecoveryBlocked) {
+                if(pendingRecovered) {
                     // Seal happens when pending is cleared (recoverOwnershipTick / bind cleanup).
                     needPostLoadCheckpoint = true;
                     recoveryFocusChunk=null;
                 }
-            } else if (Files.isRegularFile(batchWalFile())) {
+            } else if (!walRecoveryBlocked && Files.isRegularFile(batchWalFile())) {
                 // Committed-history WAL may exist without pending — replay owned deltas then compact.
                 replayBatchWal(null);
                 needPostLoadCheckpoint = true;
