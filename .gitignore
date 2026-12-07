@@ -18,6 +18,8 @@ Thumbs.db
 **/build/
 **/dist/
 mc-mod/run/
+panel-gametest-rundir/
+panel-gametest-result.json
 
 # Local configuration and runtime data
 .env
@@ -26,4 +28,6 @@ mc-mod/run/
 .su2mc/
 *.log
 /mc-mod/.tmp-gradle-home/
-/.gradle-jdk25/
+# Isolated Gradle user homes (local JDK overrides); never commit distributions
+.gradle-jdk*/
+**/.gradle-jdk*/

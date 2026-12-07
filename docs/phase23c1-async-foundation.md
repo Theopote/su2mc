@@ -17,8 +17,8 @@ Version **0.10.8**. Closes Round-23 P1-01 / P1-02 / P2-01 and lands the persiste
 
 - Server thread builds immutable `PersistenceTask` (bytes/paths already serialized).
 - `PersistenceWorker` single thread, bounded queue **4**; full queue → reject → backpressure (`persistBackpressured` / busy).
-- Default bridge: soft `forceBatchWal()` may `submit(FORCE)` and complete on the server thread via `whenCompleteAsync` **without** `Future.get()`. `forceInFlight` blocks `applyTick` durable work.
-- PREPARE / COMMIT / connect APPENDED still call **`doForceBatchWal()`** synchronously.
+- Apply / PREPARE / COMMIT / connect APPENDED use **`forceBatchWal()` → `doForceBatchWal()`** synchronously (Fast Drain and applyTick must not wait on `server.execute` callbacks).
+- Non-hot-path bridge: idle `tick()` may `scheduleForceBatchWalAsync()` (`submit(FORCE)` + `whenCompleteAsync`, no `Future.get()`). `forceInFlight` skips apply until the callback runs.
 - `appendBatchWalGroup` production path stays **synchronous** (2.3c.2 migrates it).
 
 ## Baseline before full async (C11)

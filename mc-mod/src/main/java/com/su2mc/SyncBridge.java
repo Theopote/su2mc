@@ -1116,6 +1116,9 @@ public final class SyncBridge {
             }
             if(creativeParked) resumeFromCreativePark();
         }
+        // Non-hot-path async FORCE bridge (2.3c.1): only when not mid-apply.
+        if (batchWalDirty && !forceInFlight && batch == null && ack == null)
+            scheduleForceBatchWalAsync();
         // C02: retry undo persistence by phase before any Core undo send.
         if (undoPersistPhase != UndoPersistPhase.IDLE
                 && undoPersistPhase != UndoPersistPhase.READY_TO_SEND) {
@@ -1613,7 +1616,8 @@ public final class SyncBridge {
             } catch (IOException e) { paused = true; status = "保存所有权失败，已暂停：" + concise(e); }
             catch (IllegalStateException e) { paused = true; status = "批次结果不完整，已暂停：" + concise(e); }
         } else if (batchWalDirty) {
-            // Soft path: async FORCE when worker accepts; otherwise sync.
+            // Durability before the next apply — sync (Fast Drain / applyTick must not rely on
+            // server.execute callbacks that only run on a later Minecraft tick).
             try { forceBatchWal(); }
             catch (IOException e) {
                 paused = true; status = "批次结果写入失败，已暂停：" + concise(e);
@@ -1785,10 +1789,18 @@ public final class SyncBridge {
     }
 
     /**
-     * Prefer async FORCE via {@link PersistenceWorker}; fall back to sync on reject/backpressure.
-     * Tick observes {@link #forceInFlight} and does not {@code Future.get()}.
+     * Sync force for apply/undo durability boundaries. Async worker bridge is
+     * {@link #scheduleForceBatchWalAsync()} from the normal server {@link #tick}.
      */
     private void forceBatchWal() throws IOException {
+        doForceBatchWal();
+    }
+
+    /**
+     * Non-hot-path FORCE via {@link PersistenceWorker}. Does not {@code Future.get()};
+     * {@link #forceInFlight} skips apply until the server-thread callback runs (C07).
+     */
+    private void scheduleForceBatchWalAsync() {
         if (!batchWalDirty || forceInFlight) return;
         Path journal = batchWalFile();
         if (!Files.isRegularFile(journal)) {
@@ -1797,36 +1809,28 @@ public final class SyncBridge {
         }
         PersistenceContext ctx = currentPersistenceContext();
         if (ctx.stateFile() == null || persistenceWorker == null || persistenceWorker.isShutdown()) {
-            doForceBatchWal();
+            try { doForceBatchWal(); } catch (IOException e) {
+                paused = true;
+                status = "刷盘失败：" + concise(e);
+            }
             return;
         }
         PersistenceTask task = PersistenceTask.force(ctx, journal, "batch-wal-force");
         long waitStarted = System.nanoTime();
-        CompletableFuture<PersistenceResult> submitted;
-        try {
-            submitted = persistenceWorker.submit(task);
-        } catch (RejectedExecutionException e) {
-            persistBackpressured = true;
-            paused = true;
-            busy = true;
-            status = "持久化队列已满，已暂停接收";
-            doForceBatchWal();
-            return;
-        }
-        // RejectedExecutionException is wrapped in a failed future by submit().
+        CompletableFuture<PersistenceResult> submitted = persistenceWorker.submit(task);
         if (submitted.isCompletedExceptionally()) {
             try {
                 submitted.join();
             } catch (CompletionException e) {
-                if (e.getCause() instanceof RejectedExecutionException) {
-                    persistBackpressured = true;
+                persistBackpressured = true;
+                busy = true;
+                status = "持久化队列已满，已暂停接收";
+                try { doForceBatchWal(); }
+                catch (IOException io) {
                     paused = true;
-                    busy = true;
-                    status = "持久化队列已满，已暂停接收";
-                    doForceBatchWal();
-                    return;
+                    status = "刷盘失败：" + concise(io);
                 }
-                throw new IOException(e.getCause() != null ? e.getCause() : e);
+                return;
             }
         }
         forceInFlight = true;

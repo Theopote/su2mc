@@ -1033,6 +1033,7 @@ class AckBaselineGuardTests(unittest.TestCase):
         self.assertIn("READY_TO_SEND", bridge)
         self.assertIn("PersistenceWorker", bridge)
         self.assertIn("doForceBatchWal", bridge)
+        self.assertIn("scheduleForceBatchWalAsync", bridge)
         self.assertIn("forceInFlight", bridge)
         persist_dir = root / "mc-mod/src/main/java/com/su2mc/persistence"
         for name in (
