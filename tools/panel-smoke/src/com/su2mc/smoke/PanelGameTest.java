@@ -672,7 +672,8 @@ public final class PanelGameTest implements FabricClientGameTest {
                     check(ownedC.containsKey(aPos) && ownedC.containsKey(bPos),"A+B owned lost after C half reload");
                     check(ownedC.containsKey(cPos),"batch C owned_set not applied on reload");
                     // Corrupt primary checkpoint → bak + WAL restore.
-                    if(!Files.isRegularFile(worldOwnedBak)) Files.copy(worldOwned,worldOwnedBak);
+                    Files.copy(worldOwned,worldOwnedBak,java.nio.file.StandardCopyOption.REPLACE_EXISTING);
+                    String goodOwnedJson=Files.readString(worldOwnedBak);
                     Files.writeString(worldOwned,"{not-json");
                     var reloadBak=new com.su2mc.SyncBridge();
                     prepare.invoke(reloadBak,server,playerId);
@@ -696,14 +697,13 @@ public final class PanelGameTest implements FabricClientGameTest {
                     }
                     check(corruptBlocked,"mid-WAL corrupt did not block recovery/generation");
                     check(Files.isRegularFile(worldWal),"mid-WAL corrupt deleted original WAL");
-                    // Truncated tail is safe.
+                    // Truncated tail is safe — restore known-good owned files first.
+                    Files.writeString(worldOwned,goodOwnedJson);
+                    Files.writeString(worldOwnedBak,goodOwnedJson);
                     Files.writeString(worldWal,"{\"type\":\"batch_begin\",\"batch_id\":\"tail\",\"session_id\":\"mb-session\",\"revision\":1,\"operations\":[],\"lsn\":10}\n{trunc");
                     leanPending=com.google.gson.JsonParser.parseString(Files.readString(worldState)).getAsJsonObject();
                     leanPending.remove("pending");
                     Files.writeString(worldState, new com.google.gson.GsonBuilder().disableHtmlEscaping().create().toJson(leanPending));
-                    // restore a valid owned checkpoint for tail test
-                    if(Files.isRegularFile(worldOwnedBak)) Files.copy(worldOwnedBak,worldOwned,java.nio.file.StandardCopyOption.REPLACE_EXISTING);
-                    else Files.writeString(worldOwned,"{\"lsn\":9,\"owned\":[]}");
                     var reloadTail=new com.su2mc.SyncBridge();
                     prepare.invoke(reloadTail,server,playerId);
                     var blockedTail=com.su2mc.SyncBridge.class.getDeclaredField("walRecoveryBlocked"); blockedTail.setAccessible(true);

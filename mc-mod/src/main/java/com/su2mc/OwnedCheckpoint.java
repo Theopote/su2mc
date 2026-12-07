@@ -112,10 +112,27 @@ public final class OwnedCheckpoint {
             channel.force(true);
         }
         if (Files.isRegularFile(primary)) {
+            boolean primaryReadable = false;
             try {
-                Files.move(primary, backup, StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING);
-            } catch (AtomicMoveNotSupportedException e) {
-                Files.move(primary, backup, StandardCopyOption.REPLACE_EXISTING);
+                parse(primary);
+                primaryReadable = true;
+            } catch (RuntimeException | IOException ignored) {
+                // Never promote a corrupt primary over a healthy bak.
+            }
+            if (primaryReadable) {
+                try {
+                    Files.move(primary, backup, StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING);
+                } catch (AtomicMoveNotSupportedException e) {
+                    Files.move(primary, backup, StandardCopyOption.REPLACE_EXISTING);
+                }
+            } else {
+                Path quarantine = primary.resolveSibling(
+                        primary.getFileName() + ".corrupt-" + System.currentTimeMillis());
+                try {
+                    Files.move(primary, quarantine, StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING);
+                } catch (AtomicMoveNotSupportedException e) {
+                    Files.move(primary, quarantine, StandardCopyOption.REPLACE_EXISTING);
+                }
             }
         }
         try {
