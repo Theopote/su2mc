@@ -53,7 +53,10 @@ public final class SyncBridge {
         }
         if (!ALLOWED.equals(expected)) throw new ExceptionInInitializerError("Unsafe or missing block allowlist entry");
     }
-    private final HttpClient http = HttpClient.newBuilder().connectTimeout(Duration.ofSeconds(3)).build();
+    private final HttpClient http = HttpClient.newBuilder()
+            .version(HttpClient.Version.HTTP_1_1)
+            .connectTimeout(Duration.ofSeconds(3))
+            .build();
     private final ExecutorService io = Executors.newSingleThreadExecutor(r -> {
         Thread t = new Thread(r, "su2mc-http"); t.setDaemon(true); return t;
     });
@@ -261,6 +264,13 @@ public final class SyncBridge {
     private int payloadTerminalOwnedCount = -1;
     private long nextConnect;
     private long nextPairingCheck;
+    /** Soft-park when the reference player leaves creative — keep world/owned/anchor. */
+    private boolean creativeParked;
+    private boolean parkedWantedConnect;
+    /** Debounce pairing file port/token flips before abandoning the live session. */
+    private int pairingChangeVotes;
+    private int pendingPairingPort;
+    private String pendingPairingToken;
     private UUID referencePlayer;
     private volatile String anchorDimension;
     private volatile boolean referenceAbove, anchorLocked;
@@ -886,6 +896,8 @@ public final class SyncBridge {
         releaseImportChunk();
         reverseScanning=false; reverseBlocks=null; reverseUpload=null; reverseSentId=null;
         generation++; connected = false; reachable = false; busy = false; paused = false; bindCleanupPending=false; pendingRecovered=false; bindAfterRecovery=false; recoveryWalReplayed=false; recoveryFocusChunk=null;
+        creativeParked=false; parkedWantedConnect=false;
+        pairingChangeVotes=0; pendingPairingPort=0; pendingPairingToken=null;
         // Keep walRecoveryBlocked / error / quarantine path in lean state — restore on next prepareWorld (T06).
         clearPayloadContext(); payloadUndoNotice=null; payloadOversized=false; payloadSendTerminal=false; payloadTerminalOwnedCount=-1;
         pendingResultWal.clear();
@@ -901,15 +913,89 @@ public final class SyncBridge {
         status = "世界已关闭 · 重新进入后连接";
     }
 
+    /** Leave creative: pause networking without wiping world/owned/anchor (other mods stay usable). */
+    private void parkForNonCreative() {
+        if(!creativeParked) {
+            creativeParked=true;
+            parkedWantedConnect=connected || automaticConnect || bindAfterRecovery || payloadParts!=null;
+            generation++;
+            connected=false;
+            reachable=false;
+            busy=false;
+            automaticConnect=false;
+            bindCleanupPending=false;
+            if(payloadUndoNotice!=null) { undoNotice=payloadUndoNotice; payloadUndoNotice=null; }
+            clearPayloadContext();
+            pairingChangeVotes=0; pendingPairingPort=0; pendingPairingToken=null;
+            status="SU2MC 已暂停：切回创造模式后自动继续（不影响其他模组）";
+        }
+    }
+
+    private void resumeFromCreativePark() {
+        creativeParked=false;
+        if(parkedWantedConnect && anchor!=null && worldLoaded) {
+            automaticConnect=true;
+            nextConnect=0;
+            status="已回到创造模式，正在重新连接…";
+        }
+        parkedWantedConnect=false;
+    }
+
+    /**
+     * Require two consecutive mismatched pairing reads before abandoning the session.
+     * SketchUp/core port flaps otherwise interrupt bind/batch mid-flight.
+     */
+    private boolean pairingRedirected(String message) {
+        try {
+            Path file=findPairingFile();
+            if(file==null) throw new IOException("未找到配对文件");
+            JsonObject pairing=JsonParser.parseString(Files.readString(file)).getAsJsonObject();
+            int nextPort=pairing.get("port").getAsInt();
+            String nextToken=pairing.get("token").getAsString();
+            if(nextPort==port && nextToken.equals(token)) {
+                pairingChangeVotes=0;
+                pendingPairingPort=0;
+                pendingPairingToken=null;
+                return false;
+            }
+            if(pendingPairingPort==nextPort && nextToken.equals(pendingPairingToken)) pairingChangeVotes++;
+            else {
+                pendingPairingPort=nextPort;
+                pendingPairingToken=nextToken;
+                pairingChangeVotes=1;
+            }
+            if(pairingChangeVotes<2) {
+                status="检测到核心服务切换，确认中…";
+                return false;
+            }
+            pairingFile=file;
+            port=nextPort;
+            token=nextToken;
+            pairingChangeVotes=0;
+            pendingPairingPort=0;
+            pendingPairingToken=null;
+            connected=false;
+            automaticConnect=true;
+            generation++;
+            nextConnect=0;
+            ack=null;
+            ackFailures=0;
+            status=message;
+            return true;
+        } catch(Exception ignored) {
+            return false;
+        }
+    }
+
     public void tick(MinecraftServer target) {
         if (target != server) return;
         if(referencePlayer!=null) {
             ServerPlayerEntity player=target.getPlayerManager().getPlayer(referencePlayer);
             if(player!=null && !player.isInCreativeMode()) {
-                stop(target);
-                status="SU2MC 已关闭：请在创造模式使用";
+                parkForNonCreative();
                 return;
             }
+            if(creativeParked) resumeFromCreativePark();
         }
         if(connected && bindCleanupPending) {
             if(System.currentTimeMillis()>=nextBindCleanup) finishBindCleanup();
@@ -923,37 +1009,18 @@ public final class SyncBridge {
         if (payloadParts != null) {
             if (!busy && System.currentTimeMillis() >= nextPairingCheck) {
                 nextPairingCheck = System.currentTimeMillis() + 3000;
-                try {
-                    Path file = findPairingFile();
-                    if (file == null) throw new IOException("未找到配对文件");
-                    JsonObject pairing = JsonParser.parseString(Files.readString(file)).getAsJsonObject();
-                    if (pairing.get("port").getAsInt() != port || !pairing.get("token").getAsString().equals(token)) {
-                        pairingFile = file;
-                        if (payloadUndoNotice != null) { undoNotice = payloadUndoNotice; payloadUndoNotice = null; }
-                        clearPayloadContext();
-                        connected = false; automaticConnect = true; generation++; nextConnect = 0;
-                        ack = null; ackFailures = 0;
-                        status = "核心服务已更新，正在自动重新连接…";
-                        return;
-                    }
-                } catch (Exception ignored) { /* Retry after atomic pairing publication finishes. */ }
+                if (pairingRedirected("核心服务已更新，正在自动重新连接…")) {
+                    if (payloadUndoNotice != null) { undoNotice = payloadUndoNotice; payloadUndoNotice = null; }
+                    clearPayloadContext();
+                    return;
+                }
             }
             if (!busy && System.currentTimeMillis() >= nextPoll) sendNextPayloadPart();
             return;
         }
         if (connected && !busy && System.currentTimeMillis()>=nextPairingCheck) {
             nextPairingCheck=System.currentTimeMillis()+3000;
-            try {
-                Path file=findPairingFile();
-                if(file==null) throw new IOException("未找到配对文件");
-                JsonObject pairing=JsonParser.parseString(Files.readString(file)).getAsJsonObject();
-                if (pairing.get("port").getAsInt()!=port || !pairing.get("token").getAsString().equals(token)) {
-                    pairingFile=file;
-                    connected=false; automaticConnect=true; generation++; nextConnect=0;
-                    ack=null; ackFailures=0;
-                    status="核心服务已更新，正在自动重新连接…";
-                }
-            } catch(Exception ignored) { /* Retry after atomic pairing publication finishes. */ }
+            pairingRedirected("核心服务已更新，正在自动重新连接…");
         }
         if (!connected) {
             if (bindAfterRecovery && !busy) {
@@ -2436,13 +2503,11 @@ public final class SyncBridge {
         MinecraftServer executor = server;
         String requestToken = token;
         URI uri = URI.create("http://127.0.0.1:"+port+path);
+        int timeoutSec = path.equals("/v1/reverse") ? 60
+                : (path.equals("/v1/bind") || path.equals("/v1/bind/commit") || path.equals("/v1/payload/part") ? 30 : 10);
         CompletableFuture.supplyAsync(() -> {
             try {
-                HttpRequest.Builder b = HttpRequest.newBuilder(uri).timeout(Duration.ofSeconds(path.equals("/v1/reverse")?60:10)).header("Authorization", "Bearer "+requestToken);
-                if(body!=null) b.header("Content-Type","application/json").POST(HttpRequest.BodyPublishers.ofString(body.toString())); else b.GET();
-                HttpResponse<String> response = http.send(b.build(), HttpResponse.BodyHandlers.ofString());
-                if(response.statusCode()!=200) throw new IOException("HTTP "+response.statusCode()+": "+response.body().substring(0,Math.min(response.body().length(),180)));
-                return JsonParser.parseString(response.body()).getAsJsonObject();
+                return sendHttp(uri, requestToken, body, timeoutSec, true);
             } catch(Exception e) { throw new CompletionException(e); }
         }, io).whenComplete((reply,error) -> executor.execute(() -> {
             if(ticket != requestTicket) return;
@@ -2565,6 +2630,40 @@ public final class SyncBridge {
             }
         }));
     }
+    /** One-shot retry on keep-alive drops (ClosedChannel / Connection reset) before surfacing failure. */
+    private JsonObject sendHttp(URI uri, String requestToken, JsonObject body, int timeoutSec, boolean allowRetry) throws Exception {
+        try {
+            HttpRequest.Builder b = HttpRequest.newBuilder(uri)
+                    .timeout(Duration.ofSeconds(timeoutSec))
+                    .header("Authorization", "Bearer "+requestToken)
+                    .header("Connection", "close");
+            if(body!=null) b.header("Content-Type","application/json").POST(HttpRequest.BodyPublishers.ofString(body.toString()));
+            else b.GET();
+            HttpResponse<String> response = http.send(b.build(), HttpResponse.BodyHandlers.ofString());
+            if(response.statusCode()!=200)
+                throw new IOException("HTTP "+response.statusCode()+": "+response.body().substring(0,Math.min(response.body().length(),180)));
+            return JsonParser.parseString(response.body()).getAsJsonObject();
+        } catch(Exception e) {
+            if(allowRetry && isTransientTransport(e)) return sendHttp(uri, requestToken, body, timeoutSec, false);
+            throw e;
+        }
+    }
+
+    private static boolean isTransientTransport(Throwable e) {
+        for(Throwable t=e; t!=null; t=t.getCause()) {
+            String name=t.getClass().getSimpleName();
+            if(name.contains("ClosedChannel") || name.contains("ConnectionReset") || name.contains("HttpTimeout"))
+                return true;
+            String msg=t.getMessage();
+            if(msg!=null) {
+                String lower=msg.toLowerCase(Locale.ROOT);
+                if(lower.contains("connection reset") || lower.contains("broken pipe") || lower.contains("closed channel"))
+                    return true;
+            }
+        }
+        return false;
+    }
+
     private static String concise(Throwable e) {
         while(e.getCause()!=null) e=e.getCause();
         String s=e.getMessage(); return s==null?e.getClass().getSimpleName():s.substring(0,Math.min(s.length(),160));

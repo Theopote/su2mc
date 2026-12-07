@@ -53,15 +53,19 @@ public final class SU2MCClient implements ClientModInitializer {
         suppressHud(VanillaHudElements.HELD_ITEM_TOOLTIP);
         suppressHud(VanillaHudElements.SPECTATOR_MENU);
         ClientTickEvents.END_CLIENT_TICK.register(client -> {
-            // FormaCraft InputEventHandler: re-assert GLFW cursor every tick while open.
-            SyncPanelOverlay.ensureCursorState();
-            SyncPanelOverlay.tick();
-            if (client.player == null) { openRequested = false; return; }
+            if (client.player == null) {
+                openRequested = false;
+                SyncPanelOverlay.close(false);
+                return;
+            }
             if (!client.player.isInCreativeMode()) {
                 openRequested = false;
                 SyncPanelOverlay.close(false);
                 return;
             }
+            // FormaCraft InputEventHandler: re-assert GLFW cursor every tick while open.
+            SyncPanelOverlay.ensureCursorState();
+            SyncPanelOverlay.tick();
             // Panel key is handled in Keyboard mixin (PRESS only). Do not use
             // KeyBinding.wasPressed(): GLFW REPEAT would toggle every tick.
             if (openRequested) {

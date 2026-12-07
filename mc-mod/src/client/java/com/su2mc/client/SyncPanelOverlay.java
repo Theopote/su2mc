@@ -28,7 +28,8 @@ public final class SyncPanelOverlay {
     private SyncPanelOverlay() {}
 
     public static boolean isOpen() { return open; }
-    public static boolean hidesVanillaHud() { return open; }
+    /** Only hide vanilla HUD while the sidebar is actually interactive. */
+    public static boolean hidesVanillaHud() { return active(); }
     public static boolean collapsed() { return collapsed; }
 
     public static double getMouseX() { return mouseX; }
@@ -133,7 +134,10 @@ public final class SyncPanelOverlay {
     public static void tick() {
         if(!open) return;
         var mc=MinecraftClient.getInstance();
-        if(mc.player==null || mc.world==null || mc.currentScreen!=null || mc.getOverlay()!=null) {
+        // Close for any non-active condition (screen/overlay/survival/etc.) so mixins
+        // never keep stealing Escape/mouse from Axiom and other mods.
+        if(mc.player==null || mc.world==null || mc.currentScreen!=null || mc.getOverlay()!=null
+                || !mc.player.isInCreativeMode()) {
             close(false);
             return;
         }
@@ -222,21 +226,26 @@ public final class SyncPanelOverlay {
         boolean release=action==GLFW.GLFW_RELEASE;
         boolean press=action==GLFW.GLFW_PRESS;
 
-        if(!active()) {
+        // Panel closed: fully inert except optional creative-only toggle on our key.
+        // Never keep suppressed Escape/WASD that would block other mods' UIs.
+        if(!open) {
+            INPUT.clearAll();
             var mc=MinecraftClient.getInstance();
-            // Only intercept the SU2MC panel key — never swallow unrelated keys/mod shortcuts.
-            // (Previously every key in non-creative cancelled vanilla input and broke other mods.)
-            if(SU2MCClient.isPanelKey(event) && mc.currentScreen==null && mc.getOverlay()==null && mc.player!=null) {
-                if(press) {
-                    if(!mc.player.isInCreativeMode())
-                        mc.inGameHud.setOverlayMessage(net.minecraft.text.Text.literal("SU2MC 仅支持创造模式。"),false);
-                    else open();
-                }
-                return true;
+            if(!SU2MCClient.isPanelKey(event) || mc.currentScreen!=null || mc.getOverlay()!=null || mc.player==null)
+                return false;
+            if(press) {
+                if(!mc.player.isInCreativeMode())
+                    mc.inGameHud.setOverlayMessage(net.minecraft.text.Text.literal("SU2MC 仅支持创造模式。"),false);
+                else open();
             }
-            boolean suppressed=INPUT.suppressed(keyCode);
-            if(release) INPUT.key(keyCode,true);
-            return suppressed && !release;
+            // Consume only our panel key so conflicting binds do not double-fire; all other keys pass.
+            return true;
+        }
+
+        if(!active()) {
+            // Open but not interactable (screen/survival/unfocused) — force close and pass input through.
+            close(false);
+            return false;
         }
 
         updateMouse(mouseX,mouseY);
@@ -276,7 +285,7 @@ public final class SyncPanelOverlay {
     }
 
     public static boolean character(CharInput event) {
-        if(!active()) return false;
+        if(!open || !active()) return false;
         if(!isMouseInsideUI()) return false;
         if(!collapsed && panel!=null) panel.charTyped(event);
         return true;

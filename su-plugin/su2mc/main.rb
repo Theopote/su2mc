@@ -12,7 +12,7 @@ require_relative 'sync_job'
 module SU2MC
   METERS = 0.0254
   IDENTITY = Geom::Transformation.new
-  VERSION = '0.10.5'
+  VERSION = '0.10.6'
 
   class Changes < Sketchup::ModelObserver
     def onTransactionCommit(_model); SU2MC.changed; end
@@ -455,8 +455,18 @@ module SU2MC
         report("服务未连接：#{error}；每 5 秒自动检测，可点击启动并连接。")
       }) do |data|
         if data['core_version'] != VERSION
-          @starting = true; launch_service('UPGRADE')
+          # Never auto-relaunch every poll — that rewrites connection.json ports and
+          # disconnects Minecraft mid bind/batch. One upgrade attempt, then wait for the user.
+          if @upgrade_blocked
+            report("核心版本 #{data['core_version']} 与插件 #{VERSION} 不匹配；请更新 RBZ 后点击启动并连接。") unless @upgrade_reported
+            @upgrade_reported = true
+          else
+            @starting = true
+            launch_service('UPGRADE')
+          end
         else
+          @upgrade_blocked = false
+          @upgrade_reported = false
           accept_status(data, quiet: true)
           receive_reverse(data['reverse_pending']) if data['reverse_pending']
         end
@@ -469,6 +479,8 @@ module SU2MC
       # Normal flow always uses the shared Windows profile, not a stale test file.
       @pairing_path = File.join(ENV.fetch('USERPROFILE', Dir.home), '.su2mc', 'connection.json')
       @starting = true
+      @upgrade_blocked = false
+      @upgrade_reported = false
       report('正在检查本机服务…')
       request('/v1/status', failure: proc { |error| launch_service(error) }) do |data|
         if data['core_version'] != VERSION
@@ -486,14 +498,24 @@ module SU2MC
         @starting = false
         return report('服务已响应但版本或配对不匹配；请退出旧核心服务并更新 RBZ，再重试。')
       end
+      if upgrade && @upgrade_attempted_at && (Time.now - @upgrade_attempted_at) < 60
+        @starting = false
+        @upgrade_blocked = true
+        return report("核心升级仍未完成（插件 #{VERSION}）。请确认 RBZ 已更新并结束旧 python 核心进程后再试。")
+      end
       port = 28761
       if File.file?(@pairing_path)
         port = Integer(JSON.parse(File.read(@pairing_path))['port']) rescue 28761
       end
-      if upgrade || !Service.port_available?(port)
+      if upgrade
+        @upgrade_attempted_at = Time.now
+        port = Service.available_port
+      elsif !Service.port_available?(port)
+        # Port occupied: do not spawn a second core that steals connection.json.
+        # Either the existing listener is ours (status should have succeeded) or foreign.
         old_port = port
         port = Service.available_port
-        report("配对端口 #{old_port} 不可用，已自动选择端口 #{port}。") unless upgrade
+        report("配对端口 #{old_port} 被占用，已改用端口 #{port}。")
       end
       Service.launch(port)
       @startup_deadline = Time.now + 15
@@ -515,6 +537,13 @@ module SU2MC
           end
         }) do |data|
           @starting = false
+          if data['core_version'] != VERSION
+            @upgrade_blocked = true
+            report("已启动核心 #{data['core_version']}，但插件需要 #{VERSION}。请安装匹配的 RBZ，勿反复重启核心。")
+            next
+          end
+          @upgrade_blocked = false
+          @upgrade_reported = false
           accept_status(data)
         end
       end

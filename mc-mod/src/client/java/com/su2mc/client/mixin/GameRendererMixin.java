@@ -13,6 +13,6 @@ public abstract class GameRendererMixin {
     /** Hide first-person arms/held item while the sync sidebar is open. */
     @Inject(method="renderHand",at=@At("HEAD"),cancellable=true)
     private void su2mc$hideHands(float tickProgress, boolean sleeping, Matrix4f positionMatrix, CallbackInfo ci) {
-        if(SyncPanelOverlay.hidesVanillaHud()) ci.cancel();
+        if(SyncPanelOverlay.active()) ci.cancel();
     }
 }

@@ -38,4 +38,13 @@ public final class PanelInputState {
         suppressedKeys.addAll(worldKeys); worldKeys.clear();
         uiButtons.clear(); worldButtons.clear(); inside=false;
     }
+
+    /** Drop all ownership — used when the panel is closed so other mods keep full input. */
+    public void clearAll() {
+        suppressedKeys.clear();
+        worldKeys.clear();
+        uiButtons.clear();
+        worldButtons.clear();
+        inside=false;
+    }
 }
