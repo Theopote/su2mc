@@ -1017,6 +1017,147 @@ public final class PanelGameTest implements FabricClientGameTest {
                             worker.shutdownGracefully(2000);
                         }
                     }
+                    // Phase 2.3c.3 E01/E09: append vs force failure classification + COMMIT phase.
+                    {
+                        var appendFail=com.su2mc.persistence.PersistenceResult.failed(
+                                com.su2mc.persistence.PersistenceTask.appendBytes(
+                                        new com.su2mc.persistence.PersistenceContext("w","s",1,worldState),
+                                        worldWal,"x".getBytes(java.nio.charset.StandardCharsets.UTF_8),"t"),
+                                new java.io.IOException("append"),1,false);
+                        check(com.su2mc.persistence.WalWriteOutcome.fromChain(null,appendFail,false)
+                                        ==com.su2mc.persistence.WalWriteOutcome.NOT_APPENDED,
+                                "E01 append failure must be NOT_APPENDED");
+                        var forceFail=com.su2mc.persistence.PersistenceResult.failed(
+                                com.su2mc.persistence.PersistenceTask.force(
+                                        new com.su2mc.persistence.PersistenceContext("w","s",1,worldState),worldWal,"t"),
+                                new java.io.IOException("force"),1,false);
+                        check(com.su2mc.persistence.WalWriteOutcome.fromChain(null,forceFail,false)
+                                        ==com.su2mc.persistence.WalWriteOutcome.APPENDED_NOT_DURABLE,
+                                "E01 force failure must be APPENDED_NOT_DURABLE");
+                        check(com.su2mc.persistence.WalWriteOutcome.fromChain(null,forceFail,true)
+                                        ==com.su2mc.persistence.WalWriteOutcome.TRUNCATION_FAILED,
+                                "E01 truncate block must be TRUNCATION_FAILED");
+                        var e01Bridge=new com.su2mc.SyncBridge();
+                        for(String name:new String[]{"server","level","session","worldId","anchor","stateFile","worldLoaded","connected","paused"}) {
+                            var f=com.su2mc.SyncBridge.class.getDeclaredField(name); f.setAccessible(true);
+                            f.set(e01Bridge,switch(name){
+                                case "server"->server; case "level"->level; case "session"->"mb-session";
+                                case "worldId"->"mb-world"; case "anchor"->pos; case "stateFile"->worldState;
+                                case "worldLoaded","connected"->true; default->false;
+                            });
+                        }
+                        var e01Cp=com.su2mc.SyncBridge.class.getDeclaredField("ownedCheckpoint"); e01Cp.setAccessible(true);
+                        e01Cp.set(e01Bridge,new com.su2mc.OwnedCheckpoint(worldState));
+                        var e01WorkerField=com.su2mc.SyncBridge.class.getDeclaredField("persistenceWorker"); e01WorkerField.setAccessible(true);
+                        var e01Worker=new com.su2mc.persistence.PersistenceWorker();
+                        e01WorkerField.set(e01Bridge,e01Worker);
+                        check(com.su2mc.persistence.ArchiveDiskGate.tryReclaimIdle(worldState,e01Worker),
+                                "E01 could not reclaim archive disk gate for fault-injection bridge");
+                        var e01Phase=com.su2mc.SyncBridge.class.getDeclaredField("commitWalPhase"); e01Phase.setAccessible(true);
+                        var e01Ack=com.su2mc.SyncBridge.class.getDeclaredField("ack"); e01Ack.setAccessible(true);
+                        var e01BatchField=com.su2mc.SyncBridge.class.getDeclaredField("batch"); e01BatchField.setAccessible(true);
+                        var e01ResultWal=com.su2mc.SyncBridge.class.getDeclaredField("pendingResultWal"); e01ResultWal.setAccessible(true);
+                        var e01PersistPhase=com.su2mc.SyncBridge.class.getDeclaredField("batchPersistPhase"); e01PersistPhase.setAccessible(true);
+                        var applyE01=com.su2mc.SyncBridge.class.getDeclaredMethod("applyTick"); applyE01.setAccessible(true);
+                        java.util.function.Predicate<com.su2mc.SyncBridge> e01ReadyForCommit=(br)->{
+                            try {
+                                if(!e01PersistPhase.get(br).toString().equals("IDLE")) return false;
+                                if(!((java.util.Collection<?>)e01ResultWal.get(br)).isEmpty()) return false;
+                                var bo=(com.google.gson.JsonObject)e01BatchField.get(br);
+                                if(bo==null||!bo.has("op_states")) return false;
+                                var st=bo.getAsJsonArray("op_states");
+                                for(int s=0;s<st.size();s++){
+                                    String v=st.get(s).getAsString();
+                                    if(!(v.equals("APPLIED")||v.equals("COMMITTED")||v.equals("SKIPPED_EXISTING")))
+                                        return false;
+                                }
+                                return e01Phase.get(br).toString().equals("NOT_WRITTEN");
+                            } catch(Exception e) { return false; }
+                        };
+                        var e01Pos=pos.add(40,1,0);
+                        level.setBlockState(e01Pos,net.minecraft.block.Blocks.AIR.getDefaultState(),3);
+                        // Accept without fault — batch_begin must land; inject only at COMMIT append.
+                        check((boolean)acceptMb.invoke(e01Bridge,oneOpBatch.apply(e01Pos)),"E09 commit append-fail accept");
+                        boolean e09WriteInjected=false;
+                        try {
+                            for(int i=0;i<96 && e01Ack.get(e01Bridge)==null;i++){
+                                if(!e09WriteInjected && e01ReadyForCommit.test(e01Bridge)){
+                                    // Keep failing so COMMIT retries cannot sneak an ACK (E09).
+                                    com.su2mc.persistence.PersistenceIoFault.failNextWrites(64);
+                                    e09WriteInjected=true;
+                                }
+                                applyE01.invoke(e01Bridge);
+                                e01Bridge.drainPersistenceForTest(server);
+                                if(e09WriteInjected
+                                        && e01Phase.get(e01Bridge).toString().equals("NOT_WRITTEN")
+                                        && e01PersistPhase.get(e01Bridge).toString().equals("IDLE")
+                                        && e01Ack.get(e01Bridge)==null)
+                                    break;
+                            }
+                        } finally {
+                            com.su2mc.persistence.PersistenceIoFault.clear();
+                        }
+                        check(e09WriteInjected,"E09 never reached COMMIT append");
+                        check(e01Ack.get(e01Bridge)==null,"E09 COMMIT append failure must not ACK");
+                        check(e01Phase.get(e01Bridge).toString().equals("NOT_WRITTEN"),
+                                "E09 COMMIT append failure must stay NOT_WRITTEN not APPENDED");
+                        // Force-only failure: PREPARE/RESULT succeed; fail forces at COMMIT → APPENDED, no ACK until force works.
+                        level.setBlockState(e01Pos,net.minecraft.block.Blocks.AIR.getDefaultState(),3);
+                        e01Phase.set(e01Bridge,java.lang.Enum.valueOf(
+                                (Class)e01Phase.getType().asSubclass(Enum.class),"NOT_WRITTEN"));
+                        e01Ack.set(e01Bridge,null);
+                        var e01Paused=com.su2mc.SyncBridge.class.getDeclaredField("paused"); e01Paused.setAccessible(true);
+                        e01Paused.set(e01Bridge,false);
+                        check((boolean)acceptMb.invoke(e01Bridge,oneOpBatch.apply(e01Pos)),"E09 force-fail accept");
+                        boolean e09ForceInjected=false;
+                        try {
+                            for(int i=0;i<96 && e01Ack.get(e01Bridge)==null;i++){
+                                if(!e09ForceInjected && e01ReadyForCommit.test(e01Bridge)){
+                                    com.su2mc.persistence.PersistenceIoFault.failNextForces(64);
+                                    e09ForceInjected=true;
+                                }
+                                applyE01.invoke(e01Bridge);
+                                e01Bridge.drainPersistenceForTest(server);
+                                if(e09ForceInjected && e01Phase.get(e01Bridge).toString().equals("APPENDED"))
+                                    break;
+                            }
+                        } finally {
+                            com.su2mc.persistence.PersistenceIoFault.clear();
+                        }
+                        check(e09ForceInjected,"E09 never reached COMMIT force");
+                        String phaseNow=e01Phase.get(e01Bridge).toString();
+                        check(phaseNow.equals("APPENDED"),
+                                "E09 force-fail must leave APPENDED for force-only retry, got "+phaseNow);
+                        check(e01Ack.get(e01Bridge)==null,"E09 must not ACK while commit is only APPENDED");
+                        // E05: covered LSN must not use assigned-ahead cursor.
+                        var durableField=com.su2mc.SyncBridge.class.getDeclaredField("durableAppliedLsn"); durableField.setAccessible(true);
+                        var nextField=com.su2mc.SyncBridge.class.getDeclaredField("nextWalLsn"); nextField.setAccessible(true);
+                        long durableBefore=durableField.getLong(e01Bridge);
+                        nextField.setLong(e01Bridge, Math.max(nextField.getLong(e01Bridge), durableBefore+50));
+                        var writeCp=com.su2mc.SyncBridge.class.getDeclaredMethod("writeOwnedCheckpoint"); writeCp.setAccessible(true);
+                        writeCp.invoke(e01Bridge);
+                        long e05CpLsn=com.su2mc.OwnedCheckpoint.readLsn(worldOwned);
+                        check(e05CpLsn<=Math.max(durableBefore,1) || e05CpLsn<=durableField.getLong(e01Bridge),
+                                "E05 checkpoint covered LSN advanced past durableAppliedLsn");
+                        // E04: archive gate blocks a second worker (tryAcquire, not reclaim).
+                        e01Worker.shutdownGracefully(500);
+                        com.su2mc.persistence.ArchiveDiskGate.release(worldState,e01Worker);
+                        var w1=new com.su2mc.persistence.PersistenceWorker();
+                        var w2=new com.su2mc.persistence.PersistenceWorker();
+                        try {
+                            check(com.su2mc.persistence.ArchiveDiskGate.tryAcquire(worldState,w1),"E04 first acquire failed");
+                            check(!com.su2mc.persistence.ArchiveDiskGate.tryAcquire(worldState,w2),"E04 second worker must not steal gate");
+                            // Reclaim may take an idle holder — that is prepareWorld's path, not tryAcquire.
+                            check(com.su2mc.persistence.ArchiveDiskGate.tryReclaimIdle(worldState,w2),
+                                    "E04 reclaimIdle should replace idle holder");
+                            com.su2mc.persistence.ArchiveDiskGate.release(worldState,w2);
+                            check(com.su2mc.persistence.ArchiveDiskGate.tryAcquire(worldState,w1),"E04 acquire after release failed");
+                            com.su2mc.persistence.ArchiveDiskGate.release(worldState,w1);
+                        } finally {
+                            w1.shutdownGracefully(500); w2.shutdownGracefully(500);
+                            com.su2mc.persistence.ArchiveDiskGate.clearAllForTest();
+                        }
+                    }
                     // T03: sealRecoveredBatch must not append when COMMIT already present.
                     var sealBridge=new com.su2mc.SyncBridge();
                     for(String name:new String[]{"server","level","session","worldId","anchor","stateFile","worldLoaded"}) {

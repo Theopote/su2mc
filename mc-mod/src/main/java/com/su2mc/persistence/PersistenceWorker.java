@@ -195,6 +195,11 @@ public final class PersistenceWorker {
                 doAtomicWrite(task.target(), task.payload(), task.failToken());
                 yield true;
             }
+            case OWNED_CHECKPOINT -> {
+                PersistenceIoFault.maybeFailWrite(task.failToken());
+                new com.su2mc.OwnedCheckpoint(task.target()).saveBytes(task.payload());
+                yield true;
+            }
         };
     }
 

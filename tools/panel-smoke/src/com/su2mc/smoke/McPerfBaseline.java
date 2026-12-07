@@ -54,6 +54,19 @@ final class McPerfBaseline {
             rows.put("S6_undo_subset", undoScene(server, anchor.withY(anchor.getY() + 6), 512, playerId, "S6"));
             // Cold nearby: no preload; force-load via driveUntilAck so chunk_wait_ticks > 0.
             rows.put("S4_nearby_unloaded", drainScene(server, anchor.add(48, 2, 48), 64, "S4n", false, true, false));
+            // E12: WAL group size contrast (Fast Drain 1k; production default remains 64).
+            int y = anchor.getY() + 16;
+            for (int group : new int[]{32, 64, 128, 256}) {
+                SyncBridge.setWalGroupForTest(group);
+                try {
+                    JsonObject g = drainScene(server, anchor.withY(y), 1000, "G" + group, false, true, true);
+                    g.addProperty("wal_group", group);
+                    rows.put("E12_group_" + group, g);
+                    y += 2;
+                } finally {
+                    SyncBridge.setWalGroupForTest(0);
+                }
+            }
         }
         if (large) {
             rows.put("S3_100k_loaded", drainScene(server, anchor.withY(anchor.getY() + 8), 100_000, "S3", false, true, true));
@@ -61,7 +74,8 @@ final class McPerfBaseline {
             rows.put("S6_undo_large", undoScene(server, anchor.withY(anchor.getY() + 12), 2048, playerId, "S6L"));
         }
 
-        writeReport(rows, "phase23a-mc-baseline.md");
+        // Latest numbers land in the active phase doc; do not clobber historical phase23a/b narratives.
+        writeReport(rows, "phase23c3-checkpoint-async-perf.md");
     }
 
     /**
@@ -567,9 +581,11 @@ final class McPerfBaseline {
         }
         md.append("\nIdeal scheduling upper bound (WAL_GROUP=64 × 20 TPS) ≈ 1280 ops/s if every tick completes a full group.\n\n");
         md.append("`total_persist_bytes` = state + owned checkpoint + batch WAL (+compact) + undo log + undo notice.\n\n");
+        md.append("## E12 WAL group contrast\n\n");
+        md.append("Rows `E12_group_*` (when `SU2MC_MC_PERF=1`) compare Fast Drain 1k at groups 32/64/128/256 via `SyncBridge.setWalGroupForTest`.\n\n");
         md.append("## Decision\n\n");
-        md.append("Phase **2.3b.1**: ownership recovery / checkpoint safety (multi-batch WAL LSN, bak fallback, no pending resurrection). ");
-        md.append("Ordered async I/O remains **2.3c**.\n");
+        md.append("Phase **2.3c.3** / **0.10.10**: WAL outcome hardening, archive gate, durable LSN, checkpoint/compact Worker. ");
+        md.append("Undo crash window remains **2.3d**.\n");
         Files.createDirectories(report.getParent());
         Files.writeString(report, md.toString(), StandardCharsets.UTF_8);
     }

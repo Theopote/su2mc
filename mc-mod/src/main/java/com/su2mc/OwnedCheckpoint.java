@@ -133,9 +133,16 @@ public final class OwnedCheckpoint {
         JsonObject root = new JsonObject();
         root.addProperty("lsn", lsn);
         root.add("owned", ownedEntries);
+        saveBytes(JSON.toJson(root).getBytes(StandardCharsets.UTF_8));
+    }
+
+    /**
+     * Atomically write pre-serialized checkpoint bytes (Worker path, Phase 2.3c.3 E06).
+     * Same bak promotion / force / rename semantics as {@link #save}.
+     */
+    public void saveBytes(byte[] rootJson) throws IOException {
         Path temp = primary.resolveSibling(primary.getFileName().toString() + ".tmp");
-        Files.writeString(temp, JSON.toJson(root), StandardCharsets.UTF_8,
-                StandardOpenOption.CREATE, StandardOpenOption.TRUNCATE_EXISTING);
+        Files.write(temp, rootJson, StandardOpenOption.CREATE, StandardOpenOption.TRUNCATE_EXISTING);
         try (var channel = FileChannel.open(temp, StandardOpenOption.WRITE)) {
             channel.force(true);
         }

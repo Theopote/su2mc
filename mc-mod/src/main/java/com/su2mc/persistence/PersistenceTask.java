@@ -12,7 +12,9 @@ public final class PersistenceTask {
         APPEND_BYTES,
         FORCE,
         ATOMIC_WRITE,
-        COMPACT_REWRITE
+        COMPACT_REWRITE,
+        /** Owned checkpoint primary+bak promote (E06). */
+        OWNED_CHECKPOINT
     }
 
     private final Kind kind;
@@ -50,6 +52,13 @@ public final class PersistenceTask {
         Objects.requireNonNull(target, "target");
         Objects.requireNonNull(bytes, "bytes");
         return new PersistenceTask(Kind.COMPACT_REWRITE, context, target, bytes, failToken);
+    }
+
+    /** {@code target} is the stateFile sibling root used to resolve owned primary/bak. */
+    public static PersistenceTask ownedCheckpoint(PersistenceContext context, Path stateFile, byte[] rootJson, String failToken) {
+        Objects.requireNonNull(stateFile, "stateFile");
+        Objects.requireNonNull(rootJson, "rootJson");
+        return new PersistenceTask(Kind.OWNED_CHECKPOINT, context, stateFile, rootJson, failToken);
     }
 
     public Kind kind() { return kind; }

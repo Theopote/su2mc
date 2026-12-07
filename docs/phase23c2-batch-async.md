@@ -1,6 +1,6 @@
 # Phase 2.3c.2 — Batch Hot-path Async Persistence
 
-Version **0.10.9**. Lands Round-24 lifecycle fixes (D01–D06) and Batch hot-path async (D07–D11). Checkpoint full async remains **2.3c.3**. Undo crash-window rewrite remains **2.3d**. E4 / C-01 user decisions stay open.
+Version **0.10.9**. Lands Round-24 lifecycle fixes (D01–D06) and Batch hot-path async (D07–D11). Checkpoint full async + WAL outcomes delivered in **2.3c.3** / **0.10.10** — see [`phase23c3-checkpoint-async.md`](phase23c3-checkpoint-async.md). Undo crash-window rewrite remains **2.3d**.
 
 ## Round-6 follow-ups (Java append block)
 
@@ -56,7 +56,7 @@ Default CI stays on smaller Fast Drain scenarios. Product cap for one SketchUp s
 
 ## Out of scope
 
-- Checkpoint / owned-compact full async → **2.3c.3**
+- ~~Checkpoint / owned-compact full async~~ → **2.3c.3** / **0.10.10**
 - Undo crash window rewrite → **2.3d**
 - ~~E4 / C-01~~ decided 2026-12-07: undo corrupt lines skip; C-01 = 1M contribution cells per selection
 

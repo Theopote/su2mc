@@ -4,7 +4,7 @@
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](https://opensource.org/licenses/MIT)
 
-当前阶段：**0.10.9 开发预览版**（2.3c.2 Batch 热路径异步：生命周期门闩 + PREPARE/RESULT/COMMIT Worker 化 + ACK_READY；检查点全异步仍为 2.3c.3）。单次 SketchUp 选中转换上限为 **100 万 contribution cells**（过大请拆成多个组/组件分批同步）；Minecraft 侧仍按批次写入，采用 64 MiB 分段上传、后台体素计算、按区块顺序生成与远处区块按需加载。支持 Minecraft 撤销最近一次实际新增（空气→方块）的模型方块；主动完整同步可补回撤销空位。新增 Minecraft 参考点周围区域反向导入（半径滑动条、隐藏面剔除、贪婪合并）。支持单方块和 CIELAB 材质颜色映射，完整扫描 Minecraft 1.21.10 原版目录 1,166 个方块，并将生成限制为 280 个安全建筑方块。支持按哈希增量上传、定义网格缓存、owned/核心状态恢复、HTTP 在线检测与自动重连。安装器和纹理 UV 采样尚未实现。
+当前阶段：**0.10.10 开发预览版**（2.3c.3：WAL 追加/force 结果区分、存档磁盘门、durable LSN 检查点边界、Checkpoint/Compact Worker 化）。单次 SketchUp 选中转换上限为 **100 万 contribution cells**（过大请拆成多个组/组件分批同步）；Minecraft 侧仍按批次写入，采用 64 MiB 分段上传、后台体素计算、按区块顺序生成与远处区块按需加载。支持 Minecraft 撤销最近一次实际新增（空气→方块）的模型方块；主动完整同步可补回撤销空位。新增 Minecraft 参考点周围区域反向导入（半径滑动条、隐藏面剔除、贪婪合并）。支持单方块和 CIELAB 材质颜色映射，完整扫描 Minecraft 1.21.10 原版目录 1,166 个方块，并将生成限制为 280 个安全建筑方块。支持按哈希增量上传、定义网格缓存、owned/核心状态恢复、HTTP 在线检测与自动重连。安装器和纹理 UV 采样尚未实现。
 
 先阅读 [反向导入](docs/reverse-import.md)、[安装与使用](docs/quickstart.md)、[验证记录](docs/validation.md) 和 [实际预览协议](docs/protocol-preview.md)。`docs/architecture.md`、`docs/protocol.md` 是长期设计，部分功能尚未实现。
 
@@ -14,8 +14,9 @@ Minecraft 界面现为左侧四分之一宽度的 HUD 面板，鼠标内外分�
 
 ## 产品目标
 
-- 首次导入所选模型，之后可重复提交移动、旋转、缩放和几何编辑后的模型；SU 删除会在仍由本绑定拥有且未被玩家修改时清除对应方块。
-- 操作完成后异步同步，允许逐步生成；只写自己的 acknowledged→desired 差异，并仅覆盖空气或本绑定尚未被玩家改动的方块。缩小同步范围、删除或移动模型时不自动 release 清掉已有建筑（可用游戏内撤销）。
+- 首次导入所选模型，之后可重复提交移动、旋转、缩放和几何编辑后的模型。
+- SU2MC 默认采用**非破坏性增量生成**：缩小、删除、移动 SketchUp 模型或切换同步范围，不会自动清理已经生成的建筑。游戏内撤销仅作用于当前记录范围内的生成操作，而非任意历史建筑。
+- 操作完成后异步同步，允许逐步生成；只写自己的 acknowledged→desired 差异，并仅覆盖空气或本绑定尚未被玩家改动的方块。
 - 可使用指定的单一方块，或按 SU 材质的 RGB 在 CIELAB 中匹配最近方块。
 - Minecraft 端使用 Fabric；本地核心使用 Python 3.12；SketchUp 端使用 Ruby API。
 - 首版锁定 SketchUp 2026、Minecraft 1.21.10、Windows 本机单人世界；先实现一个同步绑定。
@@ -63,4 +64,4 @@ Minecraft 单人游戏也有逻辑服务端；世界修改必须在该端完成�
 - 已补齐客户端入口，删除未使用的模板 mixin 配置及 ExampleMixin。
 - 项目已初始化 Git；本机配对文件和构建产物不纳入版本控制。
 
-下一步：安装 0.10.9 RBZ/JAR（JAR+RBZ 必须同版本）；验证 D01–D11 后进入 **2.3c.3** 检查点全异步。阶段细节见 [phase23c2-batch-async](docs/phase23c2-batch-async.md) 与 [开发路线](docs/roadmap.md)。
+下一步：安装 0.10.10 RBZ/JAR（JAR+RBZ 必须同版本）；验证 E01–E12。阶段细节见 [phase23c3](docs/phase23c3.md)、[phase23c2-batch-async](docs/phase23c2-batch-async.md) 与 [开发路线](docs/roadmap.md)。

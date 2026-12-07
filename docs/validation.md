@@ -1,3 +1,13 @@
+## 最新状态（2026-12-07 · Phase 2.3c.3 Checkpoint 异步 + WAL Outcome）
+
+- E01/E02/E09：`WalWriteOutcome`；PREPARE/RESULT/COMMIT 统一追加/force 重试；COMMIT 追加失败不得靠 force 拿 ACK。
+- E03/E04：`ArchiveDiskGate` 独占存档磁盘；旧 Worker 未释放时禁止新写入。
+- E05：`durableAppliedLsn` 约束检查点 `coveredLsn`。
+- E06–E08：Owned Checkpoint / Compact / BEGIN+Lean Metadata 经 Worker；单活动任务。
+- E10：文档统一为**非破坏性增量生成**（缩小/删除/移动不自动清理；撤销仅当前记录窗口）。UI 三指标延后 Phase 5。
+- E11/E12：本机 Fast Drain 10k ≈ **10100–10580 ops/s**、P95 ≈ **1.8–1.9**（对照 2.3b：8151 / 6.714 / 7.866）；100k ≈ **5081 ops/s**（tick max ≈12.3）；Group 32/64/128/256 ≈ 6.1k / 10–12k / 15–18k / 20–22k ops/s。表：`docs/phase23c3-checkpoint-async-perf.md`。默认 CI 不闸 100k。
+- 报告：`docs/phase23c3-checkpoint-async.md`。版本 **0.10.10**。PanelGameTest（含 E01/E04/E05/E09 + LARGE）本机已绿。
+
 ## 最新状态（2026-12-07 · 第六轮复审跟进）
 
 - 已修：J-08 `clearAppendBlock` + `wal_append_blocked`；J-03 owned 主备双坏隔离并暂停；J-04/C-02 残留（不可解析行可 peek LSN 后按检查点跳过）；J-02 `HttpTimeout` 不再重试；J-07 队列满不再 sync force；C-08 `_sync_store(repair=False)`；C-10 拒绝死 WAL 类型写入；C-11 去掉进程内死账本写入；C-15 收据缓存 32；C-16 bak 提升改为拷贝；J-05 禁止混用 LSN/legacy 行；J-06 SyncJob generation 校验。
