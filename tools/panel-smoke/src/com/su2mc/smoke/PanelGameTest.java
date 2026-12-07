@@ -808,8 +808,8 @@ public final class PanelGameTest implements FabricClientGameTest {
                     // Phase 2.3c entry T01: same-coordinate order via BatchRecovery (no prepareWorld side effects).
                     var samePos=pos.add(29,1,0);
                     String sameCoord=samePos.getX()+","+samePos.getY()+","+samePos.getZ();
-                    java.util.function.Function<String,java.util.Map<net.minecraft.util.math.BlockPos,String>> replayOwned=walText->{
-                        var rows=com.su2mc.BatchRecovery.parseWalLines(java.util.Arrays.asList(walText.split("\n",-1)));
+                    java.util.function.Function<String,java.util.Map<net.minecraft.util.math.BlockPos,String>> replayOwned=walBody->{
+                        var rows=com.su2mc.BatchRecovery.parseWalLines(java.util.Arrays.asList(walBody.split("\n",-1)));
                         var grouping=com.su2mc.BatchRecovery.groupWalTransactions(rows);
                         check(grouping.ok(),"same-coord WAL grouping failed: "+grouping.error);
                         for(var g:grouping.committed) {
