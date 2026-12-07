@@ -65,11 +65,18 @@ public final class BatchRecovery {
     public static final class WalGrouping {
         public final List<WalGroup> committed;
         public final WalGroup open;
+        /** Standalone ownership deltas (e.g. undo) outside batch transactions. */
+        public final List<JsonObject> ownershipDeltas;
         public final String error;
 
         public WalGrouping(List<WalGroup> committed, WalGroup open, String error) {
+            this(committed, open, List.of(), error);
+        }
+
+        public WalGrouping(List<WalGroup> committed, WalGroup open, List<JsonObject> ownershipDeltas, String error) {
             this.committed = List.copyOf(committed);
             this.open = open;
+            this.ownershipDeltas = List.copyOf(ownershipDeltas == null ? List.of() : ownershipDeltas);
             this.error = error;
         }
 
@@ -80,6 +87,7 @@ public final class BatchRecovery {
 
     private static final Set<String> RESULT_STATES = Set.of(
             "APPLIED", "COMMITTED", "SKIPPED_EXISTING");
+    private static final Set<String> TERMINAL_MARKERS = Set.of("batch_commit", "batch_recovered");
 
     private BatchRecovery() {}
 
@@ -154,6 +162,7 @@ public final class BatchRecovery {
             return new WalGrouping(List.of(), null, null);
 
         List<WalGroup> committed = new ArrayList<>();
+        List<JsonObject> ownershipDeltas = new ArrayList<>();
         String batchId = null;
         String sessionId = null;
         boolean sawBegin = false;
@@ -161,9 +170,16 @@ public final class BatchRecovery {
         List<JsonObject> current = new ArrayList<>();
 
         for (JsonObject row : rows) {
-            if (!row.has("type") || !row.has("batch_id") || !row.has("session_id"))
+            if (!row.has("type"))
                 return new WalGrouping(List.of(), null, "WAL row missing required fields");
             String type = row.get("type").getAsString();
+            // Undo / standalone ownership events sit outside batch transaction structure.
+            if ("owned_delta".equals(type)) {
+                ownershipDeltas.add(row);
+                continue;
+            }
+            if (!row.has("batch_id") || !row.has("session_id"))
+                return new WalGrouping(List.of(), null, "WAL row missing required fields");
             String rowBatch = row.get("batch_id").getAsString();
             String rowSession = row.get("session_id").getAsString();
 
@@ -199,9 +215,9 @@ public final class BatchRecovery {
                 sawCommit = false;
             }
 
-            if ("batch_commit".equals(type)) {
+            if (TERMINAL_MARKERS.contains(type)) {
                 if (sawCommit)
-                    return new WalGrouping(List.of(), null, "WAL duplicate batch_commit");
+                    return new WalGrouping(List.of(), null, ownershipDeltas, "WAL duplicate terminal marker");
                 current.add(row);
                 sawCommit = true;
                 committed.add(new WalGroup(batchId, sessionId, true, current));
@@ -214,20 +230,20 @@ public final class BatchRecovery {
             }
 
             if (!"prepare".equals(type) && !"result".equals(type))
-                return new WalGrouping(List.of(), null, "Unknown WAL type: " + type);
+                return new WalGrouping(List.of(), null, ownershipDeltas, "Unknown WAL type: " + type);
             current.add(row);
         }
 
         WalGroup open = null;
         if (!current.isEmpty()) {
             if (sawCommit)
-                return new WalGrouping(List.of(), null, "WAL rows after commit without new begin");
+                return new WalGrouping(List.of(), null, ownershipDeltas, "WAL rows after commit without new begin");
             open = new WalGroup(batchId, sessionId, false, current);
             // Open groups without begin are allowed only as sole content (legacy single-batch WAL).
             if (!sawBegin && !committed.isEmpty())
-                return new WalGrouping(List.of(), null, "Open WAL group missing batch_begin");
+                return new WalGrouping(List.of(), null, ownershipDeltas, "Open WAL group missing batch_begin");
         }
-        return new WalGrouping(committed, open, null);
+        return new WalGrouping(committed, open, ownershipDeltas, null);
     }
 
     /** Rows for a specific pending batch_id/session_id, or empty if none. */
@@ -248,9 +264,9 @@ public final class BatchRecovery {
     }
 
     /**
-     * Collect ownership SET/REMOVE evidence from result rows with {@code lsn > checkpointLsn}.
-     * Rows without {@code lsn} are treated as unreclaimed history (always included) for upgrade safety.
-     * Does not mutate {@code target} until the caller decides to commit.
+     * Collect ownership SET/REMOVE evidence from {@code result} / {@code owned_delta} rows with
+     * {@code lsn > checkpointLsn}. Rows without {@code lsn} are treated as unreclaimed history
+     * (always included) for upgrade safety. Does not mutate caller-owned maps until apply.
      */
     public static void collectOwnedDeltas(
             List<JsonObject> rows,
@@ -260,7 +276,8 @@ public final class BatchRecovery {
             List<BlockPos> removes) {
         if (rows == null || rows.isEmpty()) return;
         for (JsonObject row : rows) {
-            if (!"result".equals(row.has("type") ? row.get("type").getAsString() : "")) continue;
+            String type = row.has("type") ? row.get("type").getAsString() : "";
+            if (!"result".equals(type) && !"owned_delta".equals(type)) continue;
             if (!row.has("pos")) continue;
             if (row.has("lsn") && row.get("lsn").getAsLong() <= checkpointLsn) continue;
             BlockPos p = new BlockPos(
@@ -278,6 +295,112 @@ public final class BatchRecovery {
                 }
             }
         }
+    }
+
+    /**
+     * Validate a committed WAL group's operation content before applying ownership deltas.
+     * @return null when valid, otherwise an error message
+     */
+    public static String validateWalGroup(WalGroup group) {
+        if (group == null || group.rows.isEmpty())
+            return "empty WAL group";
+        if (!group.committed)
+            return "validateWalGroup requires a committed group";
+        JsonObject begin = null;
+        JsonObject terminal = null;
+        Map<Integer, JsonObject> results = new LinkedHashMap<>();
+        long lastLsn = -1;
+        Integer lastEqualIndex = null;
+        for (JsonObject row : group.rows) {
+            String type = row.has("type") ? row.get("type").getAsString() : "";
+            if (row.has("lsn")) {
+                long lsn = row.get("lsn").getAsLong();
+                if (lsn < lastLsn)
+                    return "WAL LSN decreased within group";
+                if (lsn == lastLsn) {
+                    Integer idx = row.has("index") ? row.get("index").getAsInt() : null;
+                    if (idx == null || lastEqualIndex == null || !idx.equals(lastEqualIndex))
+                        return "WAL LSN not strictly increasing within group";
+                } else {
+                    lastEqualIndex = row.has("index") ? row.get("index").getAsInt() : null;
+                }
+                lastLsn = lsn;
+            }
+            if ("batch_begin".equals(type)) {
+                if (begin != null) return "duplicate batch_begin";
+                begin = row;
+                continue;
+            }
+            if (TERMINAL_MARKERS.contains(type)) {
+                if (terminal != null) return "duplicate terminal marker";
+                terminal = row;
+                continue;
+            }
+            if ("prepare".equals(type)) continue;
+            if ("result".equals(type)) {
+                if (!row.has("index")) return "result missing index";
+                results.put(row.get("index").getAsInt(), row);
+                continue;
+            }
+            if ("owned_delta".equals(type)) continue;
+            return "unknown row type in committed group: " + type;
+        }
+        if (begin == null) return "committed group missing batch_begin";
+        if (terminal == null) return "committed group missing terminal marker";
+        if (!begin.has("operations") || !begin.get("operations").isJsonArray())
+            return "batch_begin missing operations";
+        JsonArray ops = begin.getAsJsonArray("operations");
+        int opCount = ops.size();
+        boolean recovered = "batch_recovered".equals(terminal.get("type").getAsString());
+        if (!begin.get("batch_id").getAsString().equals(terminal.get("batch_id").getAsString())
+                || !begin.get("session_id").getAsString().equals(terminal.get("session_id").getAsString()))
+            return "terminal marker identity mismatch";
+        if (begin.has("revision") && terminal.has("revision")
+                && begin.get("revision").getAsInt() != terminal.get("revision").getAsInt())
+            return "BEGIN/terminal revision mismatch";
+        if (!recovered) {
+            for (int i = 0; i < opCount; i++) {
+                if (!results.containsKey(i))
+                    return "missing terminal result for op index " + i;
+            }
+        }
+        for (var entry : results.entrySet()) {
+            int index = entry.getKey();
+            JsonObject result = entry.getValue();
+            if (index < 0 || index >= opCount)
+                return "RESULT index out of range: " + index;
+            JsonObject op = ops.get(index).getAsJsonObject();
+            if (!result.has("pos") || !op.has("pos"))
+                return "RESULT/op missing pos at " + index;
+            JsonArray resultPos = result.getAsJsonArray("pos");
+            JsonArray opPos = op.getAsJsonArray("pos");
+            if (resultPos.size() < 3 || opPos.size() < 3
+                    || resultPos.get(0).getAsInt() != opPos.get(0).getAsInt()
+                    || resultPos.get(1).getAsInt() != opPos.get(1).getAsInt()
+                    || resultPos.get(2).getAsInt() != opPos.get(2).getAsInt())
+                return "RESULT pos mismatch at " + index;
+            if (!result.has("state") || !RESULT_STATES.contains(result.get("state").getAsString()))
+                return "RESULT illegal state at " + index;
+            String action = op.get("op").getAsString();
+            if (result.has("owned_set")) {
+                if (!"set".equals(action))
+                    return "owned_set on non-SET op at " + index;
+                if (!op.has("block") || !op.get("block").getAsString().equals(result.get("owned_set").getAsString()))
+                    return "owned_set mismatch at " + index;
+            }
+            if (result.has("owned_remove") && result.get("owned_remove").getAsBoolean()) {
+                if (!"release".equals(action))
+                    return "owned_remove on non-RELEASE op at " + index;
+            }
+            String state = result.get("state").getAsString();
+            String resultText = result.has("result") ? result.get("result").getAsString() : "";
+            if (("APPLIED".equals(state) || "COMMITTED".equals(state)) && !"ok".equals(resultText))
+                return "RESULT state/result mismatch at " + index;
+            if ("SKIPPED_EXISTING".equals(state)
+                    && !("conflict".equals(resultText) || "skipped".equals(resultText)))
+                return "RESULT state/result mismatch at " + index;
+        }
+        return null;
     }
 
     public static long maxLsn(List<JsonObject> rows) {
@@ -317,8 +440,9 @@ public final class BatchRecovery {
             if (pendingSession != null && !pendingSession.equals(sessionId))
                 return new WalMerge(true, "WAL session_id mismatch", 0, 0);
             String type = row.get("type").getAsString();
-            // Phase 2.3b transaction markers — identity only, no op_states merge.
-            if ("batch_begin".equals(type) || "batch_commit".equals(type)) continue;
+            // Phase 2.3b transaction markers / ownership deltas — identity only, no op_states merge.
+            if ("batch_begin".equals(type) || "batch_commit".equals(type)
+                    || "batch_recovered".equals(type) || "owned_delta".equals(type)) continue;
             if (!row.has("index"))
                 throw new IllegalArgumentException("WAL row missing index for type " + type);
             int index = row.get("index").getAsInt();

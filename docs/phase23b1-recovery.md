@@ -1,5 +1,7 @@
 # Phase 2.3b.1 — Ownership Recovery & Checkpoint Safety
 
+> Superseded for recovery-boundary details by [`phase23b2-recovery.md`](phase23b2-recovery.md) (0.10.5).
+
 ## Scope
 
 Reliability fixes only: multi-batch WAL recovery, real WAL LSN, primary/bak checkpoint compact floor, pending lifecycle, migration order. No async disk I/O (2.3c), no UI.

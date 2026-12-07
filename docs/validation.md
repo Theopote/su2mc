@@ -5,13 +5,20 @@
 - **同步卡顿**：每 tick 多次 `FileChannel.force`（prepare/result/commit 各一次且双开文件）。改为同 tick 合并 fsync：prepare 后一次、result+commit 后一次。
 - 创造模式限制只关闭 SU2MC 自身功能，不会改其他模组的游戏模式。
 
+## 最新状态（2026-12-07 · Phase 2.3b.2 恢复边界收尾）
+
+- 分离 `replayFromLsn`（加载的检查点）与 `nextWalLsn`（追加序号）；空 owned 检查点合法。
+- `batch_recovered` 关闭已恢复的开放事务；undo `owned_delta` 纳入 WAL LSN 边界。
+- 历史事务 `validateWalGroup`；`wal_recovery_blocked` 持久化；COMMIT 步骤幂等；完整 `FileChannel.write`。
+- 报告：`docs/phase23b2-recovery.md`；异步写盘仍为 **2.3c**。版本 **0.10.5**。
+
 ## 最新状态（2026-12-07 · Phase 2.3b.1 所有权恢复与检查点安全）
 
 - 多批次 WAL：按事务分组恢复；先校验后提交 owned；身份/结构失败隔离并 `walRecoveryBlocked` 禁止继续生成。
 - 真实 WAL `lsn`；检查点覆盖边界；压缩 `min(primary, bak)`；OwnedCheckpoint `force` + 主损坏回退 bak。
 - 完成批次不再经检查点写回 lean `pending`；`saveWorldMetadata` 与强制检查点职责分离；0.10.2 迁移延后到 WAL/undo 加载之后。
 - 统计：`total_persist_bytes`、`undo_tick_ms`、`undo_blocks_per_second`。
-- 报告：`docs/phase23b1-recovery.md`；异步写盘仍为 **2.3c**。版本 **0.10.4**。
+- 报告：`docs/phase23b1-recovery.md` → 边界收尾见 **2.3b.2**。
 
 ## 最新状态（2026-12-05 · Phase 2.3b 所有权增量持久化）
 

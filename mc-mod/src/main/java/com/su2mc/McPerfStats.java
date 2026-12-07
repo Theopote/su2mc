@@ -39,6 +39,8 @@ public final class McPerfStats {
     private long stateWriteBytes;
     private long stateWriteCalls;
     private long ownedCheckpointBytes;
+    private long ownedCheckpointWriteBytes;
+    private long ownedCheckpointDiskBytes;
     private long batchWalBytes;
     private long batchWalCompactBytes;
     private long undoLogBytes;
@@ -61,6 +63,8 @@ public final class McPerfStats {
         stateWriteBytes = 0;
         stateWriteCalls = 0;
         ownedCheckpointBytes = 0;
+        ownedCheckpointWriteBytes = 0;
+        ownedCheckpointDiskBytes = 0;
         batchWalBytes = 0;
         batchWalCompactBytes = 0;
         undoLogBytes = 0;
@@ -92,7 +96,19 @@ public final class McPerfStats {
     }
 
     public void addOwnedCheckpointBytes(long bytes) {
-        if (enabled) ownedCheckpointBytes += Math.max(0, bytes);
+        // Legacy alias: treat as write bytes for older call sites.
+        addOwnedCheckpointWriteBytes(bytes);
+    }
+
+    public void addOwnedCheckpointWriteBytes(long bytes) {
+        if (!enabled) return;
+        long n = Math.max(0, bytes);
+        ownedCheckpointWriteBytes += n;
+        ownedCheckpointBytes += n;
+    }
+
+    public void addOwnedCheckpointDiskBytes(long bytes) {
+        if (enabled) ownedCheckpointDiskBytes += Math.max(0, bytes);
     }
 
     public void addBatchWalBytes(long bytes) {
@@ -116,7 +132,7 @@ public final class McPerfStats {
     }
 
     public long totalPersistBytes() {
-        return stateWriteBytes + ownedCheckpointBytes + batchWalBytes
+        return stateWriteBytes + ownedCheckpointWriteBytes + batchWalBytes
                 + batchWalCompactBytes + undoLogBytes + undoNoticeBytes;
     }
 
@@ -155,6 +171,8 @@ public final class McPerfStats {
         out.addProperty("state_write_bytes", stateWriteBytes);
         out.addProperty("state_write_calls", stateWriteCalls);
         out.addProperty("owned_checkpoint_bytes", ownedCheckpointBytes);
+        out.addProperty("owned_checkpoint_write_bytes", ownedCheckpointWriteBytes);
+        out.addProperty("owned_checkpoint_disk_bytes", ownedCheckpointDiskBytes);
         out.addProperty("batch_wal_bytes", batchWalBytes);
         out.addProperty("batch_wal_compact_bytes", batchWalCompactBytes);
         out.addProperty("undo_log_bytes", undoLogBytes);

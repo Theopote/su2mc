@@ -43,6 +43,10 @@ Ideal upper bound: WAL_GROUP=64 × 20 TPS ≈ 1280 ops/s. P95/P99 = last ≤1024
 | 2.3a | 40 (prepare+clear × batches) | 25,616,241 |
 | 2.3b | 0 on routine boundaries | 2,141,905 |
 
+## 100k note (2.3b.2 / T12)
+
+Run GameTest with `SU2MC_MC_PERF_LARGE=1` to emit `S3_100k_loaded` into the phase23a writer. Compare `total_persist_bytes` / `owned_checkpoint_write_bytes` (not disk occupancy) against the 10k lean baseline above. Narrative acceptance stays here; recovery-boundary exit gates are in `phase23b2-recovery.md`.
+
 ## Decision
 
 Sync `force` remains on the server thread. Ordered async disk I/O is **Phase 2.3c**.

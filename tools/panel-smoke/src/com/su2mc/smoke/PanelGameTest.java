@@ -638,27 +638,43 @@ public final class PanelGameTest implements FabricClientGameTest {
                     @SuppressWarnings("unchecked")
                     var ownedAb=(java.util.Map<net.minecraft.util.math.BlockPos,String>)ownedReloadAb.get(reloadAb);
                     check(ownedAb.containsKey(aPos) && ownedAb.containsKey(bPos),"A+B owned not restored after prepareWorld reload");
-                    // Half-finished C: durable begin+prepare (+optional result) without commit, then prepareWorld reload.
+                    // Half-finished C: multi-op open batch (WAITING/PREPARED/APPLIED/SKIPPED) without commit.
                     long cpLsn=com.google.gson.JsonParser.parseString(Files.readString(worldOwned)).getAsJsonObject().get("lsn").getAsLong();
-                    String cBatchId="mb-"+cPos.getX();
+                    var cPos1=cPos; var cPos2=pos.add(23,1,0); var cPos3=pos.add(24,1,0); var cPos4=pos.add(25,1,0);
+                    for(var cp:new net.minecraft.util.math.BlockPos[]{cPos1,cPos2,cPos3,cPos4})
+                        level.setBlockState(cp,net.minecraft.block.Blocks.AIR.getDefaultState(),3);
+                    level.setBlockState(cPos1,net.minecraft.block.Blocks.LIGHT_BLUE_CONCRETE.getDefaultState(),3);
+                    level.setBlockState(cPos3,net.minecraft.block.Blocks.STONE.getDefaultState(),3);
+                    String cBatchId="mb-multi-c";
+                    java.util.function.Function<net.minecraft.util.math.BlockPos,String> cOpJson=(p)->
+                            "{\"pos\":["+p.getX()+","+p.getY()+","+p.getZ()+"],\"op\":\"set\",\"block\":\"minecraft:light_blue_concrete\"}";
                     String cWal=
-                            "{\"type\":\"batch_begin\",\"batch_id\":\""+cBatchId+"\",\"session_id\":\"mb-session\",\"revision\":1,\"operations\":[{\"pos\":["+cPos.getX()+","+cPos.getY()+","+cPos.getZ()+"],\"op\":\"set\",\"block\":\"minecraft:light_blue_concrete\"}],\"lsn\":"+(cpLsn+1)+"}\n"
+                            "{\"type\":\"batch_begin\",\"batch_id\":\""+cBatchId+"\",\"session_id\":\"mb-session\",\"revision\":1,\"operations\":["
+                            +cOpJson.apply(cPos1)+","+cOpJson.apply(cPos2)+","+cOpJson.apply(cPos3)+","+cOpJson.apply(cPos4)
+                            +"],\"lsn\":"+(cpLsn+1)+"}\n"
                             +"{\"type\":\"prepare\",\"batch_id\":\""+cBatchId+"\",\"session_id\":\"mb-session\",\"index\":0,\"before_block\":\"minecraft:air\",\"before_owned\":false,\"before_air\":true,\"lsn\":"+(cpLsn+2)+"}\n"
-                            +"{\"type\":\"result\",\"batch_id\":\""+cBatchId+"\",\"session_id\":\"mb-session\",\"index\":0,\"state\":\"APPLIED\",\"result\":\"ok\",\"owned_set\":\"minecraft:light_blue_concrete\",\"pos\":["+cPos.getX()+","+cPos.getY()+","+cPos.getZ()+"],\"lsn\":"+(cpLsn+3)+"}\n";
+                            +"{\"type\":\"result\",\"batch_id\":\""+cBatchId+"\",\"session_id\":\"mb-session\",\"index\":0,\"state\":\"APPLIED\",\"result\":\"ok\",\"owned_set\":\"minecraft:light_blue_concrete\",\"pos\":["+cPos1.getX()+","+cPos1.getY()+","+cPos1.getZ()+"],\"lsn\":"+(cpLsn+3)+"}\n"
+                            +"{\"type\":\"prepare\",\"batch_id\":\""+cBatchId+"\",\"session_id\":\"mb-session\",\"index\":1,\"before_block\":\"minecraft:air\",\"before_owned\":false,\"before_air\":true,\"lsn\":"+(cpLsn+4)+"}\n"
+                            +"{\"type\":\"result\",\"batch_id\":\""+cBatchId+"\",\"session_id\":\"mb-session\",\"index\":2,\"state\":\"SKIPPED_EXISTING\",\"result\":\"conflict\",\"pos\":["+cPos3.getX()+","+cPos3.getY()+","+cPos3.getZ()+"],\"lsn\":"+(cpLsn+5)+"}\n";
                     Files.writeString(worldWal,cWal);
-                    level.setBlockState(cPos,net.minecraft.block.Blocks.LIGHT_BLUE_CONCRETE.getDefaultState(),3);
                     var leanC=com.google.gson.JsonParser.parseString(Files.readString(worldState)).getAsJsonObject();
                     var pendingCSnap=new com.google.gson.JsonObject();
                     pendingCSnap.addProperty("batch_id",cBatchId); pendingCSnap.addProperty("session_id","mb-session");
                     pendingCSnap.addProperty("revision",1); pendingCSnap.addProperty("undo_tracking",true);
                     var cOps=new com.google.gson.JsonArray();
-                    var cOp=new com.google.gson.JsonObject();
-                    var cCoords=new com.google.gson.JsonArray(); cCoords.add(cPos.getX()); cCoords.add(cPos.getY()); cCoords.add(cPos.getZ());
-                    cOp.add("pos",cCoords); cOp.addProperty("op","set"); cOp.addProperty("block","minecraft:light_blue_concrete");
-                    cOps.add(cOp); pendingCSnap.add("operations",cOps);
-                    var cStates=new com.google.gson.JsonArray(); cStates.add("WAITING_CHUNK"); pendingCSnap.add("op_states",cStates);
+                    for(var cp:new net.minecraft.util.math.BlockPos[]{cPos1,cPos2,cPos3,cPos4}) {
+                        var cOp=new com.google.gson.JsonObject();
+                        var cCoords=new com.google.gson.JsonArray(); cCoords.add(cp.getX()); cCoords.add(cp.getY()); cCoords.add(cp.getZ());
+                        cOp.add("pos",cCoords); cOp.addProperty("op","set"); cOp.addProperty("block","minecraft:light_blue_concrete");
+                        cOps.add(cOp);
+                    }
+                    pendingCSnap.add("operations",cOps);
+                    var cStates=new com.google.gson.JsonArray();
+                    cStates.add("WAITING_CHUNK"); cStates.add("WAITING_CHUNK"); cStates.add("WAITING_CHUNK"); cStates.add("WAITING_CHUNK");
+                    pendingCSnap.add("op_states",cStates);
                     leanC.add("pending",pendingCSnap);
                     leanC.remove("pending_recovered");
+                    leanC.remove("wal_recovery_blocked"); leanC.remove("wal_recovery_error"); leanC.remove("wal_quarantine_path");
                     Files.writeString(worldState,new com.google.gson.GsonBuilder().disableHtmlEscaping().create().toJson(leanC));
                     var reloadC=new com.su2mc.SyncBridge();
                     prepare.invoke(reloadC,server,playerId);
@@ -666,25 +682,124 @@ public final class PanelGameTest implements FabricClientGameTest {
                     var pendingC=(com.google.gson.JsonObject)pendingReloadC.get(reloadC);
                     check(pendingC!=null && pendingC.get("batch_id").getAsString().equals(cBatchId),"half batch C pending not restored");
                     check(pendingC.getAsJsonArray("op_states").get(0).getAsString().equals("APPLIED"),
-                            "batch C WAL result evidence not merged on reload");
+                            "batch C WAL APPLIED evidence not merged on reload");
+                    check(pendingC.getAsJsonArray("op_states").get(1).getAsString().equals("PREPARED"),
+                            "batch C WAL PREPARED evidence not merged on reload");
+                    check(pendingC.getAsJsonArray("op_states").get(2).getAsString().equals("SKIPPED_EXISTING"),
+                            "batch C WAL SKIPPED evidence not merged on reload");
+                    check(pendingC.getAsJsonArray("op_states").get(3).getAsString().equals("WAITING_CHUNK"),
+                            "batch C untouched WAITING op was altered");
                     @SuppressWarnings("unchecked")
                     var ownedC=(java.util.Map<net.minecraft.util.math.BlockPos,String>)ownedReloadAb.get(reloadC);
                     check(ownedC.containsKey(aPos) && ownedC.containsKey(bPos),"A+B owned lost after C half reload");
-                    check(ownedC.containsKey(cPos),"batch C owned_set not applied on reload");
-                    // Corrupt primary checkpoint → bak + WAL restore.
-                    Files.copy(worldOwned,worldOwnedBak,java.nio.file.StandardCopyOption.REPLACE_EXISTING);
-                    String goodOwnedJson=Files.readString(worldOwnedBak);
-                    Files.writeString(worldOwned,"{not-json");
-                    var reloadBak=new com.su2mc.SyncBridge();
-                    prepare.invoke(reloadBak,server,playerId);
+                    check(ownedC.containsKey(cPos1),"batch C owned_set not applied on reload");
+                    // Phase 2.3b.2 T03: seal recovered C, continue with D, restart.
+                    var sessionReload=com.su2mc.SyncBridge.class.getDeclaredField("session"); sessionReload.setAccessible(true);
+                    sessionReload.set(reloadC,"mb-session");
+                    var recoverTickC=com.su2mc.SyncBridge.class.getDeclaredMethod("recoverOwnershipTick"); recoverTickC.setAccessible(true);
+                    for(int i=0;i<64 && pendingReloadC.get(reloadC)!=null;i++) recoverTickC.invoke(reloadC);
+                    check(pendingReloadC.get(reloadC)==null,"recovered C pending was not sealed/cleared");
+                    check(Files.readString(worldWal).contains("\"type\":\"batch_recovered\""),"batch_recovered seal missing");
+                    var dPos=pos.add(26,1,0);
+                    level.setBlockState(dPos,net.minecraft.block.Blocks.AIR.getDefaultState(),3);
+                    check((boolean)acceptMb.invoke(reloadC,oneOpBatch.apply(dPos)),"batch D accept after C seal failed");
+                    for(int i=0;i<64 && ackMb.get(reloadC)==null;i++) applyMb.invoke(reloadC);
+                    check(ackMb.get(reloadC)!=null,"batch D did not ACK"); ackMb.set(reloadC,null);
+                    var reloadCD=new com.su2mc.SyncBridge();
+                    prepare.invoke(reloadCD,server,playerId);
                     @SuppressWarnings("unchecked")
-                    var ownedBak=(java.util.Map<net.minecraft.util.math.BlockPos,String>)ownedReloadAb.get(reloadBak);
-                    check(ownedBak.containsKey(aPos) && ownedBak.containsKey(bPos),
-                            "corrupt primary checkpoint did not restore owned from bak");
-                    // Mid-file WAL corrupt → keep file, block generation.
+                    var ownedCD=(java.util.Map<net.minecraft.util.math.BlockPos,String>)ownedReloadAb.get(reloadCD);
+                    check(ownedCD.containsKey(cPos1) && ownedCD.containsKey(dPos),"C+D owned incomplete after restart");
+                    check(com.su2mc.BatchRecovery.groupWalTransactions(
+                            com.su2mc.BatchRecovery.parseWalLines(Files.readAllLines(worldWal))).ok(),
+                            "WAL structure illegal after C seal + D");
+                    // Phase 2.3b.2 T01: bak LSN=100, corrupt primary claiming higher LSN, WAL must replay 101+.
+                    var ePos=pos.add(27,1,0);
+                    level.setBlockState(ePos,net.minecraft.block.Blocks.AIR.getDefaultState(),3);
+                    level.setBlockState(ePos,net.minecraft.block.Blocks.ORANGE_CONCRETE.getDefaultState(),3);
+                    String bakOwned="{\"lsn\":100,\"owned\":["
+                            +"{\"pos\":["+aPos.getX()+","+aPos.getY()+","+aPos.getZ()+"],\"block\":\"minecraft:light_blue_concrete\"},"
+                            +"{\"pos\":["+bPos.getX()+","+bPos.getY()+","+bPos.getZ()+"],\"block\":\"minecraft:light_blue_concrete\"}"
+                            +"]}";
+                    Files.writeString(worldOwnedBak,bakOwned);
+                    Files.writeString(worldOwned,"{not-json");
+                    String eWal=
+                            "{\"type\":\"batch_begin\",\"batch_id\":\"mb-e\",\"session_id\":\"mb-session\",\"revision\":1,\"operations\":["
+                            +"{\"pos\":["+ePos.getX()+","+ePos.getY()+","+ePos.getZ()+"],\"op\":\"set\",\"block\":\"minecraft:orange_concrete\"}],\"lsn\":150}\n"
+                            +"{\"type\":\"result\",\"batch_id\":\"mb-e\",\"session_id\":\"mb-session\",\"index\":0,\"state\":\"APPLIED\",\"result\":\"ok\",\"owned_set\":\"minecraft:orange_concrete\",\"pos\":["+ePos.getX()+","+ePos.getY()+","+ePos.getZ()+"],\"lsn\":151}\n"
+                            +"{\"type\":\"batch_commit\",\"batch_id\":\"mb-e\",\"session_id\":\"mb-session\",\"revision\":1,\"lsn\":152}\n";
+                    Files.writeString(worldWal,eWal);
+                    var leanSkew=com.google.gson.JsonParser.parseString(Files.readString(worldState)).getAsJsonObject();
+                    leanSkew.addProperty("owned_checkpoint_lsn",200);
+                    leanSkew.remove("pending"); leanSkew.remove("pending_recovered");
+                    leanSkew.remove("wal_recovery_blocked"); leanSkew.remove("wal_recovery_error"); leanSkew.remove("wal_quarantine_path");
+                    Files.writeString(worldState,new com.google.gson.GsonBuilder().disableHtmlEscaping().create().toJson(leanSkew));
+                    var reloadSkew=new com.su2mc.SyncBridge();
+                    prepare.invoke(reloadSkew,server,playerId);
+                    @SuppressWarnings("unchecked")
+                    var ownedSkew=(java.util.Map<net.minecraft.util.math.BlockPos,String>)ownedReloadAb.get(reloadSkew);
+                    check(ownedSkew.containsKey(aPos) && ownedSkew.containsKey(bPos),"bak LSN=100 base owned lost");
+                    check(ownedSkew.containsKey(ePos),"WAL 101–200 replay skipped under Math.max metadata LSN");
+                    var replayFloor=com.su2mc.SyncBridge.class.getDeclaredField("ownedCheckpointLsn"); replayFloor.setAccessible(true);
+                    check(((Long)replayFloor.get(reloadSkew))==100L,"replay floor was not bak LSN 100");
+                    // Phase 2.3b.2 T04: undo owned_delta then older bak must not re-own.
+                    var undoPos=aPos;
+                    String undoDelta="{\"type\":\"owned_delta\",\"cause\":\"undo\",\"owned_remove\":true,\"pos\":["
+                            +undoPos.getX()+","+undoPos.getY()+","+undoPos.getZ()+"],\"lsn\":160}\n";
+                    Files.writeString(worldWal,eWal+undoDelta);
+                    Files.writeString(worldOwnedBak,bakOwned);
+                    Files.writeString(worldOwned,"{not-json");
+                    Files.writeString(worldState,new com.google.gson.GsonBuilder().disableHtmlEscaping().create().toJson(leanSkew));
+                    var reloadUndo=new com.su2mc.SyncBridge();
+                    prepare.invoke(reloadUndo,server,playerId);
+                    @SuppressWarnings("unchecked")
+                    var ownedUndo=(java.util.Map<net.minecraft.util.math.BlockPos,String>)ownedReloadAb.get(reloadUndo);
+                    check(!ownedUndo.containsKey(undoPos),"undo owned_delta did not win over bak ownership");
+                    check(ownedUndo.containsKey(ePos),"post-undo WAL owned_set for E was lost");
+                    // Phase 2.3b.2 T08: COMMIT durable then metadata failure must not duplicate COMMIT.
+                    Files.writeString(worldOwned,bakOwned);
+                    Files.writeString(worldOwnedBak,bakOwned);
+                    var commitBridge=new com.su2mc.SyncBridge();
+                    for(String name:new String[]{"server","level","session","worldId","anchor","stateFile","worldLoaded","connected","paused"}) {
+                        var f=com.su2mc.SyncBridge.class.getDeclaredField(name); f.setAccessible(true);
+                        f.set(commitBridge,switch(name){
+                            case "server"->server; case "level"->level; case "session"->"mb-session";
+                            case "worldId"->"mb-world"; case "anchor"->pos; case "stateFile"->worldState;
+                            case "worldLoaded","connected"->true; default->false;
+                        });
+                    }
+                    var commitCp=com.su2mc.SyncBridge.class.getDeclaredField("ownedCheckpoint"); commitCp.setAccessible(true);
+                    commitCp.set(commitBridge,new com.su2mc.OwnedCheckpoint(worldState));
+                    var fCommitWal=com.su2mc.SyncBridge.class.getDeclaredField("batchCommitWalDurable"); fCommitWal.setAccessible(true);
+                    var fCommitMeta=com.su2mc.SyncBridge.class.getDeclaredField("batchCommitMetaDurable"); fCommitMeta.setAccessible(true);
+                    var fBatch=com.su2mc.SyncBridge.class.getDeclaredField("batch"); fBatch.setAccessible(true);
+                    var fResults=com.su2mc.SyncBridge.class.getDeclaredField("results"); fResults.setAccessible(true);
+                    var fPending=com.su2mc.SyncBridge.class.getDeclaredField("pendingBatch"); fPending.setAccessible(true);
+                    var fAck=com.su2mc.SyncBridge.class.getDeclaredField("ack"); fAck.setAccessible(true);
+                    var commitPos=pos.add(28,1,0);
+                    level.setBlockState(commitPos,net.minecraft.block.Blocks.AIR.getDefaultState(),3);
+                    check((boolean)acceptMb.invoke(commitBridge,oneOpBatch.apply(commitPos)),"commit-idempotency accept failed");
+                    for(int i=0;i<64 && fAck.get(commitBridge)==null;i++) applyMb.invoke(commitBridge);
+                    check(fAck.get(commitBridge)!=null,"commit-idempotency batch did not ACK");
+                    long commitsBefore=Files.readAllLines(worldWal).stream().filter(l->l.contains("\"type\":\"batch_commit\"")).count();
+                    fAck.set(commitBridge,null);
+                    fCommitWal.setBoolean(commitBridge,true);
+                    fCommitMeta.setBoolean(commitBridge,false);
+                    var doneBatch=((com.google.gson.JsonObject)fBatch.get(commitBridge));
+                    if(doneBatch!=null) {
+                        var states=doneBatch.getAsJsonArray("op_states");
+                        for(int i=0;i<states.size();i++) states.set(i,new com.google.gson.JsonPrimitive("COMMITTED"));
+                    }
+                    fPending.set(commitBridge,doneBatch);
+                    applyMb.invoke(commitBridge);
+                    long commitsAfter=Files.readAllLines(worldWal).stream().filter(l->l.contains("\"type\":\"batch_commit\"")).count();
+                    check(commitsAfter==commitsBefore,"COMMIT was re-appended after COMMIT_DURABLE");
+                    // Mid-file WAL corrupt → keep file, block generation, persist block flag.
                     Files.writeString(worldWal,"{\"type\":\"batch_begin\",\"batch_id\":\"x\",\"session_id\":\"mb-session\",\"revision\":1,\"operations\":[],\"lsn\":1}\n{not-json-mid}\n{\"type\":\"batch_commit\",\"batch_id\":\"x\",\"session_id\":\"mb-session\",\"revision\":1,\"lsn\":2}\n");
                     var leanPending=com.google.gson.JsonParser.parseString(Files.readString(worldState)).getAsJsonObject();
-                    leanPending.remove("pending");
+                    leanPending.remove("pending"); leanPending.remove("pending_recovered");
+                    leanPending.remove("wal_recovery_blocked"); leanPending.remove("wal_recovery_error"); leanPending.remove("wal_quarantine_path");
+                    Files.writeString(worldOwned,bakOwned); Files.writeString(worldOwnedBak,bakOwned);
                     Files.writeString(worldState,leanPending.toString());
                     var reloadCorrupt=new com.su2mc.SyncBridge();
                     boolean corruptBlocked=false;
@@ -697,17 +812,31 @@ public final class PanelGameTest implements FabricClientGameTest {
                     }
                     check(corruptBlocked,"mid-WAL corrupt did not block recovery/generation");
                     check(Files.isRegularFile(worldWal),"mid-WAL corrupt deleted original WAL");
-                    // Truncated tail is safe — restore known-good owned files first.
+                    var leanBlocked=com.google.gson.JsonParser.parseString(Files.readString(worldState)).getAsJsonObject();
+                    check(leanBlocked.has("wal_recovery_blocked") && leanBlocked.get("wal_recovery_blocked").getAsBoolean(),
+                            "wal_recovery_blocked was not persisted");
+                    // Phase 2.3b.2 T06: leave world and re-enter — block must stick.
+                    var stop=com.su2mc.SyncBridge.class.getDeclaredMethod("stop",net.minecraft.server.MinecraftServer.class);
+                    stop.setAccessible(true); stop.invoke(reloadCorrupt,server);
+                    var reloadBlocked=new com.su2mc.SyncBridge();
+                    prepare.invoke(reloadBlocked,server,playerId);
+                    var blockedAgain=com.su2mc.SyncBridge.class.getDeclaredField("walRecoveryBlocked"); blockedAgain.setAccessible(true);
+                    check((boolean)blockedAgain.get(reloadBlocked),"wal recovery block lost after world re-enter");
+                    // Truncated tail is safe — restore known-good owned files and clear block flag first.
+                    String goodOwnedJson=bakOwned;
                     Files.writeString(worldOwned,goodOwnedJson);
                     Files.writeString(worldOwnedBak,goodOwnedJson);
                     Files.writeString(worldWal,"{\"type\":\"batch_begin\",\"batch_id\":\"tail\",\"session_id\":\"mb-session\",\"revision\":1,\"operations\":[],\"lsn\":10}\n{trunc");
                     leanPending=com.google.gson.JsonParser.parseString(Files.readString(worldState)).getAsJsonObject();
                     leanPending.remove("pending");
+                    leanPending.remove("wal_recovery_blocked"); leanPending.remove("wal_recovery_error"); leanPending.remove("wal_quarantine_path");
                     Files.writeString(worldState, new com.google.gson.GsonBuilder().disableHtmlEscaping().create().toJson(leanPending));
                     var reloadTail=new com.su2mc.SyncBridge();
                     prepare.invoke(reloadTail,server,playerId);
                     var blockedTail=com.su2mc.SyncBridge.class.getDeclaredField("walRecoveryBlocked"); blockedTail.setAccessible(true);
                     check(!(boolean)blockedTail.get(reloadTail),"truncated WAL tail should not block recovery");
+                    for(var cp:new net.minecraft.util.math.BlockPos[]{cPos1,cPos2,cPos3,cPos4,dPos,ePos,commitPos})
+                        level.setBlockState(cp,net.minecraft.block.Blocks.AIR.getDefaultState(),3);
                     // Restore snapshotted world SU2MC files.
                     for(Path p:new Path[]{worldState,worldWal,worldOwned,worldOwnedBak,worldUndo,worldNotice}) Files.deleteIfExists(p);
                     try(var stream=Files.list(worldRoot)) {
