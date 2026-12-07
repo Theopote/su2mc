@@ -221,14 +221,15 @@ class IncrementalQueueTests(unittest.TestCase):
     def test_chunk_priority_preserved_on_local_insert(self):
         with tempfile.TemporaryDirectory() as tmp:
             engine = bind_engine(Path(tmp) / "chunk.json")
-            seed_scene(engine, [(0, 80, 0), (16, 80, 0), (32, 80, 0)])
-            # Converge first position, then force a far chunk cell back into the queue.
+            seed_scene(engine, [(0, 80, 0), (16, 80, 0), (32, 80, 0), (48, 80, 0)])
+            # Converge, then force a far-chunk desired cell back into the queue.
             batch = engine.batch("s")
             engine.ack({
                 "session_id": "s",
                 "batch_id": batch["batch_id"],
                 "results": ["ok"] * len(batch["operations"]),
             })
+            engine.acknowledged.pop((48, 80, 0), None)
             engine.forced.add((48, 80, 0))
             engine.update_positions([(48, 80, 0)])
             live = live_dispatch(engine)

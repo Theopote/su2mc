@@ -1607,12 +1607,14 @@ class Engine:
     def _position_needs_dispatch(self, p, inflight_positions):
         if p in self.blocked or p in inflight_positions:
             return False
+        block = self.desired.get(p)
+        if block is None:
+            # Shrink / delete / selection replace: leave existing Minecraft blocks alone.
+            # Do not enqueue release for acknowledged orphans (avoids multi-minute chunk walks).
+            return False
         if p in self.forced:
             return True
-        block = self.desired.get(p)
-        if block is not None:
-            return self.acknowledged.get(p) != block
-        return p in self.acknowledged
+        return self.acknowledged.get(p) != block
 
     def _merge_into_dispatch(self, added):
         fresh = [p for p in added if p not in self._in_dispatch]
@@ -1667,12 +1669,12 @@ class Engine:
         """Full rebuild of remaining + dispatch_order (scene/bind/restore)."""
         started = time.perf_counter()
         inflight_positions = self._inflight_positions()
+        # Drop force markers for cells no longer desired — never turn them into mass release.
+        self.forced = {p for p in self.forced if p in self.desired}
         changed = {
             p for p, block in self.desired.items()
-            if self.acknowledged.get(p) != block
+            if p in self.forced or self.acknowledged.get(p) != block
         }
-        changed.update(p for p in self.acknowledged if p not in self.desired)
-        changed.update(self.forced)
         changed.difference_update(self.blocked)
         changed.difference_update(inflight_positions)
         self.remaining = changed

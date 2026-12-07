@@ -579,9 +579,10 @@ class ScenePerformanceTests(unittest.TestCase):
                     "batch_id": batch["batch_id"],
                     "results": ["ok"] * len(batch["operations"]),
                 })
-            self.assertTrue(any(op.get("op") == "release" for op in ops))
+            self.assertFalse(any(op.get("op") == "release" for op in ops))
             self.assertTrue(any(op.get("op") == "set" for op in ops))
-            self.assertEqual(engine.desired, engine.acknowledged)
+            for pos, block in engine.desired.items():
+                self.assertEqual(engine.acknowledged.get(pos), block)
 
     def test_mesh_hash_cache_skips_unchanged(self):
         fixture = fixture_c_repeated_parts()

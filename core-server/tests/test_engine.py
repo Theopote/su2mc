@@ -96,8 +96,9 @@ class EngineTests(unittest.TestCase):
         self.initial(); self.drain()
         self.engine.scene(self.scene(instances={"a":instance(5)}))
         ops=self.drain()
-        self.assertEqual({(o["op"],tuple(o["pos"])) for o in ops},
-                         {("set",(5,80,-1)),("release",(0,80,-1))})
+        # Move places the new cell only; old world blocks stay (no auto-release).
+        self.assertEqual({(o["op"],tuple(o["pos"])) for o in ops}, {("set",(5,80,-1))})
+        self.assertEqual(self.engine.acknowledged.get((0,80,-1)), "minecraft:white_concrete")
         self.assertEqual(self.engine.metrics["mesh_uploads"],1)
 
     def test_overlapping_instance_delete_preserves_other(self):
@@ -107,8 +108,19 @@ class EngineTests(unittest.TestCase):
         self.assertEqual(self.drain(),[])
         self.assertEqual(len(self.engine.acknowledged),1)
         self.engine.scene(self.scene(deleted=["b"]))
-        self.assertEqual(self.drain(),[{"pos":[0,80,-1],"op":"release"}])
-        self.assertEqual(self.engine.acknowledged,{})
+        self.assertEqual(self.drain(),[])
+        self.assertEqual(self.engine.acknowledged, {(0,80,-1): "minecraft:white_concrete"})
+
+    def test_selection_replace_does_not_release_prior_owned(self):
+        self.initial(); self.drain()
+        self.engine.scene(self.scene(instances={"a":instance(5)}))
+        self.drain()
+        # Replace with empty selection-equivalent scene: must not walk old owned for release.
+        self.engine.scene(self.scene(meshes={}, instances={}, deleted=["a"], replace=True))
+        self.assertEqual(self.drain(), [])
+        self.assertEqual(self.engine.desired, {})
+        self.assertIn((0,80,-1), self.engine.acknowledged)
+        self.assertIn((5,80,-1), self.engine.acknowledged)
 
     def test_duplicate_request_and_batch_ack_are_idempotent(self):
         payload=self.initial(); self.engine.scene(payload)
@@ -185,11 +197,16 @@ class EngineTests(unittest.TestCase):
     def test_stale_release_ack_does_not_force_an_empty_release(self):
         self.initial()
         self.drain()
-        self.engine.scene(self.scene(deleted=["a"]))
-        release=self.engine.batch("session")
+        # Legacy in-flight release (older builds); still accepted, must not poison force-set.
+        self.engine.inflight = {
+            "type": "batch", "batch_id": "legacy-release", "sequence": self.engine.sequence,
+            "session_id": "session", "revision": self.engine.revision,
+            "bind_generation": self.engine.bind_generation,
+            "operations": [{"pos": [0, 80, -1], "op": "release"}],
+        }
         self.engine.scene(self.scene(meshes={"cube":cube()},instances={"a":instance()}))
         self.engine.ack({
-            "session_id":"session","batch_id":release["batch_id"],"results":["ok"]
+            "session_id":"session","batch_id":"legacy-release","results":["ok"]
         })
         pos=(0,80,-1)
         self.assertNotIn(pos, self.engine.forced)
@@ -202,11 +219,15 @@ class EngineTests(unittest.TestCase):
     def test_stale_release_ack_with_empty_desired_stays_idle(self):
         self.initial()
         self.drain()
-        self.engine.scene(self.scene(deleted=["a"]))
-        release=self.engine.batch("session")
+        self.engine.inflight = {
+            "type": "batch", "batch_id": "legacy-release-empty", "sequence": self.engine.sequence,
+            "session_id": "session", "revision": self.engine.revision,
+            "bind_generation": self.engine.bind_generation,
+            "operations": [{"pos": [0, 80, -1], "op": "release"}],
+        }
         self.engine.scene(self.scene(meshes={},instances={},deleted=["a"],replace=True))
         self.engine.ack({
-            "session_id":"session","batch_id":release["batch_id"],"results":["ok"]
+            "session_id":"session","batch_id":"legacy-release-empty","results":["ok"]
         })
         self.assertNotIn((0,80,-1), self.engine.forced)
         self.assertEqual(self.drain(), [])
