@@ -224,12 +224,14 @@ public final class SyncPanelOverlay {
 
         if(!active()) {
             var mc=MinecraftClient.getInstance();
-            if(mc.player!=null && !mc.player.isInCreativeMode()) {
-                mc.inGameHud.setOverlayMessage(net.minecraft.text.Text.literal("SU2MC 仅支持创造模式。"),false);
-                return true;
-            }
+            // Only intercept the SU2MC panel key — never swallow unrelated keys/mod shortcuts.
+            // (Previously every key in non-creative cancelled vanilla input and broke other mods.)
             if(SU2MCClient.isPanelKey(event) && mc.currentScreen==null && mc.getOverlay()==null && mc.player!=null) {
-                if(press) open();
+                if(press) {
+                    if(!mc.player.isInCreativeMode())
+                        mc.inGameHud.setOverlayMessage(net.minecraft.text.Text.literal("SU2MC 仅支持创造模式。"),false);
+                    else open();
+                }
                 return true;
             }
             boolean suppressed=INPUT.suppressed(keyCode);

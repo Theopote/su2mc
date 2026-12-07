@@ -652,6 +652,7 @@ public final class SyncBridge {
         completedBatchesSinceCheckpoint = 0;
         walBytesSinceCheckpoint = 0;
         walRecoveryBlocked = false;
+        batchWalDirty = false;
         owned.clear(); undoBlocks.clear(); undoLogPending.clear(); resetUndoLog=false; undoStamp=null; undoCount=0; anchor=null; anchorLocked=false; undoNotice=null; undoReconcilePending=false; undoNoticePersistedCount=0; undoNoticeDirty=0; undoNoticeFileCleanupPending=false; undoEpochResync=false; lastConfirmedUndoId=null; pendingBatch=null; pendingRecovered=false; bindAfterRecovery=false; recoveryWalReplayed=false; recoveryFocusChunk=null; pendingResultWal.clear(); clearPayloadContext(); payloadUndoNotice=null; payloadOversized=false; payloadSendTerminal=false; payloadTerminalOwnedCount=-1;
         if (Files.exists(stateFile)) {
             JsonObject saved=JsonParser.parseString(Files.readString(stateFile)).getAsJsonObject();
@@ -1133,7 +1134,8 @@ public final class SyncBridge {
         // Flush queued result evidence before preparing/applying anything new.
         if (!pendingResultWal.isEmpty()) {
             try {
-                appendBatchWalGroup(pendingResultWal, true);
+                appendBatchWalGroup(pendingResultWal, true, false);
+                forceBatchWal(); // durable before continuing prepare/apply
                 pendingResultWal.clear();
             } catch (IOException e) {
                 paused = true;
@@ -1195,8 +1197,10 @@ public final class SyncBridge {
             List<JsonObject> prewrite = new ArrayList<>(earlyResultRows.size() + prepareRows.size());
             prewrite.addAll(earlyResultRows);
             prewrite.addAll(prepareRows);
-            try { appendBatchWalGroup(prewrite, false); }
-            catch (IOException e) {
+            try {
+                appendBatchWalGroup(prewrite, false, false);
+                forceBatchWal(); // prepare evidence must hit disk before world mutate
+            } catch (IOException e) {
                 for (JsonObject row : earlyResultRows) {
                     int index = row.get("index").getAsInt();
                     states.set(index, new JsonPrimitive(OP_WAITING));
@@ -1245,7 +1249,7 @@ public final class SyncBridge {
         perf.recordNanos(McPerfStats.BLOCK_APPLY, System.nanoTime() - applyStarted);
         perf.addBlocksApplied(appliedThisTick);
         if (!resultRows.isEmpty()) {
-            try { appendBatchWalGroup(resultRows, true); }
+            try { appendBatchWalGroup(resultRows, true, false); }
             catch (IOException e) {
                 // Keep APPLIED/SKIPPED + results in memory; only retry durable WAL later.
                 pendingResultWal.addAll(resultRows);
@@ -1276,7 +1280,8 @@ public final class SyncBridge {
                     if (OP_APPLIED.equals(states.get(i).getAsString()))
                         states.set(i, new JsonPrimitive(OP_COMMITTED));
                 }
-                appendBatchWalGroup(List.of(batchCommitRow(batch)), true);
+                appendBatchWalGroup(List.of(batchCommitRow(batch)), true, false);
+                forceBatchWal(); // one fsync for result+commit before ACK
                 clearCommittedBatch();
                 completedBatchesSinceCheckpoint++;
                 maybeOwnedCheckpoint(false);
@@ -1287,6 +1292,11 @@ public final class SyncBridge {
                 perf.markAckReady();
             } catch (IOException e) { paused = true; status = "保存所有权失败，已暂停：" + concise(e); }
             catch (IllegalStateException e) { paused = true; status = "批次结果不完整，已暂停：" + concise(e); }
+        } else if (batchWalDirty) {
+            try { forceBatchWal(); } // durable partial results before next tick
+            catch (IOException e) {
+                paused = true; status = "批次结果写入失败，已暂停：" + concise(e);
+            }
         }
         perf.recordNanos(McPerfStats.APPLY_TICK, System.nanoTime() - tickStarted);
     }
@@ -1355,11 +1365,19 @@ public final class SyncBridge {
         return stateFile.resolveSibling("su2mc-batch.jsonl");
     }
 
+    /** True when Batch WAL bytes were appended without an fsync yet. */
+    private boolean batchWalDirty;
+
     private void appendBatchWalGroup(List<JsonObject> rows) throws IOException {
-        appendBatchWalGroup(rows, true);
+        appendBatchWalGroup(rows, true, true);
     }
 
     private void appendBatchWalGroup(List<JsonObject> rows, boolean resultWal) throws IOException {
+        // Hot-path prepare/result groups defer fsync so one applyTick can coalesce forces.
+        appendBatchWalGroup(rows, resultWal, false);
+    }
+
+    private void appendBatchWalGroup(List<JsonObject> rows, boolean resultWal, boolean forceNow) throws IOException {
         if (rows == null || rows.isEmpty()) return;
         if (walRecoveryBlocked)
             throw new IOException("所有权日志恢复失败，禁止写入批次 WAL");
@@ -1375,8 +1393,17 @@ public final class SyncBridge {
             text.append(row).append('\n');
         }
         byte[] bytes = text.toString().getBytes(StandardCharsets.UTF_8);
-        Files.write(journal, bytes, StandardOpenOption.CREATE, StandardOpenOption.APPEND);
-        try (var channel = FileChannel.open(journal, StandardOpenOption.WRITE)) { channel.force(true); }
+        // Single open for append (+ optional force) — avoids Files.write + second force open.
+        try (var channel = FileChannel.open(journal,
+                StandardOpenOption.CREATE, StandardOpenOption.WRITE, StandardOpenOption.APPEND)) {
+            channel.write(java.nio.ByteBuffer.wrap(bytes));
+            if (forceNow) {
+                channel.force(true);
+                batchWalDirty = false;
+            } else {
+                batchWalDirty = true;
+            }
+        }
         walBytesSinceCheckpoint += bytes.length;
         perf.addBatchWalBytes(bytes.length);
         if (resultWal) {
@@ -1386,6 +1413,20 @@ public final class SyncBridge {
             perf.addPrepareWalCall();
             perf.recordNanos(McPerfStats.PREPARE_WAL, System.nanoTime() - started);
         }
+    }
+
+    /** Flush deferred Batch WAL durability. Call before world mutate / ACK / commit boundaries. */
+    private void forceBatchWal() throws IOException {
+        if (!batchWalDirty) return;
+        Path journal = batchWalFile();
+        if (!Files.isRegularFile(journal)) {
+            batchWalDirty = false;
+            return;
+        }
+        try (var channel = FileChannel.open(journal, StandardOpenOption.WRITE)) {
+            channel.force(true);
+        }
+        batchWalDirty = false;
     }
 
     private void clearBatchWal() throws IOException {
@@ -1996,7 +2037,7 @@ public final class SyncBridge {
         if (needsOwnershipRecovery())
             throw new IOException("所有权恢复未完成，拒绝覆盖未恢复批次");
         // Fail closed: batch_begin must hit disk before any world apply.
-        appendBatchWalGroup(List.of(batchBeginRow(pending)), false);
+        appendBatchWalGroup(List.of(batchBeginRow(pending)), false, true);
         pendingBatch = pending;
         pendingRecovered = false;
         writeState(pending);

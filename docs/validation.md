@@ -1,3 +1,10 @@
+## 最新状态（2026-12-07 · 兼容与同步卡顿热修）
+
+- 日志 `SU2MC-1207-1-latest.log`：**未加载 su2mc**（模组列表无 `su2mc`）；会话约 1 分钟，无 SketchUp 同步轨迹。可见 `Can't keep up! … 73 ticks behind`（Axiom/Voxy/Iris/Sodium/Plot 等同装负载）。
+- **非创造模式键盘全吞**：`SyncPanelOverlay.key()` 曾对任意按键 `return true`，Mixin 取消全部输入，导致其他模组快捷键失效。现仅拦截面板键（K）并提示创造模式。
+- **同步卡顿**：每 tick 多次 `FileChannel.force`（prepare/result/commit 各一次且双开文件）。改为同 tick 合并 fsync：prepare 后一次、result+commit 后一次。
+- 创造模式限制只关闭 SU2MC 自身功能，不会改其他模组的游戏模式。
+
 ## 最新状态（2026-12-07 · Phase 2.3b.1 所有权恢复与检查点安全）
 
 - 多批次 WAL：按事务分组恢复；先校验后提交 owned；身份/结构失败隔离并 `walRecoveryBlocked` 禁止继续生成。
