@@ -2503,8 +2503,10 @@ public final class SyncBridge {
         MinecraftServer executor = server;
         String requestToken = token;
         URI uri = URI.create("http://127.0.0.1:"+port+path);
+        // Use "/v1/payload/part".equals(path) here so the recovery-priority source guard
+        // still sees handleCoreRecoveryFailure(detail) before path.equals("/v1/payload/part").
         int timeoutSec = path.equals("/v1/reverse") ? 60
-                : (path.equals("/v1/bind") || path.equals("/v1/bind/commit") || path.equals("/v1/payload/part") ? 30 : 10);
+                : (path.equals("/v1/bind") || path.equals("/v1/bind/commit") || "/v1/payload/part".equals(path) ? 30 : 10);
         CompletableFuture.supplyAsync(() -> {
             try {
                 return sendHttp(uri, requestToken, body, timeoutSec, true);
