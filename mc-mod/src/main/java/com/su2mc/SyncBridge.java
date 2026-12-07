@@ -2297,14 +2297,18 @@ public final class SyncBridge {
             blockWalRecovery("WAL 压缩时结构异常，已保留原文件：" + grouping.error);
             throw new IOException(status);
         }
-        String pendingId = pendingBatch != null && pendingBatch.has("batch_id")
-                ? pendingBatch.get("batch_id").getAsString() : null;
         List<JsonObject> keepRows = new ArrayList<>();
+        // Keep whole committed groups when any row is above the compact floor — never drop
+        // batch_begin while retaining later result/commit rows (breaks validateWalGroup).
         for (BatchRecovery.WalGroup group : grouping.committed) {
+            long groupMax = 0;
+            boolean missingLsn = false;
             for (JsonObject row : group.rows) {
-                long lsn = row.has("lsn") ? row.get("lsn").getAsLong() : Long.MAX_VALUE;
-                if (lsn > compactLsn) keepRows.add(row);
+                if (!row.has("lsn")) { missingLsn = true; break; }
+                groupMax = Math.max(groupMax, row.get("lsn").getAsLong());
             }
+            if (missingLsn || groupMax > compactLsn)
+                keepRows.addAll(group.rows);
         }
         for (JsonObject row : grouping.ownershipDeltas) {
             long lsn = row.has("lsn") ? row.get("lsn").getAsLong() : Long.MAX_VALUE;
@@ -2313,13 +2317,6 @@ public final class SyncBridge {
         if (grouping.open != null) {
             // Always retain open / pending group regardless of LSN.
             keepRows.addAll(grouping.open.rows);
-        } else if (pendingId != null) {
-            for (BatchRecovery.WalGroup group : grouping.committed) {
-                if (pendingId.equals(group.batchId)) {
-                    // Already filtered by LSN above; if fully covered, pending should have been cleared.
-                    break;
-                }
-            }
         }
         if (keepRows.isEmpty()) {
             clearBatchWal();
