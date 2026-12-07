@@ -18,11 +18,13 @@ import net.minecraft.util.math.BlockPos;
 import net.minecraft.util.math.ChunkPos;
 import net.minecraft.util.math.ChunkSectionPos;
 
+import com.su2mc.persistence.ActivePersistenceTask;
 import com.su2mc.persistence.PersistenceContext;
 import com.su2mc.persistence.PersistenceIoFault;
 import com.su2mc.persistence.PersistenceResult;
 import com.su2mc.persistence.PersistenceTask;
 import com.su2mc.persistence.PersistenceWorker;
+import com.su2mc.persistence.WalDisk;
 
 import java.io.IOException;
 import java.io.BufferedReader;
@@ -203,7 +205,7 @@ public final class SyncBridge {
                         undoPersistPhase = UndoPersistPhase.HISTORY_PENDING;
                     }
                     case HISTORY_PENDING -> {
-                        flushUndoLog();
+            flushUndoLog();
                         undoPersistPhase = UndoPersistPhase.NOTICE_PENDING;
                     }
                     case NOTICE_PENDING -> {
@@ -292,10 +294,30 @@ public final class SyncBridge {
         READY_TO_SEND
     }
     private UndoPersistPhase undoPersistPhase = UndoPersistPhase.IDLE;
-    /** Async persistence worker (2.3c.1); FORCE may leave the server thread. */
+    /** Async Batch hot-path phases (2.3c.2). */
+    private enum BatchPersistPhase {
+        IDLE,
+        PREPARE_PENDING,
+        WORLD_APPLY_READY,
+        RESULT_PENDING,
+        COMMIT_PENDING,
+        METADATA_PENDING,
+        ACK_READY
+    }
+    private BatchPersistPhase batchPersistPhase = BatchPersistPhase.IDLE;
+    /** Ops prepared in the current async prepare group (indices into batch). */
+    private final List<Integer> preparedGroup = new ArrayList<>();
+    private List<JsonObject> pendingPrepareRows;
+    private List<JsonObject> pendingApplyResultRows;
+    /** Async persistence worker; FORCE/append may leave the server thread. */
     private PersistenceWorker persistenceWorker = new PersistenceWorker();
-    /** True while an async FORCE is outstanding — tick must not race durable boundaries. */
-    private boolean forceInFlight;
+    /** In-flight async persistence handle — never leave stuck after generation change (D01). */
+    private ActivePersistenceTask activePersistence;
+    /** Latest Worker future — GameTest drain joins this before pumping server tasks (D11). */
+    private volatile CompletableFuture<?> activePersistenceFuture;
+    /** Server-thread callback parked for drain when Fabric execute queue is deferred (D11). */
+    private volatile Runnable pendingPersistenceCallback;
+    private long nextPersistenceTaskId = 1;
     /** Bumped on every WAL append; async FORCE callback only clears dirty if unchanged. */
     private long walAppendEpoch;
     /** Backpressure when the persistence queue rejects submit. */
@@ -469,11 +491,12 @@ public final class SyncBridge {
             SU2MC.LOGGER.info("Connecting SU2MC core using {} on 127.0.0.1:{}",pairingFile,port);
             session = UUID.randomUUID().toString();
             generation++;
+            invalidateActivePersistence();
             clearPayloadContext();
             reverseScanning=false; reverseBlocks=null; reverseUpload=null; reverseSentId=null;
             JsonObject unfinished=batch!=null?batch:pendingBatch;
             if(batch!=null) pendingRecovered=false;
-            // C01: APPENDED is not ACK-ready — finish force or keep unfinished; only DURABLE may clear.
+            // C01/D05: APPENDED is not ACK-ready — finish force or abort connect entirely.
             if (unfinished != null && commitWalPhase == CommitWalPhase.APPENDED) {
                 try {
                     doForceBatchWal();
@@ -484,7 +507,9 @@ public final class SyncBridge {
                 } catch (IOException forceFail) {
                     paused = true;
                     status = "COMMIT 已追加但刷盘未完成，保留未完成批次：" + concise(forceFail);
-                    // Keep unfinished — do not null out pending.
+                    pendingBatch = unfinished.deepCopy();
+                    // D05: do not continue replay/recover/bind until disk recovers.
+                    return;
                 }
             }
             if (unfinished != null && isAckWaitingBatch(unfinished)) {
@@ -577,7 +602,7 @@ public final class SyncBridge {
             undoEpochResync = false;
         }
         bindCleanupPending = true;
-        finishBindCleanup();
+                finishBindCleanup();
     }
 
     private static List<String> splitPayloadText(String text) {
@@ -816,13 +841,13 @@ public final class SyncBridge {
                     if (ALLOWED.contains(e.getValue())) owned.put(e.getKey(), e.getValue());
                 }
             } else if (saved.has("owned") && saved.get("owned").isJsonArray()) {
-                for (JsonElement element:saved.getAsJsonArray("owned")) {
-                    JsonObject entry=element.getAsJsonObject(); String id=entry.get("block").getAsString();
-                    if (!ALLOWED.contains(id)) {
-                        SU2MC.LOGGER.warn("Ignoring owned block removed from the safe allowlist: {}",id);
-                        continue;
-                    }
-                    owned.put(pos(entry.getAsJsonArray("pos")),id);
+            for (JsonElement element:saved.getAsJsonArray("owned")) {
+                JsonObject entry=element.getAsJsonObject(); String id=entry.get("block").getAsString();
+                if (!ALLOWED.contains(id)) {
+                    SU2MC.LOGGER.warn("Ignoring owned block removed from the safe allowlist: {}",id);
+                    continue;
+                }
+                owned.put(pos(entry.getAsJsonArray("pos")),id);
                 }
                 legacyOwnedMigration = !owned.isEmpty();
                 ownedCheckpointLsn = 0;
@@ -975,7 +1000,7 @@ public final class SyncBridge {
         if (undoRunning || undoRequested || busy || batch!=null || ack!=null) throw new IOException("当前批次尚未完成，请稍后重试");
         BlockPos previous=anchor; anchor=selected.toImmutable();
         try { saveWorldMetadata(); } catch(IOException e) { anchor=previous; throw e; }
-        connected=false; generation++; busy=false; updateAnchorDescription();
+        connected=false; generation++; invalidateActivePersistence(); busy=false; updateAnchorDescription();
         referencePlayer=player.getUuid(); automaticConnect=true; nextConnect=0;
         status="模型参考点已确定："+format(selected);
         notifyReference(player,status);
@@ -1004,12 +1029,20 @@ public final class SyncBridge {
         if (target != server) return;
         releaseImportChunk();
         reverseScanning=false; reverseBlocks=null; reverseUpload=null; reverseSentId=null;
-        // C08: bump generation then drain worker — discard stale callbacks; no owned/channel reuse.
+        // C08/D01/D02: bump generation, invalidate active handle, drain worker Futures.
         generation++;
-        forceInFlight = false;
+        invalidateActivePersistence();
         persistBackpressured = false;
+        batchPersistPhase = BatchPersistPhase.IDLE;
+        preparedGroup.clear();
+        pendingPrepareRows = null;
+        pendingApplyResultRows = null;
         if (persistenceWorker != null) {
-            persistenceWorker.shutdownGracefully(2000);
+            boolean stopped = persistenceWorker.shutdownGracefully(2000);
+            if (!stopped) {
+                SU2MC.LOGGER.warn("PersistenceWorker did not terminate within timeout; replacing after cancel");
+            }
+            // D02: only replace after shutdown attempted; old worker must not share the path.
             persistenceWorker = new PersistenceWorker();
         }
         connected = false; reachable = false; busy = false; paused = false; bindCleanupPending=false; pendingRecovered=false; bindAfterRecovery=false; recoveryWalReplayed=false; recoveryFocusChunk=null;
@@ -1038,6 +1071,7 @@ public final class SyncBridge {
             creativeParked=true;
             parkedWantedConnect=connected || automaticConnect || bindAfterRecovery || payloadParts!=null;
             generation++;
+            invalidateActivePersistence();
             connected=false;
             reachable=false;
             busy=false;
@@ -1096,6 +1130,7 @@ public final class SyncBridge {
             connected=false;
             automaticConnect=true;
             generation++;
+            invalidateActivePersistence();
             nextConnect=0;
             ack=null;
             ackFailures=0;
@@ -1117,7 +1152,7 @@ public final class SyncBridge {
             if(creativeParked) resumeFromCreativePark();
         }
         // Non-hot-path async FORCE bridge (2.3c.1): only when not mid-apply.
-        if (batchWalDirty && !forceInFlight && batch == null && ack == null)
+        if (batchWalDirty && !forceInFlight() && batch == null && ack == null)
             scheduleForceBatchWalAsync();
         // C02: retry undo persistence by phase before any Core undo send.
         if (undoPersistPhase != UndoPersistPhase.IDLE
@@ -1231,7 +1266,7 @@ public final class SyncBridge {
                 clearUndoNotice();
             } else {
                 JsonObject notice=undoNotice.deepCopy();
-                notice.addProperty("session_id",session);
+            notice.addProperty("session_id",session);
                 if (undoEpochResync) notice.addProperty("epoch", revokeEpoch);
                 else if(!notice.has("epoch")) notice.addProperty("epoch", revokeEpoch);
                 if(!notice.has("undo_id")) notice.addProperty("undo_id", UUID.randomUUID().toString());
@@ -1369,6 +1404,11 @@ public final class SyncBridge {
                 reply.add("before_air", beforeAir);
                 reply.addProperty("undo_tracking", true);
                 prepareBatch(reply);
+                ack = null;
+                batchPersistPhase = BatchPersistPhase.IDLE;
+                preparedGroup.clear();
+                pendingPrepareRows = null;
+                pendingApplyResultRows = null;
                 batch = reply; results = emptyResults(operations.size()); cursor = 0;
                 status = "正在生成…";
                 return true;
@@ -1400,14 +1440,170 @@ public final class SyncBridge {
 
     private static final int WAL_GROUP = 64;
 
+    /**
+     * D11: Fast Drain / tests must pump the server execute queue so Worker
+     * {@code whenCompleteAsync} callbacks run while still on the server thread loop.
+     */
+    public void drainPersistenceForTest(MinecraftServer target) {
+        if (target != server || target == null) return;
+        long deadline = System.nanoTime() + 2_000_000_000L;
+        while (System.nanoTime() < deadline) {
+            CompletableFuture<?> future = activePersistenceFuture;
+            if (future != null && !future.isDone()) {
+                try { future.get(50L, TimeUnit.MILLISECONDS); }
+                catch (Exception ignored) { /* keep pumping */ }
+            }
+            flushPendingPersistenceCallback();
+            drainServerExecuteQueue(target);
+            if (!forceInFlight() && !batchPersistPhasePending()) break;
+            try { Thread.sleep(1L); }
+            catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                break;
+            }
+        }
+        flushPendingPersistenceCallback();
+        drainServerExecuteQueue(target);
+    }
+
+    /** Run a Worker completion hop on the server thread (or park for {@link #drainPersistenceForTest}). */
+    private void dispatchPersistenceCallback(MinecraftServer target, Runnable command) {
+        if (command == null) return;
+        if (target == null) {
+            command.run();
+            return;
+        }
+        pendingPersistenceCallback = command;
+        target.execute(() -> flushPendingPersistenceCallback());
+    }
+
+    private void flushPendingPersistenceCallback() {
+        Runnable command = pendingPersistenceCallback;
+        pendingPersistenceCallback = null;
+        if (command != null) command.run();
+    }
+
+    /** Drain MinecraftServer execute queue (Yarn {@code runTasks()} or {@code runTask()} loop). */
+    private static void drainServerExecuteQueue(MinecraftServer target) {
+        Class<?> type = target.getClass();
+        while (type != null) {
+            try {
+                java.lang.reflect.Method method = type.getDeclaredMethod("runTasks");
+                if (method.getParameterCount() == 0) {
+                    method.setAccessible(true);
+                    method.invoke(target);
+                    return;
+                }
+            } catch (ReflectiveOperationException ignored) { /* try superclass */ }
+            type = type.getSuperclass();
+        }
+        while (target.runTask()) { /* public fallback */ }
+    }
+
+    private boolean batchPersistPhasePending() {
+        return batchPersistPhase == BatchPersistPhase.PREPARE_PENDING
+                || batchPersistPhase == BatchPersistPhase.RESULT_PENDING
+                || batchPersistPhase == BatchPersistPhase.COMMIT_PENDING
+                || batchPersistPhase == BatchPersistPhase.METADATA_PENDING;
+    }
+
+    /** Submit append+force on the Worker; advances {@link #batchPersistPhase} on success (D07/D09). */
+    private void submitDurableWalAsync(
+            byte[] bytes,
+            boolean resultWal,
+            BatchPersistPhase pendingPhase,
+            BatchPersistPhase successPhase,
+            Runnable onSuccess,
+            Runnable onFailure
+    ) {
+        PersistenceContext ctx = currentPersistenceContext();
+        Path journal = batchWalFile();
+        if (persistenceWorker == null || persistenceWorker.isShutdown() || ctx.stateFile() == null) {
+            batchPersistPhase = pendingPhase;
+            try {
+                requireDiskExclusive();
+                WalDisk.appendBytes(journal, bytes, resultWal ? "result-wal" : "prepare-wal",
+                        new java.util.concurrent.atomic.AtomicBoolean(false));
+                WalDisk.force(journal, "batch-wal-force");
+                walAppendEpoch++;
+                batchWalDirty = false;
+                walBytesSinceCheckpoint += bytes.length;
+                perf.addBatchWalBytes(bytes.length);
+                if (resultWal) perf.addResultWalCall();
+                else perf.addPrepareWalCall();
+                batchPersistPhase = successPhase;
+                if (onSuccess != null) onSuccess.run();
+            } catch (IOException e) {
+                paused = true;
+                status = "同步 WAL 失败：" + concise(e);
+                batchPersistPhase = BatchPersistPhase.IDLE;
+                if (onFailure != null) onFailure.run();
+            }
+            return;
+        }
+        long taskId = nextPersistenceTaskId++;
+        ActivePersistenceTask handle = new ActivePersistenceTask(taskId, ctx, walAppendEpoch);
+        activePersistence = handle;
+        batchPersistPhase = pendingPhase;
+        PersistenceTask append = PersistenceTask.appendBytes(ctx, journal, bytes, resultWal ? "result-wal" : "prepare-wal");
+        CompletableFuture<PersistenceResult> chain = persistenceWorker.submit(append).thenCompose(appendResult -> {
+            if (appendResult == null || !appendResult.success())
+                return CompletableFuture.completedFuture(appendResult);
+            return persistenceWorker.submit(PersistenceTask.force(ctx, journal, "batch-wal-force"));
+        });
+        activePersistenceFuture = chain;
+        MinecraftServer target = server;
+        chain.whenCompleteAsync((result, error) -> {
+            if (activePersistence != null && activePersistence.matches(handle))
+                activePersistence = null;
+            if (activePersistenceFuture == chain) activePersistenceFuture = null;
+            if (target == null || target != server || !handle.context().matches(currentPersistenceContext())) {
+                return;
+            }
+            if (error != null || result == null || !result.success()) {
+                paused = true;
+                status = "异步 WAL 失败：" + concise(
+                        error instanceof Exception ex ? ex
+                                : (result != null && result.error() != null ? result.error() : new IOException("wal failed")));
+                batchPersistPhase = BatchPersistPhase.IDLE;
+                if (onFailure != null) onFailure.run();
+                return;
+            }
+            recordPersistenceTiming(result, 0);
+            if (result.forceExecuted()) perf.addBatchWalForceCall(result.diskNanos());
+            walAppendEpoch++;
+            batchWalDirty = false;
+            walBytesSinceCheckpoint += bytes.length;
+            perf.addBatchWalBytes(bytes.length);
+            if (resultWal) perf.addResultWalCall();
+            else perf.addPrepareWalCall();
+            batchPersistPhase = successPhase;
+            if (onSuccess != null) onSuccess.run();
+        }, command -> dispatchPersistenceCallback(target, command));
+    }
+
+    private byte[] serializeWalRows(List<JsonObject> rows) {
+        StringBuilder text = new StringBuilder();
+        for (JsonObject row : rows) {
+            if (!row.has("lsn")) row.addProperty("lsn", nextWalLsn++);
+            else nextWalLsn = Math.max(nextWalLsn, row.get("lsn").getAsLong() + 1);
+            text.append(row).append('\n');
+        }
+        return text.toString().getBytes(StandardCharsets.UTF_8);
+    }
+
     private void applyTick() {
         if (batch == null || !batch.has("op_states")) {
             // Legacy eligible-only pending must never enter the modern executor.
             batch = null; results = null; cursor = 0;
+            batchPersistPhase = BatchPersistPhase.IDLE;
             return;
         }
-        // Async FORCE outstanding — wait for server-thread callback before durable boundaries.
-        if (forceInFlight || persistBackpressured) return;
+        // ACK already published — wait for /v1/ack-next; do not re-enter COMMIT append.
+        if (ack != null) return;
+        // Wait for in-flight Worker work (PREPARE/RESULT/COMMIT/FORCE).
+        if (forceInFlight() || persistBackpressured) return;
+        if (batchPersistPhasePending()) return;
         long tickStarted = System.nanoTime();
         JsonArray operations = batch.getAsJsonArray("operations");
         JsonArray states = batch.getAsJsonArray("op_states");
@@ -1416,17 +1612,24 @@ public final class SyncBridge {
         JsonArray beforeAir = batch.getAsJsonArray("before_air");
         if (results == null || results.size() != operations.size()) results = emptyResults(operations.size());
         // Flush queued result evidence before preparing/applying anything new.
-        if (!pendingResultWal.isEmpty()) {
-            try {
-                appendBatchWalGroup(pendingResultWal, true, false);
-                doForceBatchWal(); // durable before continuing prepare/apply
-                pendingResultWal.clear();
-            } catch (IOException e) {
-                paused = true;
-                status = "批次结果写入失败，已暂停：" + concise(e);
-                perf.recordNanos(McPerfStats.APPLY_TICK, System.nanoTime() - tickStarted);
-                return;
-            }
+        if (!pendingResultWal.isEmpty() && batchPersistPhase == BatchPersistPhase.IDLE) {
+            byte[] pendingBytes = serializeWalRows(new ArrayList<>(pendingResultWal));
+            List<JsonObject> snapshot = new ArrayList<>(pendingResultWal);
+            pendingResultWal.clear();
+            submitDurableWalAsync(pendingBytes, true, BatchPersistPhase.RESULT_PENDING, BatchPersistPhase.IDLE,
+                    null,
+                    () -> pendingResultWal.addAll(0, snapshot));
+            perf.recordNanos(McPerfStats.APPLY_TICK, System.nanoTime() - tickStarted);
+            return;
+        }
+        // D08: after async PREPARE, re-validate world before mutate.
+        if (batchPersistPhase == BatchPersistPhase.WORLD_APPLY_READY) {
+            applyPreparedGroupWithRecheck(tickStarted);
+            return;
+        }
+        if (batchPersistPhase == BatchPersistPhase.ACK_READY) {
+            // Metadata already done — ack is set in commit success path.
+            batchPersistPhase = BatchPersistPhase.IDLE;
         }
         // One deadline covers prepare + WAL + apply + result WAL for this group.
         long deadline = System.nanoTime() + 2_000_000L;
@@ -1476,41 +1679,108 @@ public final class SyncBridge {
             grouped++;
         }
         perf.recordNanos(McPerfStats.PREPARE_SCAN, System.nanoTime() - scanStarted);
-        // One WAL group for early skips + prepares; any failure rolls back every unproven index.
+        // D07: durable PREPARE via Worker before world mutate.
         if (!earlyResultRows.isEmpty() || !prepareRows.isEmpty()) {
             List<JsonObject> prewrite = new ArrayList<>(earlyResultRows.size() + prepareRows.size());
             prewrite.addAll(earlyResultRows);
             prewrite.addAll(prepareRows);
-            try {
-                appendBatchWalGroup(prewrite, false, false);
-                doForceBatchWal(); // prepare evidence must hit disk before world mutate
-            } catch (IOException e) {
-                for (JsonObject row : earlyResultRows) {
-                    int index = row.get("index").getAsInt();
-                    states.set(index, new JsonPrimitive(OP_WAITING));
-                    setResult(index, "");
-                }
-                for (JsonObject row : prepareRows)
-                    states.set(row.get("index").getAsInt(), new JsonPrimitive(OP_WAITING));
-                paused = true; status = "批次预写失败，已暂停：" + concise(e);
-                perf.recordNanos(McPerfStats.APPLY_TICK, System.nanoTime() - tickStarted);
-                return;
-            }
+            preparedGroup.clear();
+            preparedGroup.addAll(prepared);
+            pendingPrepareRows = prewrite;
+            byte[] bytes = serializeWalRows(prewrite);
+            List<JsonObject> earlySnap = new ArrayList<>(earlyResultRows);
+            List<JsonObject> prepSnap = new ArrayList<>(prepareRows);
+            submitDurableWalAsync(bytes, false, BatchPersistPhase.PREPARE_PENDING, BatchPersistPhase.WORLD_APPLY_READY,
+                    null,
+                    () -> {
+                        for (JsonObject row : earlySnap) {
+                            int index = row.get("index").getAsInt();
+                            states.set(index, new JsonPrimitive(OP_WAITING));
+                            setResult(index, "");
+                        }
+                        for (JsonObject row : prepSnap)
+                            states.set(row.get("index").getAsInt(), new JsonPrimitive(OP_WAITING));
+                        preparedGroup.clear();
+                        pendingPrepareRows = null;
+                    });
+            perf.recordNanos(McPerfStats.APPLY_TICK, System.nanoTime() - tickStarted);
+            return;
         }
+        // Already-PREPARED ops with no new WAL this tick — apply immediately with recheck.
+        if (!prepared.isEmpty()) {
+            preparedGroup.clear();
+            preparedGroup.addAll(prepared);
+            batchPersistPhase = BatchPersistPhase.WORLD_APPLY_READY;
+            applyPreparedGroupWithRecheck(tickStarted);
+            return;
+        }
+        ownedCount = owned.size();
+        try { flushUndoLog(); }
+        catch (IOException e) {
+            if (batchWalDirty) scheduleForceBatchWalAsync();
+            paused = true; status = "撤销日志保存失败，已暂停：" + concise(e);
+            perf.recordNanos(McPerfStats.APPLY_TICK, System.nanoTime() - tickStarted);
+            return;
+        }
+        tryCompleteBatchCommit(tickStarted);
+        if (batch != null && batchWalDirty && !forceInFlight() && !batchPersistPhasePending()
+                && batchPersistPhase != BatchPersistPhase.ACK_READY) {
+            // Soft durability between groups — Worker + D11 drain, not sync force on hot path.
+            scheduleForceBatchWalAsync();
+        }
+        perf.recordNanos(McPerfStats.APPLY_TICK, System.nanoTime() - tickStarted);
+    }
+
+    /**
+     * D08: after durable PREPARE, re-read chunk/block/air/owned before mutate.
+     * Unloaded ops wait; prepare evidence mismatch → skip/conflict (no rewrite of prepare rows).
+     */
+    private void applyPreparedGroupWithRecheck(long tickStarted) {
+        if (batch == null || !batch.has("op_states")) {
+            batchPersistPhase = BatchPersistPhase.IDLE;
+            preparedGroup.clear();
+            return;
+        }
+        JsonArray operations = batch.getAsJsonArray("operations");
+        JsonArray states = batch.getAsJsonArray("op_states");
+        JsonArray beforeBlocks = batch.getAsJsonArray("before_blocks");
+        JsonArray beforeOwned = batch.getAsJsonArray("before_owned");
+        JsonArray beforeAir = batch.getAsJsonArray("before_air");
+        long deadline = System.nanoTime() + 2_000_000L;
         List<JsonObject> resultRows = new ArrayList<>();
+        List<Integer> stillWaiting = new ArrayList<>();
         int appliedThisTick = 0;
         long applyStarted = System.nanoTime();
-        for (int index : prepared) {
-            if (System.nanoTime() >= deadline) break;
+        for (int index : preparedGroup) {
             if (!OP_PREPARED.equals(states.get(index).getAsString())) continue;
             JsonObject operation = operations.get(index).getAsJsonObject();
             BlockPos workPos = pos(operation.getAsJsonArray("pos"));
             if (!hasLoadedChunk(workPos)) {
                 ensureImportChunk(workPos);
-                break;
+                stillWaiting.add(index);
+                continue;
+            }
+            if (System.nanoTime() >= deadline) {
+                stillWaiting.add(index);
+                continue;
             }
             boolean air = beforeAir.get(index).getAsBoolean();
             boolean ownedHere = beforeOwned.get(index).getAsBoolean();
+            String beforeId = beforeBlocks.get(index).getAsString();
+            BlockState actual = level.getBlockState(workPos);
+            boolean currentlyAir = actual.isAir();
+            boolean currentlyOwned = owned.containsKey(workPos);
+            String actualId = Registries.BLOCK.getId(actual.getBlock()).toString();
+            boolean release = operation.get("op").getAsString().equals("release");
+            // Recheck prepare evidence — mismatch is conflict/skip, not a prepare rewrite.
+            if (!release && (air != currentlyAir || ownedHere != currentlyOwned
+                    || (air && !beforeId.equals(actualId)))) {
+                states.set(index, new JsonPrimitive(OP_SKIPPED));
+                String result = currentlyAir ? "conflict" : "skipped";
+                setResult(index, result);
+                resultRows.add(resultRow(index, OP_SKIPPED, result));
+                continue;
+            }
             boolean ok = false;
             try { ok = applyPrepared(operation, air, ownedHere); }
             catch (RuntimeException e) { SU2MC.LOGGER.warn("SU2MC block rejected", e); }
@@ -1521,7 +1791,7 @@ public final class SyncBridge {
                 states.set(index, new JsonPrimitive(OP_APPLIED));
                 result = "ok";
                 appliedThisTick++;
-                if (operation.get("op").getAsString().equals("release")) ownedRemove = true;
+                if (release) ownedRemove = true;
                 else ownedSet = operation.get("block").getAsString();
             } else {
                 states.set(index, new JsonPrimitive(OP_SKIPPED));
@@ -1532,26 +1802,49 @@ public final class SyncBridge {
         }
         perf.recordNanos(McPerfStats.BLOCK_APPLY, System.nanoTime() - applyStarted);
         perf.addBlocksApplied(appliedThisTick);
+        preparedGroup.clear();
+        preparedGroup.addAll(stillWaiting);
+        pendingPrepareRows = null;
         if (!resultRows.isEmpty()) {
-            try { appendBatchWalGroup(resultRows, true, false); }
-            catch (IOException e) {
-                // Keep APPLIED/SKIPPED + results in memory; only retry durable WAL later.
-                pendingResultWal.addAll(resultRows);
-                paused = true; status = "批次结果写入失败，已暂停：" + concise(e);
-                perf.recordNanos(McPerfStats.APPLY_TICK, System.nanoTime() - tickStarted);
-                return;
-            }
+            pendingApplyResultRows = resultRows;
+            byte[] bytes = serializeWalRows(resultRows);
+            List<JsonObject> snap = new ArrayList<>(resultRows);
+            BatchPersistPhase next = preparedGroup.isEmpty()
+                    ? BatchPersistPhase.IDLE
+                    : BatchPersistPhase.WORLD_APPLY_READY;
+            submitDurableWalAsync(bytes, true, BatchPersistPhase.RESULT_PENDING, next,
+                    () -> pendingApplyResultRows = null,
+                    () -> {
+                        pendingResultWal.addAll(snap);
+                        pendingApplyResultRows = null;
+                    });
+            perf.recordNanos(McPerfStats.APPLY_TICK, System.nanoTime() - tickStarted);
+            return;
         }
+        if (!preparedGroup.isEmpty()) {
+            batchPersistPhase = BatchPersistPhase.WORLD_APPLY_READY;
+            perf.recordNanos(McPerfStats.APPLY_TICK, System.nanoTime() - tickStarted);
+            return;
+        }
+        batchPersistPhase = BatchPersistPhase.IDLE;
         ownedCount = owned.size();
         try { flushUndoLog(); }
         catch (IOException e) {
-            if (batchWalDirty) {
-                try { forceBatchWal(); } catch (IOException ignored) { /* keep pause below */ }
-            }
+            if (batchWalDirty) scheduleForceBatchWalAsync();
             paused = true; status = "撤销日志保存失败，已暂停：" + concise(e);
             perf.recordNanos(McPerfStats.APPLY_TICK, System.nanoTime() - tickStarted);
             return;
         }
+        tryCompleteBatchCommit(tickStarted);
+        perf.recordNanos(McPerfStats.APPLY_TICK, System.nanoTime() - tickStarted);
+    }
+
+    /** D09/D10: durable COMMIT via Worker; ACK only after {@link BatchPersistPhase#ACK_READY}. */
+    private void tryCompleteBatchCommit(long tickStarted) {
+        if (batch == null || !batch.has("op_states") || ack != null) return;
+        if (forceInFlight() || batchPersistPhasePending()) return;
+        JsonArray operations = batch.getAsJsonArray("operations");
+        JsonArray states = batch.getAsJsonArray("op_states");
         boolean allTerminal = true;
         for (int i = 0; i < states.size(); i++) {
             String stateName = states.get(i).getAsString();
@@ -1559,71 +1852,141 @@ public final class SyncBridge {
                 allTerminal = false; break;
             }
         }
-        if (allTerminal && pendingResultWal.isEmpty()) {
-            releaseImportChunk();
-            try {
-                validateAckResults(operations.size(), states);
-                for (int i = 0; i < states.size(); i++) {
-                    if (OP_APPLIED.equals(states.get(i).getAsString()))
-                        states.set(i, new JsonPrimitive(OP_COMMITTED));
-                }
-                // T04: NOT_WRITTEN → APPENDED → DURABLE → METADATA → ACK (force fail must not re-append).
-                if (!flushPendingUndoOwnedWal()) {
+        if (!allTerminal || !pendingResultWal.isEmpty()) return;
+        releaseImportChunk();
+        try {
+            validateAckResults(operations.size(), states);
+            for (int i = 0; i < states.size(); i++) {
+                if (OP_APPLIED.equals(states.get(i).getAsString()))
+                    states.set(i, new JsonPrimitive(OP_COMMITTED));
+            }
+            if (!flushPendingUndoOwnedWal()) {
+                paused = true;
+                status = "撤销所有权尚未落盘，已暂停批次提交：" + status;
+                return;
+            }
+            if (commitWalPhase == CommitWalPhase.DURABLE) {
+                finishBatchMetadataAndAck();
+                return;
+            }
+            if (commitWalPhase == CommitWalPhase.APPENDED) {
+                // Force-only path — commit row already on disk.
+                submitCommitForceAsync();
+                return;
+            }
+            // NOT_WRITTEN: append commit + force on Worker (T04: failure must not re-append).
+            JsonObject commitRow = batchCommitRow(batch);
+            byte[] bytes = serializeWalRows(List.of(commitRow));
+            submitDurableWalAsync(bytes, true, BatchPersistPhase.COMMIT_PENDING, BatchPersistPhase.METADATA_PENDING,
+                    () -> {
+                        commitWalPhase = CommitWalPhase.DURABLE;
+                        if (pendingBatch != null) {
+                            pendingBatch.addProperty("commit_durable", true);
+                            pendingBatch.remove("commit_appended");
+                            try { writeState(pendingBatch); }
+                            catch (IOException e) {
+                                paused = true;
+                                status = "COMMIT 元数据标记失败，已暂停：" + concise(e);
+                                batchPersistPhase = BatchPersistPhase.IDLE;
+                                return;
+                            }
+                        }
+                        finishBatchMetadataAndAck();
+                    },
+                    () -> {
+                        // Append may have landed — mark APPENDED; D05 aborts connect until force works.
+                        commitWalPhase = CommitWalPhase.APPENDED;
+                        if (pendingBatch != null) {
+                            pendingBatch.addProperty("commit_appended", true);
+                            pendingBatch.remove("commit_durable");
+                            try { writeState(pendingBatch); }
+                            catch (IOException ignored) { /* paused below */ }
+                        }
+                        batchPersistPhase = BatchPersistPhase.IDLE;
+                    });
+        } catch (IllegalStateException e) {
+            paused = true; status = "批次结果不完整，已暂停：" + concise(e);
+        }
+    }
+
+    private void submitCommitForceAsync() {
+        Path journal = batchWalFile();
+        PersistenceContext ctx = currentPersistenceContext();
+        long taskId = nextPersistenceTaskId++;
+        ActivePersistenceTask handle = new ActivePersistenceTask(taskId, ctx, walAppendEpoch);
+        activePersistence = handle;
+        batchPersistPhase = BatchPersistPhase.COMMIT_PENDING;
+        batchWalDirty = true;
+        MinecraftServer target = server;
+        CompletableFuture<PersistenceResult> submitted =
+                persistenceWorker.submit(PersistenceTask.force(ctx, journal, "batch-wal-force"));
+        activePersistenceFuture = submitted;
+        submitted.whenCompleteAsync((result, error) -> {
+            if (activePersistence != null && activePersistence.matches(handle))
+                activePersistence = null;
+            if (activePersistenceFuture == submitted) activePersistenceFuture = null;
+            if (target == null || target != server || !handle.context().matches(currentPersistenceContext()))
+                return;
+            if (error != null || result == null || !result.success()) {
+                paused = true;
+                status = "COMMIT 刷盘失败，已暂停：" + concise(
+                        error instanceof Exception ex ? ex
+                                : (result != null && result.error() != null ? result.error() : new IOException("force failed")));
+                batchPersistPhase = BatchPersistPhase.IDLE;
+                return;
+            }
+            recordPersistenceTiming(result, 0);
+            if (result.forceExecuted()) perf.addBatchWalForceCall(result.diskNanos());
+            batchWalDirty = false;
+            commitWalPhase = CommitWalPhase.DURABLE;
+            if (pendingBatch != null) {
+                pendingBatch.addProperty("commit_durable", true);
+                pendingBatch.remove("commit_appended");
+                try { writeState(pendingBatch); }
+                catch (IOException e) {
                     paused = true;
-                    status = "撤销所有权尚未落盘，已暂停批次提交：" + status;
-                    perf.recordNanos(McPerfStats.APPLY_TICK, System.nanoTime() - tickStarted);
+                    status = "COMMIT 元数据标记失败，已暂停：" + concise(e);
+                    batchPersistPhase = BatchPersistPhase.IDLE;
                     return;
                 }
-                if (commitWalPhase == CommitWalPhase.NOT_WRITTEN) {
-                    appendBatchWalGroup(List.of(batchCommitRow(batch)), true, false);
-                    commitWalPhase = CommitWalPhase.APPENDED;
-                    if (pendingBatch != null) {
-                        pendingBatch.addProperty("commit_appended", true);
-                        pendingBatch.remove("commit_durable");
-                        writeState(pendingBatch);
-                    }
-                }
-                if (commitWalPhase == CommitWalPhase.APPENDED) {
-                    doForceBatchWal(); // one fsync for result+commit before ACK
-                    commitWalPhase = CommitWalPhase.DURABLE;
-                    if (pendingBatch != null) {
-                        pendingBatch.addProperty("commit_durable", true);
-                        pendingBatch.remove("commit_appended");
-                        writeState(pendingBatch);
-                    }
-                }
-                if (!batchCommitMetaDurable) {
-                    try {
-                        clearCommittedBatch();
-                        completedBatchesSinceCheckpoint++;
-                        maybeOwnedCheckpoint(false);
-                        batchCommitMetaDurable = true;
-                    } catch (IOException metaFail) {
-                        // COMMIT is durable — pause maintenance without reopening the transaction.
-                        paused = true;
-                        status = "批次已提交，检查点维护失败，已暂停：" + concise(metaFail);
-                        perf.recordNanos(McPerfStats.APPLY_TICK, System.nanoTime() - tickStarted);
-                        return;
-                    }
-                }
-                ack = new JsonObject(); ack.addProperty("session_id", session);
-                ack.addProperty("batch_id", batch.get("batch_id").getAsString()); ack.add("results", results);
-                status = "批次已执行 · 等待确认";
-                nextPoll = 0;
-                commitWalPhase = CommitWalPhase.NOT_WRITTEN;
-                batchCommitMetaDurable = false;
-                perf.markAckReady();
-            } catch (IOException e) { paused = true; status = "保存所有权失败，已暂停：" + concise(e); }
-            catch (IllegalStateException e) { paused = true; status = "批次结果不完整，已暂停：" + concise(e); }
-        } else if (batchWalDirty) {
-            // Durability before the next apply — sync (Fast Drain / applyTick must not rely on
-            // server.execute callbacks that only run on a later Minecraft tick).
-            try { forceBatchWal(); }
-            catch (IOException e) {
-                paused = true; status = "批次结果写入失败，已暂停：" + concise(e);
+            }
+            batchPersistPhase = BatchPersistPhase.METADATA_PENDING;
+            finishBatchMetadataAndAck();
+        }, command -> dispatchPersistenceCallback(target, command));
+    }
+
+    /** Metadata best-effort then ACK_READY — never publish ack earlier (D10). */
+    private void finishBatchMetadataAndAck() {
+        if (batch == null || results == null) {
+            batchPersistPhase = BatchPersistPhase.IDLE;
+            return;
+        }
+        batchPersistPhase = BatchPersistPhase.METADATA_PENDING;
+        if (!batchCommitMetaDurable) {
+            try {
+                clearCommittedBatch();
+                completedBatchesSinceCheckpoint++;
+                maybeOwnedCheckpoint(false);
+                batchCommitMetaDurable = true;
+            } catch (IOException metaFail) {
+                // COMMIT is durable — pause maintenance without reopening the transaction.
+                paused = true;
+                status = "批次已提交，检查点维护失败，已暂停：" + concise(metaFail);
+                batchPersistPhase = BatchPersistPhase.IDLE;
+                return;
             }
         }
-        perf.recordNanos(McPerfStats.APPLY_TICK, System.nanoTime() - tickStarted);
+        batchPersistPhase = BatchPersistPhase.ACK_READY;
+        ack = new JsonObject();
+        ack.addProperty("session_id", session);
+        ack.addProperty("batch_id", batch.get("batch_id").getAsString());
+        ack.add("results", results);
+        status = "批次已执行 · 等待确认";
+        nextPoll = 0;
+        commitWalPhase = CommitWalPhase.NOT_WRITTEN;
+        batchCommitMetaDurable = false;
+        batchPersistPhase = BatchPersistPhase.IDLE;
+        perf.markAckReady();
     }
 
     private static JsonArray emptyResults(int size) {
@@ -1718,34 +2081,22 @@ public final class SyncBridge {
             text.append(row).append('\n');
         }
         byte[] bytes = text.toString().getBytes(StandardCharsets.UTF_8);
-        long priorSize = Files.isRegularFile(journal) ? Files.size(journal) : 0L;
-        // Single open for append (+ optional force) — write the full buffer; truncate on partial failure (T07).
-        try (var channel = FileChannel.open(journal,
-                StandardOpenOption.CREATE, StandardOpenOption.WRITE, StandardOpenOption.APPEND)) {
-            java.nio.ByteBuffer buffer = java.nio.ByteBuffer.wrap(bytes);
-            while (buffer.hasRemaining()) {
-                int written = channel.write(buffer);
-                if (written < 0) throw new IOException("Batch WAL channel closed during append");
-            }
+        requireDiskExclusive();
+        java.util.concurrent.atomic.AtomicBoolean blocked = new java.util.concurrent.atomic.AtomicBoolean(false);
+        try {
+            // D04: shared truncate-on-failure append primitive.
+            WalDisk.appendBytes(journal, bytes, "batch-wal-append", blocked);
             if (forceNow) {
                 long forceStarted = System.nanoTime();
-                PersistenceIoFault.maybeFailForce("batch-wal-append-force");
-                channel.force(true);
+                WalDisk.force(journal, "batch-wal-append-force");
                 batchWalDirty = false;
                 perf.addBatchWalForceCall(System.nanoTime() - forceStarted);
             } else {
                 batchWalDirty = true;
             }
         } catch (IOException e) {
-            try {
-                if (Files.isRegularFile(journal)) {
-                    try (var channel = FileChannel.open(journal, StandardOpenOption.WRITE)) {
-                        channel.truncate(priorSize);
-                        channel.force(true);
-                    }
-                }
-            } catch (IOException truncateError) {
-                SU2MC.LOGGER.error("Failed to truncate partial Batch WAL append", truncateError);
+            if (blocked.get()) {
+                SU2MC.LOGGER.error("Failed to truncate partial Batch WAL append");
                 try { quarantineBatchWal("partial WAL append"); }
                 catch (IOException ignored) { /* already failing */ }
             }
@@ -1767,23 +2118,38 @@ public final class SyncBridge {
         return new PersistenceContext(worldId, session, generation, stateFile);
     }
 
+    private boolean forceInFlight() {
+        return activePersistence != null;
+    }
+
+    /** D01: drop active handle immediately on generation/world change. */
+    private void invalidateActivePersistence() {
+        activePersistence = null;
+        activePersistenceFuture = null;
+        pendingPersistenceCallback = null;
+    }
+
+    /** D03: refuse sync disk while Worker still owns the save path. */
+    private void requireDiskExclusive() throws IOException {
+        if (activePersistence != null)
+            throw new IOException("persistence task in flight");
+        if (persistenceWorker != null && !persistenceWorker.isShutdown() && !persistenceWorker.isIdle())
+            throw new IOException("persistence worker busy");
+        if (persistenceWorker != null && persistenceWorker.appendBlocked())
+            throw new IOException("WAL append blocked after truncate failure");
+    }
+
     /** Synchronous force — used on PREPARE/COMMIT/connect durable boundaries. */
     private void doForceBatchWal() throws IOException {
         if (!batchWalDirty) return;
-        if (forceInFlight) {
-            // Wait is tick-driven; critical callers must not race an in-flight async force.
-            throw new IOException("Batch WAL force still in flight");
-        }
+        requireDiskExclusive();
         Path journal = batchWalFile();
         if (!Files.isRegularFile(journal)) {
             batchWalDirty = false;
             return;
         }
         long started = System.nanoTime();
-        PersistenceIoFault.maybeFailForce("batch-wal-force");
-        try (var channel = FileChannel.open(journal, StandardOpenOption.WRITE)) {
-            channel.force(true);
-        }
+        WalDisk.force(journal, "batch-wal-force");
         batchWalDirty = false;
         perf.addBatchWalForceCall(System.nanoTime() - started);
     }
@@ -1796,12 +2162,20 @@ public final class SyncBridge {
         doForceBatchWal();
     }
 
+    private void recordPersistenceTiming(PersistenceResult result, long callbackNanos) {
+        if (result == null) return;
+        long t3 = System.nanoTime();
+        long callback = callbackNanos > 0 ? callbackNanos : (result.t2Nanos() > 0 ? t3 - result.t2Nanos() : 0);
+        long e2e = result.t0Nanos() > 0 ? t3 - result.t0Nanos() : result.durationNanos();
+        perf.addPersistenceTiming(result.queueWaitNanos(), result.diskNanos(), callback, e2e);
+    }
+
     /**
      * Non-hot-path FORCE via {@link PersistenceWorker}. Does not {@code Future.get()};
-     * {@link #forceInFlight} skips apply until the server-thread callback runs (C07).
+     * {@link #forceInFlight()} skips apply until the server-thread callback runs (D01).
      */
     private void scheduleForceBatchWalAsync() {
-        if (!batchWalDirty || forceInFlight) return;
+        if (!batchWalDirty || forceInFlight()) return;
         Path journal = batchWalFile();
         if (!Files.isRegularFile(journal)) {
             batchWalDirty = false;
@@ -1815,8 +2189,9 @@ public final class SyncBridge {
             }
             return;
         }
+        long taskId = nextPersistenceTaskId++;
+        ActivePersistenceTask handle = new ActivePersistenceTask(taskId, ctx, walAppendEpoch);
         PersistenceTask task = PersistenceTask.force(ctx, journal, "batch-wal-force");
-        long waitStarted = System.nanoTime();
         CompletableFuture<PersistenceResult> submitted = persistenceWorker.submit(task);
         if (submitted.isCompletedExceptionally()) {
             try {
@@ -1833,28 +2208,28 @@ public final class SyncBridge {
                 return;
             }
         }
-        forceInFlight = true;
+        activePersistence = handle;
+        activePersistenceFuture = submitted;
         persistBackpressured = false;
         MinecraftServer target = server;
-        int submitGeneration = generation;
-        long epochAtSubmit = walAppendEpoch;
         submitted.whenCompleteAsync((result, error) -> {
-            if (target == null || target != server || submitGeneration != generation) {
-                // C07: generation / world mismatch — discard memory side effects.
+            // D01: always clear matching handle, even on generation mismatch.
+            if (activePersistence != null && activePersistence.matches(handle))
+                activePersistence = null;
+            if (activePersistenceFuture == submitted) activePersistenceFuture = null;
+            if (target == null || target != server || !handle.context().matches(currentPersistenceContext())) {
                 return;
             }
-            forceInFlight = false;
             if (error != null) {
                 paused = true;
                 status = "异步刷盘失败：" + concise(error instanceof Exception ex ? ex : new IOException(error));
                 return;
             }
             if (result == null) return;
-            PersistenceContext resultCtx = result.task().context();
-            if (!resultCtx.matches(currentPersistenceContext())) return;
+            recordPersistenceTiming(result, 0);
             if (result.success()) {
-                if (epochAtSubmit == walAppendEpoch) batchWalDirty = false;
-                perf.addBatchWalForceCall(result.durationNanos());
+                if (handle.walEpoch() == walAppendEpoch) batchWalDirty = false;
+                if (result.forceExecuted()) perf.addBatchWalForceCall(result.diskNanos());
                 if (persistBackpressured) {
                     persistBackpressured = false;
                     busy = false;
@@ -1863,11 +2238,7 @@ public final class SyncBridge {
                 paused = true;
                 status = "异步刷盘失败：" + concise(result.error() != null ? result.error() : new IOException("force failed"));
             }
-        }, command -> {
-            if (target != null) target.execute(command);
-            else command.run();
-        });
-        perf.addPersistQueueWait(System.nanoTime() - waitStarted);
+        }, command -> dispatchPersistenceCallback(target, command));
     }
 
     private void clearBatchWal() throws IOException {
@@ -2126,7 +2497,7 @@ public final class SyncBridge {
         if (pending.has("op_states")) {
             JsonArray states = pending.getAsJsonArray("op_states");
             JsonArray beforeAir = pending.getAsJsonArray("before_air");
-            for (int i = 0; i < ops.size(); i++) {
+        for (int i = 0; i < ops.size(); i++) {
                 if (done.get(i).getAsBoolean()) continue;
                 JsonObject op = ops.get(i).getAsJsonObject();
                 BlockPos p = pos(op.getAsJsonArray("pos"));
@@ -2819,7 +3190,7 @@ public final class SyncBridge {
         long sortStarted = System.nanoTime();
         List<Map.Entry<BlockPos, String>> ordered = new ArrayList<>(owned.entrySet());
         ordered.sort(Comparator.comparingInt((Map.Entry<BlockPos,String> entry) -> entry.getKey().getX())
-                .thenComparingInt(entry -> entry.getKey().getY())
+                        .thenComparingInt(entry -> entry.getKey().getY())
                 .thenComparingInt(entry -> entry.getKey().getZ()));
         perf.recordNanos(McPerfStats.OWNED_SORT, System.nanoTime() - sortStarted);
         long buildStarted = System.nanoTime();
@@ -2828,7 +3199,7 @@ public final class SyncBridge {
             JsonObject row = new JsonObject();
             row.add("pos", xyz(entry.getKey()));
             row.addProperty("block", entry.getValue());
-            entries.add(row);
+                    entries.add(row);
         }
         perf.recordNanos(McPerfStats.OWNED_JSON_BUILD, System.nanoTime() - buildStarted);
         return entries;

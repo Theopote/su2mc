@@ -1,6 +1,6 @@
 # Phase 2.3c.1 — 异步持久化基础
 
-Version **0.10.8**. Closes Round-23 P1-01 / P1-02 / P2-01 and lands the persistence worker foundation. Batch hot-path async (PREPARE/RESULT/COMMIT) remains **2.3c.2**; checkpoint async + 100k contrast remains **2.3c.3**.
+Version **0.10.8**. Closes Round-23 P1-01 / P1-02 / P2-01 and lands the persistence worker foundation. Batch hot-path async (PREPARE/RESULT/COMMIT) is delivered in **2.3c.2** / **0.10.9** — see [`phase23c2-batch-async.md`](phase23c2-batch-async.md). Checkpoint async + 100k contrast remains **2.3c.3**.
 
 ## What shipped
 

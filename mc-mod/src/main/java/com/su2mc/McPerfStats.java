@@ -160,6 +160,19 @@ public final class McPerfStats {
         persistQueueWaitMsSum += Math.max(0, nanos) / 1_000_000L;
         recordNanos("persist_queue_wait_ms", nanos);
     }
+
+    /** D12: record queue / disk / callback / e2e from Worker timing marks. */
+    public void addPersistenceTiming(long queueWaitNanos, long diskNanos, long callbackNanos, long e2eNanos) {
+        if (!enabled) return;
+        if (queueWaitNanos >= 0) {
+            persistQueueWaitCalls++;
+            persistQueueWaitMsSum += queueWaitNanos / 1_000_000L;
+            recordNanos("persist_queue_wait_ms", queueWaitNanos);
+        }
+        if (diskNanos >= 0) recordNanos("persist_disk_ms", diskNanos);
+        if (callbackNanos >= 0) recordNanos("persist_callback_ms", callbackNanos);
+        if (e2eNanos >= 0) recordNanos("persist_e2e_ms", e2eNanos);
+    }
     public void addChunkWaitTick() { if (enabled) chunkWaitTicks++; }
     public void addBlocksApplied(int count) {
         if (!enabled || count <= 0) return;

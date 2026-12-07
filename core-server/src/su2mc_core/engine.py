@@ -989,7 +989,7 @@ class Engine:
                 self.acknowledged = states
                 self.conflicts.clear()
                 self.blocked.clear()
-                # C-03: advance generation only after durable checkpoint succeeds.
+                # D06: checkpoint failure enters recovery-required (no half-applied bind).
                 previous_generation = self.bind_generation
                 self.bind_generation = previous_generation + 1
                 self.requeue()
@@ -998,9 +998,15 @@ class Engine:
                 else:
                     try:
                         self._durable_checkpoint(promote_bak=True)
-                    except Exception:
+                    except Exception as persist_error:
                         self.bind_generation = previous_generation
-                        raise
+                        self._enter_recovery_failure(
+                            f"Bind checkpoint failed after partial in-memory update: {persist_error}"
+                        )
+                        raise Conflict(
+                            f"Core recovery failed; rebind and synchronize selection ({self.recovery_error})",
+                            code=RECOVERY_REQUIRED,
+                        ) from persist_error
                 return self.status()
             if self.computing.locked() or (self.scene_job and self.scene_job["state"] == "computing"):
                 raise Conflict("Scene computing; retry binding shortly")
@@ -1035,7 +1041,7 @@ class Engine:
             self.color_matches, self.color_count = [], 0
             self.exclude = ()
             self._wal_seen.clear()
-            # C-03: advance generation only after durable checkpoint succeeds.
+            # D06: checkpoint failure enters recovery-required (no half-applied bind).
             previous_generation = self.bind_generation
             self.bind_generation = previous_generation + 1
             if recovering:
@@ -1043,9 +1049,15 @@ class Engine:
             else:
                 try:
                     self._durable_checkpoint(promote_bak=True)
-                except Exception:
+                except Exception as persist_error:
                     self.bind_generation = previous_generation
-                    raise
+                    self._enter_recovery_failure(
+                        f"Bind checkpoint failed after partial in-memory update: {persist_error}"
+                    )
+                    raise Conflict(
+                        f"Core recovery failed; rebind and synchronize selection ({self.recovery_error})",
+                        code=RECOVERY_REQUIRED,
+                    ) from persist_error
             return self.status()
 
     def check(self, session):
@@ -1383,15 +1395,23 @@ class Engine:
                 ) - material_misses_before
                 storage_started = time.perf_counter()
                 try:
-                    # C-03: revision only sticks if the checkpoint lands.
+                    # D06: on checkpoint failure enter recovery-required — do not keep
+                    # a half-published scene under a rolled-back revision alone.
                     self._durable_checkpoint(promote_bak=True)
-                except Exception:
+                except Exception as persist_error:
                     self.revision = previous_revision
                     self.last_request = previous_last_request
                     if previous_inflight is not None:
                         self.retired.pop(previous_inflight["batch_id"], None)
                         self.inflight = previous_inflight
-                    raise
+                    self.ready = False
+                    self._enter_recovery_failure(
+                        f"Scene checkpoint failed after partial in-memory update: {persist_error}"
+                    )
+                    raise Conflict(
+                        f"Core recovery failed; rebind and synchronize selection ({self.recovery_error})",
+                        code=RECOVERY_REQUIRED,
+                    ) from persist_error
                 scene_storage_ms = (time.perf_counter() - storage_started) * 1000.0
                 self.metrics["scene_storage_ms"] = round(
                     self.metrics.get("scene_storage_ms", 0.0) + scene_storage_ms, 3

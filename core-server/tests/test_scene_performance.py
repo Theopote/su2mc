@@ -1045,6 +1045,44 @@ class AckBaselineGuardTests(unittest.TestCase):
         ):
             self.assertTrue((persist_dir / name).is_file(), name)
 
+    def test_phase23c2_batch_async_guards(self):
+        """D01/D05/D07–D11 source guards for Batch hot-path async."""
+        root = Path(__file__).resolve().parents[2]
+        bridge = (root / "mc-mod/src/main/java/com/su2mc/SyncBridge.java").read_text(encoding="utf-8")
+        worker = (root / "mc-mod/src/main/java/com/su2mc/persistence/PersistenceWorker.java").read_text(
+            encoding="utf-8"
+        )
+        active = (root / "mc-mod/src/main/java/com/su2mc/persistence/ActivePersistenceTask.java").read_text(
+            encoding="utf-8"
+        )
+        wal_disk = (root / "mc-mod/src/main/java/com/su2mc/persistence/WalDisk.java").read_text(encoding="utf-8")
+        baseline = (root / "tools/panel-smoke/src/com/su2mc/smoke/McPerfBaseline.java").read_text(
+            encoding="utf-8"
+        )
+        engine = (root / "core-server/src/su2mc_core/engine.py").read_text(encoding="utf-8")
+        self.assertIn("ActivePersistenceTask", active)
+        self.assertIn("BatchPersistPhase", bridge)
+        self.assertIn("WORLD_APPLY_READY", bridge)
+        self.assertIn("ACK_READY", bridge)
+        self.assertIn("applyPreparedGroupWithRecheck", bridge)
+        self.assertIn("drainPersistenceForTest", bridge)
+        self.assertIn("finishBatchMetadataAndAck", bridge)
+        # D05: APPENDED force-fail must return before replay/recover/bind.
+        self.assertIn("D05: do not continue replay/recover/bind until disk recovers.", bridge)
+        connect_idx = bridge.index("D05: do not continue replay/recover/bind until disk recovers.")
+        self.assertIn("return;", bridge[connect_idx : connect_idx + 200])
+        self.assertIn("shutdownGracefully", worker)
+        self.assertIn("completeExceptionally", worker)
+        self.assertIn("truncate", wal_disk)
+        self.assertIn("drainPersistenceForTest", baseline)
+        self.assertIn("_enter_recovery_failure", engine)
+        self.assertIn("Scene checkpoint failed after partial in-memory update", engine)
+        self.assertIn("Bind checkpoint failed after partial in-memory update", engine)
+        self.assertTrue((root / "mc-mod/src/main/java/com/su2mc/persistence/WalDisk.java").is_file())
+        self.assertTrue(
+            (root / "mc-mod/src/main/java/com/su2mc/persistence/ActivePersistenceTask.java").is_file()
+        )
+
     def test_ownership_event_order_matrix(self):
         """Mirror T01 last-write-wins semantics for same-coordinate events."""
 

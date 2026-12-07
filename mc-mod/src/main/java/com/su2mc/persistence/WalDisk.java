@@ -1,0 +1,55 @@
+package com.su2mc.persistence;
+
+import java.io.IOException;
+import java.nio.ByteBuffer;
+import java.nio.channels.FileChannel;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.nio.file.StandardOpenOption;
+import java.util.concurrent.atomic.AtomicBoolean;
+
+/**
+ * Shared WAL append/force primitives with partial-write truncate (D04).
+ */
+public final class WalDisk {
+    private WalDisk() {}
+
+    /**
+     * Append bytes; on failure truncate back to {@code priorSize}.
+     * If truncate itself fails, {@code appendBlocked} is set when non-null.
+     */
+    public static void appendBytes(Path target, byte[] bytes, String failToken, AtomicBoolean appendBlocked)
+            throws IOException {
+        PersistenceIoFault.maybeFailWrite(failToken);
+        long priorSize = Files.isRegularFile(target) ? Files.size(target) : 0L;
+        try (FileChannel channel = FileChannel.open(target,
+                StandardOpenOption.CREATE, StandardOpenOption.WRITE, StandardOpenOption.APPEND)) {
+            ByteBuffer buffer = ByteBuffer.wrap(bytes);
+            while (buffer.hasRemaining()) {
+                int written = channel.write(buffer);
+                if (written < 0) throw new IOException("WAL channel closed during append");
+            }
+        } catch (IOException e) {
+            try {
+                if (Files.isRegularFile(target)) {
+                    try (FileChannel channel = FileChannel.open(target, StandardOpenOption.WRITE)) {
+                        channel.truncate(priorSize);
+                        channel.force(true);
+                    }
+                }
+            } catch (IOException truncateError) {
+                if (appendBlocked != null) appendBlocked.set(true);
+                e.addSuppressed(truncateError);
+            }
+            throw e;
+        }
+    }
+
+    public static void force(Path target, String failToken) throws IOException {
+        PersistenceIoFault.maybeFailForce(failToken);
+        if (!Files.isRegularFile(target)) return;
+        try (FileChannel channel = FileChannel.open(target, StandardOpenOption.WRITE)) {
+            channel.force(true);
+        }
+    }
+}

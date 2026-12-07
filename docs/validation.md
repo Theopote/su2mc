@@ -1,3 +1,11 @@
+## 最新状态（2026-12-07 · Phase 2.3c.2 Batch 热路径异步）
+
+- D01–D05：`ActivePersistenceTask`、Worker Future 取消、独占 IO、`WalDisk` 截断、APPENDED force-fail 中止 connect。
+- D06：Core scene/bind 检查点失败进入 `RECOVERY_REQUIRED`，后续 `batch()` 拒绝。
+- D07–D10：`BatchPersistPhase`；PREPARE/RESULT/COMMIT 经 Worker；`WORLD_APPLY_READY` 重检；仅 `ACK_READY` 后发 ACK。
+- D11–D13：GameTest `drainPersistenceForTest`；T0–T3 时序指标；`SU2MC_MC_PERF` / `_LARGE` 基线说明。报告：`docs/phase23c2-batch-async.md`。版本 **0.10.9**。
+- **仍待用户定夺**：E4 撤销日志损坏 fail-stop vs 逐行跳过；C-01 目标方块总量上限口径与数值。
+
 ## 最新状态（2026-12-07 · 第五轮复审跟进）
 
 - 已修（不代定 E4/C-01）：检查点下损坏 WAL 跳过校验（C-02）；bind/scene 检查点失败回滚 generation/revision（C-03）；重放拒绝覆盖不同 inflight（C-04）；primary 校验失败不提升 bak（C-05）；`append_blocked` 经成功 `repair_wal_tail` 清除并在 `status.wal_append_blocked` 暴露（C-06）；异会话 payload part(0) 报 Conflict 而非静默清空（C-07）；batch_ack 强制 session_id（C-09）；恢复路径不再硬编码 `core-state.json`（C-12）；part 校验 session 类型并把 undo check 放进锁内（C-13/C-14）。

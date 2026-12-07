@@ -16,6 +16,28 @@ public final class PanelGameTest implements FabricClientGameTest {
         try { var f=com.su2mc.SyncBridge.class.getDeclaredField("busy"); f.setAccessible(true); return (boolean)f.get(bridge); }
         catch(ReflectiveOperationException e) { throw new RuntimeException(e); }
     }
+    /** D11: applyTick + Worker callback drain so async PREPARE/RESULT/COMMIT can finish under GameTest. */
+    private static void pumpApply(com.su2mc.SyncBridge bridge, net.minecraft.server.MinecraftServer server, int times) throws Exception {
+        var apply = com.su2mc.SyncBridge.class.getDeclaredMethod("applyTick");
+        apply.setAccessible(true);
+        for (int i = 0; i < times; i++) {
+            apply.invoke(bridge);
+            bridge.drainPersistenceForTest(server);
+        }
+    }
+    private static void pumpApplyUntilAck(
+            com.su2mc.SyncBridge bridge,
+            net.minecraft.server.MinecraftServer server,
+            java.lang.reflect.Field ackField,
+            int max
+    ) throws Exception {
+        var apply = com.su2mc.SyncBridge.class.getDeclaredMethod("applyTick");
+        apply.setAccessible(true);
+        for (int i = 0; i < max && ackField.get(bridge) == null; i++) {
+            apply.invoke(bridge);
+            bridge.drainPersistenceForTest(server);
+        }
+    }
     private static void waitForServer(ClientGameTestContext c,
             net.fabricmc.fabric.api.client.gametest.v1.context.TestServerContext server,
             java.util.function.Predicate<net.minecraft.server.MinecraftServer> predicate,
@@ -444,10 +466,13 @@ public final class PanelGameTest implements FabricClientGameTest {
                     String walText=Files.readString(incDir.resolve("su2mc-batch.jsonl"));
                     check(walText.contains("\"type\":\"batch_begin\""),"batch_begin row missing from WAL");
                     // Result WAL failure must not ACK: force pendingResultWal path via pause after apply.
-                    var incApply=com.su2mc.SyncBridge.class.getDeclaredMethod("applyTick"); incApply.setAccessible(true);
                     var incAck=com.su2mc.SyncBridge.class.getDeclaredField("ack"); incAck.setAccessible(true);
-                    for(int i=0;i<64 && incAck.get(incBridge)==null;i++) incApply.invoke(incBridge);
-                    check(incAck.get(incBridge)!=null,"incremental batch did not reach ACK");
+                    pumpApplyUntilAck(incBridge, server, incAck, 128);
+                    var incPaused=com.su2mc.SyncBridge.class.getDeclaredField("paused"); incPaused.setAccessible(true);
+                    var incPhase=com.su2mc.SyncBridge.class.getDeclaredField("batchPersistPhase"); incPhase.setAccessible(true);
+                    check(incAck.get(incBridge)!=null,
+                            "incremental batch did not reach ACK; status="+incBridge.status()
+                                    +" paused="+incPaused.get(incBridge)+" phase="+incPhase.get(incBridge));
                     check(level.getBlockState(incPos).isOf(net.minecraft.block.Blocks.ORANGE_CONCRETE),"incremental apply did not place block");
                     // Checkpoint + restart reconstruction via OwnedCheckpoint file.
                     var forceCp=com.su2mc.SyncBridge.class.getDeclaredMethod("maybeOwnedCheckpoint",boolean.class); forceCp.setAccessible(true);
@@ -497,7 +522,7 @@ public final class PanelGameTest implements FabricClientGameTest {
                     preparedOnly.getAsJsonArray("before_air").set(0,new com.google.gson.JsonPrimitive(true));
                     lifeAckField.set(lifeBridge,null);
                     level.setBlockState(lifePos,net.minecraft.block.Blocks.DIRT.getDefaultState(),3);
-                    lifeApply.invoke(lifeBridge);
+                    pumpApply(lifeBridge, server, 4);
                     check(level.getBlockState(lifePos).isOf(net.minecraft.block.Blocks.DIRT),"PREPARED tick overwrote a player block");
                     check(((com.google.gson.JsonObject)lifeBatchField.get(lifeBridge)).getAsJsonArray("op_states").get(0).getAsString().equals("SKIPPED_EXISTING"),"player block conflict was not skipped");
                     // Result WAL retry queue must not re-execute RELEASE.
@@ -515,8 +540,7 @@ public final class PanelGameTest implements FabricClientGameTest {
                     releaseBatch.addProperty("batch_id","life-release"); releaseBatch.addProperty("revision",2);
                     var releaseOps=new com.google.gson.JsonArray(); releaseOps.add(releaseOp); releaseBatch.add("operations",releaseOps);
                     acceptLife.invoke(lifeBridge,releaseBatch);
-                    lifeApply.invoke(lifeBridge);
-                    lifeApply.invoke(lifeBridge);
+                    pumpApply(lifeBridge, server, 16);
                     var releaseBatchObj=(com.google.gson.JsonObject)lifeBatchField.get(lifeBridge);
                     check((releaseBatchObj!=null && (releaseBatchObj.getAsJsonArray("op_states").get(0).getAsString().equals("APPLIED") || releaseBatchObj.getAsJsonArray("op_states").get(0).getAsString().equals("COMMITTED"))) || lifeAckField.get(lifeBridge)!=null,"release lifecycle did not apply");
                     check(level.getBlockState(releasePos).isAir(),"release did not clear owned stone");
@@ -548,13 +572,13 @@ public final class PanelGameTest implements FabricClientGameTest {
                     }
                     level.setBlockState(releasePos,net.minecraft.block.Blocks.STONE.getDefaultState(),3); // player rebuild must not be released again
                     lifeOwned.put(releasePos,"minecraft:stone");
-                    lifeApply.invoke(lifeBridge);
+                    pumpApply(lifeBridge, server, 4);
                     check((boolean)pausedField.get(lifeBridge),"result WAL failure did not pause");
                     check(level.getBlockState(releasePos).isOf(net.minecraft.block.Blocks.STONE),"RELEASE re-executed after result WAL failure");
                     check(((com.google.gson.JsonObject)lifeBatchField.get(lifeBridge)).getAsJsonArray("op_states").get(0).getAsString().equals("APPLIED"),"APPLIED was rolled back to PREPARED after WAL failure");
                     lifeStateField.set(lifeBridge,lifeState);
                     pausedField.set(lifeBridge,false);
-                    lifeApply.invoke(lifeBridge);
+                    pumpApply(lifeBridge, server, 8);
                     check(pendingWal.isEmpty(),"pending result WAL was not retried");
                     // Quarantine identity-mismatched WAL; owned_set must not poison memory before quarantine.
                     lifeStateField.set(lifeBridge,lifeState);
@@ -621,10 +645,10 @@ public final class PanelGameTest implements FabricClientGameTest {
                         return batch;
                     };
                     check((boolean)acceptMb.invoke(mbBridge,oneOpBatch.apply(aPos)),"batch A accept failed");
-                    for(int i=0;i<64 && ackMb.get(mbBridge)==null;i++) applyMb.invoke(mbBridge);
+                    pumpApplyUntilAck(mbBridge, server, ackMb, 64);
                     check(ackMb.get(mbBridge)!=null,"batch A did not ACK"); ackMb.set(mbBridge,null);
                     check((boolean)acceptMb.invoke(mbBridge,oneOpBatch.apply(bPos)),"batch B accept failed");
-                    for(int i=0;i<64 && ackMb.get(mbBridge)==null;i++) applyMb.invoke(mbBridge);
+                    pumpApplyUntilAck(mbBridge, server, ackMb, 64);
                     check(ackMb.get(mbBridge)!=null,"batch B did not ACK"); ackMb.set(mbBridge,null);
                     var forceCpMb=com.su2mc.SyncBridge.class.getDeclaredMethod("maybeOwnedCheckpoint",boolean.class); forceCpMb.setAccessible(true);
                     forceCpMb.invoke(mbBridge,true);
@@ -703,7 +727,7 @@ public final class PanelGameTest implements FabricClientGameTest {
                     var dPos=pos.add(26,1,0);
                     level.setBlockState(dPos,net.minecraft.block.Blocks.AIR.getDefaultState(),3);
                     check((boolean)acceptMb.invoke(reloadC,oneOpBatch.apply(dPos)),"batch D accept after C seal failed");
-                    for(int i=0;i<64 && ackMb.get(reloadC)==null;i++) applyMb.invoke(reloadC);
+                    pumpApplyUntilAck(reloadC, server, ackMb, 64);
                     check(ackMb.get(reloadC)!=null,"batch D did not ACK"); ackMb.set(reloadC,null);
                     var reloadCD=new com.su2mc.SyncBridge();
                     prepare.invoke(reloadCD,server,playerId);
@@ -783,7 +807,7 @@ public final class PanelGameTest implements FabricClientGameTest {
                     var commitPos=pos.add(28,1,0);
                     level.setBlockState(commitPos,net.minecraft.block.Blocks.AIR.getDefaultState(),3);
                     check((boolean)acceptMb.invoke(commitBridge,oneOpBatch.apply(commitPos)),"commit-idempotency accept failed");
-                    for(int i=0;i<64 && fAck.get(commitBridge)==null;i++) applyMb.invoke(commitBridge);
+                    pumpApplyUntilAck(commitBridge, server, fAck, 64);
                     check(fAck.get(commitBridge)!=null,"commit-idempotency batch did not ACK");
                     long commitsBefore=Files.readAllLines(worldWal).stream().filter(l->l.contains("\"type\":\"batch_commit\"")).count();
                     fAck.set(commitBridge,null);
@@ -795,14 +819,14 @@ public final class PanelGameTest implements FabricClientGameTest {
                         for(int i=0;i<states.size();i++) states.set(i,new com.google.gson.JsonPrimitive("COMMITTED"));
                     }
                     fPending.set(commitBridge,doneBatch);
-                    applyMb.invoke(commitBridge);
+                    pumpApply(commitBridge, server, 1);
                     long commitsAfter=Files.readAllLines(worldWal).stream().filter(l->l.contains("\"type\":\"batch_commit\"")).count();
                     check(commitsAfter==commitsBefore,"COMMIT was re-appended after COMMIT_DURABLE");
                     // T04: APPENDED without DURABLE must not re-append on retry.
                     fCommitPhase.set(commitBridge,phaseAppended);
                     fCommitMeta.setBoolean(commitBridge,false);
                     fAck.set(commitBridge,null);
-                    applyMb.invoke(commitBridge);
+                    pumpApply(commitBridge, server, 2);
                     long commitsAfterAppended=Files.readAllLines(worldWal).stream().filter(l->l.contains("\"type\":\"batch_commit\"")).count();
                     check(commitsAfterAppended==commitsBefore,"COMMIT was re-appended from APPENDED phase");
                     // Phase 2.3c entry T01: same-coordinate order via BatchRecovery (no prepareWorld side effects).
@@ -1219,6 +1243,7 @@ public final class PanelGameTest implements FabricClientGameTest {
                     // Prewrite unified rollback: early skip + prepare must share one failure path.
                     var preBridge=new com.su2mc.SyncBridge();
                     staleLevel.set(preBridge,level);
+                    var preServer=com.su2mc.SyncBridge.class.getDeclaredField("server"); preServer.setAccessible(true); preServer.set(preBridge,server);
                     var preState=com.su2mc.SyncBridge.class.getDeclaredField("stateFile"); preState.setAccessible(true);
                     Path preDir=Files.createTempDirectory("su2mc-prewrite-");
                     Path preTrap=preDir.resolve("trap"); Files.writeString(preTrap,"x");
@@ -1242,9 +1267,14 @@ public final class PanelGameTest implements FabricClientGameTest {
                     var preBatchField=com.su2mc.SyncBridge.class.getDeclaredField("batch"); preBatchField.setAccessible(true); preBatchField.set(preBridge,preBatch);
                     var preResults=com.su2mc.SyncBridge.class.getDeclaredField("results"); preResults.setAccessible(true);
                     var preRes=new com.google.gson.JsonArray(); preRes.add(""); preRes.add(""); preResults.set(preBridge,preRes);
-                    var applyPre=com.su2mc.SyncBridge.class.getDeclaredMethod("applyTick"); applyPre.setAccessible(true);
                     var prePaused=com.su2mc.SyncBridge.class.getDeclaredField("paused"); prePaused.setAccessible(true);
-                    applyPre.invoke(preBridge);
+                    // Trap path + write fault: async PREPARE must fail and roll unproven PREPARED back.
+                    com.su2mc.persistence.PersistenceIoFault.failNextWrites(2);
+                    try {
+                        pumpApply(preBridge, server, 8);
+                    } finally {
+                        com.su2mc.persistence.PersistenceIoFault.clear();
+                    }
                     check((boolean)prePaused.get(preBridge)
                             && !preBatch.getAsJsonArray("op_states").get(1).getAsString().equals("PREPARED"),
                             "mixed prewrite failure left unproven PREPARED without pause/rollback");

@@ -1,32 +1,39 @@
 package com.su2mc.persistence;
 
 import java.io.IOException;
-import java.nio.ByteBuffer;
-import java.nio.channels.FileChannel;
 import java.nio.file.AtomicMoveNotSupportedException;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
 import java.nio.file.StandardOpenOption;
+import java.nio.channels.FileChannel;
+import java.util.ArrayList;
+import java.util.List;
 import java.util.Objects;
 import java.util.concurrent.CompletableFuture;
-import java.util.concurrent.ExecutorService;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicLong;
 
 /**
- * Single-thread bounded persistence executor (C04–C08).
+ * Single-thread bounded persistence executor.
  * Queue capacity 4; submit rejects when full (backpressure).
+ * Shutdown completes outstanding Futures as cancelled/failed (D02).
  */
 public final class PersistenceWorker {
     public static final int QUEUE_CAPACITY = 4;
 
     private final LinkedBlockingQueue<Runnable> queue;
-    private final ExecutorService executor;
+    private final ThreadPoolExecutor executor;
     private final AtomicBoolean shutdown = new AtomicBoolean(false);
+    private final ConcurrentHashMap<Long, CompletableFuture<PersistenceResult>> pending = new ConcurrentHashMap<>();
+    private final AtomicLong nextSubmitId = new AtomicLong(1);
+    private final AtomicBoolean appendBlocked = new AtomicBoolean(false);
+    private final AtomicLong tasksStarted = new AtomicLong(0);
 
     public PersistenceWorker() {
         this.queue = new LinkedBlockingQueue<>(QUEUE_CAPACITY);
@@ -45,6 +52,23 @@ public final class PersistenceWorker {
         );
     }
 
+    public long nextTaskId() {
+        return nextSubmitId.getAndIncrement();
+    }
+
+    public boolean appendBlocked() {
+        return appendBlocked.get();
+    }
+
+    public void clearAppendBlock() {
+        appendBlocked.set(false);
+    }
+
+    /** True when no queued work and no running task. */
+    public boolean isIdle() {
+        return queue.isEmpty() && executor.getActiveCount() == 0 && pending.isEmpty();
+    }
+
     /**
      * Submit immutable disk work. Returns a failed future with
      * {@link RejectedExecutionException} when the queue is full or shut down.
@@ -55,25 +79,45 @@ public final class PersistenceWorker {
             return CompletableFuture.failedFuture(
                     new RejectedExecutionException("PersistenceWorker shut down"));
         }
+        if (appendBlocked.get() && task.kind() == PersistenceTask.Kind.APPEND_BYTES) {
+            return CompletableFuture.completedFuture(PersistenceResult.failed(
+                    task, new IOException("WAL append blocked after truncate failure"), 0L, false));
+        }
+        long submitId = nextSubmitId.getAndIncrement();
+        long t0 = System.nanoTime();
         CompletableFuture<PersistenceResult> future = new CompletableFuture<>();
+        pending.put(submitId, future);
         try {
             executor.execute(() -> {
-                long started = System.nanoTime();
+                long t1 = System.nanoTime();
+                tasksStarted.incrementAndGet();
                 boolean forceExecuted = false;
                 try {
                     forceExecuted = execute(task);
-                    future.complete(PersistenceResult.ok(task, System.nanoTime() - started, forceExecuted));
+                    long t2 = System.nanoTime();
+                    PersistenceResult ok = PersistenceResult.ok(task, t2 - t1, forceExecuted);
+                    ok = ok.withTiming(t0, t1, t2, System.nanoTime());
+                    future.complete(ok);
                 } catch (IOException e) {
-                    future.complete(PersistenceResult.failed(task, e, System.nanoTime() - started, forceExecuted));
+                    long t2 = System.nanoTime();
+                    PersistenceResult failed = PersistenceResult.failed(task, e, t2 - t1, forceExecuted);
+                    failed = failed.withTiming(t0, t1, t2, System.nanoTime());
+                    future.complete(failed);
                 } catch (Throwable t) {
-                    future.complete(PersistenceResult.failed(
+                    long t2 = System.nanoTime();
+                    PersistenceResult failed = PersistenceResult.failed(
                             task,
                             new IOException(t.getMessage(), t),
-                            System.nanoTime() - started,
-                            forceExecuted));
+                            t2 - t1,
+                            forceExecuted);
+                    failed = failed.withTiming(t0, t1, t2, System.nanoTime());
+                    future.complete(failed);
+                } finally {
+                    pending.remove(submitId, future);
                 }
             });
         } catch (RejectedExecutionException e) {
+            pending.remove(submitId, future);
             return CompletableFuture.failedFuture(e);
         }
         return future;
@@ -81,6 +125,10 @@ public final class PersistenceWorker {
 
     public boolean isShutdown() {
         return shutdown.get();
+    }
+
+    public boolean isTerminated() {
+        return executor.isTerminated();
     }
 
     public int queuedTasks() {
@@ -92,31 +140,55 @@ public final class PersistenceWorker {
     }
 
     /**
-     * Stop accepting work, drain or time-bound cancel (C08).
+     * Stop accepting work; cancel queued Futures; interrupt running work (D02).
+     * @return true if terminated within timeout
      */
-    public void shutdownGracefully(long timeoutMs) {
-        if (!shutdown.compareAndSet(false, true)) return;
+    public boolean shutdownGracefully(long timeoutMs) {
+        if (!shutdown.compareAndSet(false, true)) {
+            return executor.isTerminated();
+        }
         executor.shutdown();
         try {
             if (!executor.awaitTermination(Math.max(1L, timeoutMs), TimeUnit.MILLISECONDS)) {
-                executor.shutdownNow();
+                List<Runnable> leftover = executor.shutdownNow();
+                failLeftover(leftover, new IOException("PersistenceWorker shutdown cancelled"));
                 executor.awaitTermination(Math.max(1L, timeoutMs), TimeUnit.MILLISECONDS);
             }
         } catch (InterruptedException e) {
-            executor.shutdownNow();
+            List<Runnable> leftover = executor.shutdownNow();
+            failLeftover(leftover, new IOException("PersistenceWorker interrupted during shutdown", e));
             Thread.currentThread().interrupt();
         }
+        // Any futures still pending (race) complete as cancelled.
+        IOException cancelled = new IOException("PersistenceWorker shut down");
+        for (CompletableFuture<PersistenceResult> future : new ArrayList<>(pending.values())) {
+            if (!future.isDone()) {
+                future.completeExceptionally(new RejectedExecutionException(cancelled));
+            }
+        }
+        pending.clear();
+        return executor.isTerminated();
+    }
+
+    private void failLeftover(List<Runnable> leftover, IOException cause) {
+        // Runnables may not expose futures; pending map covers submit-tracked work.
+        for (CompletableFuture<PersistenceResult> future : new ArrayList<>(pending.values())) {
+            if (!future.isDone()) {
+                future.completeExceptionally(new RejectedExecutionException(cause));
+            }
+        }
+        if (leftover != null) leftover.clear();
     }
 
     /** @return whether a force was executed */
-    private static boolean execute(PersistenceTask task) throws IOException {
+    private boolean execute(PersistenceTask task) throws IOException {
         return switch (task.kind()) {
             case APPEND_BYTES -> {
-                doAppend(task.target(), task.payload(), task.failToken());
+                WalDisk.appendBytes(task.target(), task.payload(), task.failToken(), appendBlocked);
                 yield false;
             }
             case FORCE -> {
-                doForce(task.target(), task.failToken());
+                WalDisk.force(task.target(), task.failToken());
                 yield true;
             }
             case ATOMIC_WRITE, COMPACT_REWRITE -> {
@@ -124,26 +196,6 @@ public final class PersistenceWorker {
                 yield true;
             }
         };
-    }
-
-    static void doAppend(Path target, byte[] bytes, String failToken) throws IOException {
-        PersistenceIoFault.maybeFailWrite(failToken);
-        try (FileChannel channel = FileChannel.open(target,
-                StandardOpenOption.CREATE, StandardOpenOption.WRITE, StandardOpenOption.APPEND)) {
-            ByteBuffer buffer = ByteBuffer.wrap(bytes);
-            while (buffer.hasRemaining()) {
-                int written = channel.write(buffer);
-                if (written < 0) throw new IOException("channel closed during append");
-            }
-        }
-    }
-
-    static void doForce(Path target, String failToken) throws IOException {
-        PersistenceIoFault.maybeFailForce(failToken);
-        if (!Files.isRegularFile(target)) return;
-        try (FileChannel channel = FileChannel.open(target, StandardOpenOption.WRITE)) {
-            channel.force(true);
-        }
     }
 
     static void doAtomicWrite(Path target, byte[] bytes, String failToken) throws IOException {

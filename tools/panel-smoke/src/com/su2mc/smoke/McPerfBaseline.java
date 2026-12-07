@@ -498,6 +498,8 @@ final class McPerfBaseline {
             if (batchObj == null)
                 throw new AssertionError("batch cleared without ack; status=" + bridge.status());
             applyTick.invoke(bridge);
+            // D11: pump Worker callbacks queued via server.execute so async PREPARE/RESULT/COMMIT can finish.
+            bridge.drainPersistenceForTest(server);
             Object future = futureField.get(bridge);
             Object ticket = importChunkField.get(bridge);
             // Fast Drain: force-generate the ticketed chunk so GameTest does not wait on async load.
@@ -511,6 +513,7 @@ final class McPerfBaseline {
             } else {
                 level.getChunkManager().tick(() -> true, true);
             }
+            bridge.drainPersistenceForTest(server);
         }
         String op0 = "?";
         try {
