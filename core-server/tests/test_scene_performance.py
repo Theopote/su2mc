@@ -1007,11 +1007,42 @@ class AckBaselineGuardTests(unittest.TestCase):
         self.assertIn("collectOwnedDeltasInWalOrder", recovery)
         self.assertIn("collectOwnedDeltasInWalOrder(rows,", bridge)
         self.assertIn("sortRowsByLsnStable", recovery)
-        self.assertIn("sortRowsByLsnStable(keepRows)", bridge)
+        # C03: compact keeps original WAL order via IdentityHashMap — no production re-sort.
+        self.assertIn("IdentityHashMap", bridge)
+        self.assertNotIn("sortRowsByLsnStable(keepRows)", bridge)
         self.assertIn("CommitWalPhase", bridge)
         self.assertIn("commit_appended", bridge)
         self.assertIn("flushPendingUndoOwnedWal", bridge)
         self.assertIn("terminalTypeForPending", recovery)
+
+    def test_phase23c1_async_foundation_guards(self):
+        """C01/C04/C12 source guards for async persistence foundation."""
+        root = Path(__file__).resolve().parents[2]
+        bridge = (root / "mc-mod/src/main/java/com/su2mc/SyncBridge.java").read_text(encoding="utf-8")
+        method_marker = "private boolean isAckWaitingBatch(JsonObject pending)"
+        self.assertIn(method_marker, bridge)
+        ack_fn = bridge[bridge.index(method_marker) : bridge.index(method_marker) + 1200]
+        self.assertIn("CommitWalPhase.APPENDED", ack_fn)
+        self.assertIn("return false", ack_fn)
+        # APPENDED must not be treated as ACK-ready (C01).
+        self.assertNotRegex(
+            ack_fn,
+            r"commitWalPhase\s*==\s*CommitWalPhase\.APPENDED\s*\)\s*return\s*true",
+        )
+        self.assertIn("UndoPersistPhase", bridge)
+        self.assertIn("READY_TO_SEND", bridge)
+        self.assertIn("PersistenceWorker", bridge)
+        self.assertIn("doForceBatchWal", bridge)
+        self.assertIn("forceInFlight", bridge)
+        persist_dir = root / "mc-mod/src/main/java/com/su2mc/persistence"
+        for name in (
+            "PersistenceContext.java",
+            "PersistenceTask.java",
+            "PersistenceResult.java",
+            "PersistenceWorker.java",
+            "PersistenceIoFault.java",
+        ):
+            self.assertTrue((persist_dir / name).is_file(), name)
 
     def test_ownership_event_order_matrix(self):
         """Mirror T01 last-write-wins semantics for same-coordinate events."""

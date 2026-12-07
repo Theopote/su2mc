@@ -1,3 +1,11 @@
+## 最新状态（2026-12-07 · Phase 2.3c.1 异步持久化基础）
+
+- C01：`APPENDED` 不得当 ACK 等待；重连先 force 或保留 unfinished。
+- C02：`UndoPersistPhase` 阶段门闩，仅 `READY_TO_SEND` 可发 `/v1/undo`。
+- C03：WAL 压缩按原始行身份顺序保留。
+- `com.su2mc.persistence` Worker（队列 4）+ generation 隔离 + `PersistenceIoFault`；热路径 append 仍同步，FORCE 可异步。
+- 报告：`docs/phase23c1-async-foundation.md`。版本 **0.10.8**。
+
 ## 最新状态（2026-12-07 · 兼容与同步卡顿热修）
 
 - 日志 `SU2MC-1207-1-latest.log`：**未加载 su2mc**（模组列表无 `su2mc`）；会话约 1 分钟，无 SketchUp 同步轨迹。可见 `Can't keep up! … 73 ticks behind`（Axiom/Voxy/Iris/Sodium/Plot 等同装负载）。

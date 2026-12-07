@@ -859,6 +859,128 @@ public final class PanelGameTest implements FabricClientGameTest {
                     check(sorted.get(0).get("lsn").getAsLong()==202 && sorted.get(1).get("lsn").getAsLong()==203
                                     && sorted.get(2).get("lsn").getAsLong()==204,
                             "sortRowsByLsnStable did not restore LSN order");
+                    // C03: compactWalThrough keeps original row identity order (no LSN re-sort).
+                    {
+                        Files.writeString(worldWal,
+                                "{\"type\":\"owned_delta\",\"cause\":\"undo\",\"owned_remove\":true,\"pos\":[1,2,3],\"lsn\":204}\n"
+                                +"{\"type\":\"batch_begin\",\"batch_id\":\"c03\",\"session_id\":\"mb-session\",\"revision\":1,\"operations\":[],\"lsn\":202}\n"
+                                +"{\"type\":\"batch_commit\",\"batch_id\":\"c03\",\"session_id\":\"mb-session\",\"revision\":1,\"lsn\":203}\n");
+                        var compactBridge=new com.su2mc.SyncBridge();
+                        for(String name:new String[]{"server","level","session","worldId","anchor","stateFile","worldLoaded"}) {
+                            var f=com.su2mc.SyncBridge.class.getDeclaredField(name); f.setAccessible(true);
+                            f.set(compactBridge,switch(name){
+                                case "server"->server; case "level"->level; case "session"->"mb-session";
+                                case "worldId"->"mb-world"; case "anchor"->pos; case "stateFile"->worldState;
+                                default->true;
+                            });
+                        }
+                        var compactCp=com.su2mc.SyncBridge.class.getDeclaredField("ownedCheckpoint"); compactCp.setAccessible(true);
+                        compactCp.set(compactBridge,new com.su2mc.OwnedCheckpoint(worldState));
+                        var compactMethod=com.su2mc.SyncBridge.class.getDeclaredMethod("compactWalThrough",long.class);
+                        compactMethod.setAccessible(true);
+                        compactMethod.invoke(compactBridge,0L);
+                        var compactLines=Files.readAllLines(worldWal);
+                        check(compactLines.size()>=3,"C03 compact dropped rows");
+                        check(compactLines.get(0).contains("owned_delta") && compactLines.get(0).contains("204"),
+                                "C03 compact reordered — owned_delta should stay first");
+                        check(compactLines.get(1).contains("batch_begin"),"C03 compact lost batch_begin order");
+                    }
+                    // C01: isAckWaitingBatch is false for APPENDED; force failure keeps unfinished.
+                    {
+                        var ackBridge=new com.su2mc.SyncBridge();
+                        for(String name:new String[]{"server","level","session","worldId","anchor","stateFile","worldLoaded","connected"}) {
+                            var f=com.su2mc.SyncBridge.class.getDeclaredField(name); f.setAccessible(true);
+                            f.set(ackBridge,switch(name){
+                                case "server"->server; case "level"->level; case "session"->"mb-session";
+                                case "worldId"->"mb-world"; case "anchor"->pos; case "stateFile"->worldState;
+                                default->true;
+                            });
+                        }
+                        var fPhase=com.su2mc.SyncBridge.class.getDeclaredField("commitWalPhase"); fPhase.setAccessible(true);
+                        var phaseClass=fPhase.getType();
+                        Object phaseAppendedLocal=java.lang.Enum.valueOf((Class)phaseClass.asSubclass(Enum.class),"APPENDED");
+                        Object phaseDurableLocal=java.lang.Enum.valueOf((Class)phaseClass.asSubclass(Enum.class),"DURABLE");
+                        fPhase.set(ackBridge,phaseAppendedLocal);
+                        var pendingAck=new com.google.gson.JsonObject();
+                        pendingAck.addProperty("batch_id","ack-c01");
+                        pendingAck.addProperty("commit_appended",true);
+                        var isAck=com.su2mc.SyncBridge.class.getDeclaredMethod("isAckWaitingBatch",com.google.gson.JsonObject.class);
+                        isAck.setAccessible(true);
+                        check(!(boolean)isAck.invoke(ackBridge,pendingAck),"C01 APPENDED treated as ACK-waiting");
+                        fPhase.set(ackBridge,phaseDurableLocal);
+                        pendingAck.remove("commit_appended");
+                        pendingAck.addProperty("commit_durable",true);
+                        check((boolean)isAck.invoke(ackBridge,pendingAck),"C01 DURABLE not ACK-waiting");
+                        // Simulated force failure on connect must keep unfinished pending.
+                        Files.writeString(worldWal,
+                                "{\"type\":\"batch_begin\",\"batch_id\":\"ack-c01\",\"session_id\":\"mb-session\",\"revision\":1,\"operations\":[],\"lsn\":1}\n"
+                                +"{\"type\":\"batch_commit\",\"batch_id\":\"ack-c01\",\"session_id\":\"mb-session\",\"revision\":1,\"lsn\":2}\n");
+                        var fDirty=com.su2mc.SyncBridge.class.getDeclaredField("batchWalDirty"); fDirty.setAccessible(true);
+                        fDirty.setBoolean(ackBridge,true);
+                        fPhase.set(ackBridge,phaseAppendedLocal);
+                        var fPendingAck=com.su2mc.SyncBridge.class.getDeclaredField("pendingBatch"); fPendingAck.setAccessible(true);
+                        fPendingAck.set(ackBridge,pendingAck.deepCopy());
+                        com.su2mc.persistence.PersistenceIoFault.failNextForces(1);
+                        try {
+                            var doForce=com.su2mc.SyncBridge.class.getDeclaredMethod("doForceBatchWal");
+                            doForce.setAccessible(true);
+                            boolean forceFailed=false;
+                            try { doForce.invoke(ackBridge); }
+                            catch(java.lang.reflect.InvocationTargetException ite) { forceFailed=true; }
+                            check(forceFailed,"C01 PersistenceIoFault did not fail force");
+                            check(fPendingAck.get(ackBridge)!=null,"C01 force failure cleared pending");
+                        } finally {
+                            com.su2mc.persistence.PersistenceIoFault.clear();
+                        }
+                    }
+                    // C02: UndoPersistPhase advances OWNED_WAL → READY_TO_SEND; gate blocks earlier phases.
+                    {
+                        var undoPhaseBridge=new com.su2mc.SyncBridge();
+                        for(String name:new String[]{"server","level","session","worldId","anchor","stateFile","worldLoaded"}) {
+                            var f=com.su2mc.SyncBridge.class.getDeclaredField(name); f.setAccessible(true);
+                            f.set(undoPhaseBridge,switch(name){
+                                case "server"->server; case "level"->level; case "session"->"mb-session";
+                                case "worldId"->"mb-world"; case "anchor"->pos; case "stateFile"->worldState;
+                                default->true;
+                            });
+                        }
+                        var undoCp=com.su2mc.SyncBridge.class.getDeclaredField("ownedCheckpoint"); undoCp.setAccessible(true);
+                        undoCp.set(undoPhaseBridge,new com.su2mc.OwnedCheckpoint(worldState));
+                        var fUndoPhase=com.su2mc.SyncBridge.class.getDeclaredField("undoPersistPhase"); fUndoPhase.setAccessible(true);
+                        var undoPhaseClass=fUndoPhase.getType();
+                        Object ownedPending=java.lang.Enum.valueOf((Class)undoPhaseClass.asSubclass(Enum.class),"OWNED_WAL_PENDING");
+                        Object ready=java.lang.Enum.valueOf((Class)undoPhaseClass.asSubclass(Enum.class),"READY_TO_SEND");
+                        fUndoPhase.set(undoPhaseBridge,ownedPending);
+                        var advance=com.su2mc.SyncBridge.class.getDeclaredMethod("advanceUndoPersist");
+                        advance.setAccessible(true);
+                        check((boolean)advance.invoke(undoPhaseBridge),"C02 advanceUndoPersist failed");
+                        check(fUndoPhase.get(undoPhaseBridge)==ready,"C02 did not reach READY_TO_SEND");
+                    }
+                    // C09/C12: PersistenceWorker order + generation discard + fault injection.
+                    {
+                        var worker=new com.su2mc.persistence.PersistenceWorker();
+                        try {
+                            var tmp=worldState.resolveSibling("persist-worker-c12.bin");
+                            Files.deleteIfExists(tmp);
+                            var ctx1=new com.su2mc.persistence.PersistenceContext("w","s",1,worldState);
+                            var ctx2=new com.su2mc.persistence.PersistenceContext("w","s",2,worldState);
+                            byte[] a="A\n".getBytes(java.nio.charset.StandardCharsets.UTF_8);
+                            byte[] b="B\n".getBytes(java.nio.charset.StandardCharsets.UTF_8);
+                            var f1=worker.submit(com.su2mc.persistence.PersistenceTask.appendBytes(ctx1,tmp,a,null));
+                            var f2=worker.submit(com.su2mc.persistence.PersistenceTask.appendBytes(ctx1,tmp,b,null));
+                            check(f1.get().success() && f2.get().success(),"C12 worker append failed");
+                            check(Files.readString(tmp).equals("A\nB\n"),"C12 worker order not FIFO");
+                            com.su2mc.persistence.PersistenceIoFault.failNextForces(1);
+                            var forceFail=worker.submit(com.su2mc.persistence.PersistenceTask.force(ctx1,tmp,"c12"));
+                            check(!forceFail.get().success(),"C12 PersistenceIoFault force should fail");
+                            com.su2mc.persistence.PersistenceIoFault.clear();
+                            // Generation mismatch: callback must be discarded by SyncBridge matching logic.
+                            check(!ctx1.matches(ctx2),"C07 context generation isolation broken");
+                        } finally {
+                            com.su2mc.persistence.PersistenceIoFault.clear();
+                            worker.shutdownGracefully(2000);
+                        }
+                    }
                     // T03: sealRecoveredBatch must not append when COMMIT already present.
                     var sealBridge=new com.su2mc.SyncBridge();
                     for(String name:new String[]{"server","level","session","worldId","anchor","stateFile","worldLoaded"}) {

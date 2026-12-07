@@ -18,6 +18,12 @@ import net.minecraft.util.math.BlockPos;
 import net.minecraft.util.math.ChunkPos;
 import net.minecraft.util.math.ChunkSectionPos;
 
+import com.su2mc.persistence.PersistenceContext;
+import com.su2mc.persistence.PersistenceIoFault;
+import com.su2mc.persistence.PersistenceResult;
+import com.su2mc.persistence.PersistenceTask;
+import com.su2mc.persistence.PersistenceWorker;
+
 import java.io.IOException;
 import java.io.BufferedReader;
 import java.io.InputStream;
@@ -155,29 +161,77 @@ public final class SyncBridge {
             undoStatus = status = "撤销完成：移除 " + undoRemoved + "，保留已变更 " + undoPreserved + "；生成保持暂停";
         }
         if(!undoRunning) releaseImportChunk();
-        try {
-            if (!flushPendingUndoOwnedWal())
-                throw new IOException(status != null ? status : "undo owned_delta flush failed");
-            if (undoNoticeDirty > 0 || (undoNotice != null && !undoNotice.getAsJsonArray("positions").isEmpty()
-                    && undoNoticePersistedCount != undoNotice.getAsJsonArray("positions").size()))
-                persistUndoNoticeDelta();
-            flushUndoLog();
-            if(!undoRunning) {
-                // Single force checkpoint then lean metadata — avoid double full owned snapshot.
-                maybeOwnedCheckpoint(true);
-                writeState(pendingBatch);
+        // C02: after world edits finish (or mid-flush needed), drive UndoPersistPhase — never send on empty WAL alone.
+        if (!undoRunning && undoPersistPhase == UndoPersistPhase.IDLE
+                && (undoNotice != null || !pendingUndoOwnedWal.isEmpty() || !undoLogPending.isEmpty() || undoNoticeDirty > 0)) {
+            undoPersistPhase = UndoPersistPhase.OWNED_WAL_PENDING;
+        }
+        if (undoPersistPhase != UndoPersistPhase.IDLE && undoPersistPhase != UndoPersistPhase.READY_TO_SEND) {
+            advanceUndoPersist();
+        } else if (undoRunning) {
+            // Mid-undo cadence flushes stay best-effort; failures park in OWNED_WAL_PENDING.
+            try {
+                if (!flushPendingUndoOwnedWal())
+                    throw new IOException(status != null ? status : "undo owned_delta flush failed");
+                if (undoNoticeDirty >= WAL_GROUP) persistUndoNoticeDelta();
+            } catch (IOException e) {
+                undoRunning = false; undoIterator = null; undoCurrent = null;
+                undoOwnedWalBlocked = !pendingUndoOwnedWal.isEmpty();
+                undoPersistPhase = UndoPersistPhase.OWNED_WAL_PENDING;
+                paused = true;
+                if (batchWalDirty) {
+                    try { forceBatchWal(); } catch (IOException ignored) { /* keep pause below */ }
+                }
+                undoStatus = status = "撤销所有权尚未落盘，已暂停：" + concise(e);
             }
-        } catch(IOException e) {
-            undoRunning=false; undoIterator=null;
-            // T05: keep pendingUndoOwnedWal for retry — do not clear on failure.
-            undoOwnedWalBlocked = !pendingUndoOwnedWal.isEmpty();
+        }
+        perf.recordNanos(McPerfStats.UNDO_TICK, System.nanoTime() - undoTickStarted);
+    }
+
+    /**
+     * Advance undo persistence: OWNED_WAL → HISTORY → NOTICE(+checkpoint) → READY_TO_SEND.
+     * Failures leave the phase unchanged and pause generation.
+     */
+    private boolean advanceUndoPersist() {
+        try {
+            while (undoPersistPhase != UndoPersistPhase.IDLE
+                    && undoPersistPhase != UndoPersistPhase.READY_TO_SEND) {
+                switch (undoPersistPhase) {
+                    case OWNED_WAL_PENDING -> {
+                        if (!flushPendingUndoOwnedWal())
+                            throw new IOException(status != null ? status : "undo owned_delta flush failed");
+                        undoPersistPhase = UndoPersistPhase.HISTORY_PENDING;
+                    }
+                    case HISTORY_PENDING -> {
+                        flushUndoLog();
+                        undoPersistPhase = UndoPersistPhase.NOTICE_PENDING;
+                    }
+                    case NOTICE_PENDING -> {
+                        if (undoNoticeDirty > 0 || (undoNotice != null && undoNotice.has("positions")
+                                && !undoNotice.getAsJsonArray("positions").isEmpty()
+                                && undoNoticePersistedCount != undoNotice.getAsJsonArray("positions").size()))
+                            persistUndoNoticeDelta();
+                        maybeOwnedCheckpoint(true);
+                        writeState(pendingBatch);
+                        undoPersistPhase = UndoPersistPhase.READY_TO_SEND;
+                        undoOwnedWalBlocked = false;
+                    }
+                    default -> {
+                        return undoPersistPhase == UndoPersistPhase.READY_TO_SEND;
+                    }
+                }
+            }
+            return undoPersistPhase == UndoPersistPhase.READY_TO_SEND;
+        } catch (IOException e) {
+            undoOwnedWalBlocked = !pendingUndoOwnedWal.isEmpty()
+                    || undoPersistPhase == UndoPersistPhase.OWNED_WAL_PENDING;
             paused = true;
             if (batchWalDirty) {
                 try { forceBatchWal(); } catch (IOException ignored) { /* keep pause below */ }
             }
-            undoStatus=status="撤销所有权尚未落盘，已暂停："+concise(e);
+            undoStatus = status = "撤销持久化停在 " + undoPersistPhase + "：" + concise(e);
+            return false;
         }
-        perf.recordNanos(McPerfStats.UNDO_TICK, System.nanoTime() - undoTickStarted);
     }
 
     private void recordUndo(BlockPos p,String id,JsonObject source) {
@@ -229,6 +283,23 @@ public final class SyncBridge {
     private final List<JsonObject> pendingUndoOwnedWal = new ArrayList<>();
     /** True while pendingUndoOwnedWal could not be flushed — blocks notice/bind/checkpoint. */
     private boolean undoOwnedWalBlocked;
+    /** C02: undo persistence stages before Core /v1/undo is allowed. */
+    private enum UndoPersistPhase {
+        IDLE,
+        OWNED_WAL_PENDING,
+        HISTORY_PENDING,
+        NOTICE_PENDING,
+        READY_TO_SEND
+    }
+    private UndoPersistPhase undoPersistPhase = UndoPersistPhase.IDLE;
+    /** Async persistence worker (2.3c.1); FORCE may leave the server thread. */
+    private PersistenceWorker persistenceWorker = new PersistenceWorker();
+    /** True while an async FORCE is outstanding — tick must not race durable boundaries. */
+    private boolean forceInFlight;
+    /** Bumped on every WAL append; async FORCE callback only clears dirty if unchanged. */
+    private long walAppendEpoch;
+    /** Backpressure when the persistence queue rejects submit. */
+    private boolean persistBackpressured;
     private Path pairingFile;
     private String worldId, session, token;
     private int port, generation, cursor;
@@ -402,11 +473,25 @@ public final class SyncBridge {
             reverseScanning=false; reverseBlocks=null; reverseUpload=null; reverseSentId=null;
             JsonObject unfinished=batch!=null?batch:pendingBatch;
             if(batch!=null) pendingRecovered=false;
-            // T06 slice: ACK-waiting (COMMIT already terminal) must not re-enter ownership seal/recovery.
+            // C01: APPENDED is not ACK-ready — finish force or keep unfinished; only DURABLE may clear.
+            if (unfinished != null && commitWalPhase == CommitWalPhase.APPENDED) {
+                try {
+                    doForceBatchWal();
+                    commitWalPhase = CommitWalPhase.DURABLE;
+                    unfinished.addProperty("commit_durable", true);
+                    unfinished.remove("commit_appended");
+                    writeState(unfinished);
+                } catch (IOException forceFail) {
+                    paused = true;
+                    status = "COMMIT 已追加但刷盘未完成，保留未完成批次：" + concise(forceFail);
+                    // Keep unfinished — do not null out pending.
+                }
+            }
             if (unfinished != null && isAckWaitingBatch(unfinished)) {
                 unfinished = null;
                 pendingBatch = null;
                 pendingRecovered = false;
+                commitWalPhase = CommitWalPhase.NOT_WRITTEN;
             }
             pendingBatch=unfinished==null?null:unfinished.deepCopy();
             // New session must never continue or ACK an old batch under the new UUID.
@@ -707,6 +792,7 @@ public final class SyncBridge {
         batchCommitMetaDurable = false;
         pendingUndoOwnedWal.clear();
         undoOwnedWalBlocked = false;
+        undoPersistPhase = UndoPersistPhase.IDLE;
         owned.clear(); undoBlocks.clear(); undoLogPending.clear(); resetUndoLog=false; undoStamp=null; undoCount=0; anchor=null; anchorLocked=false; undoNotice=null; undoReconcilePending=false; undoNoticePersistedCount=0; undoNoticeDirty=0; undoNoticeFileCleanupPending=false; undoEpochResync=false; lastConfirmedUndoId=null; pendingBatch=null; pendingRecovered=false; bindAfterRecovery=false; recoveryWalReplayed=false; recoveryFocusChunk=null; pendingResultWal.clear(); clearPayloadContext(); payloadUndoNotice=null; payloadOversized=false; payloadSendTerminal=false; payloadTerminalOwnedCount=-1;
         if (Files.exists(stateFile)) {
             JsonObject saved=JsonParser.parseString(Files.readString(stateFile)).getAsJsonObject();
@@ -816,6 +902,8 @@ public final class SyncBridge {
             loadUndoNotice(stateHasUndoNotice);
             // Quarantine may clear undoNotice while leaving reconcile pending across restarts.
             if (savedUndoReconcilePending) undoReconcilePending = true;
+            // Loaded notice already on disk — allow Core send without re-running persist stages.
+            if (undoNotice != null) undoPersistPhase = UndoPersistPhase.READY_TO_SEND;
             // Only after pending + WAL + undo recovery: migrate legacy owned / compact history.
             if (needPostLoadCheckpoint && !walRecoveryBlocked) maybeOwnedCheckpoint(true);
             owned.entrySet().removeIf(e -> hasLoadedChunk(e.getKey())
@@ -916,7 +1004,15 @@ public final class SyncBridge {
         if (target != server) return;
         releaseImportChunk();
         reverseScanning=false; reverseBlocks=null; reverseUpload=null; reverseSentId=null;
-        generation++; connected = false; reachable = false; busy = false; paused = false; bindCleanupPending=false; pendingRecovered=false; bindAfterRecovery=false; recoveryWalReplayed=false; recoveryFocusChunk=null;
+        // C08: bump generation then drain worker — discard stale callbacks; no owned/channel reuse.
+        generation++;
+        forceInFlight = false;
+        persistBackpressured = false;
+        if (persistenceWorker != null) {
+            persistenceWorker.shutdownGracefully(2000);
+            persistenceWorker = new PersistenceWorker();
+        }
+        connected = false; reachable = false; busy = false; paused = false; bindCleanupPending=false; pendingRecovered=false; bindAfterRecovery=false; recoveryWalReplayed=false; recoveryFocusChunk=null;
         creativeParked=false; parkedWantedConnect=false;
         pairingChangeVotes=0; pendingPairingPort=0; pendingPairingToken=null;
         // Keep walRecoveryBlocked / error / quarantine path in lean state — restore on next prepareWorld (T06).
@@ -924,6 +1020,7 @@ public final class SyncBridge {
         pendingResultWal.clear();
         pendingUndoOwnedWal.clear();
         undoOwnedWalBlocked = false;
+        undoPersistPhase = UndoPersistPhase.IDLE;
         commitWalPhase = CommitWalPhase.NOT_WRITTEN;
         batchCommitMetaDurable = false;
         // The write-ahead journal already describes an unfinished batch.
@@ -1019,8 +1116,14 @@ public final class SyncBridge {
             }
             if(creativeParked) resumeFromCreativePark();
         }
-        if (undoOwnedWalBlocked || !pendingUndoOwnedWal.isEmpty()) {
-            flushPendingUndoOwnedWal();
+        // C02: retry undo persistence by phase before any Core undo send.
+        if (undoPersistPhase != UndoPersistPhase.IDLE
+                && undoPersistPhase != UndoPersistPhase.READY_TO_SEND) {
+            advanceUndoPersist();
+        } else if (undoOwnedWalBlocked || !pendingUndoOwnedWal.isEmpty()) {
+            if (undoPersistPhase == UndoPersistPhase.IDLE)
+                undoPersistPhase = UndoPersistPhase.OWNED_WAL_PENDING;
+            advanceUndoPersist();
         }
         if(connected && bindCleanupPending) {
             if(System.currentTimeMillis()>=nextBindCleanup) finishBindCleanup();
@@ -1097,8 +1200,26 @@ public final class SyncBridge {
             tryRetryUndoNoticeFileCleanup();
         }
         if (undoNotice != null && payloadKind == null && !payloadOversized && !payloadSendTerminal) {
-            if (!flushPendingUndoOwnedWal()) {
-                status = "撤销所有权尚未落盘，暂缓通知 Core：" + status;
+            // C02: only READY_TO_SEND may hit /v1/undo — never send while a persist phase is open.
+            if (undoPersistPhase != UndoPersistPhase.READY_TO_SEND
+                    && undoPersistPhase != UndoPersistPhase.IDLE) {
+                if (!advanceUndoPersist()) {
+                    status = "撤销持久化未完成，暂缓通知 Core：" + status;
+                    keepAlive();
+                    return;
+                }
+            }
+            if (undoPersistPhase == UndoPersistPhase.IDLE
+                    && (undoOwnedWalBlocked || !pendingUndoOwnedWal.isEmpty() || undoNoticeDirty > 0)) {
+                undoPersistPhase = UndoPersistPhase.OWNED_WAL_PENDING;
+                if (!advanceUndoPersist()) {
+                    status = "撤销所有权尚未落盘，暂缓通知 Core：" + status;
+                    keepAlive();
+                    return;
+                }
+            }
+            if (undoPersistPhase != UndoPersistPhase.READY_TO_SEND
+                    && undoPersistPhase != UndoPersistPhase.IDLE) {
                 keepAlive();
                 return;
             }
@@ -1219,6 +1340,12 @@ public final class SyncBridge {
                 status = "所有权日志恢复失败，已暂停生成";
                 return false;
             }
+            if (persistBackpressured || (persistenceWorker != null && persistenceWorker.queueFull())) {
+                persistBackpressured = true;
+                busy = true;
+                status = "持久化队列已满，暂缓接收新批次";
+                return false;
+            }
             try {
                 validateBatch(reply);
                 perf.recordAckAccepted();
@@ -1276,6 +1403,8 @@ public final class SyncBridge {
             batch = null; results = null; cursor = 0;
             return;
         }
+        // Async FORCE outstanding — wait for server-thread callback before durable boundaries.
+        if (forceInFlight || persistBackpressured) return;
         long tickStarted = System.nanoTime();
         JsonArray operations = batch.getAsJsonArray("operations");
         JsonArray states = batch.getAsJsonArray("op_states");
@@ -1287,7 +1416,7 @@ public final class SyncBridge {
         if (!pendingResultWal.isEmpty()) {
             try {
                 appendBatchWalGroup(pendingResultWal, true, false);
-                forceBatchWal(); // durable before continuing prepare/apply
+                doForceBatchWal(); // durable before continuing prepare/apply
                 pendingResultWal.clear();
             } catch (IOException e) {
                 paused = true;
@@ -1351,7 +1480,7 @@ public final class SyncBridge {
             prewrite.addAll(prepareRows);
             try {
                 appendBatchWalGroup(prewrite, false, false);
-                forceBatchWal(); // prepare evidence must hit disk before world mutate
+                doForceBatchWal(); // prepare evidence must hit disk before world mutate
             } catch (IOException e) {
                 for (JsonObject row : earlyResultRows) {
                     int index = row.get("index").getAsInt();
@@ -1452,7 +1581,7 @@ public final class SyncBridge {
                     }
                 }
                 if (commitWalPhase == CommitWalPhase.APPENDED) {
-                    forceBatchWal(); // one fsync for result+commit before ACK
+                    doForceBatchWal(); // one fsync for result+commit before ACK
                     commitWalPhase = CommitWalPhase.DURABLE;
                     if (pendingBatch != null) {
                         pendingBatch.addProperty("commit_durable", true);
@@ -1484,7 +1613,8 @@ public final class SyncBridge {
             } catch (IOException e) { paused = true; status = "保存所有权失败，已暂停：" + concise(e); }
             catch (IllegalStateException e) { paused = true; status = "批次结果不完整，已暂停：" + concise(e); }
         } else if (batchWalDirty) {
-            try { forceBatchWal(); } // durable partial results before next tick
+            // Soft path: async FORCE when worker accepts; otherwise sync.
+            try { forceBatchWal(); }
             catch (IOException e) {
                 paused = true; status = "批次结果写入失败，已暂停：" + concise(e);
             }
@@ -1594,8 +1724,11 @@ public final class SyncBridge {
                 if (written < 0) throw new IOException("Batch WAL channel closed during append");
             }
             if (forceNow) {
+                long forceStarted = System.nanoTime();
+                PersistenceIoFault.maybeFailForce("batch-wal-append-force");
                 channel.force(true);
                 batchWalDirty = false;
+                perf.addBatchWalForceCall(System.nanoTime() - forceStarted);
             } else {
                 batchWalDirty = true;
             }
@@ -1615,6 +1748,7 @@ public final class SyncBridge {
             throw e;
         }
         walBytesSinceCheckpoint += bytes.length;
+        walAppendEpoch++;
         perf.addBatchWalBytes(bytes.length);
         if (resultWal) {
             perf.addResultWalCall();
@@ -1625,18 +1759,111 @@ public final class SyncBridge {
         }
     }
 
-    /** Flush deferred Batch WAL durability. Call before world mutate / ACK / commit boundaries. */
-    private void forceBatchWal() throws IOException {
+    private PersistenceContext currentPersistenceContext() {
+        return new PersistenceContext(worldId, session, generation, stateFile);
+    }
+
+    /** Synchronous force — used on PREPARE/COMMIT/connect durable boundaries. */
+    private void doForceBatchWal() throws IOException {
         if (!batchWalDirty) return;
+        if (forceInFlight) {
+            // Wait is tick-driven; critical callers must not race an in-flight async force.
+            throw new IOException("Batch WAL force still in flight");
+        }
         Path journal = batchWalFile();
         if (!Files.isRegularFile(journal)) {
             batchWalDirty = false;
             return;
         }
+        long started = System.nanoTime();
+        PersistenceIoFault.maybeFailForce("batch-wal-force");
         try (var channel = FileChannel.open(journal, StandardOpenOption.WRITE)) {
             channel.force(true);
         }
         batchWalDirty = false;
+        perf.addBatchWalForceCall(System.nanoTime() - started);
+    }
+
+    /**
+     * Prefer async FORCE via {@link PersistenceWorker}; fall back to sync on reject/backpressure.
+     * Tick observes {@link #forceInFlight} and does not {@code Future.get()}.
+     */
+    private void forceBatchWal() throws IOException {
+        if (!batchWalDirty || forceInFlight) return;
+        Path journal = batchWalFile();
+        if (!Files.isRegularFile(journal)) {
+            batchWalDirty = false;
+            return;
+        }
+        PersistenceContext ctx = currentPersistenceContext();
+        if (ctx.stateFile() == null || persistenceWorker == null || persistenceWorker.isShutdown()) {
+            doForceBatchWal();
+            return;
+        }
+        PersistenceTask task = PersistenceTask.force(ctx, journal, "batch-wal-force");
+        long waitStarted = System.nanoTime();
+        CompletableFuture<PersistenceResult> submitted;
+        try {
+            submitted = persistenceWorker.submit(task);
+        } catch (RejectedExecutionException e) {
+            persistBackpressured = true;
+            paused = true;
+            busy = true;
+            status = "持久化队列已满，已暂停接收";
+            doForceBatchWal();
+            return;
+        }
+        // RejectedExecutionException is wrapped in a failed future by submit().
+        if (submitted.isCompletedExceptionally()) {
+            try {
+                submitted.join();
+            } catch (CompletionException e) {
+                if (e.getCause() instanceof RejectedExecutionException) {
+                    persistBackpressured = true;
+                    paused = true;
+                    busy = true;
+                    status = "持久化队列已满，已暂停接收";
+                    doForceBatchWal();
+                    return;
+                }
+                throw new IOException(e.getCause() != null ? e.getCause() : e);
+            }
+        }
+        forceInFlight = true;
+        persistBackpressured = false;
+        MinecraftServer target = server;
+        int submitGeneration = generation;
+        long epochAtSubmit = walAppendEpoch;
+        submitted.whenCompleteAsync((result, error) -> {
+            if (target == null || target != server || submitGeneration != generation) {
+                // C07: generation / world mismatch — discard memory side effects.
+                return;
+            }
+            forceInFlight = false;
+            if (error != null) {
+                paused = true;
+                status = "异步刷盘失败：" + concise(error instanceof Exception ex ? ex : new IOException(error));
+                return;
+            }
+            if (result == null) return;
+            PersistenceContext resultCtx = result.task().context();
+            if (!resultCtx.matches(currentPersistenceContext())) return;
+            if (result.success()) {
+                if (epochAtSubmit == walAppendEpoch) batchWalDirty = false;
+                perf.addBatchWalForceCall(result.durationNanos());
+                if (persistBackpressured) {
+                    persistBackpressured = false;
+                    busy = false;
+                }
+            } else {
+                paused = true;
+                status = "异步刷盘失败：" + concise(result.error() != null ? result.error() : new IOException("force failed"));
+            }
+        }, command -> {
+            if (target != null) target.execute(command);
+            else command.run();
+        });
+        perf.addPersistQueueWait(System.nanoTime() - waitStarted);
     }
 
     private void clearBatchWal() throws IOException {
@@ -1676,18 +1903,25 @@ public final class SyncBridge {
         }
     }
 
-    /** True when pending already has COMMIT terminal / lean commit flags — ACK-wait only (T06 slice). */
+    /**
+     * True when COMMIT is reliably durable — ACK-wait only (C01).
+     * APPENDED must not clear pending; force first or recover as unfinished.
+     */
     private boolean isAckWaitingBatch(JsonObject pending) {
         if (pending == null) return false;
+        if (commitWalPhase == CommitWalPhase.APPENDED) return false;
+        if (commitWalPhase == CommitWalPhase.DURABLE) return true;
         if (pending.has("commit_durable") && pending.get("commit_durable").getAsBoolean()) return true;
-        if (commitWalPhase == CommitWalPhase.DURABLE || commitWalPhase == CommitWalPhase.APPENDED) return true;
+        if (pending.has("commit_appended") && pending.get("commit_appended").getAsBoolean()) return false;
         try {
             Path journal = batchWalFile();
             if (!Files.isRegularFile(journal)) return false;
             BatchRecovery.WalGrouping grouping = BatchRecovery.groupWalTransactions(
                     BatchRecovery.parseWalLines(Files.readAllLines(journal, StandardCharsets.UTF_8)));
             if (!grouping.ok()) return false;
-            return "batch_commit".equals(BatchRecovery.terminalTypeForPending(grouping, pending));
+            // WAL batch_commit alone is not enough unless phase is already DURABLE (force done).
+            return commitWalPhase == CommitWalPhase.DURABLE
+                    && "batch_commit".equals(BatchRecovery.terminalTypeForPending(grouping, pending));
         } catch (Exception e) {
             return false;
         }
@@ -2131,6 +2365,7 @@ public final class SyncBridge {
         undoNoticeDirty = 0;
         undoEpochResync = false;
         undoReconcilePending = false;
+        undoPersistPhase = UndoPersistPhase.IDLE;
         try {
             if (stateFile != null) Files.deleteIfExists(undoNoticeFile());
             undoNoticeFileCleanupPending = false;
@@ -2459,9 +2694,8 @@ public final class SyncBridge {
             blockWalRecovery("WAL 压缩时结构异常，已保留原文件：" + grouping.error);
             throw new IOException(status);
         }
-        List<JsonObject> keepRows = new ArrayList<>();
-        // Keep whole committed groups when any row is above the compact floor — never drop
-        // batch_begin while retaining later result/commit rows (breaks validateWalGroup).
+        // C03: compute keep set by identity, then emit in original WAL row order (no re-sort).
+        java.util.IdentityHashMap<JsonObject, Boolean> keep = new java.util.IdentityHashMap<>();
         for (BatchRecovery.WalGroup group : grouping.committed) {
             long groupMax = 0;
             boolean missingLsn = false;
@@ -2469,19 +2703,21 @@ public final class SyncBridge {
                 if (!row.has("lsn")) { missingLsn = true; break; }
                 groupMax = Math.max(groupMax, row.get("lsn").getAsLong());
             }
-            if (missingLsn || groupMax > compactLsn)
-                keepRows.addAll(group.rows);
+            if (missingLsn || groupMax > compactLsn) {
+                for (JsonObject row : group.rows) keep.put(row, Boolean.TRUE);
+            }
         }
         for (JsonObject row : grouping.ownershipDeltas) {
             long lsn = row.has("lsn") ? row.get("lsn").getAsLong() : Long.MAX_VALUE;
-            if (lsn > compactLsn) keepRows.add(row);
+            if (lsn > compactLsn) keep.put(row, Boolean.TRUE);
         }
         if (grouping.open != null) {
-            // Always retain open / pending group regardless of LSN.
-            keepRows.addAll(grouping.open.rows);
+            for (JsonObject row : grouping.open.rows) keep.put(row, Boolean.TRUE);
         }
-        // T02: rewrite in LSN order so undo deltas stay interleaved with batch history.
-        keepRows = new ArrayList<>(BatchRecovery.sortRowsByLsnStable(keepRows));
+        List<JsonObject> keepRows = new ArrayList<>();
+        for (JsonObject row : rows) {
+            if (keep.containsKey(row)) keepRows.add(row);
+        }
         if (keepRows.isEmpty()) {
             clearBatchWal();
             walBytesSinceCheckpoint = 0;

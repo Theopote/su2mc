@@ -49,6 +49,10 @@ public final class McPerfStats {
     private long prepareWalCalls;
     private long resultWalCalls;
     private long undoForceCalls;
+    private long batchWalForceCalls;
+    private long batchWalForceMsSum;
+    private long persistQueueWaitMsSum;
+    private long persistQueueWaitCalls;
     private long chunkWaitTicks;
     private long blocksApplied;
     private long wallStartNanos;
@@ -73,6 +77,10 @@ public final class McPerfStats {
         prepareWalCalls = 0;
         resultWalCalls = 0;
         undoForceCalls = 0;
+        batchWalForceCalls = 0;
+        batchWalForceMsSum = 0;
+        persistQueueWaitMsSum = 0;
+        persistQueueWaitCalls = 0;
         chunkWaitTicks = 0;
         blocksApplied = 0;
         wallStartNanos = 0;
@@ -139,6 +147,19 @@ public final class McPerfStats {
     public void addPrepareWalCall() { if (enabled) prepareWalCalls++; }
     public void addResultWalCall() { if (enabled) resultWalCalls++; }
     public void addUndoForceCall() { if (enabled) undoForceCalls++; }
+    /** Real FileChannel.force path counter (C10). */
+    public void addBatchWalForceCall(long nanos) {
+        if (!enabled) return;
+        batchWalForceCalls++;
+        batchWalForceMsSum += Math.max(0, nanos) / 1_000_000L;
+        recordNanos("batch_wal_force_ms", nanos);
+    }
+    public void addPersistQueueWait(long nanos) {
+        if (!enabled) return;
+        persistQueueWaitCalls++;
+        persistQueueWaitMsSum += Math.max(0, nanos) / 1_000_000L;
+        recordNanos("persist_queue_wait_ms", nanos);
+    }
     public void addChunkWaitTick() { if (enabled) chunkWaitTicks++; }
     public void addBlocksApplied(int count) {
         if (!enabled || count <= 0) return;
@@ -182,6 +203,10 @@ public final class McPerfStats {
         out.addProperty("prepare_wal_calls", prepareWalCalls);
         out.addProperty("result_wal_calls", resultWalCalls);
         out.addProperty("undo_force_calls", undoForceCalls);
+        out.addProperty("batch_wal_force_calls", batchWalForceCalls);
+        out.addProperty("batch_wal_force_ms", batchWalForceMsSum);
+        out.addProperty("persist_queue_wait_ms", persistQueueWaitMsSum);
+        out.addProperty("persist_queue_wait_calls", persistQueueWaitCalls);
         out.addProperty("chunk_wait_ticks", chunkWaitTicks);
         out.addProperty("blocks_applied", blocksApplied);
         double wallSec = wallStartNanos > 0 ? (System.nanoTime() - wallStartNanos) / 1_000_000_000.0 : 0.0;
