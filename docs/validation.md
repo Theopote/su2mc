@@ -1,9 +1,18 @@
+## 最新状态（2026-12-07 · Phase 2.3b.1 所有权恢复与检查点安全）
+
+- 多批次 WAL：按事务分组恢复；先校验后提交 owned；身份/结构失败隔离并 `walRecoveryBlocked` 禁止继续生成。
+- 真实 WAL `lsn`；检查点覆盖边界；压缩 `min(primary, bak)`；OwnedCheckpoint `force` + 主损坏回退 bak。
+- 完成批次不再经检查点写回 lean `pending`；`saveWorldMetadata` 与强制检查点职责分离；0.10.2 迁移延后到 WAL/undo 加载之后。
+- 统计：`total_persist_bytes`、`undo_tick_ms`、`undo_blocks_per_second`。
+- 报告：`docs/phase23b1-recovery.md`；异步写盘仍为 **2.3c**。版本 **0.10.4**。
+
 ## 最新状态（2026-12-05 · Phase 2.3b 所有权增量持久化）
 
 - 热路径：`su2mc-state.json` 不再嵌入完整 `owned`；Batch WAL 增加 `batch_begin` / `batch_commit`，`result` 携带 `owned_set`/`owned_remove`；周期性 `su2mc-owned.json` 检查点（128 批或 16 MiB）。
 - 基准纠正：S6 真实 `undoImport`/`undoTick`；S5 仅计量材质替换；Fast Drain / Real Tick 分模式；统计字节仅在 perf 开启时用 `Files.size`。
 - 目标：常规批次完整 owned 快照 **0** 次；10k 累计持久化写入量较 2.3a 降 ≥80%（含 WAL）。同步 `force` 保留 → 异步写盘 **2.3c**。
 - 报告：`docs/phase23b-mc-baseline.md`；ACK 默认 10k/100k 不变。
+- Round-20 验收：性能方向通过，崩溃恢复暂不通过 → 转入 2.3b.1。
 
 ## 最新状态（2026-12-05 · Phase 2.3a Minecraft 客户端性能基准）
 

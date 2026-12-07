@@ -9,6 +9,7 @@ import com.google.gson.JsonParser;
 import net.minecraft.util.math.BlockPos;
 
 import java.io.IOException;
+import java.nio.channels.FileChannel;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.AtomicMoveNotSupportedException;
 import java.nio.file.Files;
@@ -19,8 +20,9 @@ import java.util.LinkedHashMap;
 import java.util.Map;
 
 /**
- * Periodic full-ownership snapshots for Phase 2.3b.
+ * Periodic full-ownership snapshots for Phase 2.3b / 2.3b.1.
  * Hot-path batches append deltas to the Batch WAL; checkpoints rewrite this file.
+ * {@code lsn} is the covered WAL log sequence number (not merely a version counter).
  */
 public final class OwnedCheckpoint {
     private static final Gson JSON = new GsonBuilder().disableHtmlEscaping().create();
@@ -36,12 +38,50 @@ public final class OwnedCheckpoint {
         this.backup = stateFile.resolveSibling("su2mc-owned.json.bak");
     }
 
-    public record Loaded(long lsn, Map<BlockPos, String> owned) {}
+    public record Loaded(long lsn, Map<BlockPos, String> owned, Path source) {}
 
+    /**
+     * Load primary; on missing/invalid JSON try bak. Both missing → empty.
+     * Both present but unreadable → throws (caller must pause; never silent-empty owned).
+     */
     public Loaded load() throws IOException {
-        Path src = Files.isRegularFile(primary) ? primary
-                : (Files.isRegularFile(backup) ? backup : null);
-        if (src == null) return new Loaded(0, new LinkedHashMap<>());
+        IOException primaryError = null;
+        if (Files.isRegularFile(primary)) {
+            try {
+                return parse(primary);
+            } catch (RuntimeException | IOException e) {
+                primaryError = e instanceof IOException io ? io
+                        : new IOException("owned checkpoint primary corrupt: " + primary, e);
+            }
+        }
+        if (Files.isRegularFile(backup)) {
+            try {
+                return parse(backup);
+            } catch (RuntimeException | IOException e) {
+                IOException bakError = e instanceof IOException io ? io
+                        : new IOException("owned checkpoint bak corrupt: " + backup, e);
+                if (primaryError != null)
+                    throw new IOException("owned checkpoint primary and bak unreadable", bakError);
+                throw bakError;
+            }
+        }
+        if (primaryError != null)
+            throw primaryError;
+        return new Loaded(0, new LinkedHashMap<>(), null);
+    }
+
+    /** Peek LSN from a checkpoint file without requiring a full owned map rebuild. */
+    public static long readLsn(Path file) throws IOException {
+        if (!Files.isRegularFile(file)) return -1;
+        try {
+            JsonObject root = JsonParser.parseString(Files.readString(file, StandardCharsets.UTF_8)).getAsJsonObject();
+            return root.has("lsn") ? root.get("lsn").getAsLong() : 0;
+        } catch (RuntimeException e) {
+            throw new IOException("cannot read checkpoint lsn: " + file, e);
+        }
+    }
+
+    private Loaded parse(Path src) throws IOException {
         JsonObject root = JsonParser.parseString(Files.readString(src, StandardCharsets.UTF_8)).getAsJsonObject();
         long lsn = root.has("lsn") ? root.get("lsn").getAsLong() : 0;
         Map<BlockPos, String> owned = new LinkedHashMap<>();
@@ -53,10 +93,14 @@ public final class OwnedCheckpoint {
                         row.get("block").getAsString());
             }
         }
-        return new Loaded(lsn, owned);
+        return new Loaded(lsn, owned, src);
     }
 
-    /** Atomically write primary and promote previous primary to bak. */
+    /**
+     * Atomically write primary and promote previous primary to bak.
+     * Forces the temp file before rename so a crash after move cannot leave an empty/unflushed primary
+     * while WAL has already been compacted.
+     */
     public void save(long lsn, JsonArray ownedEntries) throws IOException {
         JsonObject root = new JsonObject();
         root.addProperty("lsn", lsn);
@@ -64,6 +108,9 @@ public final class OwnedCheckpoint {
         Path temp = primary.resolveSibling(primary.getFileName().toString() + ".tmp");
         Files.writeString(temp, JSON.toJson(root), StandardCharsets.UTF_8,
                 StandardOpenOption.CREATE, StandardOpenOption.TRUNCATE_EXISTING);
+        try (var channel = FileChannel.open(temp, StandardOpenOption.WRITE)) {
+            channel.force(true);
+        }
         if (Files.isRegularFile(primary)) {
             try {
                 Files.move(primary, backup, StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING);

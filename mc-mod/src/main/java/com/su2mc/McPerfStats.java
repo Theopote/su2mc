@@ -19,6 +19,7 @@ public final class McPerfStats {
     public static final String BLOCK_APPLY = "block_apply_ms";
     public static final String RESULT_WAL = "result_wal_ms";
     public static final String UNDO_LOG = "undo_log_ms";
+    public static final String UNDO_TICK = "undo_tick_ms";
     public static final String OWNED_SORT = "owned_sort_ms";
     /** JSON object construction for owned entries (not full state string encode). */
     public static final String OWNED_JSON_BUILD = "owned_json_build_ms";
@@ -37,6 +38,11 @@ public final class McPerfStats {
     private final Map<String, Metric> metrics = new LinkedHashMap<>();
     private long stateWriteBytes;
     private long stateWriteCalls;
+    private long ownedCheckpointBytes;
+    private long batchWalBytes;
+    private long batchWalCompactBytes;
+    private long undoLogBytes;
+    private long undoNoticeBytes;
     private long fullOwnedSnapshots;
     private long prepareWalCalls;
     private long resultWalCalls;
@@ -54,6 +60,11 @@ public final class McPerfStats {
         metrics.clear();
         stateWriteBytes = 0;
         stateWriteCalls = 0;
+        ownedCheckpointBytes = 0;
+        batchWalBytes = 0;
+        batchWalCompactBytes = 0;
+        undoLogBytes = 0;
+        undoNoticeBytes = 0;
         fullOwnedSnapshots = 0;
         prepareWalCalls = 0;
         resultWalCalls = 0;
@@ -80,8 +91,33 @@ public final class McPerfStats {
         stateWriteBytes += Math.max(0, bytes);
     }
 
+    public void addOwnedCheckpointBytes(long bytes) {
+        if (enabled) ownedCheckpointBytes += Math.max(0, bytes);
+    }
+
+    public void addBatchWalBytes(long bytes) {
+        if (enabled) batchWalBytes += Math.max(0, bytes);
+    }
+
+    public void addBatchWalCompactBytes(long bytes) {
+        if (enabled) batchWalCompactBytes += Math.max(0, bytes);
+    }
+
+    public void addUndoLogBytes(long bytes) {
+        if (enabled) undoLogBytes += Math.max(0, bytes);
+    }
+
+    public void addUndoNoticeBytes(long bytes) {
+        if (enabled) undoNoticeBytes += Math.max(0, bytes);
+    }
+
     public void addFullOwnedSnapshot() {
         if (enabled) fullOwnedSnapshots++;
+    }
+
+    public long totalPersistBytes() {
+        return stateWriteBytes + ownedCheckpointBytes + batchWalBytes
+                + batchWalCompactBytes + undoLogBytes + undoNoticeBytes;
     }
 
     public void addPrepareWalCall() { if (enabled) prepareWalCalls++; }
@@ -118,6 +154,12 @@ public final class McPerfStats {
         }
         out.addProperty("state_write_bytes", stateWriteBytes);
         out.addProperty("state_write_calls", stateWriteCalls);
+        out.addProperty("owned_checkpoint_bytes", ownedCheckpointBytes);
+        out.addProperty("batch_wal_bytes", batchWalBytes);
+        out.addProperty("batch_wal_compact_bytes", batchWalCompactBytes);
+        out.addProperty("undo_log_bytes", undoLogBytes);
+        out.addProperty("undo_notice_bytes", undoNoticeBytes);
+        out.addProperty("total_persist_bytes", totalPersistBytes());
         out.addProperty("full_owned_snapshots", fullOwnedSnapshots);
         out.addProperty("prepare_wal_calls", prepareWalCalls);
         out.addProperty("result_wal_calls", resultWalCalls);

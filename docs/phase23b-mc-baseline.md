@@ -9,7 +9,7 @@
 | Recovery / player protection | No regression | GameTest green |
 | Sync disk `force` | Retained | yes |
 
-Total persist bytes for acceptance should also include Batch WAL + owned checkpoint files when present; lean state alone already clears the 80% bar vs 2.3a full-owned embeds.
+Phase **2.3b.1** adds `total_persist_bytes` (= state + owned checkpoint + batch WAL + compact + undo log + undo notice). Lean `state_write_bytes` alone cleared the 80% bar vs 2.3a; full-system acceptance uses `total_persist_bytes`.
 
 ## Architecture
 

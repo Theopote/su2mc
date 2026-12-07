@@ -354,12 +354,18 @@ final class McPerfBaseline {
                     && Registries.BLOCK.getId(level.getBlockState(p).getBlock()).toString().equals("minecraft:white_concrete"))
                 throw new AssertionError(label + " white concrete left without owned at " + p);
         }
+        if (stillOwned != 0)
+            throw new AssertionError(label + " expected all undo targets cleared, remaining_owned=" + stillOwned);
         JsonObject snap = bridge.perfSnapshot();
         snap.addProperty("scene", label);
         snap.addProperty("target_blocks", count);
         snap.addProperty("mode", "fast_drain");
         snap.addProperty("measured", "undo_only");
         snap.addProperty("remaining_owned", stillOwned);
+        int cleared = count - stillOwned;
+        double wall = snap.has("wall_seconds") ? snap.get("wall_seconds").getAsDouble() : 0;
+        snap.addProperty("undo_blocks_cleared", cleared);
+        snap.addProperty("undo_blocks_per_second", wall > 0 ? Math.round((cleared / wall) * 1000.0) / 1000.0 : 0.0);
         return snap;
     }
 
@@ -533,31 +539,34 @@ final class McPerfBaseline {
         md.append("Fast Drain = tight `applyTick` loop (not in-game blocks/s). ");
         md.append("Real Tick = one `applyTick` per client `waitTick`. ");
         md.append("P95/P99 use the last ≤1024 samples; avg/max cover the full scene.\n\n");
-        md.append("| scene | mode | targets | wall_s | blocks/s | state_writes | state_bytes | tick_max | tick_p95 | tick_p99 | prepare_wal | result_wal | undo_force | chunk_waits |\n");
-        md.append("|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|\n");
+        md.append("| scene | mode | targets | wall_s | blocks/s | state_bytes | total_persist | tick_max | tick_p95 | undo_tick_max | wal_bytes | cp_bytes | chunk_waits |\n");
+        md.append("|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|\n");
         for (var e : rows.entrySet()) {
             JsonObject r = e.getValue().getAsJsonObject();
             JsonObject tick = r.has("apply_tick_ms") ? r.getAsJsonObject("apply_tick_ms") : new JsonObject();
+            JsonObject undoTick = r.has("undo_tick_ms") ? r.getAsJsonObject("undo_tick_ms") : new JsonObject();
+            double blocksPerSec = r.has("undo_blocks_per_second") ? r.get("undo_blocks_per_second").getAsDouble()
+                    : (r.has("blocks_per_second") ? r.get("blocks_per_second").getAsDouble() : 0);
             md.append("| ").append(e.getKey())
                     .append(" | ").append(r.has("mode") ? r.get("mode").getAsString() : "fast_drain")
                     .append(" | ").append(r.has("target_blocks") ? r.get("target_blocks").getAsInt() : 0)
                     .append(" | ").append(r.has("wall_seconds") ? r.get("wall_seconds").getAsDouble() : 0)
-                    .append(" | ").append(r.has("blocks_per_second") ? r.get("blocks_per_second").getAsDouble() : 0)
-                    .append(" | ").append(r.has("state_write_calls") ? r.get("state_write_calls").getAsLong() : 0)
+                    .append(" | ").append(blocksPerSec)
                     .append(" | ").append(r.has("state_write_bytes") ? r.get("state_write_bytes").getAsLong() : 0)
+                    .append(" | ").append(r.has("total_persist_bytes") ? r.get("total_persist_bytes").getAsLong() : 0)
                     .append(" | ").append(tick.has("max") ? tick.get("max").getAsDouble() : 0)
                     .append(" | ").append(tick.has("p95") ? tick.get("p95").getAsDouble() : 0)
-                    .append(" | ").append(tick.has("p99") ? tick.get("p99").getAsDouble() : 0)
-                    .append(" | ").append(r.has("prepare_wal_calls") ? r.get("prepare_wal_calls").getAsLong() : 0)
-                    .append(" | ").append(r.has("result_wal_calls") ? r.get("result_wal_calls").getAsLong() : 0)
-                    .append(" | ").append(r.has("undo_force_calls") ? r.get("undo_force_calls").getAsLong() : 0)
+                    .append(" | ").append(undoTick.has("max") ? undoTick.get("max").getAsDouble() : 0)
+                    .append(" | ").append(r.has("batch_wal_bytes") ? r.get("batch_wal_bytes").getAsLong() : 0)
+                    .append(" | ").append(r.has("owned_checkpoint_bytes") ? r.get("owned_checkpoint_bytes").getAsLong() : 0)
                     .append(" | ").append(r.has("chunk_wait_ticks") ? r.get("chunk_wait_ticks").getAsLong() : 0)
                     .append(" |\n");
         }
         md.append("\nIdeal scheduling upper bound (WAL_GROUP=64 × 20 TPS) ≈ 1280 ops/s if every tick completes a full group.\n\n");
+        md.append("`total_persist_bytes` = state + owned checkpoint + batch WAL (+compact) + undo log + undo notice.\n\n");
         md.append("## Decision\n\n");
-        md.append("Phase **2.3b**: ownership incremental persistence (0 full owned snapshots on routine batch boundaries). ");
-        md.append("Sync disk `force` retained; ordered async I/O → **2.3c**.\n");
+        md.append("Phase **2.3b.1**: ownership recovery / checkpoint safety (multi-batch WAL LSN, bak fallback, no pending resurrection). ");
+        md.append("Ordered async I/O remains **2.3c**.\n");
         Files.createDirectories(report.getParent());
         Files.writeString(report, md.toString(), StandardCharsets.UTF_8);
     }

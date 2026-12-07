@@ -103,7 +103,8 @@ public final class SyncBridge {
             undoIterator=undoBlocks.entrySet().iterator(); undoCurrent=null; undoRunning=true; undoRemoved=undoPreserved=0;
         }
         if(!undoRunning) return;
-        long deadline=System.nanoTime()+2_000_000L; int processed=0;
+        long undoTickStarted=System.nanoTime();
+        long deadline=undoTickStarted+2_000_000L; int processed=0;
         while((undoCurrent!=null || undoIterator.hasNext()) && processed++<256 && System.nanoTime()<deadline) {
             if(undoCurrent==null) undoCurrent=undoIterator.next();
             var entry=undoCurrent; var p=entry.getKey();
@@ -151,13 +152,15 @@ public final class SyncBridge {
                 persistUndoNoticeDelta();
             flushUndoLog();
             if(!undoRunning) {
+                // Single force checkpoint then lean metadata — avoid double full owned snapshot.
                 maybeOwnedCheckpoint(true);
-                saveWorldMetadata();
+                writeState(pendingBatch);
             }
         } catch(IOException e) {
             undoRunning=false; undoIterator=null;
             undoStatus=status="撤销记录保存失败："+concise(e);
         }
+        perf.recordNanos(McPerfStats.UNDO_TICK, System.nanoTime() - undoTickStarted);
     }
 
     private void recordUndo(BlockPos p,String id,JsonObject source) {
@@ -191,9 +194,14 @@ public final class SyncBridge {
     private volatile BlockPos anchor;
     private Path stateFile;
     private OwnedCheckpoint ownedCheckpoint;
+    /** Covered WAL LSN stamped into owned checkpoints (Core-style recovery boundary). */
     private long ownedCheckpointLsn;
+    /** Next LSN to assign on WAL append (monotonic across batches). */
+    private long nextWalLsn = 1;
     private long completedBatchesSinceCheckpoint;
     private long walBytesSinceCheckpoint;
+    /** True when WAL/checkpoint recovery failed closed — blocks further generation. */
+    private boolean walRecoveryBlocked;
     private Path pairingFile;
     private String worldId, session, token;
     private int port, generation, cursor;
@@ -373,6 +381,7 @@ public final class SyncBridge {
                 // Snapshot + WAL → finish ownership recovery before formal bind.
                 replayBatchWal(pendingBatch);
                 recoveryWalReplayed = true;
+                if (walRecoveryBlocked) return;
                 abandonUnexecutedOps(pendingBatch);
                 pendingRecovered = recover(pendingBatch);
                 if (recoveryProgressed) checkpointBatch(pendingBatch);
@@ -639,8 +648,10 @@ public final class SyncBridge {
         stateFile=target.getSavePath(WorldSavePath.ROOT).resolve("su2mc-state.json");
         ownedCheckpoint = new OwnedCheckpoint(stateFile);
         ownedCheckpointLsn = 0;
+        nextWalLsn = 1;
         completedBatchesSinceCheckpoint = 0;
         walBytesSinceCheckpoint = 0;
+        walRecoveryBlocked = false;
         owned.clear(); undoBlocks.clear(); undoLogPending.clear(); resetUndoLog=false; undoStamp=null; undoCount=0; anchor=null; anchorLocked=false; undoNotice=null; undoReconcilePending=false; undoNoticePersistedCount=0; undoNoticeDirty=0; undoNoticeFileCleanupPending=false; undoEpochResync=false; lastConfirmedUndoId=null; pendingBatch=null; pendingRecovered=false; bindAfterRecovery=false; recoveryWalReplayed=false; recoveryFocusChunk=null; pendingResultWal.clear(); clearPayloadContext(); payloadUndoNotice=null; payloadOversized=false; payloadSendTerminal=false; payloadTerminalOwnedCount=-1;
         if (Files.exists(stateFile)) {
             JsonObject saved=JsonParser.parseString(Files.readString(stateFile)).getAsJsonObject();
@@ -654,7 +665,8 @@ public final class SyncBridge {
                     && saved.get("undo_reconcile_pending").getAsBoolean();
             if(saved.has("last_confirmed_undo_id")) lastConfirmedUndoId=saved.get("last_confirmed_undo_id").getAsString();
             if (saved.has("owned_checkpoint_lsn")) ownedCheckpointLsn = saved.get("owned_checkpoint_lsn").getAsLong();
-            // Prefer owned checkpoint; migrate legacy full owned embedded in state.json.
+            // Prefer owned checkpoint; migrate legacy full owned into memory only — compact after WAL/undo load.
+            boolean legacyOwnedMigration = false;
             OwnedCheckpoint.Loaded loadedCp = ownedCheckpoint.load();
             if (!loadedCp.owned().isEmpty()) {
                 ownedCheckpointLsn = Math.max(ownedCheckpointLsn, loadedCp.lsn());
@@ -670,8 +682,13 @@ public final class SyncBridge {
                     }
                     owned.put(pos(entry.getAsJsonArray("pos")),id);
                 }
-                if (!owned.isEmpty()) writeOwnedCheckpoint();
+                legacyOwnedMigration = !owned.isEmpty();
             }
+            nextWalLsn = Math.max(1, ownedCheckpointLsn + 1);
+            try {
+                long bakLsn = OwnedCheckpoint.readLsn(ownedCheckpoint.backup);
+                if (bakLsn >= 0) nextWalLsn = Math.max(nextWalLsn, bakLsn + 1);
+            } catch (IOException ignored) { /* bak unreadable — compact will refuse until repaired */ }
             if(saved.has("undo")) {
                 JsonObject undo=saved.getAsJsonObject("undo"); undoStamp=undo.get("stamp").getAsString();
                 String savedStamp=undoStamp;
@@ -698,6 +715,7 @@ public final class SyncBridge {
             loadUndoNotice(stateHasUndoNotice);
             // Quarantine may clear undoNotice while leaving reconcile pending across restarts.
             if (savedUndoReconcilePending) undoReconcilePending = true;
+            boolean needPostLoadCheckpoint = legacyOwnedMigration;
             if (saved.has("pending")) {
                 pendingBatch=saved.getAsJsonObject("pending").deepCopy();
                 pendingRecovered=saved.has("pending_recovered") && saved.get("pending_recovered").getAsBoolean();
@@ -708,15 +726,16 @@ public final class SyncBridge {
                     if(recoveryProgressed || pendingRecovered) checkpointBatch(pendingBatch);
                 }
                 if(pendingRecovered) {
-                    // Drop only the recovered batch's in-flight evidence after reclaim; keep owned deltas via checkpoint.
-                    maybeOwnedCheckpoint(true);
+                    needPostLoadCheckpoint = true;
                     recoveryFocusChunk=null;
                 }
             } else if (Files.isRegularFile(batchWalFile())) {
                 // Committed-history WAL may exist without pending — replay owned deltas then compact.
                 replayBatchWal(null);
-                maybeOwnedCheckpoint(true);
+                needPostLoadCheckpoint = true;
             }
+            // Only after undo + pending + WAL recovery: migrate legacy owned / compact history.
+            if (needPostLoadCheckpoint && !walRecoveryBlocked) maybeOwnedCheckpoint(true);
             owned.entrySet().removeIf(e -> hasLoadedChunk(e.getKey())
                     && !Registries.BLOCK.getId(level.getBlockState(e.getKey()).getBlock()).toString()
                     .equals(e.getValue()));
@@ -815,7 +834,7 @@ public final class SyncBridge {
         if (target != server) return;
         releaseImportChunk();
         reverseScanning=false; reverseBlocks=null; reverseUpload=null; reverseSentId=null;
-        generation++; connected = false; reachable = false; busy = false; paused = false; bindCleanupPending=false; pendingRecovered=false; bindAfterRecovery=false; recoveryWalReplayed=false; recoveryFocusChunk=null;
+        generation++; connected = false; reachable = false; busy = false; paused = false; bindCleanupPending=false; pendingRecovered=false; bindAfterRecovery=false; recoveryWalReplayed=false; walRecoveryBlocked=false; recoveryFocusChunk=null;
         clearPayloadContext(); payloadUndoNotice=null; payloadOversized=false; payloadSendTerminal=false; payloadTerminalOwnedCount=-1;
         pendingResultWal.clear();
         // The write-ahead journal already describes an unfinished batch.
@@ -979,6 +998,7 @@ public final class SyncBridge {
     }
 
     private boolean needsOwnershipRecovery() {
+        if (walRecoveryBlocked) return true;
         return batch == null
                 && pendingBatch != null
                 && hasModernJournal(pendingBatch)
@@ -986,6 +1006,13 @@ public final class SyncBridge {
     }
 
     private void recoverOwnershipTick() {
+        if (walRecoveryBlocked) {
+            paused = true;
+            status = status == null || status.isBlank()
+                    ? "所有权日志恢复失败，已暂停生成"
+                    : status;
+            return;
+        }
         if (batch != null) return; // invariant: never scrub an active build batch
         if (pendingBatch == null) return;
         try {
@@ -993,6 +1020,7 @@ public final class SyncBridge {
                 replayBatchWal(pendingBatch);
                 recoveryWalReplayed = true;
             }
+            if (walRecoveryBlocked) return;
             pendingRecovered = recover(pendingBatch);
             if (recoveryProgressed) checkpointBatch(pendingBatch);
             if (pendingRecovered) {
@@ -1015,8 +1043,7 @@ public final class SyncBridge {
                 status = paused ? "正在认领未完成所有权（已暂停）" : "正在认领未完成所有权";
             }
         } catch (IOException e) {
-            paused = true;
-            status = "所有权恢复失败，已暂停：" + concise(e);
+            blockWalRecovery("所有权恢复失败，已暂停：" + concise(e));
         }
     }
 
@@ -1035,6 +1062,10 @@ public final class SyncBridge {
 
     private boolean acceptBatch(JsonObject reply) {
         if (reply.get("type").getAsString().equals("batch")) {
+            if (walRecoveryBlocked) {
+                status = "所有权日志恢复失败，已暂停生成";
+                return false;
+            }
             try {
                 validateBatch(reply);
                 perf.recordAckAccepted();
@@ -1330,14 +1361,24 @@ public final class SyncBridge {
 
     private void appendBatchWalGroup(List<JsonObject> rows, boolean resultWal) throws IOException {
         if (rows == null || rows.isEmpty()) return;
+        if (walRecoveryBlocked)
+            throw new IOException("所有权日志恢复失败，禁止写入批次 WAL");
         long started = System.nanoTime();
         Path journal = batchWalFile();
         StringBuilder text = new StringBuilder();
-        for (JsonObject row : rows) text.append(row).append('\n');
+        for (JsonObject row : rows) {
+            if (!row.has("lsn")) {
+                row.addProperty("lsn", nextWalLsn++);
+            } else {
+                nextWalLsn = Math.max(nextWalLsn, row.get("lsn").getAsLong() + 1);
+            }
+            text.append(row).append('\n');
+        }
         byte[] bytes = text.toString().getBytes(StandardCharsets.UTF_8);
         Files.write(journal, bytes, StandardOpenOption.CREATE, StandardOpenOption.APPEND);
         try (var channel = FileChannel.open(journal, StandardOpenOption.WRITE)) { channel.force(true); }
         walBytesSinceCheckpoint += bytes.length;
+        perf.addBatchWalBytes(bytes.length);
         if (resultWal) {
             perf.addResultWalCall();
             perf.recordNanos(McPerfStats.RESULT_WAL, System.nanoTime() - started);
@@ -1351,7 +1392,17 @@ public final class SyncBridge {
         Files.deleteIfExists(batchWalFile());
     }
 
-    /** Merge durable WAL evidence into pending before recover(). Never deletes the WAL. */
+    private void blockWalRecovery(String message) {
+        walRecoveryBlocked = true;
+        paused = true;
+        status = message;
+        SU2MC.LOGGER.error("SU2MC WAL recovery blocked: {}", message);
+    }
+
+    /**
+     * Validate multi-batch WAL, then commit owned deltas and merge only the pending group's evidence.
+     * Never mutates owned before grouping/identity checks succeed.
+     */
     private void replayBatchWal(JsonObject pending) throws IOException {
         Path journal = batchWalFile();
         if (!Files.isRegularFile(journal)) return;
@@ -1361,31 +1412,73 @@ public final class SyncBridge {
         try {
             rows = BatchRecovery.parseWalLines(lines);
         } catch (IllegalArgumentException e) {
-            throw new IOException("批次 WAL 损坏，原文件已保留：" + concise(e), e);
+            // Mid-file corrupt: keep original WAL, fail closed.
+            blockWalRecovery("批次 WAL 损坏，原文件已保留：" + concise(e));
+            throw new IOException(status, e);
         }
         if (rows.isEmpty()) return;
-        applyOwnedDeltasFromWal(rows);
-        if (pending == null) return;
-        BatchRecovery.WalMerge merge = BatchRecovery.mergeWalIntoPending(pending, rows);
-        if (merge.identityMismatch) {
-            quarantineBatchWal(merge.message);
+        nextWalLsn = Math.max(nextWalLsn, BatchRecovery.maxLsn(rows) + 1);
+
+        BatchRecovery.WalGrouping grouping = BatchRecovery.groupWalTransactions(rows);
+        if (!grouping.ok()) {
+            quarantineBatchWal(grouping.error);
+            blockWalRecovery("批次日志结构异常，已隔离：" + grouping.error);
             return;
         }
+
+        Map<BlockPos, String> deltaSets = new LinkedHashMap<>();
+        List<BlockPos> deltaRemoves = new ArrayList<>();
+        for (BatchRecovery.WalGroup group : grouping.committed) {
+            BatchRecovery.collectOwnedDeltas(group.rows, ownedCheckpointLsn, ALLOWED::contains, deltaSets, deltaRemoves);
+        }
+        if (grouping.open != null) {
+            if (pending != null) {
+                String pendingBatch = pending.has("batch_id") ? pending.get("batch_id").getAsString() : null;
+                String pendingSession = pending.has("session_id") ? pending.get("session_id").getAsString() : null;
+                if (pendingBatch == null || !pendingBatch.equals(grouping.open.batchId)
+                        || pendingSession == null || !pendingSession.equals(grouping.open.sessionId)) {
+                    quarantineBatchWal("open WAL batch does not match pending");
+                    blockWalRecovery("批次日志与快照不一致，已隔离保留日志");
+                    return;
+                }
+            }
+            BatchRecovery.collectOwnedDeltas(grouping.open.rows, ownedCheckpointLsn, ALLOWED::contains, deltaSets, deltaRemoves);
+        } else if (pending != null) {
+            // Pending without an open group: allow merge from a matching committed group (ACK-lost case).
+            List<JsonObject> pendingRows = BatchRecovery.rowsForPending(grouping, pending);
+            if (pendingRows.isEmpty() && !grouping.committed.isEmpty()) {
+                // History-only WAL with stale pending is handled by merge identity below.
+            }
+        }
+
+        if (pending != null) {
+            List<JsonObject> pendingRows = BatchRecovery.rowsForPending(grouping, pending);
+            if (pendingRows.isEmpty() && grouping.open == null && !rows.isEmpty()) {
+                // No rows for this pending identity among multi-batch history — quarantine.
+                quarantineBatchWal("pending batch absent from WAL groups");
+                blockWalRecovery("批次日志与快照不一致，已隔离保留日志");
+                return;
+            }
+            BatchRecovery.WalMerge merge = BatchRecovery.mergeWalIntoPending(pending, pendingRows);
+            if (merge.identityMismatch) {
+                quarantineBatchWal(merge.message);
+                blockWalRecovery("批次日志与快照不一致，已隔离保留日志");
+                return;
+            }
+        }
+
+        // Validate-then-commit: apply ownership deltas only after structure + identity checks.
+        for (BlockPos p : deltaRemoves) owned.remove(p);
+        owned.putAll(deltaSets);
     }
 
     /** Apply ownership SET/REMOVE evidence from result WAL rows (post-checkpoint deltas). */
     private void applyOwnedDeltasFromWal(List<JsonObject> rows) {
-        for (JsonObject row : rows) {
-            if (!"result".equals(row.has("type") ? row.get("type").getAsString() : "")) continue;
-            if (!row.has("pos")) continue;
-            BlockPos p = pos(row.getAsJsonArray("pos"));
-            if (row.has("owned_remove") && row.get("owned_remove").getAsBoolean()) {
-                owned.remove(p);
-            } else if (row.has("owned_set")) {
-                String id = row.get("owned_set").getAsString();
-                if (ALLOWED.contains(id)) owned.put(p, id);
-            }
-        }
+        Map<BlockPos, String> sets = new LinkedHashMap<>();
+        List<BlockPos> removes = new ArrayList<>();
+        BatchRecovery.collectOwnedDeltas(rows, ownedCheckpointLsn, ALLOWED::contains, sets, removes);
+        for (BlockPos p : removes) owned.remove(p);
+        owned.putAll(sets);
     }
 
     private void quarantineBatchWal(String reason) throws IOException {
@@ -1653,6 +1746,7 @@ public final class SyncBridge {
         if(resetUndoLog) Files.writeString(log,text,StandardCharsets.UTF_8,StandardOpenOption.CREATE,StandardOpenOption.TRUNCATE_EXISTING);
         else Files.writeString(log,text,StandardCharsets.UTF_8,StandardOpenOption.CREATE,StandardOpenOption.APPEND);
         try(var channel=FileChannel.open(log,StandardOpenOption.WRITE)) { channel.force(true); }
+        perf.addUndoLogBytes(text.length());
         undoLogPending.clear(); resetUndoLog=false;
         perf.addUndoForceCall();
         perf.recordNanos(McPerfStats.UNDO_LOG, System.nanoTime() - started);
@@ -1897,6 +1991,8 @@ public final class SyncBridge {
     }
 
     private void prepareBatch(JsonObject pending) throws IOException {
+        if (walRecoveryBlocked)
+            throw new IOException("所有权日志恢复失败，禁止接受新批次");
         if (needsOwnershipRecovery())
             throw new IOException("所有权恢复未完成，拒绝覆盖未恢复批次");
         // Fail closed: batch_begin must hit disk before any world apply.
@@ -1913,17 +2009,15 @@ public final class SyncBridge {
 
     private void clearCommittedBatch() throws IOException {
         // Persist lean metadata first so a failed write cannot drop in-memory recovery state.
+        // Never rewrite the in-memory ACK batch as durable pending.
         writeState(null);
         pendingBatch = null;
         pendingRecovered = false;
     }
 
     private void saveWorldMetadata() throws IOException {
-        JsonObject keep = batch != null ? batch : pendingBatch;
-        // Metadata save is a durability boundary — persist full owned checkpoint first.
-        if (!owned.isEmpty() || ownedCheckpointLsn > 0 || Files.isRegularFile(batchWalFile()))
-            maybeOwnedCheckpoint(true);
-        writeState(keep);
+        // Lean metadata only — callers that need a full owned snapshot call maybeOwnedCheckpoint explicitly.
+        writeState(pendingBatch);
     }
 
     private JsonObject batchBeginRow(JsonObject pending) {
@@ -1955,50 +2049,117 @@ public final class SyncBridge {
 
     private void writeOwnedCheckpoint() throws IOException {
         if (stateFile == null) return;
+        if (walRecoveryBlocked)
+            throw new IOException("所有权日志恢复失败，禁止压缩检查点");
         // Always derive paths from the current stateFile (tests/rebinds may relocate it).
         ownedCheckpoint = new OwnedCheckpoint(stateFile);
         long started = System.nanoTime();
-        long nextLsn = ownedCheckpointLsn + 1;
+        // Covered boundary: last assigned WAL LSN (or prior checkpoint if no new rows).
+        long coveredLsn = Math.max(ownedCheckpointLsn, nextWalLsn - 1);
+        if (coveredLsn < 1) coveredLsn = 1;
         JsonArray entries = ownedJson();
         try {
-            ownedCheckpoint.save(nextLsn, entries);
+            ownedCheckpoint.save(coveredLsn, entries);
         } catch (IOException e) {
             // Keep prior checkpoint + WAL; do not advance LSN or truncate.
             throw e;
         }
-        ownedCheckpointLsn = nextLsn;
+        long primaryLsn = coveredLsn;
+        long backupLsn;
+        try {
+            backupLsn = OwnedCheckpoint.readLsn(ownedCheckpoint.backup);
+        } catch (IOException e) {
+            // Bak unreadable — refuse compact so backup recovery remains possible.
+            ownedCheckpointLsn = coveredLsn;
+            completedBatchesSinceCheckpoint = 0;
+            writeState(pendingBatch);
+            perf.addFullOwnedSnapshot();
+            try { perf.addOwnedCheckpointBytes(ownedCheckpoint.sizeBytes()); }
+            catch (IOException ignored) {}
+            perf.recordNanos(McPerfStats.OWNED_CHECKPOINT, System.nanoTime() - started);
+            return;
+        }
+        ownedCheckpointLsn = coveredLsn;
         completedBatchesSinceCheckpoint = 0;
-        walBytesSinceCheckpoint = 0;
-        // Compact: drop WAL for committed history; keep only in-flight pending if any.
-        if (pendingBatch == null && batch == null) clearBatchWal();
-        else rewriteInFlightWalOnly();
-        writeState(batch != null ? batch : pendingBatch);
+        // Compact only what both primary and bak cover. Missing bak ⇒ keep full WAL.
+        if (backupLsn < 0) {
+            walBytesSinceCheckpoint = Files.isRegularFile(batchWalFile()) ? Files.size(batchWalFile()) : 0;
+        } else {
+            long compactLsn = Math.min(primaryLsn, backupLsn);
+            compactWalThrough(compactLsn);
+        }
+        // Durable pending only — never resurrect ACK-waiting in-memory batch.
+        writeState(pendingBatch);
         perf.addFullOwnedSnapshot();
+        try { perf.addOwnedCheckpointBytes(ownedCheckpoint.sizeBytes()); }
+        catch (IOException ignored) {}
         perf.recordNanos(McPerfStats.OWNED_CHECKPOINT, System.nanoTime() - started);
     }
 
-    /** After checkpoint, retain only rows for the current in-flight batch_id. */
-    private void rewriteInFlightWalOnly() throws IOException {
-        JsonObject inflight = batch != null ? batch : pendingBatch;
-        if (inflight == null) { clearBatchWal(); return; }
+    /**
+     * Drop committed history with {@code lsn <= compactLsn}. Always retain the current
+     * {@code pendingBatch} group rows. Mid-file corrupt lines abort compact and keep the original WAL.
+     */
+    private void compactWalThrough(long compactLsn) throws IOException {
         Path journal = batchWalFile();
-        if (!Files.isRegularFile(journal)) return;
-        String batchId = inflight.get("batch_id").getAsString();
-        List<String> keep = new ArrayList<>();
-        for (String line : Files.readAllLines(journal, StandardCharsets.UTF_8)) {
-            if (line == null || line.isBlank()) continue;
-            try {
-                JsonObject row = JsonParser.parseString(line).getAsJsonObject();
-                if (row.has("batch_id") && batchId.equals(row.get("batch_id").getAsString()))
-                    keep.add(line);
-            } catch (RuntimeException ignored) { /* drop corrupt when compacting */ }
+        if (!Files.isRegularFile(journal)) {
+            walBytesSinceCheckpoint = 0;
+            return;
         }
+        List<String> lines = Files.readAllLines(journal, StandardCharsets.UTF_8);
+        List<JsonObject> rows;
+        try {
+            rows = BatchRecovery.parseWalLines(lines);
+        } catch (IllegalArgumentException e) {
+            blockWalRecovery("WAL 压缩时发现损坏行，已保留原文件：" + concise(e));
+            throw new IOException(status, e);
+        }
+        if (rows.isEmpty()) {
+            clearBatchWal();
+            walBytesSinceCheckpoint = 0;
+            return;
+        }
+        BatchRecovery.WalGrouping grouping = BatchRecovery.groupWalTransactions(rows);
+        if (!grouping.ok()) {
+            blockWalRecovery("WAL 压缩时结构异常，已保留原文件：" + grouping.error);
+            throw new IOException(status);
+        }
+        String pendingId = pendingBatch != null && pendingBatch.has("batch_id")
+                ? pendingBatch.get("batch_id").getAsString() : null;
+        List<JsonObject> keepRows = new ArrayList<>();
+        for (BatchRecovery.WalGroup group : grouping.committed) {
+            for (JsonObject row : group.rows) {
+                long lsn = row.has("lsn") ? row.get("lsn").getAsLong() : Long.MAX_VALUE;
+                if (lsn > compactLsn) keepRows.add(row);
+            }
+        }
+        if (grouping.open != null) {
+            // Always retain open / pending group regardless of LSN.
+            keepRows.addAll(grouping.open.rows);
+        } else if (pendingId != null) {
+            for (BatchRecovery.WalGroup group : grouping.committed) {
+                if (pendingId.equals(group.batchId)) {
+                    // Already filtered by LSN above; if fully covered, pending should have been cleared.
+                    break;
+                }
+            }
+        }
+        if (keepRows.isEmpty()) {
+            clearBatchWal();
+            walBytesSinceCheckpoint = 0;
+            perf.addBatchWalCompactBytes(0);
+            return;
+        }
+        StringBuilder text = new StringBuilder();
+        for (JsonObject row : keepRows) text.append(row).append('\n');
+        byte[] bytes = text.toString().getBytes(StandardCharsets.UTF_8);
         Path temp = journal.resolveSibling(journal.getFileName().toString() + ".tmp");
-        Files.writeString(temp, keep.isEmpty() ? "" : String.join("\n", keep) + (keep.isEmpty() ? "" : "\n"),
-                StandardCharsets.UTF_8, StandardOpenOption.CREATE, StandardOpenOption.TRUNCATE_EXISTING);
+        Files.write(temp, bytes, StandardOpenOption.CREATE, StandardOpenOption.TRUNCATE_EXISTING);
+        try (var channel = FileChannel.open(temp, StandardOpenOption.WRITE)) { channel.force(true); }
         try { Files.move(temp, journal, StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING); }
         catch (AtomicMoveNotSupportedException e) { Files.move(temp, journal, StandardCopyOption.REPLACE_EXISTING); }
-        walBytesSinceCheckpoint = Files.isRegularFile(journal) ? Files.size(journal) : 0;
+        walBytesSinceCheckpoint = bytes.length;
+        perf.addBatchWalCompactBytes(bytes.length);
     }
 
     private void persistUndoNoticeDelta() throws IOException {
@@ -2019,6 +2180,8 @@ public final class SyncBridge {
         try (var channel = FileChannel.open(temp, StandardOpenOption.WRITE)) { channel.force(true); }
         try { Files.move(temp, journal, StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING); }
         catch (AtomicMoveNotSupportedException e) { Files.move(temp, journal, StandardCopyOption.REPLACE_EXISTING); }
+        try { perf.addUndoNoticeBytes(Files.size(journal)); }
+        catch (IOException ignored) { perf.addUndoNoticeBytes(undoNotice.toString().length()); }
         undoNoticePersistedCount = positions.size();
         undoNoticeDirty = 0;
     }
