@@ -162,22 +162,27 @@ class PayloadUploads:
         index = data["index"]
         text = data["text"]
         if (
-            not isinstance(identity[1], str)
+            not isinstance(identity[0], str)
+            or not isinstance(identity[1], str)
             or not 1 <= len(identity[1]) <= 80
             or type(index) is not int
             or index < 0
             or not isinstance(text, str)
         ):
             raise ValueError("Invalid payload segment")
-        # Undo must belong to the live binding; bind may stage a new session.
-        if kind == "undo":
-            self.engine.check(identity[0])
         with self.lock:
+            # C-14: undo binding check under payloads.lock; engine.lock nests inside.
+            if kind == "undo":
+                with self.engine.lock:
+                    self.engine.check(identity[0])
             if self.identity and time.monotonic() - self.last_activity > PAYLOAD_TTL_SECONDS:
                 self._clear_staging()
             if identity != self.identity:
                 if index != 0:
                     raise Conflict("Payload upload restarted; resend from segment zero")
+                # C-07: do not silently discard another session's in-flight staging.
+                if self.identity is not None:
+                    raise Conflict("another upload in progress")
                 self._reset(identity)
             self.last_activity = time.monotonic()
             fingerprint = hashlib.sha256(text.encode("utf-8")).hexdigest()

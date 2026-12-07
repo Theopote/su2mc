@@ -347,6 +347,29 @@ class PayloadUploadTests(unittest.TestCase):
             })
         self.assertIn("segment zero", str(raised.exception).lower())
 
+    def test_other_session_part0_does_not_clobber_staging(self):
+        """C-07: foreign part(0) must Conflict instead of silent _reset."""
+        text = json.dumps(owned_entries(2), separators=(",", ":"))
+        self.payloads.part({
+            "session_id": "s1", "request_id": "keep", "kind": "bind", "index": 0, "text": text[:10],
+        })
+        with self.assertRaises(Conflict) as raised:
+            self.payloads.part({
+                "session_id": "s2", "request_id": "intruder", "kind": "bind", "index": 0, "text": text,
+            })
+        self.assertIn("another upload", str(raised.exception).lower())
+        # Original staging still accepts its next segment.
+        self.payloads.part({
+            "session_id": "s1", "request_id": "keep", "kind": "bind", "index": 1, "text": text[10:],
+        })
+
+    def test_part_rejects_non_string_session_id(self):
+        """C-13: non-str session_id must fail validation before staging."""
+        with self.assertRaises(ValueError):
+            self.payloads.part({
+                "session_id": 123, "request_id": "r1", "kind": "bind", "index": 0, "text": "[]",
+            })
+
 
 if __name__ == "__main__":
     unittest.main()

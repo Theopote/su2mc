@@ -81,16 +81,26 @@ def write_snapshot(path: Path, value: dict, preserve_backup: bool = False) -> di
     backup_bytes = 0
     backup_ms = 0.0
     # Only promote current primary → bak when it is known-good (not recovery).
+    # C-05: parse primary first so a corrupt primary cannot overwrite a healthy bak.
     if path.exists() and not preserve_backup:
         backup_started = time.perf_counter()
-        backup_temporary = backup.with_suffix(backup.suffix + ".tmp")
-        with path.open("rb") as source, backup_temporary.open("wb") as target:
-            shutil.copyfileobj(source, target)
-            target.flush()
-            os.fsync(target.fileno())
-        backup_bytes = path.stat().st_size
-        replace_snapshot_file(backup_temporary, backup)
-        backup_ms = (time.perf_counter() - backup_started) * 1000.0
+        try:
+            load_snapshot(path)
+        except (OSError, ValueError, TypeError, json.JSONDecodeError) as error:
+            logging.warning(
+                "Skipping bak promote for %s; primary failed validation: %s",
+                path,
+                error,
+            )
+        else:
+            backup_temporary = backup.with_suffix(backup.suffix + ".tmp")
+            with path.open("rb") as source, backup_temporary.open("wb") as target:
+                shutil.copyfileobj(source, target)
+                target.flush()
+                os.fsync(target.fileno())
+            backup_bytes = path.stat().st_size
+            replace_snapshot_file(backup_temporary, backup)
+            backup_ms = (time.perf_counter() - backup_started) * 1000.0
 
     replace_snapshot_file(temporary, path)
     _fsync_directory(path)
@@ -138,6 +148,9 @@ def _validate_record_fields(record: dict):
             raise PersistenceError("batch_ack requires batch_id")
         if not isinstance(record.get("results"), list):
             raise PersistenceError("batch_ack requires results list")
+        # C-09: require session_id so replay session gates cannot be bypassed.
+        if "session_id" not in record:
+            raise PersistenceError("batch_ack requires session_id")
     elif kind == "undo_applied":
         if not isinstance(record.get("undo_id"), str) or not record["undo_id"]:
             raise PersistenceError("undo_applied requires undo_id")
@@ -253,6 +266,16 @@ class Persistence:
                 if strict:
                     raise PersistenceError(f"WAL invalid record at offset {offset}")
                 return records, offset, True
+            try:
+                lsn = int(record["lsn"])
+            except (TypeError, ValueError) as error:
+                if strict:
+                    raise PersistenceError(f"WAL invalid LSN at offset {offset}") from error
+                return records, offset, True
+            # C-02: checkpoint-covered rows are obsolete — skip without checksum/field checks.
+            if lsn <= after_lsn:
+                offset = line_end
+                continue
             checksum = record.get("checksum")
             body = {key: value for key, value in record.items() if key != "checksum"}
             if checksum != record_checksum(body):
@@ -271,10 +294,6 @@ class Persistence:
                 if at_eof:
                     return records, offset, True
                 raise
-            lsn = int(record["lsn"])
-            if lsn <= after_lsn:
-                offset = line_end
-                continue
             if lsn in seen_lsn:
                 prev = seen_lsn[lsn]
                 if business_fingerprint(prev) != business_fingerprint(record):
@@ -295,11 +314,16 @@ class Persistence:
             offset = line_end
         return records, offset, False
 
+    def clear_append_block(self):
+        """C-06: clear append lock after a successful repair/rebind path."""
+        self.append_blocked = False
+
     def repair_wal_tail(self):
         """Truncate incomplete trailing record; refuse mid-file / complete-record corruption."""
         if not self.wal_path or not self.wal_path.exists():
             self.valid_end_offset = 0
             self.next_lsn = max(self.next_lsn, self.checkpoint_lsn + 1)
+            self.append_blocked = False
             return
         scan_started = time.perf_counter()
         raw = self.wal_path.read_bytes()
@@ -307,9 +331,11 @@ class Persistence:
         if not raw:
             self.valid_end_offset = 0
             self.next_lsn = max(self.next_lsn, self.checkpoint_lsn + 1)
+            self.append_blocked = False
             return
+        # Scan with checkpoint floor so covered corrupt rows do not hard-fail (C-02).
         records, valid_end, torn = self._scan_records(
-            raw, after_lsn=0, strict=True, allow_any_start=True
+            raw, after_lsn=self.checkpoint_lsn, strict=True, allow_any_start=True
         )
         size = len(raw)
         if size > valid_end:
@@ -331,6 +357,8 @@ class Persistence:
         if records:
             last = max(last, int(records[-1]["lsn"]))
         self.next_lsn = last + 1
+        # Successful repair means length/LSN are consistent again (C-06).
+        self.append_blocked = False
 
     def load_snapshot(self) -> dict:
         if not self.state_path:
@@ -378,10 +406,14 @@ class Persistence:
             raise
         stamped = int(value.get("checkpoint_lsn", self.checkpoint_lsn) or 0)
         self._cached_primary_lsn = stamped
-        if not preserve_backup and previous_primary is not None:
-            # Primary→bak promotion: new bak carries the prior primary LSN.
+        if (
+            not preserve_backup
+            and previous_primary is not None
+            and int(stats.get("backup_bytes", 0) or 0) > 0
+        ):
+            # Primary→bak promotion actually ran: new bak carries the prior primary LSN.
             self._cached_bak_lsn = previous_primary
-        # When bak LSN is unknown, leave None — compact_wal will read disk once.
+        # When bak LSN is unknown / promote skipped (C-05), leave cache unchanged.
         self._record_snapshot_stats(stats)
         return stats
 

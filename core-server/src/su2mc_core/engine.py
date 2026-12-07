@@ -548,7 +548,7 @@ class Engine:
                 shutil.copy2(primary, backup_path)
             except OSError as backup_error:
                 logging.error("Cannot back up invalid core state %s: %s", primary, backup_error)
-        primary = bak.with_name("core-state.json") if bak and bak.name.endswith(".bak") else self.state_path
+        # C-12: keep the real primary path (do not hardcode core-state.json).
         if bak and bak.exists():
             try:
                 # Load bak + replay WAL from bak checkpoint_lsn before writing primary.
@@ -772,6 +772,12 @@ class Engine:
         self.store.replay_transactions(self.checkpoint_lsn, handler, seen=self._wal_seen)
 
     def _apply_batch_issued_transaction(self, record):
+        # C-04: never silently drop a different in-flight batch during WAL replay.
+        if self.inflight and self.inflight["batch_id"] != record["batch_id"]:
+            raise PersistenceError(
+                f"WAL batch_issued {record['batch_id']} while inflight "
+                f"{self.inflight['batch_id']} is still open; recovery refused"
+            )
         operations = record["operations"]
         batch = {
             "type": "batch",
@@ -983,13 +989,18 @@ class Engine:
                 self.acknowledged = states
                 self.conflicts.clear()
                 self.blocked.clear()
-                # Generation is part of the bind mutation; checkpoint after it advances.
-                self.bind_generation += 1
+                # C-03: advance generation only after durable checkpoint succeeds.
+                previous_generation = self.bind_generation
+                self.bind_generation = previous_generation + 1
                 self.requeue()
                 if recovering:
                     self._reset_runtime_after_recovery()
                 else:
-                    self._durable_checkpoint(promote_bak=True)
+                    try:
+                        self._durable_checkpoint(promote_bak=True)
+                    except Exception:
+                        self.bind_generation = previous_generation
+                        raise
                 return self.status()
             if self.computing.locked() or (self.scene_job and self.scene_job["state"] == "computing"):
                 raise Conflict("Scene computing; retry binding shortly")
@@ -1024,12 +1035,17 @@ class Engine:
             self.color_matches, self.color_count = [], 0
             self.exclude = ()
             self._wal_seen.clear()
-            # Generation is part of the bind mutation; checkpoint after it advances.
-            self.bind_generation += 1
+            # C-03: advance generation only after durable checkpoint succeeds.
+            previous_generation = self.bind_generation
+            self.bind_generation = previous_generation + 1
             if recovering:
                 self._reset_runtime_after_recovery()
             else:
-                self._durable_checkpoint(promote_bak=True)
+                try:
+                    self._durable_checkpoint(promote_bak=True)
+                except Exception:
+                    self.bind_generation = previous_generation
+                    raise
             return self.status()
 
     def check(self, session):
@@ -1294,7 +1310,9 @@ class Engine:
                 self.exclude = exclude
                 self.color_matches = [matches[color] for color in sorted(
                     matches, key=lambda key: (0, key) if isinstance(key, str) else (1, key))[:32]]
-                self.revision += 1
+                previous_revision = self.revision
+                self.revision = previous_revision + 1
+                previous_inflight = self.inflight
                 if self.inflight:
                     self.retired[self.inflight["batch_id"]] = self.inflight
                     self._trim_retired()
@@ -1307,6 +1325,7 @@ class Engine:
                 requeue_started = time.perf_counter()
                 self.requeue()
                 requeue_ms = (time.perf_counter() - requeue_started) * 1000.0
+                previous_last_request = self.last_request
                 self.last_request = (data["request_id"], fingerprint)
                 self.metrics["mesh_uploads"] += len(uploads)
                 self.metrics["recomputed_instances"] += recomputed
@@ -1363,7 +1382,16 @@ class Engine:
                     self.metrics.get("material_cache_misses", 0)
                 ) - material_misses_before
                 storage_started = time.perf_counter()
-                self._durable_checkpoint(promote_bak=True)
+                try:
+                    # C-03: revision only sticks if the checkpoint lands.
+                    self._durable_checkpoint(promote_bak=True)
+                except Exception:
+                    self.revision = previous_revision
+                    self.last_request = previous_last_request
+                    if previous_inflight is not None:
+                        self.retired.pop(previous_inflight["batch_id"], None)
+                        self.inflight = previous_inflight
+                    raise
                 scene_storage_ms = (time.perf_counter() - storage_started) * 1000.0
                 self.metrics["scene_storage_ms"] = round(
                     self.metrics.get("scene_storage_ms", 0.0) + scene_storage_ms, 3
@@ -1708,4 +1736,6 @@ class Engine:
                     "exclude": list(self.exclude), "color_count": self.color_count,
                     "color_matches": self.color_matches, "migration_warning": self.last_migration_warning,
                     "revoke_epoch": self.revoke_epoch, "bind_generation": self.bind_generation,
-                    "recovery_error": self.recovery_error}
+                    "recovery_error": self.recovery_error,
+                    # C-06: surface WAL append lock so operators can see half-stuck dispatch.
+                    "wal_append_blocked": bool(getattr(self.store, "append_blocked", False))}

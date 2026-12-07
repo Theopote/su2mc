@@ -242,6 +242,60 @@ class WalPersistenceTests(unittest.TestCase):
         with self.assertRaises(PersistenceError):
             self.store.append_transaction(_issued("blocked"))
 
+    def test_checkpoint_covered_corrupt_record_is_skipped(self):
+        """C-02: LSN <= checkpoint must not hard-fail scan/repair."""
+        from su2mc_core.persistence import record_checksum
+
+        good = self.store.append_transaction(_issued("a"))
+        self.store.checkpoint_lsn = good["lsn"]
+        bad = {
+            "lsn": good["lsn"],
+            "type": "batch_issued",
+            "batch_id": "stale",
+            "session_id": "s",
+            "revision": 1,
+            "operations": [],
+            "checksum": "deadbeef",
+        }
+        with self.store.wal_path.open("ab") as stream:
+            stream.write((json.dumps(bad) + "\n").encode("utf-8"))
+        above = {
+            "lsn": good["lsn"] + 1,
+            "type": "batch_issued",
+            "batch_id": "b",
+            "session_id": "s",
+            "revision": 1,
+            "operations": [],
+        }
+        above["checksum"] = record_checksum(above)
+        with self.store.wal_path.open("ab") as stream:
+            stream.write((json.dumps(above) + "\n").encode("utf-8"))
+        rows = list(self.store.read_transactions(after_lsn=good["lsn"]))
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0]["batch_id"], "b")
+        self.store.repair_wal_tail()
+        self.assertFalse(self.store.append_blocked)
+
+    def test_write_snapshot_skips_bak_promote_when_primary_corrupt(self):
+        """C-05: corrupt primary must not overwrite a healthy bak."""
+        bak = self.state.with_name(self.state.name + ".bak")
+        write_snapshot(self.state, {"format": 1, "revision": 1, "checkpoint_lsn": 1})
+        write_snapshot(self.state, {"format": 1, "revision": 2, "checkpoint_lsn": 2})
+        healthy_bak = bak.read_text("utf-8")
+        self.state.write_text("{not-json", encoding="utf-8")
+        stats = write_snapshot(self.state, {"format": 1, "revision": 3, "checkpoint_lsn": 3})
+        self.assertEqual(stats["backup_bytes"], 0)
+        self.assertEqual(bak.read_text("utf-8"), healthy_bak)
+        self.assertEqual(load_snapshot(self.state)["revision"], 3)
+
+    def test_successful_repair_clears_append_block(self):
+        """C-06: repair_wal_tail clears append_blocked after consistency is restored."""
+        self.store.append_transaction(_issued("keep"))
+        self.store.append_blocked = True
+        self.store.repair_wal_tail()
+        self.assertFalse(self.store.append_blocked)
+        self.store.append_transaction(_issued("again"))
+
     def test_lsn_gap_raises(self):
         self.store.append_transaction(_issued("a"))
         with self.store.wal_path.open("ab") as stream:
