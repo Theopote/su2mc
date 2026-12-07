@@ -42,7 +42,13 @@ public final class PanelGameTest implements FabricClientGameTest {
     }
     private static void saveMeta(com.su2mc.SyncBridge bridge) {
         try {
-            var save=com.su2mc.SyncBridge.class.getDeclaredMethod("saveWorldMetadata"); save.setAccessible(true); save.invoke(bridge);
+            // Lean metadata no longer embeds owned — force an owned checkpoint before writing state.
+            var forceCp=com.su2mc.SyncBridge.class.getDeclaredMethod("maybeOwnedCheckpoint",boolean.class);
+            forceCp.setAccessible(true);
+            forceCp.invoke(bridge,true);
+            var save=com.su2mc.SyncBridge.class.getDeclaredMethod("saveWorldMetadata");
+            save.setAccessible(true);
+            save.invoke(bridge);
         } catch(ReflectiveOperationException e) { throw new RuntimeException(e); }
     }
     private static void checkpoint(com.su2mc.SyncBridge bridge,com.google.gson.JsonObject pending) {
