@@ -50,6 +50,8 @@ jobs:
   game-test:
     # Parallel with core/package. Fail fast: 5m step / 8m job. Capture diagnostics on hang.
     # World-load mixin allows 2700 ticks (~2+ min on laggy runners); leave room for the suite.
+    # smoke.gradle disables fabric.client.gametest network synchronizer — lockstep can hang
+    # world create on CI (level stays null on LevelLoadingScreen until Timeout loading world).
     runs-on: ubuntu-latest
     timeout-minutes: 8
     steps:

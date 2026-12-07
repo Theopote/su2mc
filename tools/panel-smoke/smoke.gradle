@@ -13,6 +13,10 @@ allprojects {
                 source p.sourceSets.panelSmoke
                 runDir '../.su2mc/panel-gametest'
                 vmArg '-Dfabric.client.gametest=true'
+                // CI/single-core runners can hang forever on world create with the packet lockstep
+                // synchronizer (level stays null on LevelLoadingScreen). Fabric documents this flag
+                // for GitHub Actions; FAPI itself disables it by default on newer branches.
+                vmArg '-Dfabric.client.gametest.disableNetworkSynchronizer=true'
             }
             p.loom.runs.create('panelSmoke') {
                 client()
