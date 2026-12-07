@@ -605,13 +605,13 @@ public final class PanelGameTest implements FabricClientGameTest {
                     var applyMb=com.su2mc.SyncBridge.class.getDeclaredMethod("applyTick"); applyMb.setAccessible(true);
                     var ackMb=com.su2mc.SyncBridge.class.getDeclaredField("ack"); ackMb.setAccessible(true);
                     java.util.function.Function<net.minecraft.util.math.BlockPos,com.google.gson.JsonObject> oneOpBatch=(p)->{
-                        var op=new com.google.gson.JsonObject();
+                        var mbOp=new com.google.gson.JsonObject();
                         var coords=new com.google.gson.JsonArray(); coords.add(p.getX()); coords.add(p.getY()); coords.add(p.getZ());
-                        op.add("pos",coords); op.addProperty("op","set"); op.addProperty("block","minecraft:light_blue_concrete");
+                        mbOp.add("pos",coords); mbOp.addProperty("op","set"); mbOp.addProperty("block","minecraft:light_blue_concrete");
                         var batch=new com.google.gson.JsonObject();
                         batch.addProperty("type","batch"); batch.addProperty("session_id","mb-session");
                         batch.addProperty("batch_id","mb-"+p.getX()); batch.addProperty("revision",1);
-                        var ops=new com.google.gson.JsonArray(); ops.add(op); batch.add("operations",ops);
+                        var ops=new com.google.gson.JsonArray(); ops.add(mbOp); batch.add("operations",ops);
                         return batch;
                     };
                     check((boolean)acceptMb.invoke(mbBridge,oneOpBatch.apply(aPos)),"batch A accept failed");
