@@ -805,47 +805,49 @@ public final class PanelGameTest implements FabricClientGameTest {
                     applyMb.invoke(commitBridge);
                     long commitsAfterAppended=Files.readAllLines(worldWal).stream().filter(l->l.contains("\"type\":\"batch_commit\"")).count();
                     check(commitsAfterAppended==commitsBefore,"COMMIT was re-appended from APPENDED phase");
-                    // Phase 2.3c entry T01: same-coordinate order (isolated checkpoint+WAL each case).
+                    // Phase 2.3c entry T01: same-coordinate order via BatchRecovery (no prepareWorld side effects).
                     var samePos=pos.add(29,1,0);
-                    level.setBlockState(samePos,net.minecraft.block.Blocks.AIR.getDefaultState(),3);
-                    java.util.function.Consumer<String> resetSameOwned=payload->{
-                        try {
-                            Files.writeString(worldOwned,payload);
-                            Files.writeString(worldOwnedBak,payload);
-                            var lean=com.google.gson.JsonParser.parseString(Files.readString(worldState)).getAsJsonObject();
-                            lean.addProperty("owned_checkpoint_lsn",500);
-                            lean.remove("pending"); lean.remove("pending_recovered");
-                            lean.remove("wal_recovery_blocked"); lean.remove("wal_recovery_error"); lean.remove("wal_quarantine_path");
-                            lean.remove("commit_durable"); lean.remove("commit_appended");
-                            Files.writeString(worldState,new com.google.gson.GsonBuilder().disableHtmlEscaping().create().toJson(lean));
-                        } catch(Exception e) { throw new RuntimeException(e); }
-                    };
-                    String emptyOwned500="{\"lsn\":500,\"owned\":[]}";
                     String sameCoord=samePos.getX()+","+samePos.getY()+","+samePos.getZ();
+                    java.util.function.Function<String,java.util.Map<net.minecraft.util.math.BlockPos,String>> replayOwned=walText->{
+                        var rows=com.su2mc.BatchRecovery.parseWalLines(java.util.Arrays.asList(walText.split("\n",-1)));
+                        var grouping=com.su2mc.BatchRecovery.groupWalTransactions(rows);
+                        check(grouping.ok(),"same-coord WAL grouping failed: "+grouping.error);
+                        for(var g:grouping.committed) {
+                            String v=com.su2mc.BatchRecovery.validateWalGroup(g);
+                            check(v==null,"same-coord WAL validate failed: "+v);
+                        }
+                        var sets=new java.util.LinkedHashMap<net.minecraft.util.math.BlockPos,String>();
+                        var removes=new java.util.ArrayList<net.minecraft.util.math.BlockPos>();
+                        com.su2mc.BatchRecovery.collectOwnedDeltasInWalOrder(rows,500L,id->true,sets,removes);
+                        var owned=new java.util.LinkedHashMap<net.minecraft.util.math.BlockPos,String>();
+                        for(var p:removes) owned.remove(p);
+                        owned.putAll(sets);
+                        return owned;
+                    };
                     String setRemoveWal=
                             "{\"type\":\"batch_begin\",\"batch_id\":\"same-a\",\"session_id\":\"mb-session\",\"revision\":1,\"operations\":["
                             +"{\"pos\":["+sameCoord+"],\"op\":\"set\",\"block\":\"minecraft:red_concrete\"}],\"lsn\":501}\n"
                             +"{\"type\":\"result\",\"batch_id\":\"same-a\",\"session_id\":\"mb-session\",\"index\":0,\"state\":\"APPLIED\",\"result\":\"ok\",\"owned_set\":\"minecraft:red_concrete\",\"pos\":["+sameCoord+"],\"lsn\":502}\n"
                             +"{\"type\":\"batch_commit\",\"batch_id\":\"same-a\",\"session_id\":\"mb-session\",\"revision\":1,\"lsn\":503}\n"
                             +"{\"type\":\"owned_delta\",\"cause\":\"undo\",\"owned_remove\":true,\"pos\":["+sameCoord+"],\"lsn\":504}\n";
-                    resetSameOwned.accept(emptyOwned500);
-                    Files.writeString(worldWal,setRemoveWal);
-                    var reloadSame=new com.su2mc.SyncBridge();
-                    prepare.invoke(reloadSame,server,playerId);
-                    @SuppressWarnings("unchecked")
-                    var ownedSame=(java.util.Map<net.minecraft.util.math.BlockPos,String>)ownedReloadAb.get(reloadSame);
-                    check(!ownedSame.containsKey(samePos),"SET→REMOVE same-coord incorrectly re-owned");
+                    check(!replayOwned.apply(setRemoveWal).containsKey(samePos),"SET→REMOVE same-coord incorrectly re-owned");
+                    // Contrast: type-ordered collect (deltas first) wrongly re-owns — proves LSN order matters.
+                    {
+                        var rows=com.su2mc.BatchRecovery.parseWalLines(java.util.Arrays.asList(setRemoveWal.split("\n",-1)));
+                        var grouping=com.su2mc.BatchRecovery.groupWalTransactions(rows);
+                        var sets=new java.util.LinkedHashMap<net.minecraft.util.math.BlockPos,String>();
+                        var removes=new java.util.ArrayList<net.minecraft.util.math.BlockPos>();
+                        com.su2mc.BatchRecovery.collectOwnedDeltas(grouping.ownershipDeltas,500L,id->true,sets,removes);
+                        for(var g:grouping.committed)
+                            com.su2mc.BatchRecovery.collectOwnedDeltas(g.rows,500L,id->true,sets,removes);
+                        check(sets.containsKey(samePos),"type-ordered baseline no longer re-owns (test assumption broken)");
+                    }
                     String setRemoveSetWal=setRemoveWal
                             +"{\"type\":\"batch_begin\",\"batch_id\":\"same-b\",\"session_id\":\"mb-session\",\"revision\":1,\"operations\":["
                             +"{\"pos\":["+sameCoord+"],\"op\":\"set\",\"block\":\"minecraft:lime_concrete\"}],\"lsn\":505}\n"
                             +"{\"type\":\"result\",\"batch_id\":\"same-b\",\"session_id\":\"mb-session\",\"index\":0,\"state\":\"APPLIED\",\"result\":\"ok\",\"owned_set\":\"minecraft:lime_concrete\",\"pos\":["+sameCoord+"],\"lsn\":506}\n"
                             +"{\"type\":\"batch_commit\",\"batch_id\":\"same-b\",\"session_id\":\"mb-session\",\"revision\":1,\"lsn\":507}\n";
-                    resetSameOwned.accept(emptyOwned500);
-                    Files.writeString(worldWal,setRemoveSetWal);
-                    var reloadSame2=new com.su2mc.SyncBridge();
-                    prepare.invoke(reloadSame2,server,playerId);
-                    @SuppressWarnings("unchecked")
-                    var ownedSame2=(java.util.Map<net.minecraft.util.math.BlockPos,String>)ownedReloadAb.get(reloadSame2);
+                    var ownedSame2=replayOwned.apply(setRemoveSetWal);
                     check(ownedSame2.containsKey(samePos) && "minecraft:lime_concrete".equals(ownedSame2.get(samePos)),
                             "SET→REMOVE→SET same-coord did not keep last SET");
                     // T02: compact must preserve LSN order (undo between batches stays interleaved).
