@@ -719,7 +719,13 @@ public final class PanelGameTest implements FabricClientGameTest {
                     var recoverTickC=com.su2mc.SyncBridge.class.getDeclaredMethod("recoverOwnershipTick"); recoverTickC.setAccessible(true);
                     for(int i=0;i<64 && pendingReloadC.get(reloadC)!=null;i++) recoverTickC.invoke(reloadC);
                     check(pendingReloadC.get(reloadC)==null,"recovered C pending was not sealed/cleared");
-                    check(Files.readString(worldWal).contains("\"type\":\"batch_recovered\""),"batch_recovered seal missing");
+                    // sealRecoveredBatch then force-checkpoint may compact the sealed WAL away entirely.
+                    if (Files.isRegularFile(worldWal)) {
+                        check(Files.readString(worldWal).contains("\"type\":\"batch_recovered\""),
+                                "batch_recovered seal missing");
+                    } else {
+                        check(Files.isRegularFile(worldOwned),"owned checkpoint missing after sealed WAL compact");
+                    }
                     var dPos=pos.add(26,1,0);
                     level.setBlockState(dPos,net.minecraft.block.Blocks.AIR.getDefaultState(),3);
                     check((boolean)acceptMb.invoke(reloadC,oneOpBatch.apply(dPos)),"batch D accept after C seal failed");
@@ -730,9 +736,11 @@ public final class PanelGameTest implements FabricClientGameTest {
                     @SuppressWarnings("unchecked")
                     var ownedCD=(java.util.Map<net.minecraft.util.math.BlockPos,String>)ownedReloadAb.get(reloadCD);
                     check(ownedCD.containsKey(cPos1) && ownedCD.containsKey(dPos),"C+D owned incomplete after restart");
-                    check(com.su2mc.BatchRecovery.groupWalTransactions(
-                            com.su2mc.BatchRecovery.parseWalLines(Files.readAllLines(worldWal))).ok(),
-                            "WAL structure illegal after C seal + D");
+                    if (Files.isRegularFile(worldWal)) {
+                        check(com.su2mc.BatchRecovery.groupWalTransactions(
+                                com.su2mc.BatchRecovery.parseWalLines(Files.readAllLines(worldWal))).ok(),
+                                "WAL structure illegal after C seal + D");
+                    }
                     // Phase 2.3b.2 T01: bak LSN=100, corrupt primary claiming higher LSN, WAL must replay 101+.
                     var ePos=pos.add(27,1,0);
                     level.setBlockState(ePos,net.minecraft.block.Blocks.AIR.getDefaultState(),3);
@@ -805,7 +813,15 @@ public final class PanelGameTest implements FabricClientGameTest {
                     check((boolean)acceptMb.invoke(commitBridge,oneOpBatch.apply(commitPos)),"commit-idempotency accept failed");
                     pumpApplyUntilAck(commitBridge, server, fAck, 64);
                     check(fAck.get(commitBridge)!=null,"commit-idempotency batch did not ACK");
-                    long commitsBefore=Files.readAllLines(worldWal).stream().filter(l->l.contains("\"type\":\"batch_commit\"")).count();
+                    // Force-checkpoint after ACK may compact the WAL away; treat missing file as 0 commits.
+                    java.util.function.ToLongFunction<Path> countCommits=p->{
+                        try {
+                            return Files.isRegularFile(p)
+                                    ? Files.readAllLines(p).stream().filter(l->l.contains("\"type\":\"batch_commit\"")).count()
+                                    : 0L;
+                        } catch(java.io.IOException e) { throw new RuntimeException(e); }
+                    };
+                    long commitsBefore=countCommits.applyAsLong(worldWal);
                     fAck.set(commitBridge,null);
                     fCommitPhase.set(commitBridge,phaseDurable);
                     fCommitMeta.setBoolean(commitBridge,false);
@@ -816,14 +832,14 @@ public final class PanelGameTest implements FabricClientGameTest {
                     }
                     fPending.set(commitBridge,doneBatch);
                     pumpApply(commitBridge, server, 1);
-                    long commitsAfter=Files.readAllLines(worldWal).stream().filter(l->l.contains("\"type\":\"batch_commit\"")).count();
+                    long commitsAfter=countCommits.applyAsLong(worldWal);
                     check(commitsAfter==commitsBefore,"COMMIT was re-appended after COMMIT_DURABLE");
                     // T04: APPENDED without DURABLE must not re-append on retry.
                     fCommitPhase.set(commitBridge,phaseAppended);
                     fCommitMeta.setBoolean(commitBridge,false);
                     fAck.set(commitBridge,null);
                     pumpApply(commitBridge, server, 2);
-                    long commitsAfterAppended=Files.readAllLines(worldWal).stream().filter(l->l.contains("\"type\":\"batch_commit\"")).count();
+                    long commitsAfterAppended=countCommits.applyAsLong(worldWal);
                     check(commitsAfterAppended==commitsBefore,"COMMIT was re-appended from APPENDED phase");
                     // Phase 2.3c entry T01: same-coordinate order via BatchRecovery (no prepareWorld side effects).
                     var samePos=pos.add(29,1,0);
