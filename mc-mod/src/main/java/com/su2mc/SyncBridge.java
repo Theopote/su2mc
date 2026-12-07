@@ -2633,10 +2633,11 @@ public final class SyncBridge {
     /** One-shot retry on keep-alive drops (ClosedChannel / Connection reset) before surfacing failure. */
     private JsonObject sendHttp(URI uri, String requestToken, JsonObject body, int timeoutSec, boolean allowRetry) throws Exception {
         try {
+            // Do not set Connection: close — Java HttpClient treats it as a restricted header
+            // and fails every request ("restricted header name: Connection").
             HttpRequest.Builder b = HttpRequest.newBuilder(uri)
                     .timeout(Duration.ofSeconds(timeoutSec))
-                    .header("Authorization", "Bearer "+requestToken)
-                    .header("Connection", "close");
+                    .header("Authorization", "Bearer "+requestToken);
             if(body!=null) b.header("Content-Type","application/json").POST(HttpRequest.BodyPublishers.ofString(body.toString()));
             else b.GET();
             HttpResponse<String> response = http.send(b.build(), HttpResponse.BodyHandlers.ofString());
