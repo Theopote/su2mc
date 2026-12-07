@@ -26,3 +26,4 @@ mc-mod/run/
 .su2mc/
 *.log
 /mc-mod/.tmp-gradle-home/
+/.gradle-jdk25/
