@@ -75,7 +75,7 @@ final class McPerfBaseline {
         }
 
         // Latest numbers land in the active phase doc; do not clobber historical phase23a/b narratives.
-        writeReport(rows, "phase23c3-checkpoint-async-perf.md");
+        writeReport(rows, "phase23c3-wrapup-perf.md");
     }
 
     /**
@@ -83,6 +83,16 @@ final class McPerfBaseline {
      * (not inside a nested runOnServer Fast Drain loop).
      */
     static JsonObject runRealTickSample(ClientGameTestContext c, TestSingleplayerContext world, BlockPos origin, int count)
+            throws Exception {
+        return runRealTickSample(c, world, origin, count, "RT_1k_real_tick");
+    }
+
+    /**
+     * @param reportKey key in {@code mc-baseline-latest.json} / docs; {@code null} skips merge
+     *                  (used by group-contrast so it does not clobber {@code RT_1k_real_tick}).
+     */
+    static JsonObject runRealTickSample(
+            ClientGameTestContext c, TestSingleplayerContext world, BlockPos origin, int count, String reportKey)
             throws Exception {
         Path dir = Files.createTempDirectory("su2mc-mcperf-RT-");
         List<BlockPos> positions = grid(origin, count);
@@ -177,16 +187,49 @@ final class McPerfBaseline {
             } catch (Exception e) { throw new RuntimeException(e); }
         });
         JsonObject snap = snapHolder[0];
-        Path repoRoot = findRepoRoot();
-        Path latest = repoRoot.resolve(".su2mc").resolve("mc-baseline-latest.json");
-        JsonObject report = new JsonObject();
-        if (Files.isRegularFile(latest)) {
-            report = com.google.gson.JsonParser.parseString(Files.readString(latest)).getAsJsonObject();
+        if (reportKey != null && !reportKey.isBlank()) {
+            Path repoRoot = findRepoRoot();
+            Path latest = repoRoot.resolve(".su2mc").resolve("mc-baseline-latest.json");
+            JsonObject report = new JsonObject();
+            if (Files.isRegularFile(latest)) {
+                report = com.google.gson.JsonParser.parseString(Files.readString(latest)).getAsJsonObject();
+            }
+            report.add(reportKey, snap);
+            Files.createDirectories(latest.getParent());
+            Files.writeString(latest, new GsonBuilder().setPrettyPrinting().create().toJson(report), StandardCharsets.UTF_8);
+            if ("1".equals(System.getenv("SU2MC_MC_PERF_WRITE_DOCS"))) {
+                writeDocs(repoRoot.resolve("docs").resolve("phase23c3-wrapup-perf.md"), report);
+            }
         }
-        report.add("RT_1k_real_tick", snap);
-        Files.createDirectories(latest.getParent());
-        Files.writeString(latest, new GsonBuilder().setPrettyPrinting().create().toJson(report), StandardCharsets.UTF_8);
         return snap;
+    }
+
+    /** F10: Real Tick group contrast (256 blocks) for WAL_GROUP 64/128/256. */
+    static void runRealTickGroupContrast(ClientGameTestContext c, TestSingleplayerContext world, BlockPos origin)
+            throws Exception {
+        int[] groups = {64, 128, 256};
+        int y = origin.getY();
+        for (int group : groups) {
+            SyncBridge.setWalGroupForTest(group);
+            try {
+                JsonObject snap = runRealTickSample(c, world, origin.withY(y), 256, null);
+                snap.addProperty("wal_group", group);
+                snap.addProperty("scene", "RT_g" + group);
+                Path latest = findRepoRoot().resolve(".su2mc").resolve("mc-baseline-latest.json");
+                JsonObject report = Files.isRegularFile(latest)
+                        ? com.google.gson.JsonParser.parseString(Files.readString(latest)).getAsJsonObject()
+                        : new JsonObject();
+                report.add("RT_group_" + group, snap);
+                Files.writeString(latest, new GsonBuilder().setPrettyPrinting().create().toJson(report),
+                        StandardCharsets.UTF_8);
+                if ("1".equals(System.getenv("SU2MC_MC_PERF_WRITE_DOCS"))) {
+                    writeDocs(findRepoRoot().resolve("docs").resolve("phase23c3-wrapup-perf.md"), report);
+                }
+            } finally {
+                SyncBridge.setWalGroupForTest(0);
+            }
+            y += 4;
+        }
     }
 
     private static void writeReport(Map<String, JsonObject> rows, String docName) throws Exception {
@@ -583,9 +626,12 @@ final class McPerfBaseline {
         md.append("`total_persist_bytes` = state + owned checkpoint + batch WAL (+compact) + undo log + undo notice.\n\n");
         md.append("## E12 WAL group contrast\n\n");
         md.append("Rows `E12_group_*` (when `SU2MC_MC_PERF=1`) compare Fast Drain 1k at groups 32/64/128/256 via `SyncBridge.setWalGroupForTest`.\n\n");
+        md.append("\n## Notes\n\n");
+        md.append("Fast Drain ≠ in-game 20 TPS generation speed or full server MSPT. ");
+        md.append("`RT_*` rows (when present) are Real Tick samples under `SU2MC_MC_PERF=1`.\n\n");
         md.append("## Decision\n\n");
-        md.append("Phase **2.3c.3** / **0.10.10**: WAL outcome hardening, archive gate, durable LSN, checkpoint/compact Worker. ");
-        md.append("Undo crash window remains **2.3d**.\n");
+        md.append("Phase **2.3c wrap-up** / **0.10.11**: FORCE_RETRY_PENDING, gate terminated-only, reconnect disk handoff, ");
+        md.append("task LSN ranges, Checkpoint/Compact/BEGIN without hot-path join. Undo crash window remains **2.3d**.\n");
         Files.createDirectories(report.getParent());
         Files.writeString(report, md.toString(), StandardCharsets.UTF_8);
     }

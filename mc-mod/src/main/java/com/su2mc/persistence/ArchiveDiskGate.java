@@ -6,9 +6,10 @@ import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicReference;
 
 /**
- * Per-archive (world save root) exclusive writer gate (Phase 2.3c.3 E03/E04).
+ * Per-archive (world save root) exclusive writer gate (Phase 2.3c.3 E03/E04 / wrap-up F02).
  * A PersistenceWorker may hold the gate; a replacement Worker cannot write until
- * the previous holder releases after shutdown.
+ * the previous holder {@linkplain PersistenceWorker#isTerminated() terminates} or
+ * {@link #release releases} explicitly.
  */
 public final class ArchiveDiskGate {
     private static final ConcurrentHashMap<String, AtomicReference<PersistenceWorker>> HOLDERS =
@@ -32,23 +33,27 @@ public final class ArchiveDiskGate {
     }
 
     /**
-     * Like {@link #tryAcquire}, but may replace a previous holder that is already
-     * {@linkplain PersistenceWorker#isShutdown() shut down} or
-     * {@linkplain PersistenceWorker#isIdle() idle}. Used by {@code prepareWorld} so
-     * abandoned bridges (tests / reconnect without {@code stop}) do not permanently
-     * seal the archive; a busy prior worker still blocks (E03/E04).
+     * Like {@link #tryAcquire}, but may replace a previous holder that has
+     * {@linkplain PersistenceWorker#isTerminated() fully terminated}. Idle or
+     * shutting-down holders are <em>not</em> stealable (F02).
      */
-    public static boolean tryReclaimIdle(Path stateFile, PersistenceWorker worker) {
+    public static boolean tryReclaimTerminated(Path stateFile, PersistenceWorker worker) {
         Objects.requireNonNull(stateFile, "stateFile");
         Objects.requireNonNull(worker, "worker");
         AtomicReference<PersistenceWorker> slot =
                 HOLDERS.computeIfAbsent(key(stateFile), k -> new AtomicReference<>());
         if (slot.compareAndSet(null, worker) || slot.get() == worker) return true;
         PersistenceWorker current = slot.get();
-        if (current != null && (current.isShutdown() || current.isIdle())) {
+        if (current != null && current.isTerminated()) {
             return slot.compareAndSet(current, worker);
         }
         return false;
+    }
+
+    /** @deprecated use {@link #tryReclaimTerminated}; kept for binary callers during wrap-up. */
+    @Deprecated
+    public static boolean tryReclaimIdle(Path stateFile, PersistenceWorker worker) {
+        return tryReclaimTerminated(stateFile, worker);
     }
 
     /** Release if {@code worker} currently holds the archive. */
@@ -58,14 +63,14 @@ public final class ArchiveDiskGate {
         if (slot != null) slot.compareAndSet(worker, null);
     }
 
-    /** True when another non-idle worker still owns this archive. */
+    /** True when another non-terminated worker still owns this archive. */
     public static boolean blockedByOther(Path stateFile, PersistenceWorker self) {
         if (stateFile == null) return false;
         AtomicReference<PersistenceWorker> slot = HOLDERS.get(key(stateFile));
         if (slot == null) return false;
         PersistenceWorker holder = slot.get();
         if (holder == null || holder == self) return false;
-        return !holder.isShutdown() && !holder.isIdle();
+        return !holder.isTerminated();
     }
 
     /** Test helper — clear all gates. */

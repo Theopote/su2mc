@@ -1,9 +1,20 @@
+## 最新状态（2026-12-08 · Phase 2.3c 收尾 F01–F10）
+
+- F01：`FORCE_RETRY_PENDING` — 连续 force 失败不解暂停后直接改世界。
+- F02：`ArchiveDiskGate.tryReclaimTerminated`；禁止 idle/shutdown 偷门。
+- F03：重连 Tick 状态 `WAIT_OLD_DISK_TASK`，热路径不跳过磁盘交接。
+- F04：`forceBatchWalIfNeeded(true)` 不依赖 `batchWalDirty`。
+- F05：`WalGroupRange` 按任务 `lastLsn` 推进 `durableAppliedLsn`。
+- F06–F08：Checkpoint/Compact/BEGIN 热路径无 `.join()`；`batchBeginDurable` 门闩。
+- F09/F10：GameTest 回归 + Real Tick 写入 `docs/phase23c3-wrapup-perf.md`。
+- 报告：`docs/phase23c3-wrapup.md`。版本 **0.10.11**。
+
 ## 最新状态（2026-12-07 · Phase 2.3c.3 Checkpoint 异步 + WAL Outcome）
 
 - E01/E02/E09：`WalWriteOutcome`；PREPARE/RESULT/COMMIT 统一追加/force 重试；COMMIT 追加失败不得靠 force 拿 ACK。
 - E03/E04：`ArchiveDiskGate` 独占存档磁盘；旧 Worker 未释放时禁止新写入。
 - E05：`durableAppliedLsn` 约束检查点 `coveredLsn`。
-- E06–E08：Owned Checkpoint / Compact / BEGIN+Lean Metadata 经 Worker；单活动任务。
+- E06–E08：Owned Checkpoint / Compact / BEGIN+Lean Metadata 经 Worker；单活动任务（热路径 join 见 **0.10.11** 收尾）。
 - E10：文档统一为**非破坏性增量生成**（缩小/删除/移动不自动清理；撤销仅当前记录窗口）。UI 三指标延后 Phase 5。
 - E11/E12：本机 Fast Drain 10k ≈ **10100–10580 ops/s**、P95 ≈ **1.8–1.9**（对照 2.3b：8151 / 6.714 / 7.866）；100k ≈ **5081 ops/s**（tick max ≈12.3）；Group 32/64/128/256 ≈ 6.1k / 10–12k / 15–18k / 20–22k ops/s。表：`docs/phase23c3-checkpoint-async-perf.md`。默认 CI 不闸 100k。
 - 报告：`docs/phase23c3-checkpoint-async.md`。版本 **0.10.10**。PanelGameTest（含 E01/E04/E05/E09 + LARGE）本机已绿。

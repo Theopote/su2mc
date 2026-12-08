@@ -42,6 +42,7 @@ Owned checkpoint `coveredLsn = max(ownedCheckpointLsn, durableAppliedLsn)` so in
 - Owned checkpoint bytes encode on the server thread; `PersistenceTask.OWNED_CHECKPOINT` writes via Worker.
 - Compact / BEGIN + lean metadata stay on the single active persistence task (no parallel pipeline).
 - `awaitDiskIdleForRecovery` drains Worker callbacks before recovery / rebind.
+- **0.10.10 caveat:** some paths still used Worker + `.join()` (server thread blocked). True non-blocking callbacks landed in **0.10.11** wrap-up — see [`phase23c3-wrapup.md`](phase23c3-wrapup.md).
 
 ## Wave E — Docs & perf (E10 / E11 / E12)
 

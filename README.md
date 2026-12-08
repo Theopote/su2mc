@@ -4,7 +4,7 @@
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](https://opensource.org/licenses/MIT)
 
-当前阶段：**0.10.10 开发预览版**（2.3c.3：WAL 追加/force 结果区分、存档磁盘门、durable LSN 检查点边界、Checkpoint/Compact Worker 化）。单次 SketchUp 选中转换上限为 **100 万 contribution cells**（过大请拆成多个组/组件分批同步）；Minecraft 侧仍按批次写入，采用 64 MiB 分段上传、后台体素计算、按区块顺序生成与远处区块按需加载。支持 Minecraft 撤销最近一次实际新增（空气→方块）的模型方块；主动完整同步可补回撤销空位。新增 Minecraft 参考点周围区域反向导入（半径滑动条、隐藏面剔除、贪婪合并）。支持单方块和 CIELAB 材质颜色映射，完整扫描 Minecraft 1.21.10 原版目录 1,166 个方块，并将生成限制为 280 个安全建筑方块。支持按哈希增量上传、定义网格缓存、owned/核心状态恢复、HTTP 在线检测与自动重连。安装器和纹理 UV 采样尚未实现。
+当前阶段：**0.10.11 开发预览版**（2.3c 收尾：FORCE_RETRY、磁盘门仅 terminated 交接、重连磁盘等待、任务级 LSN、Checkpoint/BEGIN 非阻塞回调）。单次 SketchUp 选中转换上限为 **100 万 contribution cells**（过大请拆成多个组/组件分批同步）；Minecraft 侧仍按批次写入，采用 64 MiB 分段上传、后台体素计算、按区块顺序生成与远处区块按需加载。支持 Minecraft 撤销最近一次实际新增（空气→方块）的模型方块；主动完整同步可补回撤销空位。新增 Minecraft 参考点周围区域反向导入（半径滑动条、隐藏面剔除、贪婪合并）。支持单方块和 CIELAB 材质颜色映射，完整扫描 Minecraft 1.21.10 原版目录 1,166 个方块，并将生成限制为 280 个安全建筑方块。支持按哈希增量上传、定义网格缓存、owned/核心状态恢复、HTTP 在线检测与自动重连。安装器和纹理 UV 采样尚未实现。
 
 先阅读 [反向导入](docs/reverse-import.md)、[安装与使用](docs/quickstart.md)、[验证记录](docs/validation.md) 和 [实际预览协议](docs/protocol-preview.md)。`docs/architecture.md`、`docs/protocol.md` 是长期设计，部分功能尚未实现。
 
@@ -64,4 +64,4 @@ Minecraft 单人游戏也有逻辑服务端；世界修改必须在该端完成�
 - 已补齐客户端入口，删除未使用的模板 mixin 配置及 ExampleMixin。
 - 项目已初始化 Git；本机配对文件和构建产物不纳入版本控制。
 
-下一步：安装 0.10.10 RBZ/JAR（JAR+RBZ 必须同版本）；验证 E01–E12。阶段细节见 [phase23c3](docs/phase23c3.md)、[phase23c2-batch-async](docs/phase23c2-batch-async.md) 与 [开发路线](docs/roadmap.md)。
+下一步：安装 0.10.11 RBZ/JAR（JAR+RBZ 必须同版本）；验证 F01–F10。阶段细节见 [phase23c3-wrapup](docs/phase23c3-wrapup.md)、[phase23c3-checkpoint-async](docs/phase23c3-checkpoint-async.md) 与 [开发路线](docs/roadmap.md)。

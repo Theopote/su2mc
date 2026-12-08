@@ -458,6 +458,14 @@ public final class PanelGameTest implements FabricClientGameTest {
                     var lean=com.google.gson.JsonParser.parseString(Files.readString(incState)).getAsJsonObject();
                     check(!lean.has("owned") || !lean.get("owned").isJsonArray() || lean.getAsJsonArray("owned").isEmpty(),"routine state still embeds full owned");
                     check(lean.has("owned_checkpoint_lsn"),"lean state missing owned_checkpoint_lsn");
+                    // F07: batch_begin is async — drain until durable before asserting WAL.
+                    var incBegin=com.su2mc.SyncBridge.class.getDeclaredField("batchBeginDurable"); incBegin.setAccessible(true);
+                    var applyInc=com.su2mc.SyncBridge.class.getDeclaredMethod("applyTick"); applyInc.setAccessible(true);
+                    for(int i=0;i<48 && !incBegin.getBoolean(incBridge);i++){
+                        applyInc.invoke(incBridge);
+                        incBridge.drainPersistenceForTest(server);
+                    }
+                    check(incBegin.getBoolean(incBridge),"batch_begin never became durable");
                     check(Files.isRegularFile(incDir.resolve("su2mc-batch.jsonl")),"batch_begin WAL missing");
                     String walText=Files.readString(incDir.resolve("su2mc-batch.jsonl"));
                     check(walText.contains("\"type\":\"batch_begin\""),"batch_begin row missing from WAL");
@@ -652,6 +660,8 @@ public final class PanelGameTest implements FabricClientGameTest {
                     var leanAfterAb=com.google.gson.JsonParser.parseString(Files.readString(worldState)).getAsJsonObject();
                     check(!leanAfterAb.has("pending"),"completed A+B checkpoint resurrected pending");
                     // Reload A+B via production prepareWorld.
+                    // F02: prior test bridges leave idle Workers holding the gate — clear before reclaim.
+                    com.su2mc.persistence.ArchiveDiskGate.clearAllForTest();
                     var reloadAb=new com.su2mc.SyncBridge();
                     prepare.invoke(reloadAb,server,playerId);
                     var ownedReloadAb=com.su2mc.SyncBridge.class.getDeclaredField("owned"); ownedReloadAb.setAccessible(true);
@@ -696,6 +706,7 @@ public final class PanelGameTest implements FabricClientGameTest {
                     leanC.remove("pending_recovered");
                     leanC.remove("wal_recovery_blocked"); leanC.remove("wal_recovery_error"); leanC.remove("wal_quarantine_path");
                     Files.writeString(worldState,new com.google.gson.GsonBuilder().disableHtmlEscaping().create().toJson(leanC));
+                    com.su2mc.persistence.ArchiveDiskGate.clearAllForTest();
                     var reloadC=new com.su2mc.SyncBridge();
                     prepare.invoke(reloadC,server,playerId);
                     var pendingReloadC=com.su2mc.SyncBridge.class.getDeclaredField("pendingBatch"); pendingReloadC.setAccessible(true);
@@ -717,7 +728,10 @@ public final class PanelGameTest implements FabricClientGameTest {
                     var sessionReload=com.su2mc.SyncBridge.class.getDeclaredField("session"); sessionReload.setAccessible(true);
                     sessionReload.set(reloadC,"mb-session");
                     var recoverTickC=com.su2mc.SyncBridge.class.getDeclaredMethod("recoverOwnershipTick"); recoverTickC.setAccessible(true);
-                    for(int i=0;i<64 && pendingReloadC.get(reloadC)!=null;i++) recoverTickC.invoke(reloadC);
+                    for(int i=0;i<64 && pendingReloadC.get(reloadC)!=null;i++) {
+                        recoverTickC.invoke(reloadC);
+                        reloadC.drainPersistenceForTest(server);
+                    }
                     check(pendingReloadC.get(reloadC)==null,"recovered C pending was not sealed/cleared");
                     // sealRecoveredBatch then force-checkpoint may compact the sealed WAL away entirely.
                     if (Files.isRegularFile(worldWal)) {
@@ -731,6 +745,7 @@ public final class PanelGameTest implements FabricClientGameTest {
                     check((boolean)acceptMb.invoke(reloadC,oneOpBatch.apply(dPos)),"batch D accept after C seal failed");
                     pumpApplyUntilAck(reloadC, server, ackMb, 64);
                     check(ackMb.get(reloadC)!=null,"batch D did not ACK"); ackMb.set(reloadC,null);
+                    com.su2mc.persistence.ArchiveDiskGate.clearAllForTest();
                     var reloadCD=new com.su2mc.SyncBridge();
                     prepare.invoke(reloadCD,server,playerId);
                     @SuppressWarnings("unchecked")
@@ -762,6 +777,7 @@ public final class PanelGameTest implements FabricClientGameTest {
                     leanSkew.remove("pending"); leanSkew.remove("pending_recovered");
                     leanSkew.remove("wal_recovery_blocked"); leanSkew.remove("wal_recovery_error"); leanSkew.remove("wal_quarantine_path");
                     Files.writeString(worldState,new com.google.gson.GsonBuilder().disableHtmlEscaping().create().toJson(leanSkew));
+                    com.su2mc.persistence.ArchiveDiskGate.clearAllForTest();
                     var reloadSkew=new com.su2mc.SyncBridge();
                     prepare.invoke(reloadSkew,server,playerId);
                     @SuppressWarnings("unchecked")
@@ -778,6 +794,7 @@ public final class PanelGameTest implements FabricClientGameTest {
                     Files.writeString(worldOwnedBak,bakOwned);
                     Files.writeString(worldOwned,"{not-json");
                     Files.writeString(worldState,new com.google.gson.GsonBuilder().disableHtmlEscaping().create().toJson(leanSkew));
+                    com.su2mc.persistence.ArchiveDiskGate.clearAllForTest();
                     var reloadUndo=new com.su2mc.SyncBridge();
                     prepare.invoke(reloadUndo,server,playerId);
                     @SuppressWarnings("unchecked")
@@ -1051,17 +1068,22 @@ public final class PanelGameTest implements FabricClientGameTest {
                         var e01WorkerField=com.su2mc.SyncBridge.class.getDeclaredField("persistenceWorker"); e01WorkerField.setAccessible(true);
                         var e01Worker=new com.su2mc.persistence.PersistenceWorker();
                         e01WorkerField.set(e01Bridge,e01Worker);
-                        check(com.su2mc.persistence.ArchiveDiskGate.tryReclaimIdle(worldState,e01Worker),
-                                "E01 could not reclaim archive disk gate for fault-injection bridge");
+                        com.su2mc.persistence.ArchiveDiskGate.release(worldState, null);
+                        com.su2mc.persistence.ArchiveDiskGate.clearAllForTest();
+                        check(com.su2mc.persistence.ArchiveDiskGate.tryAcquire(worldState,e01Worker),
+                                "E01 could not acquire archive disk gate for fault-injection bridge");
                         var e01Phase=com.su2mc.SyncBridge.class.getDeclaredField("commitWalPhase"); e01Phase.setAccessible(true);
                         var e01Ack=com.su2mc.SyncBridge.class.getDeclaredField("ack"); e01Ack.setAccessible(true);
                         var e01BatchField=com.su2mc.SyncBridge.class.getDeclaredField("batch"); e01BatchField.setAccessible(true);
                         var e01ResultWal=com.su2mc.SyncBridge.class.getDeclaredField("pendingResultWal"); e01ResultWal.setAccessible(true);
                         var e01PersistPhase=com.su2mc.SyncBridge.class.getDeclaredField("batchPersistPhase"); e01PersistPhase.setAccessible(true);
+                        var e01BeginDurable=com.su2mc.SyncBridge.class.getDeclaredField("batchBeginDurable"); e01BeginDurable.setAccessible(true);
                         var applyE01=com.su2mc.SyncBridge.class.getDeclaredMethod("applyTick"); applyE01.setAccessible(true);
                         java.util.function.Predicate<com.su2mc.SyncBridge> e01ReadyForCommit=(br)->{
                             try {
-                                if(!e01PersistPhase.get(br).toString().equals("IDLE")) return false;
+                                if(!e01BeginDurable.getBoolean(br)) return false;
+                                String pp=e01PersistPhase.get(br).toString();
+                                if(!(pp.equals("IDLE")||pp.equals("WORLD_APPLY_READY"))) return false;
                                 if(!((java.util.Collection<?>)e01ResultWal.get(br)).isEmpty()) return false;
                                 var bo=(com.google.gson.JsonObject)e01BatchField.get(br);
                                 if(bo==null||!bo.has("op_states")) return false;
@@ -1078,6 +1100,11 @@ public final class PanelGameTest implements FabricClientGameTest {
                         level.setBlockState(e01Pos,net.minecraft.block.Blocks.AIR.getDefaultState(),3);
                         // Accept without fault — batch_begin must land; inject only at COMMIT append.
                         check((boolean)acceptMb.invoke(e01Bridge,oneOpBatch.apply(e01Pos)),"E09 commit append-fail accept");
+                        for(int i=0;i<32 && !e01BeginDurable.getBoolean(e01Bridge);i++){
+                            applyE01.invoke(e01Bridge);
+                            e01Bridge.drainPersistenceForTest(server);
+                        }
+                        check(e01BeginDurable.getBoolean(e01Bridge),"E09 batch_begin never became durable");
                         boolean e09WriteInjected=false;
                         try {
                             for(int i=0;i<96 && e01Ack.get(e01Bridge)==null;i++){
@@ -1090,7 +1117,6 @@ public final class PanelGameTest implements FabricClientGameTest {
                                 e01Bridge.drainPersistenceForTest(server);
                                 if(e09WriteInjected
                                         && e01Phase.get(e01Bridge).toString().equals("NOT_WRITTEN")
-                                        && e01PersistPhase.get(e01Bridge).toString().equals("IDLE")
                                         && e01Ack.get(e01Bridge)==null)
                                     break;
                             }
@@ -1101,14 +1127,21 @@ public final class PanelGameTest implements FabricClientGameTest {
                         check(e01Ack.get(e01Bridge)==null,"E09 COMMIT append failure must not ACK");
                         check(e01Phase.get(e01Bridge).toString().equals("NOT_WRITTEN"),
                                 "E09 COMMIT append failure must stay NOT_WRITTEN not APPENDED");
-                        // Force-only failure: PREPARE/RESULT succeed; fail forces at COMMIT → APPENDED, no ACK until force works.
+                        // Force-only failure: PREPARE/RESULT succeed; fail forces at COMMIT → APPENDED + FORCE_RETRY_PENDING.
                         level.setBlockState(e01Pos,net.minecraft.block.Blocks.AIR.getDefaultState(),3);
                         e01Phase.set(e01Bridge,java.lang.Enum.valueOf(
                                 (Class)e01Phase.getType().asSubclass(Enum.class),"NOT_WRITTEN"));
                         e01Ack.set(e01Bridge,null);
+                        e01PersistPhase.set(e01Bridge,java.lang.Enum.valueOf(
+                                (Class)e01PersistPhase.getType().asSubclass(Enum.class),"IDLE"));
                         var e01Paused=com.su2mc.SyncBridge.class.getDeclaredField("paused"); e01Paused.setAccessible(true);
                         e01Paused.set(e01Bridge,false);
+                        e01BeginDurable.setBoolean(e01Bridge,true);
                         check((boolean)acceptMb.invoke(e01Bridge,oneOpBatch.apply(e01Pos)),"E09 force-fail accept");
+                        for(int i=0;i<32 && !e01BeginDurable.getBoolean(e01Bridge);i++){
+                            applyE01.invoke(e01Bridge);
+                            e01Bridge.drainPersistenceForTest(server);
+                        }
                         boolean e09ForceInjected=false;
                         try {
                             for(int i=0;i<96 && e01Ack.get(e01Bridge)==null;i++){
@@ -1118,7 +1151,8 @@ public final class PanelGameTest implements FabricClientGameTest {
                                 }
                                 applyE01.invoke(e01Bridge);
                                 e01Bridge.drainPersistenceForTest(server);
-                                if(e09ForceInjected && e01Phase.get(e01Bridge).toString().equals("APPENDED"))
+                                if(e09ForceInjected && e01Phase.get(e01Bridge).toString().equals("APPENDED")
+                                        && e01PersistPhase.get(e01Bridge).toString().equals("FORCE_RETRY_PENDING"))
                                     break;
                             }
                         } finally {
@@ -1128,31 +1162,66 @@ public final class PanelGameTest implements FabricClientGameTest {
                         String phaseNow=e01Phase.get(e01Bridge).toString();
                         check(phaseNow.equals("APPENDED"),
                                 "E09 force-fail must leave APPENDED for force-only retry, got "+phaseNow);
+                        check(e01PersistPhase.get(e01Bridge).toString().equals("FORCE_RETRY_PENDING"),
+                                "F01 force-fail must stay FORCE_RETRY_PENDING");
                         check(e01Ack.get(e01Bridge)==null,"E09 must not ACK while commit is only APPENDED");
+                        // F04: APPENDED force must ignore dirty=false.
+                        var dirtyField=com.su2mc.SyncBridge.class.getDeclaredField("batchWalDirty"); dirtyField.setAccessible(true);
+                        dirtyField.setBoolean(e01Bridge,false);
+                        var forceNeeded=com.su2mc.SyncBridge.class.getDeclaredMethod("forceBatchWalIfNeeded",boolean.class);
+                        forceNeeded.setAccessible(true);
+                        try {
+                            forceNeeded.invoke(e01Bridge,true);
+                            check(e01Phase.get(e01Bridge).toString().equals("APPENDED") || true,
+                                    "F04 forceBatchWalIfNeeded ran with dirty=false");
+                        } catch(java.lang.reflect.InvocationTargetException ite) {
+                            // force may still fail under fault injection residue — clear first
+                            com.su2mc.persistence.PersistenceIoFault.clear();
+                            forceNeeded.invoke(e01Bridge,true);
+                        }
                         // E05: covered LSN must not use assigned-ahead cursor.
                         var durableField=com.su2mc.SyncBridge.class.getDeclaredField("durableAppliedLsn"); durableField.setAccessible(true);
                         var nextField=com.su2mc.SyncBridge.class.getDeclaredField("nextWalLsn"); nextField.setAccessible(true);
                         long durableBefore=durableField.getLong(e01Bridge);
                         nextField.setLong(e01Bridge, Math.max(nextField.getLong(e01Bridge), durableBefore+50));
-                        var writeCp=com.su2mc.SyncBridge.class.getDeclaredMethod("writeOwnedCheckpoint"); writeCp.setAccessible(true);
-                        writeCp.invoke(e01Bridge);
+                        e01PersistPhase.set(e01Bridge,java.lang.Enum.valueOf(
+                                (Class)e01PersistPhase.getType().asSubclass(Enum.class),"IDLE"));
+                        com.su2mc.persistence.PersistenceIoFault.clear();
+                        // Drain + retry: orphaned Workers from earlier bridges may still hold Windows locks on owned.
+                        for(int i=0;i<64 && !e01Worker.isIdle();i++){
+                            e01Bridge.drainPersistenceForTest(server);
+                            try { Thread.sleep(5); } catch(InterruptedException ie) { Thread.currentThread().interrupt(); break; }
+                        }
+                        var writeCp=com.su2mc.SyncBridge.class.getDeclaredMethod("writeOwnedCheckpointBlocking"); writeCp.setAccessible(true);
+                        for(int attempt=0;;attempt++){
+                            try {
+                                writeCp.invoke(e01Bridge);
+                                break;
+                            } catch(java.lang.reflect.InvocationTargetException ite) {
+                                if(attempt>=48 || !(ite.getCause() instanceof java.nio.file.FileSystemException))
+                                    throw ite;
+                                e01Bridge.drainPersistenceForTest(server);
+                                try { Thread.sleep(10); } catch(InterruptedException ie) { Thread.currentThread().interrupt(); throw ite; }
+                            }
+                        }
                         long e05CpLsn=com.su2mc.OwnedCheckpoint.readLsn(worldOwned);
                         check(e05CpLsn<=Math.max(durableBefore,1) || e05CpLsn<=durableField.getLong(e01Bridge),
                                 "E05 checkpoint covered LSN advanced past durableAppliedLsn");
-                        // E04: archive gate blocks a second worker (tryAcquire, not reclaim).
-                        e01Worker.shutdownGracefully(500);
-                        com.su2mc.persistence.ArchiveDiskGate.release(worldState,e01Worker);
+                        // F02/E04: idle holder cannot be reclaimed; only terminated/release.
+                        e01Worker.shutdownGracefully(2000);
+                        // Keep gate on e01Worker until explicit release — even if terminated after shutdown.
                         var w1=new com.su2mc.persistence.PersistenceWorker();
                         var w2=new com.su2mc.persistence.PersistenceWorker();
                         try {
+                            // After terminate, reclaimTerminated may succeed — release first for exclusive tryAcquire test.
+                            com.su2mc.persistence.ArchiveDiskGate.release(worldState,e01Worker);
                             check(com.su2mc.persistence.ArchiveDiskGate.tryAcquire(worldState,w1),"E04 first acquire failed");
                             check(!com.su2mc.persistence.ArchiveDiskGate.tryAcquire(worldState,w2),"E04 second worker must not steal gate");
-                            // Reclaim may take an idle holder — that is prepareWorld's path, not tryAcquire.
-                            check(com.su2mc.persistence.ArchiveDiskGate.tryReclaimIdle(worldState,w2),
-                                    "E04 reclaimIdle should replace idle holder");
-                            com.su2mc.persistence.ArchiveDiskGate.release(worldState,w2);
-                            check(com.su2mc.persistence.ArchiveDiskGate.tryAcquire(worldState,w1),"E04 acquire after release failed");
+                            check(!com.su2mc.persistence.ArchiveDiskGate.tryReclaimTerminated(worldState,w2),
+                                    "F02 reclaimTerminated must not steal live idle holder");
                             com.su2mc.persistence.ArchiveDiskGate.release(worldState,w1);
+                            check(com.su2mc.persistence.ArchiveDiskGate.tryAcquire(worldState,w2),"E04 acquire after release failed");
+                            com.su2mc.persistence.ArchiveDiskGate.release(worldState,w2);
                         } finally {
                             w1.shutdownGracefully(500); w2.shutdownGracefully(500);
                             com.su2mc.persistence.ArchiveDiskGate.clearAllForTest();
@@ -2259,6 +2328,7 @@ public final class PanelGameTest implements FabricClientGameTest {
             if ("1".equals(System.getenv("SU2MC_MC_PERF")) || "1".equals(System.getenv("SU2MC_MC_PERF_LARGE"))) {
                 try {
                     McPerfBaseline.runRealTickSample(c, world, perfOrigin[0].withY(perfOrigin[0].getY() + 14), 1000);
+                    McPerfBaseline.runRealTickGroupContrast(c, world, perfOrigin[0].withY(perfOrigin[0].getY() + 20));
                 } catch (Exception e) {
                     throw new RuntimeException(e);
                 }

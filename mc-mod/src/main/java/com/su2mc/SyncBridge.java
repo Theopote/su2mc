@@ -26,6 +26,7 @@ import com.su2mc.persistence.PersistenceResult;
 import com.su2mc.persistence.PersistenceTask;
 import com.su2mc.persistence.PersistenceWorker;
 import com.su2mc.persistence.WalDisk;
+import com.su2mc.persistence.WalGroupRange;
 import com.su2mc.persistence.WalWriteOutcome;
 
 import java.io.IOException;
@@ -280,6 +281,16 @@ public final class SyncBridge {
     private long durableAppliedLsn;
     /** True when a previous Worker still holds this archive — block new writes (E04). */
     private boolean archiveWriteBlocked;
+    /** F03: tick-driven reconnect disk handoff (no sync sleep on warm reconnect). */
+    private enum ReconnectPhase {
+        IDLE,
+        RECONNECT_REQUESTED,
+        WAIT_OLD_DISK_TASK,
+        RECOVER_OWNERSHIP,
+        REQUEST_BIND
+    }
+    private ReconnectPhase reconnectPhase = ReconnectPhase.IDLE;
+    private UUID reconnectPlayerId;
     private long completedBatchesSinceCheckpoint;
     private long walBytesSinceCheckpoint;
     /** True when WAL/checkpoint recovery failed closed — blocks further generation. */
@@ -305,7 +316,7 @@ public final class SyncBridge {
         READY_TO_SEND
     }
     private UndoPersistPhase undoPersistPhase = UndoPersistPhase.IDLE;
-    /** Async Batch hot-path phases (2.3c.2). */
+    /** Async Batch hot-path phases (2.3c.2 / wrap-up F01). */
     private enum BatchPersistPhase {
         IDLE,
         PREPARE_PENDING,
@@ -313,7 +324,10 @@ public final class SyncBridge {
         RESULT_PENDING,
         COMMIT_PENDING,
         METADATA_PENDING,
-        ACK_READY
+        ACK_READY,
+        /** Append landed; force failed — block world mutate until force succeeds (F01). */
+        FORCE_RETRY_PENDING,
+        CHECKPOINT_PENDING
     }
     private BatchPersistPhase batchPersistPhase = BatchPersistPhase.IDLE;
     /** Ops prepared in the current async prepare group (indices into batch). */
@@ -323,6 +337,15 @@ public final class SyncBridge {
     /** After APPENDED_NOT_DURABLE on PREPARE/RESULT — force-only then advance to this phase. */
     private BatchPersistPhase pendingGroupForceSuccessPhase;
     private Runnable pendingGroupForceOnSuccess;
+    /** Which force-only path to retry while {@link BatchPersistPhase#FORCE_RETRY_PENDING}. */
+    private enum ForceRetryKind { NONE, GROUP, COMMIT }
+    private ForceRetryKind forceRetryKind = ForceRetryKind.NONE;
+    /** LSN span awaiting force after APPENDED_NOT_DURABLE (F05). */
+    private WalGroupRange pendingForceRange = WalGroupRange.empty();
+    /** F07: batch_begin durable before applyTick may mutate the world. */
+    private boolean batchBeginDurable = true;
+    /** Deferred ACK after async checkpoint (F06). */
+    private Runnable pendingAckAfterCheckpoint;
     /** Async persistence worker; FORCE/append may leave the server thread. */
     private PersistenceWorker persistenceWorker = new PersistenceWorker();
     /** In-flight async persistence handle — never leave stuck after generation change (D01). */
@@ -493,9 +516,40 @@ public final class SyncBridge {
         if (connected || busy) { status = "已有连接，请使用暂停/继续"; return; }
         if (target.isDedicated()) { status = "预览版只支持本机单人世界"; return; }
         try {
+            reconnectPhase = ReconnectPhase.RECONNECT_REQUESTED;
+            reconnectPlayerId = playerId;
             prepareWorld(target, playerId);
             referencePlayer=playerId;
-            if (anchor == null) { status = "请先用同步工具右键方块设置模型参考点"; return; }
+            // F03: warm prepareWorld may skip await — never bind until prior disk work is idle.
+            if (!diskIdleForReconnect()) {
+                reconnectPhase = ReconnectPhase.WAIT_OLD_DISK_TASK;
+                status = "等待上一存档磁盘任务结束后再连接…";
+                return;
+            }
+            continueConnectAfterDiskIdle(target, playerId);
+        } catch (Exception e) {
+            reconnectPhase = ReconnectPhase.IDLE;
+            status = "连接失败：" + concise(e);
+        }
+    }
+
+    /** True when Worker is idle (or absent) and archive gate is free for our worker. */
+    private boolean diskIdleForReconnect() {
+        if (server != null) drainPersistenceForTest(server);
+        if (activePersistence != null && activePersistenceFuture != null && !activePersistenceFuture.isDone())
+            return false;
+        if (persistenceWorker != null && !persistenceWorker.isShutdown() && !persistenceWorker.isIdle())
+            return false;
+        return tryRefreshArchiveGate();
+    }
+
+    private void continueConnectAfterDiskIdle(MinecraftServer target, UUID playerId) throws Exception {
+            reconnectPhase = ReconnectPhase.RECOVER_OWNERSHIP;
+            if (anchor == null) {
+                reconnectPhase = ReconnectPhase.IDLE;
+                status = "请先用同步工具右键方块设置模型参考点";
+                return;
+            }
             pairingFile=findPairingFile();
             if (pairingFile==null) throw new IOException("未找到配对文件，请在 SketchUp 点击启动并连接；预期路径："+pairingPathHint());
             JsonObject pairing = JsonParser.parseString(Files.readString(pairingFile)).getAsJsonObject();
@@ -510,16 +564,20 @@ public final class SyncBridge {
             reverseScanning=false; reverseBlocks=null; reverseUpload=null; reverseSentId=null;
             JsonObject unfinished=batch!=null?batch:pendingBatch;
             if(batch!=null) pendingRecovered=false;
-            // C01/D05: APPENDED is not ACK-ready — finish force or abort connect entirely.
+            // C01/D05/F04: APPENDED is not ACK-ready — force journal even if dirty cleared.
             if (unfinished != null && commitWalPhase == CommitWalPhase.APPENDED) {
                 try {
-                    doForceBatchWal();
+                    forceBatchWalIfNeeded(true);
                     commitWalPhase = CommitWalPhase.DURABLE;
                     unfinished.addProperty("commit_durable", true);
                     unfinished.remove("commit_appended");
                     writeState(unfinished);
                 } catch (IOException forceFail) {
                     paused = true;
+                    commitWalPhase = CommitWalPhase.APPENDED;
+                    forceRetryKind = ForceRetryKind.COMMIT;
+                    batchPersistPhase = BatchPersistPhase.FORCE_RETRY_PENDING;
+                    reconnectPhase = ReconnectPhase.IDLE;
                     status = "COMMIT 已追加但刷盘未完成，保留未完成批次：" + concise(forceFail);
                     pendingBatch = unfinished.deepCopy();
                     // D05: do not continue replay/recover/bind until disk recovers.
@@ -563,11 +621,9 @@ public final class SyncBridge {
                     return;
                 }
             } else saveWorldMetadata();
+            reconnectPhase = ReconnectPhase.REQUEST_BIND;
             requestBind();
-        } catch (Exception e) {
-            status = "连接失败: " + concise(e);
-            SU2MC.LOGGER.warn("SU2MC connection preflight failed: {}",status);
-        }
+            reconnectPhase = ReconnectPhase.IDLE;
     }
 
     private void requestBind() {
@@ -825,7 +881,7 @@ public final class SyncBridge {
             archiveWriteBlocked = false;
         }
         if (!ArchiveDiskGate.tryAcquire(stateFile, persistenceWorker)
-                && !ArchiveDiskGate.tryReclaimIdle(stateFile, persistenceWorker)) {
+                && !ArchiveDiskGate.tryReclaimTerminated(stateFile, persistenceWorker)) {
             archiveWriteBlocked = true;
             paused = true;
             status = "存档磁盘门仍被旧 Worker 占用，已暂停写入";
@@ -1282,7 +1338,24 @@ public final class SyncBridge {
         }
         // Outstanding undo (including terminal/quarantine) blocks world generation only.
         boolean undoOutstanding = undoReconcilePending;
-        if (batch != null && ack == null && !paused && !undoOutstanding) applyTick();
+        // F03: finish warm reconnect once prior disk work is idle (no sync sleep).
+        if (reconnectPhase == ReconnectPhase.WAIT_OLD_DISK_TASK && server != null && reconnectPlayerId != null) {
+            if (diskIdleForReconnect()) {
+                try {
+                    continueConnectAfterDiskIdle(server, reconnectPlayerId);
+                } catch (Exception e) {
+                    reconnectPhase = ReconnectPhase.IDLE;
+                    status = "连接失败：" + concise(e);
+                    SU2MC.LOGGER.warn("SU2MC connection preflight failed: {}", status);
+                }
+            }
+            keepAlive();
+            return;
+        }
+        // F01: force-only retry runs even while paused so durability can recover without mutate.
+        if (batchPersistPhase == BatchPersistPhase.FORCE_RETRY_PENDING && !forceInFlight())
+            retryPendingForce();
+        else if (batch != null && ack == null && !paused && !undoOutstanding) applyTick();
         if (busy || System.currentTimeMillis() < nextPoll) return;
         if (reverseScanning) { keepAlive(); return; }
         if (reverseUpload!=null) {
@@ -1385,6 +1458,12 @@ public final class SyncBridge {
         }
         if (batch != null) return; // invariant: never scrub an active build batch
         if (pendingBatch == null) return;
+        // F02: seal/clear needs the archive gate — wait/retry if a prior Worker still holds it.
+        if (!tryRefreshArchiveGate()) {
+            paused = true;
+            status = "存档磁盘门仍被旧 Worker 占用，已暂停写入";
+            return;
+        }
         try {
             if (!recoveryWalReplayed) {
                 replayBatchWal(pendingBatch);
@@ -1414,8 +1493,40 @@ public final class SyncBridge {
                 status = paused ? "正在认领未完成所有权（已暂停）" : "正在认领未完成所有权";
             }
         } catch (IOException e) {
+            // Gate / in-flight Worker contention is transient — do not quarantine the WAL (F02).
+            if (isTransientArchiveIoFailure(e)) {
+                paused = true;
+                status = concise(e);
+                return;
+            }
             blockWalRecovery("所有权恢复失败，已暂停：" + concise(e));
         }
+    }
+
+    /**
+     * Claim or reclaim the archive gate when the previous holder has terminated.
+     * Does not steal from idle/shutdown-in-progress holders (F02).
+     */
+    private boolean tryRefreshArchiveGate() {
+        if (stateFile == null) return !archiveWriteBlocked;
+        if (persistenceWorker == null || persistenceWorker.isShutdown()) {
+            persistenceWorker = new PersistenceWorker();
+        }
+        if (ArchiveDiskGate.tryAcquire(stateFile, persistenceWorker)
+                || ArchiveDiskGate.tryReclaimTerminated(stateFile, persistenceWorker)) {
+            archiveWriteBlocked = false;
+            return true;
+        }
+        return !archiveWriteBlocked && !ArchiveDiskGate.blockedByOther(stateFile, persistenceWorker);
+    }
+
+    private static boolean isTransientArchiveIoFailure(IOException e) {
+        String msg = e.getMessage();
+        if (msg == null) return false;
+        return msg.contains("archive write blocked")
+                || msg.contains("archive disk gate")
+                || msg.contains("persistence worker busy")
+                || msg.contains("persistence task in flight");
     }
 
     private void keepAlive() {
@@ -1578,10 +1689,34 @@ public final class SyncBridge {
         return batchPersistPhase == BatchPersistPhase.PREPARE_PENDING
                 || batchPersistPhase == BatchPersistPhase.RESULT_PENDING
                 || batchPersistPhase == BatchPersistPhase.COMMIT_PENDING
-                || batchPersistPhase == BatchPersistPhase.METADATA_PENDING;
+                || batchPersistPhase == BatchPersistPhase.METADATA_PENDING
+                || batchPersistPhase == BatchPersistPhase.FORCE_RETRY_PENDING
+                || batchPersistPhase == BatchPersistPhase.CHECKPOINT_PENDING;
     }
 
-    /** Submit append+force on the Worker; advances {@link #batchPersistPhase} on success (D07/D09/E01). */
+    /** Enter force-only retry; never drop back to world-mutating IDLE (F01). */
+    private void enterForceRetry(ForceRetryKind kind, String detail) {
+        forceRetryKind = kind;
+        batchPersistPhase = BatchPersistPhase.FORCE_RETRY_PENDING;
+        paused = true;
+        status = detail;
+    }
+
+    /** Tick/unpause: retry outstanding force without allowing PREPARE→apply (F01). */
+    private void retryPendingForce() {
+        if (batchPersistPhase != BatchPersistPhase.FORCE_RETRY_PENDING || forceInFlight()) return;
+        if (forceRetryKind == ForceRetryKind.COMMIT || commitWalPhase == CommitWalPhase.APPENDED) {
+            submitCommitForceAsync();
+            return;
+        }
+        if (forceRetryKind == ForceRetryKind.GROUP && pendingGroupForceSuccessPhase != null) {
+            submitGroupForceAsync(pendingGroupForceSuccessPhase, pendingGroupForceOnSuccess);
+        }
+    }
+
+    private record SerializedWal(byte[] bytes, WalGroupRange range) {}
+
+    /** Submit append+force on the Worker; advances {@link #batchPersistPhase} on success (D07/D09/E01/F05). */
     private void submitDurableWalAsync(
             byte[] bytes,
             boolean resultWal,
@@ -1590,6 +1725,19 @@ public final class SyncBridge {
             Runnable onSuccess,
             Consumer<WalWriteOutcome> onFailure
     ) {
+        submitDurableWalAsync(bytes, WalGroupRange.empty(), resultWal, pendingPhase, successPhase, onSuccess, onFailure);
+    }
+
+    private void submitDurableWalAsync(
+            byte[] bytes,
+            WalGroupRange range,
+            boolean resultWal,
+            BatchPersistPhase pendingPhase,
+            BatchPersistPhase successPhase,
+            Runnable onSuccess,
+            Consumer<WalWriteOutcome> onFailure
+    ) {
+        WalGroupRange covered = range == null ? WalGroupRange.empty() : range;
         PersistenceContext ctx = currentPersistenceContext();
         Path journal = batchWalFile();
         if (persistenceWorker == null || persistenceWorker.isShutdown() || ctx.stateFile() == null) {
@@ -1617,7 +1765,7 @@ public final class SyncBridge {
                     if (onFailure != null) onFailure.accept(WalWriteOutcome.APPENDED_NOT_DURABLE);
                     return;
                 }
-                noteDurableWalSuccess(bytes.length, resultWal);
+                noteDurableWalSuccess(bytes.length, resultWal, covered);
                 batchPersistPhase = successPhase;
                 if (onSuccess != null) onSuccess.run();
             } catch (IOException e) {
@@ -1660,26 +1808,39 @@ public final class SyncBridge {
             }
             recordPersistenceTiming(result, 0);
             if (result.forceExecuted()) perf.addBatchWalForceCall(result.diskNanos());
-            noteDurableWalSuccess(bytes.length, resultWal);
+            noteDurableWalSuccess(bytes.length, resultWal, covered);
             paused = false;
             batchPersistPhase = successPhase;
             if (onSuccess != null) onSuccess.run();
         }, command -> dispatchPersistenceCallback(target, command));
     }
 
-    private void noteDurableWalSuccess(int byteCount, boolean resultWal) {
+    private void noteDurableWalSuccess(int byteCount, boolean resultWal, WalGroupRange range) {
         walAppendEpoch++;
         batchWalDirty = false;
         walBytesSinceCheckpoint += byteCount;
         perf.addBatchWalBytes(byteCount);
         if (resultWal) perf.addResultWalCall();
         else perf.addPrepareWalCall();
-        // Assigned LSNs through nextWalLsn-1 are now durable on disk (single in-flight group).
-        if (nextWalLsn > 1) durableAppliedLsn = Math.max(durableAppliedLsn, nextWalLsn - 1);
+        // F05: advance by this task's lastLsn — not a racing nextWalLsn cursor.
+        if (range != null && !range.isEmpty())
+            durableAppliedLsn = Math.max(durableAppliedLsn, range.lastLsn());
     }
 
-    /** Force-only retry after APPENDED_NOT_DURABLE for PREPARE/RESULT groups (E02). */
+    private void noteDurableWalSuccess(int byteCount, boolean resultWal) {
+        noteDurableWalSuccess(byteCount, resultWal, WalGroupRange.empty());
+    }
+
+    private void advanceDurableFromRange(WalGroupRange range) {
+        if (range != null && !range.isEmpty())
+            durableAppliedLsn = Math.max(durableAppliedLsn, range.lastLsn());
+    }
+
+    /** Force-only retry after APPENDED_NOT_DURABLE for PREPARE/RESULT groups (E02/F01). */
     private void submitGroupForceAsync(BatchPersistPhase successPhase, Runnable onSuccess) {
+        pendingGroupForceSuccessPhase = successPhase;
+        pendingGroupForceOnSuccess = onSuccess;
+        forceRetryKind = ForceRetryKind.GROUP;
         Path journal = batchWalFile();
         PersistenceContext ctx = currentPersistenceContext();
         if (persistenceWorker == null || persistenceWorker.isShutdown() || ctx.stateFile() == null) {
@@ -1687,13 +1848,13 @@ public final class SyncBridge {
                 requireDiskExclusive();
                 WalDisk.force(journal, "group-wal-force");
                 batchWalDirty = false;
-                if (nextWalLsn > 1) durableAppliedLsn = Math.max(durableAppliedLsn, nextWalLsn - 1);
+                advanceDurableFromRange(pendingForceRange);
+                forceRetryKind = ForceRetryKind.NONE;
                 batchPersistPhase = successPhase;
+                paused = false;
                 if (onSuccess != null) onSuccess.run();
             } catch (IOException e) {
-                paused = true;
-                status = "组 WAL 刷盘失败：" + concise(e);
-                batchPersistPhase = BatchPersistPhase.IDLE;
+                enterForceRetry(ForceRetryKind.GROUP, "组 WAL 刷盘失败：" + concise(e));
             }
             return;
         }
@@ -1712,17 +1873,16 @@ public final class SyncBridge {
             if (target == null || target != server || !handle.context().matches(currentPersistenceContext()))
                 return;
             if (error != null || result == null || !result.success()) {
-                paused = true;
-                status = "组 WAL 刷盘失败：" + concise(
+                enterForceRetry(ForceRetryKind.GROUP, "组 WAL 刷盘失败：" + concise(
                         error instanceof Exception ex ? ex
-                                : (result != null && result.error() != null ? result.error() : new IOException("force failed")));
-                batchPersistPhase = BatchPersistPhase.IDLE;
+                                : (result != null && result.error() != null ? result.error() : new IOException("force failed"))));
                 return;
             }
             recordPersistenceTiming(result, 0);
             if (result.forceExecuted()) perf.addBatchWalForceCall(result.diskNanos());
             batchWalDirty = false;
-            if (nextWalLsn > 1) durableAppliedLsn = Math.max(durableAppliedLsn, nextWalLsn - 1);
+            advanceDurableFromRange(pendingForceRange);
+            forceRetryKind = ForceRetryKind.NONE;
             paused = false;
             batchPersistPhase = successPhase;
             if (onSuccess != null) onSuccess.run();
@@ -1735,9 +1895,11 @@ public final class SyncBridge {
             return;
         }
         if (outcome == WalWriteOutcome.APPENDED_NOT_DURABLE) {
-            // Keep prepared/result evidence; force-only next tick via pending flags.
+            // Keep prepared/result evidence; force-only next tick (F01).
             if (pendingGroupForceSuccessPhase != null) {
                 submitGroupForceAsync(pendingGroupForceSuccessPhase, pendingGroupForceOnSuccess);
+            } else {
+                enterForceRetry(ForceRetryKind.GROUP, "WAL 已追加但刷盘未完成");
             }
             return;
         }
@@ -1745,14 +1907,28 @@ public final class SyncBridge {
         if (notAppendedRollback != null) notAppendedRollback.run();
     }
 
-    private byte[] serializeWalRows(List<JsonObject> rows) {
+    private SerializedWal serializeWalRows(List<JsonObject> rows) {
+        if (rows == null || rows.isEmpty())
+            return new SerializedWal(new byte[0], WalGroupRange.empty());
+        long first = -1;
+        long last = -1;
         StringBuilder text = new StringBuilder();
         for (JsonObject row : rows) {
-            if (!row.has("lsn")) row.addProperty("lsn", nextWalLsn++);
-            else nextWalLsn = Math.max(nextWalLsn, row.get("lsn").getAsLong() + 1);
+            long lsn;
+            if (!row.has("lsn")) {
+                lsn = nextWalLsn++;
+                row.addProperty("lsn", lsn);
+            } else {
+                lsn = row.get("lsn").getAsLong();
+                nextWalLsn = Math.max(nextWalLsn, lsn + 1);
+            }
+            if (first < 0) first = lsn;
+            last = lsn;
             text.append(row).append('\n');
         }
-        return text.toString().getBytes(StandardCharsets.UTF_8);
+        return new SerializedWal(
+                text.toString().getBytes(StandardCharsets.UTF_8),
+                new WalGroupRange(first, last));
     }
 
     private void applyTick() {
@@ -1764,6 +1940,13 @@ public final class SyncBridge {
         }
         // ACK already published — wait for /v1/ack-next; do not re-enter COMMIT append.
         if (ack != null) return;
+        // F01: force-only retry — never prepare/apply/commit-append while force pending.
+        if (batchPersistPhase == BatchPersistPhase.FORCE_RETRY_PENDING) {
+            retryPendingForce();
+            return;
+        }
+        // F07: wait for batch_begin durability before world mutate.
+        if (!batchBeginDurable) return;
         // Wait for in-flight Worker work (PREPARE/RESULT/COMMIT/FORCE).
         if (forceInFlight() || persistBackpressured) return;
         if (batchPersistPhasePending()) return;
@@ -1776,12 +1959,14 @@ public final class SyncBridge {
         if (results == null || results.size() != operations.size()) results = emptyResults(operations.size());
         // Flush queued result evidence before preparing/applying anything new.
         if (!pendingResultWal.isEmpty() && batchPersistPhase == BatchPersistPhase.IDLE) {
-            byte[] pendingBytes = serializeWalRows(new ArrayList<>(pendingResultWal));
+            SerializedWal pendingBytes = serializeWalRows(new ArrayList<>(pendingResultWal));
             List<JsonObject> snapshot = new ArrayList<>(pendingResultWal);
             pendingResultWal.clear();
             pendingGroupForceSuccessPhase = BatchPersistPhase.IDLE;
             pendingGroupForceOnSuccess = null;
-            submitDurableWalAsync(pendingBytes, true, BatchPersistPhase.RESULT_PENDING, BatchPersistPhase.IDLE,
+            pendingForceRange = pendingBytes.range();
+            submitDurableWalAsync(pendingBytes.bytes(), pendingBytes.range(), true,
+                    BatchPersistPhase.RESULT_PENDING, BatchPersistPhase.IDLE,
                     null,
                     outcome -> handleWalGroupFailure(outcome, () -> pendingResultWal.addAll(0, snapshot)));
             perf.recordNanos(McPerfStats.APPLY_TICK, System.nanoTime() - tickStarted);
@@ -1852,12 +2037,14 @@ public final class SyncBridge {
             preparedGroup.clear();
             preparedGroup.addAll(prepared);
             pendingPrepareRows = prewrite;
-            byte[] bytes = serializeWalRows(prewrite);
+            SerializedWal bytes = serializeWalRows(prewrite);
             List<JsonObject> earlySnap = new ArrayList<>(earlyResultRows);
             List<JsonObject> prepSnap = new ArrayList<>(prepareRows);
             pendingGroupForceSuccessPhase = BatchPersistPhase.WORLD_APPLY_READY;
             pendingGroupForceOnSuccess = null;
-            submitDurableWalAsync(bytes, false, BatchPersistPhase.PREPARE_PENDING, BatchPersistPhase.WORLD_APPLY_READY,
+            pendingForceRange = bytes.range();
+            submitDurableWalAsync(bytes.bytes(), bytes.range(), false,
+                    BatchPersistPhase.PREPARE_PENDING, BatchPersistPhase.WORLD_APPLY_READY,
                     null,
                     outcome -> handleWalGroupFailure(outcome, () -> {
                         for (JsonObject row : earlySnap) {
@@ -1974,14 +2161,15 @@ public final class SyncBridge {
         pendingPrepareRows = null;
         if (!resultRows.isEmpty()) {
             pendingApplyResultRows = resultRows;
-            byte[] bytes = serializeWalRows(resultRows);
+            SerializedWal bytes = serializeWalRows(resultRows);
             List<JsonObject> snap = new ArrayList<>(resultRows);
             BatchPersistPhase next = preparedGroup.isEmpty()
                     ? BatchPersistPhase.IDLE
                     : BatchPersistPhase.WORLD_APPLY_READY;
             pendingGroupForceSuccessPhase = next;
             pendingGroupForceOnSuccess = () -> pendingApplyResultRows = null;
-            submitDurableWalAsync(bytes, true, BatchPersistPhase.RESULT_PENDING, next,
+            pendingForceRange = bytes.range();
+            submitDurableWalAsync(bytes.bytes(), bytes.range(), true, BatchPersistPhase.RESULT_PENDING, next,
                     () -> pendingApplyResultRows = null,
                     outcome -> handleWalGroupFailure(outcome, () -> {
                         pendingResultWal.addAll(snap);
@@ -2022,8 +2210,8 @@ public final class SyncBridge {
             }
         }
         if (!allTerminal || !pendingResultWal.isEmpty()) return;
-        releaseImportChunk();
-        try {
+            releaseImportChunk();
+            try {
             validateAckResults(operations.size(), states);
             for (int i = 0; i < states.size(); i++) {
                 if (OP_APPLIED.equals(states.get(i).getAsString()))
@@ -2045,8 +2233,10 @@ public final class SyncBridge {
             }
             // NOT_WRITTEN: append commit + force on Worker (T04: failure must not re-append).
             JsonObject commitRow = batchCommitRow(batch);
-            byte[] bytes = serializeWalRows(List.of(commitRow));
-            submitDurableWalAsync(bytes, true, BatchPersistPhase.COMMIT_PENDING, BatchPersistPhase.METADATA_PENDING,
+            SerializedWal bytes = serializeWalRows(List.of(commitRow));
+            pendingForceRange = bytes.range();
+            submitDurableWalAsync(bytes.bytes(), bytes.range(), true,
+                    BatchPersistPhase.COMMIT_PENDING, BatchPersistPhase.METADATA_PENDING,
                     () -> {
                         commitWalPhase = CommitWalPhase.DURABLE;
                         if (pendingBatch != null) {
@@ -2069,7 +2259,7 @@ public final class SyncBridge {
                             return;
                         }
                         if (outcome == WalWriteOutcome.APPENDED_NOT_DURABLE) {
-                            // Append landed — force-only retry (E01). Never mark APPENDED on append failure.
+                            // Append landed — force-only retry (E01/F01). Never mark APPENDED on append failure.
                             commitWalPhase = CommitWalPhase.APPENDED;
                             if (pendingBatch != null) {
                                 pendingBatch.addProperty("commit_appended", true);
@@ -2077,7 +2267,7 @@ public final class SyncBridge {
                                 try { writeState(pendingBatch); }
                                 catch (IOException ignored) { /* paused below */ }
                             }
-                            batchPersistPhase = BatchPersistPhase.IDLE;
+                            enterForceRetry(ForceRetryKind.COMMIT, "COMMIT 已追加但刷盘未完成");
                             return;
                         }
                         // NOT_APPENDED — stay NOT_WRITTEN so next tick re-appends (no force-only ACK).
@@ -2096,13 +2286,32 @@ public final class SyncBridge {
     }
 
     private void submitCommitForceAsync() {
+        forceRetryKind = ForceRetryKind.COMMIT;
         Path journal = batchWalFile();
         PersistenceContext ctx = currentPersistenceContext();
+        if (persistenceWorker == null || persistenceWorker.isShutdown() || ctx.stateFile() == null) {
+            try {
+                forceBatchWalIfNeeded(true);
+                forceRetryKind = ForceRetryKind.NONE;
+                commitWalPhase = CommitWalPhase.DURABLE;
+                paused = false;
+                if (pendingBatch != null) {
+                    pendingBatch.addProperty("commit_durable", true);
+                    pendingBatch.remove("commit_appended");
+                    writeState(pendingBatch);
+                }
+                batchPersistPhase = BatchPersistPhase.METADATA_PENDING;
+                finishBatchMetadataAndAck();
+            } catch (IOException e) {
+                commitWalPhase = CommitWalPhase.APPENDED;
+                enterForceRetry(ForceRetryKind.COMMIT, "COMMIT 刷盘失败，已暂停：" + concise(e));
+            }
+            return;
+        }
         long taskId = nextPersistenceTaskId++;
         ActivePersistenceTask handle = new ActivePersistenceTask(taskId, ctx, walAppendEpoch);
         activePersistence = handle;
         batchPersistPhase = BatchPersistPhase.COMMIT_PENDING;
-        batchWalDirty = true;
         MinecraftServer target = server;
         CompletableFuture<PersistenceResult> submitted =
                 persistenceWorker.submit(PersistenceTask.force(ctx, journal, "batch-wal-force"));
@@ -2114,17 +2323,17 @@ public final class SyncBridge {
             if (target == null || target != server || !handle.context().matches(currentPersistenceContext()))
                 return;
             if (error != null || result == null || !result.success()) {
-                paused = true;
-                status = "COMMIT 刷盘失败，已暂停：" + concise(
+                commitWalPhase = CommitWalPhase.APPENDED;
+                enterForceRetry(ForceRetryKind.COMMIT, "COMMIT 刷盘失败，已暂停：" + concise(
                         error instanceof Exception ex ? ex
-                                : (result != null && result.error() != null ? result.error() : new IOException("force failed")));
-                batchPersistPhase = BatchPersistPhase.IDLE;
+                                : (result != null && result.error() != null ? result.error() : new IOException("force failed"))));
                 return;
             }
             recordPersistenceTiming(result, 0);
             if (result.forceExecuted()) perf.addBatchWalForceCall(result.diskNanos());
             batchWalDirty = false;
-            if (nextWalLsn > 1) durableAppliedLsn = Math.max(durableAppliedLsn, nextWalLsn - 1);
+            advanceDurableFromRange(pendingForceRange);
+            forceRetryKind = ForceRetryKind.NONE;
             commitWalPhase = CommitWalPhase.DURABLE;
             paused = false;
             if (pendingBatch != null) {
@@ -2143,7 +2352,7 @@ public final class SyncBridge {
         }, command -> dispatchPersistenceCallback(target, command));
     }
 
-    /** Metadata best-effort then ACK_READY — never publish ack earlier (D10). */
+    /** Metadata best-effort then ACK_READY — never publish ack earlier (D10/F06). */
     private void finishBatchMetadataAndAck() {
         if (batch == null || results == null) {
             batchPersistPhase = BatchPersistPhase.IDLE;
@@ -2154,7 +2363,15 @@ public final class SyncBridge {
             try {
                 clearCommittedBatch();
                 completedBatchesSinceCheckpoint++;
-                maybeOwnedCheckpoint(false);
+                if (ownedCheckpointDue()) {
+                    // Defer ACK until async checkpoint (+compact) completes.
+                    pendingAckAfterCheckpoint = () -> {
+                        batchCommitMetaDurable = true;
+                        publishBatchAck();
+                    };
+                    writeOwnedCheckpoint();
+                    return;
+                }
                 batchCommitMetaDurable = true;
             } catch (IOException metaFail) {
                 // COMMIT is durable — pause maintenance without reopening the transaction.
@@ -2163,6 +2380,14 @@ public final class SyncBridge {
                 batchPersistPhase = BatchPersistPhase.IDLE;
                 return;
             }
+        }
+        publishBatchAck();
+    }
+
+    private void publishBatchAck() {
+        if (batch == null || results == null) {
+            batchPersistPhase = BatchPersistPhase.IDLE;
+            return;
         }
         batchPersistPhase = BatchPersistPhase.ACK_READY;
         ack = new JsonObject();
@@ -2173,6 +2398,7 @@ public final class SyncBridge {
         nextPoll = 0;
         commitWalPhase = CommitWalPhase.NOT_WRITTEN;
         batchCommitMetaDurable = false;
+        batchBeginDurable = true;
         batchPersistPhase = BatchPersistPhase.IDLE;
         perf.markAckReady();
     }
@@ -2276,19 +2502,8 @@ public final class SyncBridge {
             WalDisk.appendBytes(journal, bytes, "batch-wal-append", blocked);
             if (forceNow) {
                 long forceStarted = System.nanoTime();
-                // E08: prefer Worker force when idle so BEGIN/seal disk work leaves the server thread.
-                if (persistenceWorker != null && !persistenceWorker.isShutdown() && persistenceWorker.isIdle()
-                        && activePersistence == null) {
-                    PersistenceContext ctx = currentPersistenceContext();
-                    PersistenceResult forced = persistenceWorker.submit(
-                            PersistenceTask.force(ctx, journal, "batch-wal-append-force")).join();
-                    if (forced == null || !forced.success()) {
-                        throw forced != null && forced.error() != null ? forced.error()
-                                : new IOException("batch-wal force failed");
-                    }
-                } else {
-                    WalDisk.force(journal, "batch-wal-append-force");
-                }
+                // F07: no Worker.join on hot path — sync force for legacy appendBatchWalGroup callers.
+                WalDisk.force(journal, "batch-wal-append-force");
                 batchWalDirty = false;
                 if (nextWalLsn > 1) durableAppliedLsn = Math.max(durableAppliedLsn, nextWalLsn - 1);
                 perf.addBatchWalForceCall(System.nanoTime() - forceStarted);
@@ -2302,10 +2517,6 @@ public final class SyncBridge {
                 catch (IOException ignored) { /* already failing */ }
             }
             throw e;
-        } catch (CompletionException e) {
-            Throwable c = e.getCause();
-            if (c instanceof IOException io) throw io;
-            throw new IOException("batch-wal force failed", c != null ? c : e);
         }
         walBytesSinceCheckpoint += bytes.length;
         walAppendEpoch++;
@@ -2370,12 +2581,25 @@ public final class SyncBridge {
         }
     }
 
-    /** Synchronous force — used on PREPARE/COMMIT/connect durable boundaries. */
+    /** Synchronous force when dirty — used on routine PREPARE boundaries. */
     private void doForceBatchWal() throws IOException {
         if (!batchWalDirty) return;
+        forceBatchWalIfNeeded(false);
+    }
+
+    /**
+     * F04: force the batch WAL when dirty <em>or</em> when {@code requireAppended} and
+     * COMMIT is {@link CommitWalPhase#APPENDED}. Never no-op a required APPENDED force.
+     */
+    private void forceBatchWalIfNeeded(boolean requireAppended) throws IOException {
+        boolean mustForce = batchWalDirty
+                || (requireAppended && commitWalPhase == CommitWalPhase.APPENDED);
+        if (!mustForce) return;
         requireDiskExclusive();
         Path journal = batchWalFile();
         if (!Files.isRegularFile(journal)) {
+            if (requireAppended && commitWalPhase == CommitWalPhase.APPENDED)
+                throw new IOException("COMMIT APPENDED but batch WAL missing");
             batchWalDirty = false;
             return;
         }
@@ -3165,12 +3389,32 @@ public final class SyncBridge {
         // Fail closed: batch_begin must hit disk before any world apply.
         if (!flushPendingUndoOwnedWal())
             throw new IOException("撤销所有权尚未落盘，拒绝新批次");
-        appendBatchWalGroup(List.of(batchBeginRow(pending)), false, true);
         pendingBatch = pending;
         pendingRecovered = false;
         commitWalPhase = CommitWalPhase.NOT_WRITTEN;
         batchCommitMetaDurable = false;
+        batchBeginDurable = false;
+        // Lean pending metadata sync so recovery/tests see the open batch immediately.
         writeState(pending);
+        // F07: BEGIN append+force via Worker callback — applyTick waits on batchBeginDurable.
+        SerializedWal begin = serializeWalRows(List.of(batchBeginRow(pending)));
+        pendingForceRange = begin.range();
+        submitDurableWalAsync(begin.bytes(), begin.range(), false,
+                BatchPersistPhase.PREPARE_PENDING, BatchPersistPhase.IDLE,
+                () -> batchBeginDurable = true,
+                outcome -> {
+                    batchBeginDurable = false;
+                    if (outcome == WalWriteOutcome.APPENDED_NOT_DURABLE) {
+                        pendingGroupForceSuccessPhase = BatchPersistPhase.IDLE;
+                        pendingGroupForceOnSuccess = () -> batchBeginDurable = true;
+                        handleWalGroupFailure(outcome, null);
+                        return;
+                    }
+                    handleWalGroupFailure(outcome, () -> {
+                        /* keep pending; retry begin next accept/tick */
+                    });
+                    status = "batch_begin 未落盘：" + status;
+                });
     }
 
     private void checkpointBatch(JsonObject pending) throws IOException {
@@ -3210,14 +3454,58 @@ public final class SyncBridge {
         return row;
     }
 
+    private boolean ownedCheckpointDue() {
+        return completedBatchesSinceCheckpoint >= OwnedCheckpoint.BATCH_INTERVAL
+                || walBytesSinceCheckpoint >= OwnedCheckpoint.WAL_BYTES_THRESHOLD;
+    }
+
     private void maybeOwnedCheckpoint(boolean force) throws IOException {
+        if (batchPersistPhase == BatchPersistPhase.FORCE_RETRY_PENDING
+                || batchPersistPhase == BatchPersistPhase.CHECKPOINT_PENDING)
+            throw new IOException("持久化重试/检查点进行中，禁止新检查点");
         if (!flushPendingUndoOwnedWal())
             throw new IOException("撤销所有权尚未落盘，禁止检查点");
-        if (!force
-                && completedBatchesSinceCheckpoint < OwnedCheckpoint.BATCH_INTERVAL
-                && walBytesSinceCheckpoint < OwnedCheckpoint.WAL_BYTES_THRESHOLD)
+        if (!force && !ownedCheckpointDue())
             return;
-        writeOwnedCheckpoint();
+        // Recovery / explicit force: block until durable. Hot path uses async writeOwnedCheckpoint.
+        if (force) writeOwnedCheckpointBlocking();
+        else writeOwnedCheckpoint();
+    }
+
+    /** Recovery/test path — fully synchronous owned checkpoint + compact. */
+    private void writeOwnedCheckpointBlocking() throws IOException {
+        if (stateFile == null) return;
+        if (walRecoveryBlocked)
+            throw new IOException("所有权日志恢复失败，禁止压缩检查点");
+        ownedCheckpoint = new OwnedCheckpoint(stateFile);
+        long started = System.nanoTime();
+        long coveredLsn = Math.max(ownedCheckpointLsn, durableAppliedLsn);
+        if (coveredLsn < 1) coveredLsn = 1;
+        Map<BlockPos, String> ownedSnap = Map.copyOf(owned);
+        JsonArray entries = ownedJsonFrom(ownedSnap);
+        JsonObject root = new JsonObject();
+        root.addProperty("lsn", coveredLsn);
+        root.add("owned", entries);
+        ownedCheckpoint.saveBytes(root.toString().getBytes(StandardCharsets.UTF_8));
+        long backupLsn;
+        try {
+            backupLsn = OwnedCheckpoint.readLsn(ownedCheckpoint.backup);
+        } catch (IOException e) {
+            ownedCheckpointLsn = coveredLsn;
+            completedBatchesSinceCheckpoint = 0;
+            writeState(pendingBatch);
+            recordOwnedCheckpointPerf(entries, started);
+            return;
+        }
+        ownedCheckpointLsn = coveredLsn;
+        completedBatchesSinceCheckpoint = 0;
+        if (backupLsn < 0) {
+            walBytesSinceCheckpoint = Files.isRegularFile(batchWalFile()) ? Files.size(batchWalFile()) : 0;
+        } else {
+            compactWalThrough(Math.min(coveredLsn, backupLsn));
+        }
+        writeState(pendingBatch);
+        recordOwnedCheckpointPerf(entries, started);
     }
 
     private void writeOwnedCheckpoint() throws IOException {
@@ -3226,47 +3514,76 @@ public final class SyncBridge {
             throw new IOException("所有权日志恢复失败，禁止压缩检查点");
         // Always derive paths from the current stateFile (tests/rebinds may relocate it).
         ownedCheckpoint = new OwnedCheckpoint(stateFile);
-        long started = System.nanoTime();
+        final long started = System.nanoTime();
         // E05: cover only durable/applied LSN — never last-assigned in-flight LSN.
-        long coveredLsn = Math.max(ownedCheckpointLsn, durableAppliedLsn);
-        if (coveredLsn < 1) coveredLsn = 1;
-        // Immutable snapshot for worker serialization (E06) — do not mutate owned during write.
+        long rawCovered = Math.max(ownedCheckpointLsn, durableAppliedLsn);
+        final long coveredLsn = rawCovered < 1 ? 1 : rawCovered;
+        // F08: immutable copy on server thread; sort/JSON may run here or on Worker encode path.
         Map<BlockPos, String> ownedSnap = Map.copyOf(owned);
-        JsonArray entries = ownedJsonFrom(ownedSnap);
-        try {
-            saveOwnedCheckpointAsync(coveredLsn, entries);
-        } catch (IOException e) {
-            // Keep prior checkpoint + WAL; do not advance LSN or truncate.
-            throw e;
-        }
+        final JsonArray entries = ownedJsonFrom(ownedSnap);
+        batchPersistPhase = BatchPersistPhase.CHECKPOINT_PENDING;
+        saveOwnedCheckpointAsync(coveredLsn, entries,
+                () -> {
+                    try {
+                        finishOwnedCheckpointAfterDisk(coveredLsn, entries, started);
+                    } catch (IOException e) {
+                        paused = true;
+                        status = "检查点后续维护失败：" + concise(e);
+                        batchPersistPhase = BatchPersistPhase.IDLE;
+                    }
+                },
+                err -> {
+                    paused = true;
+                    status = "检查点写入失败：" + concise(err);
+                    batchPersistPhase = BatchPersistPhase.IDLE;
+                });
+    }
+
+    /** After owned checkpoint bytes are durable — compact + lean state (F06). */
+    private void finishOwnedCheckpointAfterDisk(long coveredLsn, JsonArray entries, long started)
+            throws IOException {
         long primaryLsn = coveredLsn;
         long backupLsn;
         try {
             backupLsn = OwnedCheckpoint.readLsn(ownedCheckpoint.backup);
         } catch (IOException e) {
-            // Bak unreadable — refuse compact so backup recovery remains possible.
             ownedCheckpointLsn = coveredLsn;
             completedBatchesSinceCheckpoint = 0;
             writeState(pendingBatch);
-            perf.addFullOwnedSnapshot();
-            long writeBytes = entries.toString().getBytes(StandardCharsets.UTF_8).length;
-            perf.addOwnedCheckpointWriteBytes(writeBytes);
-            try { perf.addOwnedCheckpointDiskBytes(ownedCheckpoint.sizeBytes()); }
-            catch (IOException ignored) {}
-            perf.recordNanos(McPerfStats.OWNED_CHECKPOINT, System.nanoTime() - started);
+            recordOwnedCheckpointPerf(entries, started);
+            batchPersistPhase = BatchPersistPhase.IDLE;
+            runPendingAckAfterCheckpoint();
             return;
         }
         ownedCheckpointLsn = coveredLsn;
         completedBatchesSinceCheckpoint = 0;
-        // Compact only what both primary and bak cover. Missing bak ⇒ keep full WAL.
         if (backupLsn < 0) {
             walBytesSinceCheckpoint = Files.isRegularFile(batchWalFile()) ? Files.size(batchWalFile()) : 0;
-        } else {
-            long compactLsn = Math.min(primaryLsn, backupLsn);
-            compactWalThrough(compactLsn);
+            writeState(pendingBatch);
+            recordOwnedCheckpointPerf(entries, started);
+            batchPersistPhase = BatchPersistPhase.IDLE;
+            runPendingAckAfterCheckpoint();
+            return;
         }
-        // Durable pending only — never resurrect ACK-waiting in-memory batch.
-        writeState(pendingBatch);
+        long compactLsn = Math.min(primaryLsn, backupLsn);
+        compactWalThroughAsync(compactLsn, () -> {
+            try {
+                writeState(pendingBatch);
+                recordOwnedCheckpointPerf(entries, started);
+            } catch (IOException e) {
+                paused = true;
+                status = "检查点元数据写入失败：" + concise(e);
+            }
+            batchPersistPhase = BatchPersistPhase.IDLE;
+            runPendingAckAfterCheckpoint();
+        }, err -> {
+            paused = true;
+            status = "WAL 压缩失败：" + concise(err);
+            batchPersistPhase = BatchPersistPhase.IDLE;
+        });
+    }
+
+    private void recordOwnedCheckpointPerf(JsonArray entries, long started) {
         perf.addFullOwnedSnapshot();
         long writeBytes = entries.toString().getBytes(StandardCharsets.UTF_8).length;
         perf.addOwnedCheckpointWriteBytes(writeBytes);
@@ -3275,14 +3592,25 @@ public final class SyncBridge {
         perf.recordNanos(McPerfStats.OWNED_CHECKPOINT, System.nanoTime() - started);
     }
 
+    private void runPendingAckAfterCheckpoint() {
+        Runnable next = pendingAckAfterCheckpoint;
+        pendingAckAfterCheckpoint = null;
+        if (next != null) next.run();
+    }
+
     /**
      * Drop committed history with {@code lsn <= compactLsn}. Always retain the current
      * {@code pendingBatch} group rows. Mid-file corrupt lines abort compact and keep the original WAL.
      */
-    private void compactWalThrough(long compactLsn) throws IOException {
+    private void compactWalThroughAsync(
+            long compactLsn,
+            Runnable onSuccess,
+            Consumer<IOException> onFailure
+    ) throws IOException {
         Path journal = batchWalFile();
         if (!Files.isRegularFile(journal)) {
             walBytesSinceCheckpoint = 0;
+            if (onSuccess != null) onSuccess.run();
             return;
         }
         List<String> lines = Files.readAllLines(journal, StandardCharsets.UTF_8);
@@ -3297,6 +3625,7 @@ public final class SyncBridge {
         if (rows.isEmpty()) {
             clearBatchWal();
             walBytesSinceCheckpoint = 0;
+            if (onSuccess != null) onSuccess.run();
             return;
         }
         BatchRecovery.WalGrouping grouping = BatchRecovery.groupWalTransactions(rows);
@@ -3332,36 +3661,99 @@ public final class SyncBridge {
             clearBatchWal();
             walBytesSinceCheckpoint = 0;
             perf.addBatchWalCompactBytes(0);
+            if (onSuccess != null) onSuccess.run();
             return;
         }
         StringBuilder text = new StringBuilder();
         for (JsonObject row : keepRows) text.append(row).append('\n');
         byte[] bytes = text.toString().getBytes(StandardCharsets.UTF_8);
-        // E07: compact rewrite on Worker when possible.
-        if (persistenceWorker != null && !persistenceWorker.isShutdown() && persistenceWorker.isIdle()
-                && activePersistence == null) {
-            PersistenceContext ctx = currentPersistenceContext();
+        submitCompactRewrite(journal, bytes, onSuccess, onFailure);
+    }
+
+    /** F06: compact rewrite without {@code join}; sync fallback when Worker unavailable. */
+    private void submitCompactRewrite(
+            Path journal,
+            byte[] bytes,
+            Runnable onSuccess,
+            Consumer<IOException> onFailure
+    ) {
+        if (persistenceWorker == null || persistenceWorker.isShutdown() || stateFile == null) {
             try {
-                PersistenceResult result = persistenceWorker.submit(
-                        PersistenceTask.compactRewrite(ctx, journal, bytes, "wal-compact")).join();
-                if (result == null || !result.success()) {
-                    throw result != null && result.error() != null ? result.error()
-                            : new IOException("WAL compact worker failed");
-                }
-            } catch (CompletionException e) {
-                Throwable c = e.getCause();
-                if (c instanceof IOException io) throw io;
-                throw new IOException("WAL compact worker failed", c != null ? c : e);
+                rewriteWalFileSync(journal, bytes);
+                walBytesSinceCheckpoint = bytes.length;
+                perf.addBatchWalCompactBytes(bytes.length);
+                if (onSuccess != null) onSuccess.run();
+            } catch (IOException e) {
+                if (onFailure != null) onFailure.accept(e);
             }
-        } else {
-            Path temp = journal.resolveSibling(journal.getFileName().toString() + ".tmp");
-            Files.write(temp, bytes, StandardOpenOption.CREATE, StandardOpenOption.TRUNCATE_EXISTING);
-            try (var channel = FileChannel.open(temp, StandardOpenOption.WRITE)) { channel.force(true); }
-            try { Files.move(temp, journal, StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING); }
-            catch (AtomicMoveNotSupportedException e) { Files.move(temp, journal, StandardCopyOption.REPLACE_EXISTING); }
+            return;
         }
-        walBytesSinceCheckpoint = bytes.length;
-        perf.addBatchWalCompactBytes(bytes.length);
+        PersistenceContext ctx = currentPersistenceContext();
+        long taskId = nextPersistenceTaskId++;
+        ActivePersistenceTask handle = new ActivePersistenceTask(taskId, ctx, walAppendEpoch);
+        activePersistence = handle;
+        MinecraftServer target = server;
+        CompletableFuture<PersistenceResult> submitted =
+                persistenceWorker.submit(PersistenceTask.compactRewrite(ctx, journal, bytes, "wal-compact"));
+        activePersistenceFuture = submitted;
+        submitted.whenCompleteAsync((result, error) -> {
+            if (activePersistence != null && activePersistence.matches(handle))
+                activePersistence = null;
+            if (activePersistenceFuture == submitted) activePersistenceFuture = null;
+            if (target == null || target != server || !handle.context().matches(currentPersistenceContext()))
+                return;
+            if (error != null || result == null || !result.success()) {
+                IOException fail = error instanceof IOException io ? io
+                        : (result != null && result.error() != null ? result.error()
+                        : new IOException("WAL compact worker failed", error));
+                if (onFailure != null) onFailure.accept(fail);
+                return;
+            }
+            recordPersistenceTiming(result, 0);
+            walBytesSinceCheckpoint = bytes.length;
+            perf.addBatchWalCompactBytes(bytes.length);
+            if (onSuccess != null) onSuccess.run();
+        }, command -> dispatchPersistenceCallback(target, command));
+    }
+
+    private void rewriteWalFileSync(Path journal, byte[] bytes) throws IOException {
+        Path temp = journal.resolveSibling(journal.getFileName().toString() + ".tmp");
+        Files.write(temp, bytes, StandardOpenOption.CREATE, StandardOpenOption.TRUNCATE_EXISTING);
+        try (var channel = FileChannel.open(temp, StandardOpenOption.WRITE)) { channel.force(true); }
+        try { Files.move(temp, journal, StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING); }
+        catch (AtomicMoveNotSupportedException e) { Files.move(temp, journal, StandardCopyOption.REPLACE_EXISTING); }
+    }
+
+    /** Sync compact for recovery paths that cannot defer (drains Worker callbacks). */
+    private void compactWalThrough(long compactLsn) throws IOException {
+        java.util.concurrent.atomic.AtomicReference<IOException> fail = new java.util.concurrent.atomic.AtomicReference<>();
+        java.util.concurrent.atomic.AtomicBoolean done = new java.util.concurrent.atomic.AtomicBoolean(false);
+        compactWalThroughAsync(compactLsn, () -> done.set(true), err -> {
+            fail.set(err);
+            done.set(true);
+        });
+        if (server != null) drainPersistenceForTest(server);
+        long deadline = System.currentTimeMillis() + 5000;
+        while (!done.get() && System.currentTimeMillis() < deadline) {
+            if (activePersistenceFuture != null && !activePersistenceFuture.isDone()) {
+                try { activePersistenceFuture.join(); }
+                catch (CompletionException e) {
+                    Throwable c = e.getCause();
+                    fail.set(c instanceof IOException io ? io : new IOException("WAL compact failed", c));
+                    done.set(true);
+                    break;
+                }
+            }
+            if (server != null) drainPersistenceForTest(server);
+            if (!done.get()) {
+                try { Thread.sleep(5); } catch (InterruptedException ie) {
+                    Thread.currentThread().interrupt();
+                    break;
+                }
+            }
+        }
+        if (fail.get() != null) throw fail.get();
+        if (!done.get()) throw new IOException("WAL compact timed out");
     }
 
     private void persistUndoNoticeDelta() throws IOException {
@@ -3459,37 +3851,57 @@ public final class SyncBridge {
             JsonObject row = new JsonObject();
             row.add("pos", xyz(entry.getKey()));
             row.addProperty("block", entry.getValue());
-            entries.add(row);
+                    entries.add(row);
         }
         perf.recordNanos(McPerfStats.OWNED_JSON_BUILD, System.nanoTime() - buildStarted);
         return entries;
     }
 
-    /** E06: write owned checkpoint via Worker (sort/JSON already from immutable snapshot). */
-    private void saveOwnedCheckpointAsync(long coveredLsn, JsonArray entries) throws IOException {
+    /**
+     * F06/F08: encode owned checkpoint bytes then submit to Worker without {@code join}.
+     * Server thread only snapshots; Worker writes primary+bak.
+     */
+    private void saveOwnedCheckpointAsync(
+            long coveredLsn,
+            JsonArray entries,
+            Runnable onSuccess,
+            Consumer<IOException> onFailure
+    ) throws IOException {
         requireDiskExclusive();
+        // F08: final root encode happens here from immutable entries; disk I/O is on Worker.
         JsonObject root = new JsonObject();
         root.addProperty("lsn", coveredLsn);
         root.add("owned", entries);
         byte[] bytes = root.toString().getBytes(StandardCharsets.UTF_8);
         if (persistenceWorker == null || persistenceWorker.isShutdown() || stateFile == null) {
             ownedCheckpoint.saveBytes(bytes);
+            if (onSuccess != null) onSuccess.run();
             return;
         }
         PersistenceContext ctx = currentPersistenceContext();
         PersistenceTask task = PersistenceTask.ownedCheckpoint(ctx, stateFile, bytes, "owned-checkpoint");
-        try {
-            PersistenceResult result = persistenceWorker.submit(task).join();
-            if (result == null || !result.success()) {
-                throw result != null && result.error() != null ? result.error()
-                        : new IOException("owned checkpoint worker failed");
+        long taskId = nextPersistenceTaskId++;
+        ActivePersistenceTask handle = new ActivePersistenceTask(taskId, ctx, walAppendEpoch);
+        activePersistence = handle;
+        MinecraftServer target = server;
+        CompletableFuture<PersistenceResult> submitted = persistenceWorker.submit(task);
+        activePersistenceFuture = submitted;
+        submitted.whenCompleteAsync((result, error) -> {
+            if (activePersistence != null && activePersistence.matches(handle))
+                activePersistence = null;
+            if (activePersistenceFuture == submitted) activePersistenceFuture = null;
+            if (target == null || target != server || !handle.context().matches(currentPersistenceContext()))
+                return;
+            if (error != null || result == null || !result.success()) {
+                IOException fail = error instanceof IOException io ? io
+                        : (result != null && result.error() != null ? result.error()
+                        : new IOException("owned checkpoint worker failed", error));
+                if (onFailure != null) onFailure.accept(fail);
+                return;
             }
             recordPersistenceTiming(result, 0);
-        } catch (CompletionException e) {
-            Throwable c = e.getCause();
-            if (c instanceof IOException io) throw io;
-            throw new IOException("owned checkpoint worker failed", c != null ? c : e);
-        }
+            if (onSuccess != null) onSuccess.run();
+        }, command -> dispatchPersistenceCallback(target, command));
     }
     private void request(String path, JsonObject body, Consumer<JsonObject> success) {
         busy = true;
