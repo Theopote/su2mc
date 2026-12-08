@@ -54,6 +54,14 @@ public final class McPerfStats {
     private long persistQueueWaitMsSum;
     private long persistQueueWaitCalls;
     private long chunkWaitTicks;
+    private long chunkWaitChecks;
+    private long chunkTicketRequests;
+    private long chunkTicketReleases;
+    private long chunkReloadCount;
+    private long chunkLoadLatencyMsSum;
+    private long chunkLoadLatencySamples;
+    private long chunkPrefetchHits;
+    private long chunkActiveTicketsMax;
     private long blocksApplied;
     private long wallStartNanos;
     private long ackReadyNanos;
@@ -82,6 +90,14 @@ public final class McPerfStats {
         persistQueueWaitMsSum = 0;
         persistQueueWaitCalls = 0;
         chunkWaitTicks = 0;
+        chunkWaitChecks = 0;
+        chunkTicketRequests = 0;
+        chunkTicketReleases = 0;
+        chunkReloadCount = 0;
+        chunkLoadLatencyMsSum = 0;
+        chunkLoadLatencySamples = 0;
+        chunkPrefetchHits = 0;
+        chunkActiveTicketsMax = 0;
         blocksApplied = 0;
         wallStartNanos = 0;
         ackReadyNanos = 0;
@@ -174,6 +190,20 @@ public final class McPerfStats {
         if (e2eNanos >= 0) recordNanos("persist_e2e_ms", e2eNanos);
     }
     public void addChunkWaitTick() { if (enabled) chunkWaitTicks++; }
+    public void addChunkWaitCheck(long n) { if (enabled) chunkWaitChecks += Math.max(0, n); }
+    public void addChunkTicketRequest(long n) { if (enabled) chunkTicketRequests += Math.max(0, n); }
+    public void addChunkTicketRelease(long n) { if (enabled) chunkTicketReleases += Math.max(0, n); }
+    public void addChunkReload(long n) { if (enabled) chunkReloadCount += Math.max(0, n); }
+    public void addChunkPrefetchHit(long n) { if (enabled) chunkPrefetchHits += Math.max(0, n); }
+    public void addChunkLoadLatencyMs(long ms) {
+        if (!enabled) return;
+        chunkLoadLatencyMsSum += Math.max(0, ms);
+        chunkLoadLatencySamples++;
+    }
+    public void noteActiveTickets(long held) {
+        if (!enabled) return;
+        if (held > chunkActiveTicketsMax) chunkActiveTicketsMax = held;
+    }
     public void addBlocksApplied(int count) {
         if (!enabled || count <= 0) return;
         blocksApplied += count;
@@ -221,6 +251,14 @@ public final class McPerfStats {
         out.addProperty("persist_queue_wait_ms", persistQueueWaitMsSum);
         out.addProperty("persist_queue_wait_calls", persistQueueWaitCalls);
         out.addProperty("chunk_wait_ticks", chunkWaitTicks);
+        out.addProperty("chunk_wait_checks", chunkWaitChecks);
+        out.addProperty("chunk_ticket_requests", chunkTicketRequests);
+        out.addProperty("chunk_ticket_releases", chunkTicketReleases);
+        out.addProperty("chunk_reload_count", chunkReloadCount);
+        out.addProperty("chunk_load_latency_ms", chunkLoadLatencySamples == 0 ? 0.0
+                : round3((double) chunkLoadLatencyMsSum / chunkLoadLatencySamples));
+        out.addProperty("chunk_prefetch_hits", chunkPrefetchHits);
+        out.addProperty("chunk_active_tickets_max", chunkActiveTicketsMax);
         out.addProperty("blocks_applied", blocksApplied);
         double wallSec = wallStartNanos > 0 ? (System.nanoTime() - wallStartNanos) / 1_000_000_000.0 : 0.0;
         out.addProperty("wall_seconds", round3(wallSec));

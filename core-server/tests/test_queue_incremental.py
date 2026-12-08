@@ -236,6 +236,44 @@ class IncrementalQueueTests(unittest.TestCase):
             self.assertEqual(live, sorted(live, key=Engine._queue_key))
             self.assertIn((48, 80, 0), live)
 
+    def test_queue_key_is_chunk_major_lexicographic(self):
+        """G11: production order stays chunk-X, chunk-Z, then Y/X/Z — not serpentine."""
+        cells = [
+            (0, 80, 0),
+            (0, 81, 0),
+            (15, 80, 0),
+            (16, 80, 0),
+            (16, 80, 16),
+            (0, 80, 16),
+        ]
+        ordered = sorted(cells, key=Engine._queue_key)
+        # Key is (chunkX, chunkZ, y, x, z) — within a chunk, lower Y before higher Y.
+        self.assertEqual(
+            ordered,
+            [
+                (0, 80, 0),
+                (15, 80, 0),
+                (0, 81, 0),
+                (0, 80, 16),
+                (16, 80, 0),
+                (16, 80, 16),
+            ],
+        )
+
+    def test_serpentine_candidate_is_not_production_key(self):
+        """G11 control: serpentine may shorten jumps but must not replace _queue_key."""
+        def serpentine(p):
+            cx, cz = p[0] // 16, p[2] // 16
+            # Odd columns reverse Z locality within the column strip.
+            z_key = p[2] if (cx % 2) == 0 else -p[2]
+            return (cx, z_key, p[1], p[0], p[2])
+
+        cells = [(0, 80, 0), (0, 80, 16), (16, 80, 0), (16, 80, 16)]
+        lex = sorted(cells, key=Engine._queue_key)
+        snake = sorted(cells, key=serpentine)
+        self.assertEqual(lex, sorted(cells, key=Engine._queue_key))
+        self.assertNotEqual(lex, snake)
+
 
 if __name__ == "__main__":
     unittest.main()

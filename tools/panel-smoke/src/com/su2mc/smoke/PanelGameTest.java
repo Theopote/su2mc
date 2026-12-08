@@ -482,7 +482,7 @@ public final class PanelGameTest implements FabricClientGameTest {
                     // Result WAL failure must not ACK: force pendingResultWal path via pause after apply.
                     var incAck=com.su2mc.SyncBridge.class.getDeclaredField("ack"); incAck.setAccessible(true);
                     pumpApplyUntilAck(incBridge, server, incAck, 128);
-                    var incPaused=com.su2mc.SyncBridge.class.getDeclaredField("paused"); incPaused.setAccessible(true);
+                    var incPaused=com.su2mc.SyncBridge.class.getDeclaredField("persistenceBlocked"); incPaused.setAccessible(true);
                     var incPhase=com.su2mc.SyncBridge.class.getDeclaredField("batchPersistPhase"); incPhase.setAccessible(true);
                     check(incAck.get(incBridge)!=null,
                             "incremental batch did not reach ACK; status="+incBridge.status()
@@ -570,8 +570,9 @@ public final class PanelGameTest implements FabricClientGameTest {
                     Path walTrap=lifeDir.resolve("wal-trap");
                     Files.writeString(walTrap,"not-a-directory");
                     lifeStateField.set(lifeBridge,walTrap.resolve("su2mc-state.json"));
-                    var pausedField=com.su2mc.SyncBridge.class.getDeclaredField("paused"); pausedField.setAccessible(true);
-                    pausedField.set(lifeBridge,false);
+                    var pausedField=com.su2mc.SyncBridge.class.getDeclaredField("persistenceBlocked"); pausedField.setAccessible(true);
+                    var userPausedField=com.su2mc.SyncBridge.class.getDeclaredField("userPaused"); userPausedField.setAccessible(true);
+                    pausedField.set(lifeBridge,false); userPausedField.set(lifeBridge,false);
                     {
                         var restoreBatch=releaseBatch.deepCopy();
                         var restoreStates=new com.google.gson.JsonArray(); restoreStates.add("APPLIED");
@@ -635,7 +636,7 @@ public final class PanelGameTest implements FabricClientGameTest {
                     level.setBlockState(bPos,net.minecraft.block.Blocks.AIR.getDefaultState(),3);
                     level.setBlockState(cPos,net.minecraft.block.Blocks.AIR.getDefaultState(),3);
                     var mbBridge=new com.su2mc.SyncBridge();
-                    for(String name:new String[]{"server","level","session","worldId","anchor","stateFile","worldLoaded","connected","paused"}) {
+                    for(String name:new String[]{"server","level","session","worldId","anchor","stateFile","worldLoaded","connected","userPaused"}) {
                         var f=com.su2mc.SyncBridge.class.getDeclaredField(name); f.setAccessible(true);
                         f.set(mbBridge,switch(name){
                             case "server"->server; case "level"->level; case "session"->"mb-session";
@@ -815,7 +816,7 @@ public final class PanelGameTest implements FabricClientGameTest {
                     Files.writeString(worldOwned,bakOwned);
                     Files.writeString(worldOwnedBak,bakOwned);
                     var commitBridge=new com.su2mc.SyncBridge();
-                    for(String name:new String[]{"server","level","session","worldId","anchor","stateFile","worldLoaded","connected","paused"}) {
+                    for(String name:new String[]{"server","level","session","worldId","anchor","stateFile","worldLoaded","connected","userPaused"}) {
                         var f=com.su2mc.SyncBridge.class.getDeclaredField(name); f.setAccessible(true);
                         f.set(commitBridge,switch(name){
                             case "server"->server; case "level"->level; case "session"->"mb-session";
@@ -1065,7 +1066,7 @@ public final class PanelGameTest implements FabricClientGameTest {
                                         ==com.su2mc.persistence.WalWriteOutcome.TRUNCATION_FAILED,
                                 "E01 truncate block must be TRUNCATION_FAILED");
                         var e01Bridge=new com.su2mc.SyncBridge();
-                        for(String name:new String[]{"server","level","session","worldId","anchor","stateFile","worldLoaded","connected","paused"}) {
+                        for(String name:new String[]{"server","level","session","worldId","anchor","stateFile","worldLoaded","connected","userPaused"}) {
                             var f=com.su2mc.SyncBridge.class.getDeclaredField(name); f.setAccessible(true);
                             f.set(e01Bridge,switch(name){
                                 case "server"->server; case "level"->level; case "session"->"mb-session";
@@ -1108,7 +1109,7 @@ public final class PanelGameTest implements FabricClientGameTest {
                         };
                         var e01Pos=pos.add(40,1,0);
                         level.setBlockState(e01Pos,net.minecraft.block.Blocks.AIR.getDefaultState(),3);
-                        var e01Paused=com.su2mc.SyncBridge.class.getDeclaredField("paused"); e01Paused.setAccessible(true);
+                        var e01Paused=com.su2mc.SyncBridge.class.getDeclaredField("persistenceBlocked"); e01Paused.setAccessible(true);
                         // G01: BEGIN append failure must enter BEGIN_PENDING and recover after fault clear.
                         boolean g01SawPending=false;
                         try {
@@ -1276,7 +1277,72 @@ public final class PanelGameTest implements FabricClientGameTest {
                             worldLoadedField.setAccessible(true);
                             check(!(boolean)worldLoadedField.get(blockedPrep),
                                     "G05 prepareWorld must not mark worldLoaded while gate blocked");
+                            // H01: after gate frees, prepareWorld must finish archive init (worldLoaded).
                             com.su2mc.persistence.ArchiveDiskGate.release(worldState,w2);
+                            com.su2mc.persistence.ArchiveDiskGate.clearAllForTest();
+                            prepare.invoke(blockedPrep,server,playerId);
+                            check((boolean)worldLoadedField.get(blockedPrep),
+                                    "H01 prepareWorld after gate release must mark worldLoaded");
+                            // H03: user pause must not be cleared by persistence clear.
+                            var h03User=com.su2mc.SyncBridge.class.getDeclaredField("userPaused"); h03User.setAccessible(true);
+                            var h03Persist=com.su2mc.SyncBridge.class.getDeclaredField("persistenceBlocked"); h03Persist.setAccessible(true);
+                            h03User.set(blockedPrep,true); h03Persist.set(blockedPrep,true);
+                            var clearPersist=com.su2mc.SyncBridge.class.getDeclaredMethod("clearPersistenceBlock");
+                            clearPersist.setAccessible(true); clearPersist.invoke(blockedPrep);
+                            check((boolean)h03User.get(blockedPrep) && !(boolean)h03Persist.get(blockedPrep),
+                                    "H03 clearPersistenceBlock must not clear userPaused");
+                            check(blockedPrep.paused() && !blockedPrep.canGenerate(),"H03 paused/canGenerate mismatch");
+                            blockedPrep.togglePause();
+                            check(!blockedPrep.userPaused(),"H03 togglePause did not clear userPaused");
+                            // G09: PREPARED group with two unloaded chunks must keep first focus ticket.
+                            var g09=new com.su2mc.SyncBridge();
+                            for(String name:new String[]{"server","level","session","worldId","anchor","stateFile","worldLoaded","connected"}) {
+                                var f=com.su2mc.SyncBridge.class.getDeclaredField(name); f.setAccessible(true);
+                                f.set(g09,switch(name){
+                                    case "server"->server; case "level"->level; case "session"->"g09";
+                                    case "worldId"->"g09-world"; case "anchor"->pos; case "stateFile"->worldState;
+                                    case "worldLoaded","connected"->true; default->false;
+                                });
+                            }
+                            var g09Batch=new com.google.gson.JsonObject();
+                            g09Batch.addProperty("batch_id","g09"); g09Batch.addProperty("session_id","g09"); g09Batch.addProperty("revision",1);
+                            var g09Ops=new com.google.gson.JsonArray();
+                            var g09A=pos.add(3072,5,0); var g09B=pos.add(4096,5,0);
+                            for(var mp:new net.minecraft.util.math.BlockPos[]{g09A,g09B}) {
+                                var mop=new com.google.gson.JsonObject();
+                                var mc=new com.google.gson.JsonArray(); mc.add(mp.getX()); mc.add(mp.getY()); mc.add(mp.getZ());
+                                mop.add("pos",mc); mop.addProperty("op","set"); mop.addProperty("block","minecraft:stone"); g09Ops.add(mop);
+                            }
+                            g09Batch.add("operations",g09Ops);
+                            var g09States=new com.google.gson.JsonArray(); g09States.add("PREPARED"); g09States.add("PREPARED");
+                            g09Batch.add("op_states",g09States);
+                            var g09Before=new com.google.gson.JsonArray(); g09Before.add("minecraft:air"); g09Before.add("minecraft:air");
+                            g09Batch.add("before_blocks",g09Before);
+                            var g09Owned=new com.google.gson.JsonArray(); g09Owned.add(false); g09Owned.add(false); g09Batch.add("before_owned",g09Owned);
+                            var g09Air=new com.google.gson.JsonArray(); g09Air.add(true); g09Air.add(true); g09Batch.add("before_air",g09Air);
+                            var g09BatchField=com.su2mc.SyncBridge.class.getDeclaredField("batch"); g09BatchField.setAccessible(true); g09BatchField.set(g09,g09Batch);
+                            var g09Results=com.su2mc.SyncBridge.class.getDeclaredField("results"); g09Results.setAccessible(true);
+                            var g09Res=new com.google.gson.JsonArray(); g09Res.add(""); g09Res.add(""); g09Results.set(g09,g09Res);
+                            var g09Group=com.su2mc.SyncBridge.class.getDeclaredField("preparedGroup"); g09Group.setAccessible(true);
+                            @SuppressWarnings("unchecked") var groupList=(java.util.List<Integer>)g09Group.get(g09);
+                            groupList.clear(); groupList.add(0); groupList.add(1);
+                            var g09Phase=com.su2mc.SyncBridge.class.getDeclaredField("batchPersistPhase"); g09Phase.setAccessible(true);
+                            Object worldApply=null;
+                            for(Object phaseConst:g09Phase.getType().getEnumConstants()) if(phaseConst.toString().equals("WORLD_APPLY_READY")) worldApply=phaseConst;
+                            g09Phase.set(g09,worldApply);
+                            var recheck=com.su2mc.SyncBridge.class.getDeclaredMethod("applyPreparedGroupWithRecheck",long.class);
+                            recheck.setAccessible(true); recheck.invoke(g09,System.nanoTime());
+                            var g09Ticket=com.su2mc.SyncBridge.class.getDeclaredField("importChunk"); g09Ticket.setAccessible(true);
+                            var g09Focus=(net.minecraft.util.math.ChunkPos)g09Ticket.get(g09);
+                            check(g09Focus!=null && g09Focus.x==(g09A.getX()>>4) && g09Focus.z==(g09A.getZ()>>4),
+                                    "G09 recheck thrash replaced first waiting ticket");
+                            var g09Sched=com.su2mc.SyncBridge.class.getDeclaredField("chunkImports"); g09Sched.setAccessible(true);
+                            var sched=(com.su2mc.ChunkImportScheduler)g09Sched.get(g09);
+                            check(sched.heldCount()<=sched.maxTickets(),"G12 held tickets exceeded max");
+                            // G15: togglePause releases tickets.
+                            g09.togglePause();
+                            check(sched.heldCount()==0,"G15 togglePause did not release import tickets");
+                            g09.togglePause();
                         } finally {
                             w1.shutdownGracefully(500); w2.shutdownGracefully(500);
                             com.su2mc.persistence.ArchiveDiskGate.clearAllForTest();
@@ -1548,7 +1614,7 @@ public final class PanelGameTest implements FabricClientGameTest {
                     var preBatchField=com.su2mc.SyncBridge.class.getDeclaredField("batch"); preBatchField.setAccessible(true); preBatchField.set(preBridge,preBatch);
                     var preResults=com.su2mc.SyncBridge.class.getDeclaredField("results"); preResults.setAccessible(true);
                     var preRes=new com.google.gson.JsonArray(); preRes.add(""); preRes.add(""); preResults.set(preBridge,preRes);
-                    var prePaused=com.su2mc.SyncBridge.class.getDeclaredField("paused"); prePaused.setAccessible(true);
+                    var prePaused=com.su2mc.SyncBridge.class.getDeclaredField("persistenceBlocked"); prePaused.setAccessible(true);
                     // Trap path + write fault: async PREPARE must fail and roll unproven PREPARED back.
                     com.su2mc.persistence.PersistenceIoFault.failNextWrites(2);
                     try {
@@ -1573,7 +1639,7 @@ public final class PanelGameTest implements FabricClientGameTest {
                     var bindPendingField=com.su2mc.SyncBridge.class.getDeclaredField("pendingBatch"); bindPendingField.setAccessible(true); bindPendingField.set(bindBridge,null);
                     var bindConnectedFlag=com.su2mc.SyncBridge.class.getDeclaredField("connected"); bindConnectedFlag.setAccessible(true); bindConnectedFlag.set(bindBridge,false);
                     var bindBusyFlag=com.su2mc.SyncBridge.class.getDeclaredField("busy"); bindBusyFlag.setAccessible(true); bindBusyFlag.set(bindBridge,false);
-                    var bindPausedFlag=com.su2mc.SyncBridge.class.getDeclaredField("paused"); bindPausedFlag.setAccessible(true); bindPausedFlag.set(bindBridge,false);
+                    var bindPausedFlag=com.su2mc.SyncBridge.class.getDeclaredField("persistenceBlocked"); bindPausedFlag.setAccessible(true); var bindUserPaused=com.su2mc.SyncBridge.class.getDeclaredField("userPaused"); bindUserPaused.setAccessible(true); bindPausedFlag.set(bindBridge,false); bindUserPaused.set(bindBridge,false);
                     var bindNextFlag=com.su2mc.SyncBridge.class.getDeclaredField("nextConnect"); bindNextFlag.setAccessible(true); bindNextFlag.set(bindBridge,0L);
                     var bindAnchorFlag=com.su2mc.SyncBridge.class.getDeclaredField("anchor"); bindAnchorFlag.setAccessible(true); bindAnchorFlag.set(bindBridge,pos);
                     var bindWorldFlag=com.su2mc.SyncBridge.class.getDeclaredField("worldId"); bindWorldFlag.setAccessible(true); bindWorldFlag.set(bindBridge,"bind-test");
@@ -1750,7 +1816,7 @@ public final class PanelGameTest implements FabricClientGameTest {
                     Path bindRetryDir;
                     try { bindRetryDir=Files.createTempDirectory("su2mc-bind-retry-"); }
                     catch(java.io.IOException e) { throw new RuntimeException(e); }
-                    for(String name:new String[]{"server","level","port","token","session","worldId","anchor","stateFile","worldLoaded","connected","busy","nextConnect","automaticConnect","paused","bindAfterRecovery"}) {
+                    for(String name:new String[]{"server","level","port","token","session","worldId","anchor","stateFile","worldLoaded","connected","busy","nextConnect","automaticConnect","userPaused","bindAfterRecovery"}) {
                         var f=com.su2mc.SyncBridge.class.getDeclaredField(name); f.setAccessible(true);
                         f.set(bridge,switch(name) {
                             case "server" -> server;
@@ -1762,7 +1828,7 @@ public final class PanelGameTest implements FabricClientGameTest {
                             case "anchor" -> far[0];
                             case "stateFile" -> bindRetryDir.resolve("su2mc-state.json");
                             case "worldLoaded","automaticConnect" -> true;
-                            case "connected","busy","paused","bindAfterRecovery" -> false;
+                            case "connected","busy","userPaused","bindAfterRecovery" -> false;
                             default -> 0L;
                         });
                     }
@@ -1789,7 +1855,7 @@ public final class PanelGameTest implements FabricClientGameTest {
                     Path epochDir;
                     try { epochDir=Files.createTempDirectory("su2mc-epoch-ahead-"); }
                     catch(java.io.IOException e) { throw new RuntimeException(e); }
-                    for(String name:new String[]{"server","level","port","token","session","worldId","anchor","stateFile","worldLoaded","connected","busy","paused","nextPoll"}) {
+                    for(String name:new String[]{"server","level","port","token","session","worldId","anchor","stateFile","worldLoaded","connected","busy","userPaused","nextPoll"}) {
                         var f=com.su2mc.SyncBridge.class.getDeclaredField(name); f.setAccessible(true);
                         f.set(bridge,switch(name) {
                             case "server" -> server;
@@ -1801,7 +1867,7 @@ public final class PanelGameTest implements FabricClientGameTest {
                             case "anchor" -> far[0];
                             case "stateFile" -> epochDir.resolve("su2mc-state.json");
                             case "worldLoaded","connected" -> true;
-                            case "busy","paused" -> false;
+                            case "busy","userPaused" -> false;
                             default -> 0L;
                         });
                     }
@@ -1831,7 +1897,7 @@ public final class PanelGameTest implements FabricClientGameTest {
                     Path segDir;
                     try { segDir=Files.createTempDirectory("su2mc-seg-bind-"); }
                     catch(java.io.IOException e) { throw new RuntimeException(e); }
-                    for(String name:new String[]{"server","level","port","token","session","worldId","anchor","stateFile","worldLoaded","connected","busy","paused"}) {
+                    for(String name:new String[]{"server","level","port","token","session","worldId","anchor","stateFile","worldLoaded","connected","busy","userPaused"}) {
                         var f=com.su2mc.SyncBridge.class.getDeclaredField(name); f.setAccessible(true);
                         f.set(bridge,switch(name) {
                             case "server" -> server;
@@ -1876,7 +1942,7 @@ public final class PanelGameTest implements FabricClientGameTest {
                     Path segUndoDir;
                     try { segUndoDir=Files.createTempDirectory("su2mc-seg-undo-"); }
                     catch(java.io.IOException e) { throw new RuntimeException(e); }
-                    for(String name:new String[]{"server","level","port","token","session","worldId","anchor","stateFile","worldLoaded","connected","busy","paused","nextPoll"}) {
+                    for(String name:new String[]{"server","level","port","token","session","worldId","anchor","stateFile","worldLoaded","connected","busy","userPaused","nextPoll"}) {
                         var f=com.su2mc.SyncBridge.class.getDeclaredField(name); f.setAccessible(true);
                         f.set(bridge,switch(name) {
                             case "server" -> server;
@@ -1888,7 +1954,7 @@ public final class PanelGameTest implements FabricClientGameTest {
                             case "anchor" -> far[0];
                             case "stateFile" -> segUndoDir.resolve("su2mc-state.json");
                             case "worldLoaded","connected" -> true;
-                            case "busy","paused" -> false;
+                            case "busy","userPaused" -> false;
                             default -> 0L;
                         });
                     }
@@ -1947,7 +2013,7 @@ public final class PanelGameTest implements FabricClientGameTest {
                     Path pauseDir;
                     try { pauseDir=Files.createTempDirectory("su2mc-pause-bind-"); }
                     catch(java.io.IOException e) { throw new RuntimeException(e); }
-                    for(String name:new String[]{"server","level","port","token","session","worldId","anchor","stateFile","worldLoaded","connected","busy","paused","bindAfterRecovery","automaticConnect","nextConnect"}) {
+                    for(String name:new String[]{"server","level","port","token","session","worldId","anchor","stateFile","worldLoaded","connected","busy","userPaused","bindAfterRecovery","automaticConnect","nextConnect"}) {
                         var f=com.su2mc.SyncBridge.class.getDeclaredField(name); f.setAccessible(true);
                         f.set(bridge,switch(name) {
                             case "server" -> server;
@@ -1958,7 +2024,7 @@ public final class PanelGameTest implements FabricClientGameTest {
                             case "worldId" -> "pause-world";
                             case "anchor" -> far[0];
                             case "stateFile" -> pauseDir.resolve("su2mc-state.json");
-                            case "worldLoaded","paused","bindAfterRecovery" -> true;
+                            case "worldLoaded","userPaused","bindAfterRecovery" -> true;
                             case "connected","busy","automaticConnect" -> false;
                             default -> 0L;
                         });
@@ -2009,7 +2075,7 @@ public final class PanelGameTest implements FabricClientGameTest {
                     Path mismatchDir;
                     try { mismatchDir=Files.createTempDirectory("su2mc-part-session-"); }
                     catch(java.io.IOException e) { throw new RuntimeException(e); }
-                    for(String name:new String[]{"server","level","port","token","session","worldId","anchor","stateFile","worldLoaded","connected","busy","paused","nextPoll"}) {
+                    for(String name:new String[]{"server","level","port","token","session","worldId","anchor","stateFile","worldLoaded","connected","busy","userPaused","nextPoll"}) {
                         var f=com.su2mc.SyncBridge.class.getDeclaredField(name); f.setAccessible(true);
                         f.set(bridge,switch(name) {
                             case "server" -> server;
@@ -2021,7 +2087,7 @@ public final class PanelGameTest implements FabricClientGameTest {
                             case "anchor" -> far[0];
                             case "stateFile" -> mismatchDir.resolve("su2mc-state.json");
                             case "worldLoaded","connected" -> true;
-                            case "busy","paused" -> false;
+                            case "busy","userPaused" -> false;
                             default -> 0L;
                         });
                     }
@@ -2058,7 +2124,7 @@ public final class PanelGameTest implements FabricClientGameTest {
                 // Oversized terminal: flag stops per-tick undo resend/reserialize.
                 world.getServer().runOnServer(server->{
                     var bridge=new com.su2mc.SyncBridge();
-                    for(String name:new String[]{"server","level","port","token","session","worldId","anchor","worldLoaded","connected","busy","paused","nextPoll","payloadOversized"}) {
+                    for(String name:new String[]{"server","level","port","token","session","worldId","anchor","worldLoaded","connected","busy","userPaused","nextPoll","payloadOversized"}) {
                         var f=com.su2mc.SyncBridge.class.getDeclaredField(name); f.setAccessible(true);
                         f.set(bridge,switch(name) {
                             case "server" -> server;
@@ -2069,7 +2135,7 @@ public final class PanelGameTest implements FabricClientGameTest {
                             case "worldId" -> "oversize-world";
                             case "anchor" -> far[0];
                             case "worldLoaded","connected","payloadOversized" -> true;
-                            case "busy","paused" -> false;
+                            case "busy","userPaused" -> false;
                             default -> 0L;
                         });
                     }
@@ -2102,7 +2168,7 @@ public final class PanelGameTest implements FabricClientGameTest {
                     Path terminalDir;
                     try { terminalDir=Files.createTempDirectory("su2mc-perm-reject-"); }
                     catch(java.io.IOException e) { throw new RuntimeException(e); }
-                    for(String name:new String[]{"server","level","port","token","session","worldId","anchor","stateFile","worldLoaded","connected","busy","paused","nextPoll"}) {
+                    for(String name:new String[]{"server","level","port","token","session","worldId","anchor","stateFile","worldLoaded","connected","busy","userPaused","nextPoll"}) {
                         var f=com.su2mc.SyncBridge.class.getDeclaredField(name); f.setAccessible(true);
                         f.set(bridge,switch(name) {
                             case "server" -> server;
@@ -2114,7 +2180,7 @@ public final class PanelGameTest implements FabricClientGameTest {
                             case "anchor" -> far[0];
                             case "stateFile" -> terminalDir.resolve("su2mc-state.json");
                             case "worldLoaded","connected" -> true;
-                            case "busy","paused" -> false;
+                            case "busy","userPaused" -> false;
                             default -> 0L;
                         });
                     }
@@ -2189,7 +2255,7 @@ public final class PanelGameTest implements FabricClientGameTest {
                         Path confirmDir=Files.createTempDirectory("su2mc-undo-confirm-");
                         Path confirmState=confirmDir.resolve("su2mc-state.json");
                         var confirmBridge=new com.su2mc.SyncBridge();
-                        for(String name:new String[]{"server","level","port","token","session","worldId","anchor","stateFile","worldLoaded","connected","busy","paused"}) {
+                        for(String name:new String[]{"server","level","port","token","session","worldId","anchor","stateFile","worldLoaded","connected","busy","userPaused"}) {
                             var f=com.su2mc.SyncBridge.class.getDeclaredField(name); f.setAccessible(true);
                             f.set(confirmBridge,switch(name) {
                                 case "server" -> server;

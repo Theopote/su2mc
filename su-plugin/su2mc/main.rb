@@ -12,7 +12,7 @@ require_relative 'sync_job'
 module SU2MC
   METERS = 0.0254
   IDENTITY = Geom::Transformation.new
-  VERSION = '0.10.12'
+  VERSION = '0.10.13'
 
   class Changes < Sketchup::ModelObserver
     def onTransactionCommit(_model); SU2MC.changed; end

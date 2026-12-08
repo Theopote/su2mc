@@ -118,7 +118,7 @@ final class McPerfBaseline {
         applyTick.setAccessible(true);
         Field ackField = SyncBridge.class.getDeclaredField("ack");
         ackField.setAccessible(true);
-        Field pausedField = SyncBridge.class.getDeclaredField("paused");
+        Field pausedField = SyncBridge.class.getDeclaredField("userPaused");
         pausedField.setAccessible(true);
 
         int batchSize = 512;
@@ -468,7 +468,7 @@ final class McPerfBaseline {
             throws Exception {
         SyncBridge bridge = new SyncBridge();
         Path state = dir.resolve("su2mc-state.json");
-        for (String name : new String[]{"server", "level", "session", "worldId", "anchor", "stateFile", "worldLoaded", "connected", "paused"}) {
+        for (String name : new String[]{"server", "level", "session", "worldId", "anchor", "stateFile", "worldLoaded", "connected", "userPaused"}) {
             Field f = SyncBridge.class.getDeclaredField(name);
             f.setAccessible(true);
             f.set(bridge, switch (name) {
@@ -540,7 +540,7 @@ final class McPerfBaseline {
         ackField.setAccessible(true);
         Field batchField = SyncBridge.class.getDeclaredField("batch");
         batchField.setAccessible(true);
-        Field pausedField = SyncBridge.class.getDeclaredField("paused");
+        Field pausedField = SyncBridge.class.getDeclaredField("userPaused");
         pausedField.setAccessible(true);
         Field futureField = SyncBridge.class.getDeclaredField("importChunkFuture");
         futureField.setAccessible(true);
