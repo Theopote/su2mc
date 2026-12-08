@@ -1119,7 +1119,7 @@ class Engine:
 
     def scene(self, data, cancel=None, fingerprint=None):
         if fingerprint is None:
-            fingerprint = digest(data)
+        fingerprint = digest(data)
         with self.lock:
             self.check(data["session_id"])
             if cancel is not None and cancel.is_set():
@@ -1226,8 +1226,8 @@ class Engine:
             for key, instance in sorted(instances.items()):
                 mesh_id = instance["mesh_id"]
                 if mesh_id not in used_meshes:
-                    if mesh_id not in meshes:
-                        raise ValueError("Instance references an unknown mesh")
+                if mesh_id not in meshes:
+                    raise ValueError("Instance references an unknown mesh")
                     mesh = meshes[mesh_id]
                     mesh = {**mesh, 'colors': patches[mesh_id]} if mesh_id in patches else mesh
                     used_meshes[mesh_id] = mesh

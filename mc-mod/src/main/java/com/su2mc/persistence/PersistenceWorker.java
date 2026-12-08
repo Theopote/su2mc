@@ -200,6 +200,25 @@ public final class PersistenceWorker {
                 new com.su2mc.OwnedCheckpoint(task.target()).saveBytes(task.payload());
                 yield true;
             }
+            case OWNED_CHECKPOINT_ENCODE -> {
+                PersistenceIoFault.maybeFailWrite(task.failToken());
+                byte[] bytes = OwnedCheckpointEncode.toRootJson(
+                        task.coveredLsn(),
+                        task.ownedEntries() == null ? List.of() : task.ownedEntries());
+                new com.su2mc.OwnedCheckpoint(task.target()).saveBytes(bytes);
+                yield true;
+            }
+            case COMPACT_WAL -> {
+                PersistenceIoFault.maybeFailWrite(task.failToken());
+                WalCompactCompute.Result compact = WalCompactCompute.compute(
+                        task.target(), task.compactLsn(), task.ownedCheckpointLsn());
+                if (compact.deleteJournal()) {
+                    Files.deleteIfExists(task.target());
+                } else {
+                    doAtomicWrite(task.target(), compact.bytes(), task.failToken());
+                }
+                yield true;
+            }
         };
     }
 

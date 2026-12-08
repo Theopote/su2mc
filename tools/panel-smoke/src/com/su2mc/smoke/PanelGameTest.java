@@ -279,6 +279,7 @@ public final class PanelGameTest implements FabricClientGameTest {
                     bridge.toggleReferenceLock(server,playerId);
                     check(bridge.referenceLocked() && bridge.anchorDescription().contains("锁定"),"reference lock was not activated");
                     check(com.google.gson.JsonParser.parseString(Files.readString(metadata)).getAsJsonObject().get("anchor_locked").getAsBoolean(),"reference lock was not persisted");
+                    com.su2mc.persistence.ArchiveDiskGate.clearAllForTest();
                     var lockedReload=new com.su2mc.SyncBridge(); prepare.invoke(lockedReload,server,playerId);
                     check(lockedReload.referenceLocked() && lockedReload.referenceAnchor().equals(manualAnchor),"locked reference did not survive reload");
                     lockedReload.setReferenceCoordinates(server,playerId,Integer.toString(pos.getX()),Integer.toString(pos.getY()),Integer.toString(pos.getZ()));
@@ -291,6 +292,7 @@ public final class PanelGameTest implements FabricClientGameTest {
                             +"{\"remove\":["+preservedOwned.getX()+","+preservedOwned.getY()+","+preservedOwned.getZ()+"]}\n",
                             java.nio.file.StandardOpenOption.APPEND);
                     var reloaded=new com.su2mc.SyncBridge();
+                    com.su2mc.persistence.ArchiveDiskGate.clearAllForTest();
                     prepare.invoke(reloaded,server,playerId);
                     ownedBefore.remove(staleOwned);
                     check(ownedBefore.equals(ownedField.get(reloaded)),"owned state did not survive save/reload");
@@ -299,6 +301,7 @@ public final class PanelGameTest implements FabricClientGameTest {
                     var legacyState=com.google.gson.JsonParser.parseString(originalState).getAsJsonObject();
                     legacyState.getAsJsonObject("undo").remove("checkpoint");
                     Files.writeString(metadata,legacyState.toString());
+                    com.su2mc.persistence.ArchiveDiskGate.clearAllForTest();
                     var legacyReload=new com.su2mc.SyncBridge(); prepare.invoke(legacyReload,server,playerId);
                     check(((java.util.Map<?,?>)ownedField.get(legacyReload)).containsKey(staleOwned),"legacy journal inferred an ownership removal");
                     Files.writeString(metadata,originalState);
@@ -306,6 +309,7 @@ public final class PanelGameTest implements FabricClientGameTest {
                     String changedStamp=originalLog.replace("\"stamp\":\"undo-session:2\"","\"stamp\":\"newer-session:3\"");
                     check(!originalLog.equals(changedStamp),"undo test could not change journal stamp");
                     Files.writeString(undoLog,changedStamp);
+                    com.su2mc.persistence.ArchiveDiskGate.clearAllForTest();
                     var changedReload=new com.su2mc.SyncBridge(); prepare.invoke(changedReload,server,playerId);
                     check(((java.util.Map<?,?>)ownedField.get(changedReload)).containsKey(staleOwned),"checkpoint was applied to a different undo log");
                     Files.writeString(undoLog,originalLog);
@@ -321,6 +325,7 @@ public final class PanelGameTest implements FabricClientGameTest {
                     recoveredBatch.addProperty("undo_tracking",true); recoveredBatch.add("operations",recoveredOps); recoveredBatch.add("eligible",eligible);
                     var pendingState=com.google.gson.JsonParser.parseString(originalState).getAsJsonObject(); pendingState.add("pending",recoveredBatch);
                     Files.writeString(metadata,pendingState.toString());
+                    com.su2mc.persistence.ArchiveDiskGate.clearAllForTest();
                     var firstRecovery=new com.su2mc.SyncBridge(); prepare.invoke(firstRecovery,server,playerId);
                     var recoveryPending=com.su2mc.SyncBridge.class.getDeclaredField("pendingBatch"); recoveryPending.setAccessible(true);
                     checkpoint(firstRecovery,(com.google.gson.JsonObject)recoveryPending.get(firstRecovery));
@@ -332,24 +337,28 @@ public final class PanelGameTest implements FabricClientGameTest {
                     check((boolean)cleanupPending.get(firstRecovery) && recoveryPending.get(firstRecovery)!=null,"failed cleanup discarded checkpointed pending");
                     check(com.google.gson.JsonParser.parseString(Files.readString(metadata)).equals(checkpointState),"failed cleanup altered the checkpoint");
                     Files.deleteIfExists(metadata.resolveSibling("su2mc-state.json.tmp")); Files.delete(blockedState);
+                    com.su2mc.persistence.ArchiveDiskGate.clearAllForTest();
                     var secondRecovery=new com.su2mc.SyncBridge(); prepare.invoke(secondRecovery,server,playerId);
                     check(((java.util.Map<?,?>)ownedField.get(secondRecovery)).containsKey(recoveredPos),"checkpointed recovery lost ownership");
                     var undoPending=com.su2mc.SyncBridge.class.getDeclaredField("undoLogPending"); undoPending.setAccessible(true);
                     check(((java.util.List<?>)undoPending.get(secondRecovery)).isEmpty() && Files.readString(undoLog).equals(checkpointLog),"checkpointed pending recovery was repeated");
                     checkpointState.remove("pending_recovered");
                     Files.writeString(metadata,checkpointState.toString());
+                    com.su2mc.persistence.ArchiveDiskGate.clearAllForTest();
                     var replayRecovery=new com.su2mc.SyncBridge(); prepare.invoke(replayRecovery,server,playerId);
                     check(((java.util.List<?>)undoPending.get(replayRecovery)).isEmpty(),"recovery duplicated an already recorded undo");
                     var unloadedOp=recoveredOp.deepCopy();
                     var unloadedCoords=new com.google.gson.JsonArray(); unloadedCoords.add(staleOwned.getX()); unloadedCoords.add(staleOwned.getY()); unloadedCoords.add(staleOwned.getZ());
                     unloadedOp.add("pos",unloadedCoords); recoveredOps.add(unloadedOp); eligible.add(true);
                     pendingState.add("pending",recoveredBatch); Files.writeString(metadata,pendingState.toString());
+                    com.su2mc.persistence.ArchiveDiskGate.clearAllForTest();
                     var incompleteRecovery=new com.su2mc.SyncBridge(); prepare.invoke(incompleteRecovery,server,playerId);
                     checkpoint(incompleteRecovery,(com.google.gson.JsonObject)recoveryPending.get(incompleteRecovery));
                     check(!com.google.gson.JsonParser.parseString(Files.readString(metadata)).getAsJsonObject().has("pending_recovered"),"unloaded pending operation was marked recovered");
                     recoveredOps.remove(1); eligible.remove(1);
                     level.setBlockState(recoveredPos,net.minecraft.block.Blocks.DIRT.getDefaultState(),3);
                     pendingState.add("pending",recoveredBatch); Files.writeString(metadata,pendingState.toString());
+                    com.su2mc.persistence.ArchiveDiskGate.clearAllForTest();
                     var mismatchedRecovery=new com.su2mc.SyncBridge(); prepare.invoke(mismatchedRecovery,server,playerId);
                     checkpoint(mismatchedRecovery,(com.google.gson.JsonObject)recoveryPending.get(mismatchedRecovery));
                     check(com.google.gson.JsonParser.parseString(Files.readString(metadata)).getAsJsonObject().get("pending_recovered").getAsBoolean(),"externally modified pending must finish without blocking");
@@ -359,6 +368,7 @@ public final class PanelGameTest implements FabricClientGameTest {
                     var playerBuildBatch=recoveredBatch.deepCopy();
                     playerBuildBatch.getAsJsonArray("eligible").set(0,new com.google.gson.JsonPrimitive(false));
                     pendingState.add("pending",playerBuildBatch); Files.writeString(metadata,pendingState.toString());
+                    com.su2mc.persistence.ArchiveDiskGate.clearAllForTest();
                     var playerBuildRecovery=new com.su2mc.SyncBridge(); prepare.invoke(playerBuildRecovery,server,playerId);
                     check(!((java.util.Map<?,?>)ownedField.get(playerBuildRecovery)).containsKey(recoveredPos),"same-material player build was claimed after crash");
                     // Legacy eligible pending must never enter the modern executor.
@@ -1098,6 +1108,41 @@ public final class PanelGameTest implements FabricClientGameTest {
                         };
                         var e01Pos=pos.add(40,1,0);
                         level.setBlockState(e01Pos,net.minecraft.block.Blocks.AIR.getDefaultState(),3);
+                        var e01Paused=com.su2mc.SyncBridge.class.getDeclaredField("paused"); e01Paused.setAccessible(true);
+                        // G01: BEGIN append failure must enter BEGIN_PENDING and recover after fault clear.
+                        boolean g01SawPending=false;
+                        try {
+                            com.su2mc.persistence.PersistenceIoFault.failNextWrites(64);
+                            check((boolean)acceptMb.invoke(e01Bridge,oneOpBatch.apply(e01Pos)),"G01 BEGIN-fail accept");
+                            for(int i=0;i<48;i++){
+                                applyE01.invoke(e01Bridge);
+                                e01Bridge.drainPersistenceForTest(server);
+                                if(!e01BeginDurable.getBoolean(e01Bridge)
+                                        && e01PersistPhase.get(e01Bridge).toString().equals("BEGIN_PENDING")) {
+                                    g01SawPending=true;
+                                    break;
+                                }
+                            }
+                            check(g01SawPending,"G01 BEGIN fail never entered BEGIN_PENDING");
+                        } finally {
+                            com.su2mc.persistence.PersistenceIoFault.clear();
+                        }
+                        e01Paused.set(e01Bridge,false);
+                        for(int i=0;i<64 && !e01BeginDurable.getBoolean(e01Bridge);i++){
+                            applyE01.invoke(e01Bridge);
+                            e01Bridge.drainPersistenceForTest(server);
+                        }
+                        check(e01BeginDurable.getBoolean(e01Bridge),"G01 BEGIN retry never became durable");
+                        pumpApplyUntilAck(e01Bridge, server, e01Ack, 96);
+                        check(e01Ack.get(e01Bridge)!=null,"G01 BEGIN retry batch never ACK");
+                        e01Ack.set(e01Bridge,null);
+                        level.setBlockState(e01Pos,net.minecraft.block.Blocks.AIR.getDefaultState(),3);
+                        e01Phase.set(e01Bridge,java.lang.Enum.valueOf(
+                                (Class)e01Phase.getType().asSubclass(Enum.class),"NOT_WRITTEN"));
+                        e01PersistPhase.set(e01Bridge,java.lang.Enum.valueOf(
+                                (Class)e01PersistPhase.getType().asSubclass(Enum.class),"IDLE"));
+                        e01Paused.set(e01Bridge,false);
+                        e01BeginDurable.setBoolean(e01Bridge,true);
                         // Accept without fault — batch_begin must land; inject only at COMMIT append.
                         check((boolean)acceptMb.invoke(e01Bridge,oneOpBatch.apply(e01Pos)),"E09 commit append-fail accept");
                         for(int i=0;i<32 && !e01BeginDurable.getBoolean(e01Bridge);i++){
@@ -1134,7 +1179,6 @@ public final class PanelGameTest implements FabricClientGameTest {
                         e01Ack.set(e01Bridge,null);
                         e01PersistPhase.set(e01Bridge,java.lang.Enum.valueOf(
                                 (Class)e01PersistPhase.getType().asSubclass(Enum.class),"IDLE"));
-                        var e01Paused=com.su2mc.SyncBridge.class.getDeclaredField("paused"); e01Paused.setAccessible(true);
                         e01Paused.set(e01Bridge,false);
                         e01BeginDurable.setBoolean(e01Bridge,true);
                         check((boolean)acceptMb.invoke(e01Bridge,oneOpBatch.apply(e01Pos)),"E09 force-fail accept");
@@ -1221,6 +1265,17 @@ public final class PanelGameTest implements FabricClientGameTest {
                                     "F02 reclaimTerminated must not steal live idle holder");
                             com.su2mc.persistence.ArchiveDiskGate.release(worldState,w1);
                             check(com.su2mc.persistence.ArchiveDiskGate.tryAcquire(worldState,w2),"E04 acquire after release failed");
+                            // G05: prepareWorld must not load owned/WAL while another Worker holds the gate.
+                            // Do not clearAll here — w2 must keep holding the archive.
+                            var blockedPrep=new com.su2mc.SyncBridge();
+                            prepare.invoke(blockedPrep,server,playerId);
+                            var blockedFlag=com.su2mc.SyncBridge.class.getDeclaredField("archiveWriteBlocked");
+                            blockedFlag.setAccessible(true);
+                            check((boolean)blockedFlag.get(blockedPrep),"G05 prepareWorld must set archiveWriteBlocked when gate held");
+                            var worldLoadedField=com.su2mc.SyncBridge.class.getDeclaredField("worldLoaded");
+                            worldLoadedField.setAccessible(true);
+                            check(!(boolean)worldLoadedField.get(blockedPrep),
+                                    "G05 prepareWorld must not mark worldLoaded while gate blocked");
                             com.su2mc.persistence.ArchiveDiskGate.release(worldState,w2);
                         } finally {
                             w1.shutdownGracefully(500); w2.shutdownGracefully(500);
@@ -1265,6 +1320,7 @@ public final class PanelGameTest implements FabricClientGameTest {
                     var reloadCorrupt=new com.su2mc.SyncBridge();
                     boolean corruptBlocked=false;
                     try {
+                        com.su2mc.persistence.ArchiveDiskGate.clearAllForTest();
                         prepare.invoke(reloadCorrupt,server,playerId);
                         var blocked=com.su2mc.SyncBridge.class.getDeclaredField("walRecoveryBlocked"); blocked.setAccessible(true);
                         corruptBlocked=(boolean)blocked.get(reloadCorrupt);
@@ -1280,6 +1336,7 @@ public final class PanelGameTest implements FabricClientGameTest {
                     var stop=com.su2mc.SyncBridge.class.getDeclaredMethod("stop",net.minecraft.server.MinecraftServer.class);
                     stop.setAccessible(true); stop.invoke(reloadCorrupt,server);
                     var reloadBlocked=new com.su2mc.SyncBridge();
+                    com.su2mc.persistence.ArchiveDiskGate.clearAllForTest();
                     prepare.invoke(reloadBlocked,server,playerId);
                     var blockedAgain=com.su2mc.SyncBridge.class.getDeclaredField("walRecoveryBlocked"); blockedAgain.setAccessible(true);
                     check((boolean)blockedAgain.get(reloadBlocked),"wal recovery block lost after world re-enter");
@@ -1293,6 +1350,7 @@ public final class PanelGameTest implements FabricClientGameTest {
                     leanPending.remove("wal_recovery_blocked"); leanPending.remove("wal_recovery_error"); leanPending.remove("wal_quarantine_path");
                     Files.writeString(worldState, new com.google.gson.GsonBuilder().disableHtmlEscaping().create().toJson(leanPending));
                     var reloadTail=new com.su2mc.SyncBridge();
+                    com.su2mc.persistence.ArchiveDiskGate.clearAllForTest();
                     prepare.invoke(reloadTail,server,playerId);
                     var blockedTail=com.su2mc.SyncBridge.class.getDeclaredField("walRecoveryBlocked"); blockedTail.setAccessible(true);
                     check(!(boolean)blockedTail.get(reloadTail),"truncated WAL tail should not block recovery");
@@ -1388,6 +1446,7 @@ public final class PanelGameTest implements FabricClientGameTest {
                     Files.writeString(metadata,undoOnlyState.toString()); Files.writeString(undoLog,originalLog);
                     Files.deleteIfExists(metadata.resolveSibling("su2mc-undo-notice.jsonl"));
                     level.setBlockState(recoveredPos,net.minecraft.block.Blocks.AIR.getDefaultState(),3);
+                    com.su2mc.persistence.ArchiveDiskGate.clearAllForTest();
                     var undoReload=new com.su2mc.SyncBridge(); prepare.invoke(undoReload,server,playerId);
                     check(undoReload.canUndo(),"undo history did not survive reload");
                     undoReload.undoImport(server,playerId); undoTick.invoke(undoReload);

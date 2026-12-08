@@ -1,3 +1,13 @@
+## 最新状态（2026-12-08 · Phase 2.3d.1 Wave A G01–G06）
+
+- G01：`BEGIN_PENDING` — BEGIN 追加失败保留字节并在 Tick 重试，禁止永久停滞。
+- G02：生产重连/恢复不再调用 `drainPersistenceForTest`。
+- G03：`WAIT_OLD_DISK_TASK` 与 FORCE/BEGIN 重试优先于 `!connected` 早退。
+- G04：独立维护 ACK — COMMIT 已耐久后检查点失败仍可 ACK。
+- G05：未获存档门时 `prepareWorld` 不加载 owned/WAL。
+- G06：Owned 排序/JSON 与 WAL 压缩解析在 Worker 内完成。
+- 报告：`docs/phase23d1-persistence-finale.md`。版本 **0.10.12**。
+
 ## 最新状态（2026-12-08 · Phase 2.3c 收尾 F01–F10）
 
 - F01：`FORCE_RETRY_PENDING` — 连续 force 失败不解暂停后直接改世界。
