@@ -1005,12 +1005,13 @@ class AckBaselineGuardTests(unittest.TestCase):
         root = Path(__file__).resolve().parents[2]
         bridge = (root / "mc-mod/src/main/java/com/su2mc/SyncBridge.java").read_text(encoding="utf-8")
         recovery = (root / "mc-mod/src/main/java/com/su2mc/BatchRecovery.java").read_text(encoding="utf-8")
+        compact = (root / "mc-mod/src/main/java/com/su2mc/persistence/WalCompactCompute.java").read_text(encoding="utf-8")
         self.assertIn("collectOwnedDeltasInWalOrder", recovery)
         self.assertIn("collectOwnedDeltasInWalOrder(rows,", bridge)
         self.assertIn("sortRowsByLsnStable", recovery)
         # C03: compact keeps original WAL order via IdentityHashMap — no production re-sort.
-        self.assertIn("IdentityHashMap", bridge)
-        self.assertNotIn("sortRowsByLsnStable(keepRows)", bridge)
+        self.assertIn("IdentityHashMap", compact)
+        self.assertNotIn("sortRowsByLsnStable(keepRows)", compact)
         self.assertIn("CommitWalPhase", bridge)
         self.assertIn("commit_appended", bridge)
         self.assertIn("flushPendingUndoOwnedWal", bridge)
