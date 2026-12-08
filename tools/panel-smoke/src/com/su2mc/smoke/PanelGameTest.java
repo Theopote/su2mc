@@ -2239,6 +2239,8 @@ public final class PanelGameTest implements FabricClientGameTest {
                 });
             } finally { peer.stop(0); }
             world.getServer().runOnServer(server->{
+                // F02/G05: orphaned test Workers may still hold the archive gate.
+                com.su2mc.persistence.ArchiveDiskGate.clearAllForTest();
                 var prepare=com.su2mc.SyncBridge.class.getDeclaredMethod("prepareWorld",net.minecraft.server.MinecraftServer.class,java.util.UUID.class);
                 prepare.setAccessible(true);
                 prepare.invoke(com.su2mc.SU2MC.BRIDGE,server,server.getPlayerManager().getPlayerList().getFirst().getUuid());
