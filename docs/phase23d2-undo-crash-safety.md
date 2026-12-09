@@ -1,46 +1,41 @@
-# Phase 2.3d.2 — Undo Crash Safety (U01–U07)
+# Phase 2.3d.2 — Undo Crash Safety (through Wave B / 0.10.17)
 
-Version **0.10.16**. Closes the undo crash window after Wave B chunk scheduling (`0.10.15`).
-Does **not** redesign `ChunkImportScheduler`. Defaults stay prefetch=2, maxTickets=3, `WAL_GROUP=64`.
-U08–U12 (undo prefetch / notice trim / large undo perf) are deferred.
+Version **0.10.17**. Wave A (`0.10.16`) introduced Undo WAL markers; Wave B closes the recovery loop (U13–U22).
+Defaults stay prefetch=2, maxTickets=3, `WAL_GROUP=64`. U04 full async / U08 prefetch / U09 notice trim / U12 perf matrix remain deferred.
 
-## Contract (U01)
-
-Per wal-group of undo targets:
+## Contract
 
 ```text
-UNDO_BEGIN → UNDO_PREPARE (append+force) → WORLD_REMOVE (recheck) → UNDO_RESULT → UNDO_COMMIT → Core notice
+UNDO_BEGIN → UNDO_PREPARE (+force) → WORLD_REMOVE (recheck) → UNDO_RESULT → UNDO_COMMIT → Core notice
 ```
 
-| Rule | Meaning |
-| --- | --- |
-| Intent before mutate | No `setBlockState(AIR)` until durable `undo_prepare` for that group |
-| World is source of truth | Crash recovery re-reads the live block; WAL `RESULT` ≠ MC chunk save |
-| Recheck | `canModifyOwnedBlock` again after PREPARE; player / unowned / air mismatch → `SKIPPED` |
-| Notice identity | Lost Core ACK must not mint a new `undo_id` or double-apply |
+### Invariants
 
-## Changes
+1. No world mutate without durable PREPARE.
+2. Durable `undo_result` alone rebuilds ownership + history + Notice (`expected`, `owned_remove`).
+3. Unloaded chunks wait via `undoRecoveryQueue` — never early COMMIT.
+4. COMMIT only when every PREPARE has a legal RESULT (`scanOpenUndo` refuses incomplete COMMIT clears).
+5. Same `undo_id` Notice immutable until Core ACK.
+6. Incomplete undo spans are never partially compacted (`WalCompactCompute` + `markUndoRowsToKeep`).
+
+## Wave B changes
 
 | ID | Change |
 | --- | --- |
-| U01 | Durable `undo_begin` / `undo_prepare` / `undo_result` / `undo_commit` markers in `su2mc-batch.jsonl` |
-| U02–U03 | Group PREPARE-before-AIR; recheck ownership/block; never blind delete |
-| U04–U05 | End-of-undo uses async `writeOwnedCheckpoint()` (not blocking `maybeOwnedCheckpoint(true)`); STRUCTURAL stays non-retryable |
-| U06 | `resumeIncompleteUndoFromWal` finishes PREPARE-without-RESULT using world recheck (air+owned → complete REMOVED) |
-| U07 | `stop` / park release import tickets; notice send remains idempotent |
-| U11 (partial) | GameTest: PREPARE-before-world, force-fail-only, player-modified skip, notice-retry, exit mid-undo `held==0` |
+| U13 | `undo_result` carries `expected`/`owned_remove`; `collectOwnedDeltasInWalOrder` + `rebuildUndoFromDurableResults` |
+| U14 | Cross-tick `undoRecoveryQueue`; gate `acceptBatch` / new undo until safe |
+| U15 | `scanOpenUndo`: COMMIT does not discard open PREPARE; incomplete → STRUCTURAL |
+| U16–U17 | `durableUndoWalAppend` + `WalWriteOutcome` (force-only / truncation); keep RESULT rows for NOT_APPENDED retry |
+| U18 | Whole-group undo compact retain by `undo_id` |
+| U19–U20 | `canStartUndo()` — allow `userPaused`; refuse WAL/CP/archive/recovery gates |
+| U21–U22 | GameTest: RESULT rebuild, PREPARE force-fail, incomplete COMMIT, compact protect, reload seed |
 
-`BatchRecovery.groupWalTransactions` treats undo markers like `owned_delta` (standalone; no `batch_id`), so undo WAL never quarantines batch grouping.
+## Deferred
 
-## Out of scope (next undo ship)
-
-- U08 chunk-index prefetch for undo
-- U09 notice serialization trim
-- U12 1k/10k/100k undo perf matrix
-- User undo UI / multi-layer history editor / new DB
+U04 full undo async · U08 undo prefetch · U09 incremental Notice · U12 1k/10k/100k undo perf.
 
 ## Verification
 
 - Core unittest green
-- `runPanelGameTest` green (incl. U11 undo inject)
-- Package JAR/RBZ **0.10.16**
+- `runPanelGameTest` green (U21/U22)
+- Package JAR/RBZ **0.10.17**

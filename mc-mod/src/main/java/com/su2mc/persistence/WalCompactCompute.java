@@ -48,9 +48,14 @@ public final class WalCompactCompute {
             }
         }
         for (JsonObject row : grouping.ownershipDeltas) {
+            String type = row.has("type") ? row.get("type").getAsString() : "";
+            // U18: undo_* spans handled as whole groups below — skip per-LSN drop here.
+            if (type.startsWith("undo_")) continue;
             long lsn = row.has("lsn") ? row.get("lsn").getAsLong() : Long.MAX_VALUE;
             if (lsn > compactLsn) keep.put(row, Boolean.TRUE);
         }
+        // U18: incomplete / uncommitted undo transactions retained as whole undo_id spans.
+        BatchRecovery.markUndoRowsToKeep(rows, compactLsn, keep);
         if (grouping.open != null) {
             for (JsonObject row : grouping.open.rows) keep.put(row, Boolean.TRUE);
         }

@@ -9,6 +9,7 @@ import com.google.gson.JsonPrimitive;
 import net.minecraft.util.math.BlockPos;
 
 import java.util.ArrayList;
+import java.util.IdentityHashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -321,6 +322,21 @@ public final class BatchRecovery {
         if (rows == null || rows.isEmpty()) return;
         for (JsonObject row : rows) {
             String type = row.has("type") ? row.get("type").getAsString() : "";
+            // U13: durable undo_result is authoritative for ownership remove (idempotent with owned_delta).
+            if ("undo_result".equals(type)) {
+                if (!row.has("pos") || !row.get("pos").isJsonArray()) continue;
+                if (row.has("lsn") && row.get("lsn").getAsLong() <= checkpointLsn) continue;
+                String state = row.has("state") ? row.get("state").getAsString() : "";
+                boolean ownedRemove = row.has("owned_remove") && row.get("owned_remove").getAsBoolean();
+                if (!"REMOVED".equals(state) && !ownedRemove) continue;
+                BlockPos undoPos = new BlockPos(
+                        row.getAsJsonArray("pos").get(0).getAsInt(),
+                        row.getAsJsonArray("pos").get(1).getAsInt(),
+                        row.getAsJsonArray("pos").get(2).getAsInt());
+                sets.remove(undoPos);
+                removes.add(undoPos);
+                continue;
+            }
             if (!"result".equals(type) && !"owned_delta".equals(type)) continue;
             if (!row.has("pos")) continue;
             if (row.has("lsn") && row.get("lsn").getAsLong() <= checkpointLsn) continue;
@@ -514,20 +530,42 @@ public final class BatchRecovery {
         return max;
     }
 
+    /** U15: open undo prepares plus incomplete-COMMIT detection. */
+    public static final class UndoOpenScan {
+        public final List<JsonObject> openPrepares;
+        /** Non-null when undo_commit appears while PREPARE lacks RESULT. */
+        public final String incompleteCommitError;
+
+        public UndoOpenScan(List<JsonObject> openPrepares, String incompleteCommitError) {
+            this.openPrepares = List.copyOf(openPrepares == null ? List.of() : openPrepares);
+            this.incompleteCommitError = incompleteCommitError;
+        }
+    }
+
     /**
-     * U06: undo_prepare rows that lack a later matching undo_result for the same undo_id+pos,
-     * and are not closed by a later undo_commit for that undo_id.
+     * U06/U15: undo_prepare rows that lack a later matching undo_result for the same undo_id+pos.
+     * {@code undo_commit} clears opens only when every PREPARE for that undo_id already has RESULT;
+     * otherwise opens are retained and {@link UndoOpenScan#incompleteCommitError} is set.
      */
-    public static List<JsonObject> openUndoPrepares(List<JsonObject> rows) {
-        if (rows == null || rows.isEmpty()) return List.of();
+    public static UndoOpenScan scanOpenUndo(List<JsonObject> rows) {
+        if (rows == null || rows.isEmpty()) return new UndoOpenScan(List.of(), null);
         Map<String, JsonObject> open = new LinkedHashMap<>();
+        String incomplete = null;
         for (JsonObject row : rows) {
             if (!row.has("type")) continue;
             String type = row.get("type").getAsString();
             if ("undo_commit".equals(type)) {
                 if (!row.has("undo_id")) continue;
                 String undoId = row.get("undo_id").getAsString();
-                open.entrySet().removeIf(e -> e.getKey().startsWith(undoId + "|"));
+                boolean stillOpen = false;
+                for (String key : open.keySet()) {
+                    if (key.startsWith(undoId + "|")) { stillOpen = true; break; }
+                }
+                if (stillOpen) {
+                    if (incomplete == null)
+                        incomplete = "undo_commit with incomplete PREPARE/RESULT for " + undoId;
+                    // U15: do not discard unfinished PREPARE rows.
+                }
                 continue;
             }
             if (!row.has("undo_id") || !row.has("pos") || !row.get("pos").isJsonArray()) continue;
@@ -538,7 +576,86 @@ public final class BatchRecovery {
             if ("undo_prepare".equals(type)) open.put(key, row);
             else if ("undo_result".equals(type)) open.remove(key);
         }
-        return List.copyOf(open.values());
+        return new UndoOpenScan(List.copyOf(open.values()), incomplete);
+    }
+
+    /** Backward-compatible wrapper — open prepares only (ignores incomplete-commit error). */
+    public static List<JsonObject> openUndoPrepares(List<JsonObject> rows) {
+        return scanOpenUndo(rows).openPrepares;
+    }
+
+    /**
+     * U13: durable undo_result rows after {@code checkpointLsn}, newest undo_id preferred for Notice rebuild.
+     * Skips results that are followed by a complete undo_commit with no remaining open prepares.
+     */
+    public static List<JsonObject> durableUndoResultsForRebuild(List<JsonObject> rows, long checkpointLsn) {
+        if (rows == null || rows.isEmpty()) return List.of();
+        Map<String, Boolean> committedComplete = new LinkedHashMap<>();
+        Map<String, Integer> openCount = new LinkedHashMap<>();
+        for (JsonObject row : rows) {
+            if (!row.has("type") || !row.has("undo_id")) continue;
+            String type = row.get("type").getAsString();
+            String undoId = row.get("undo_id").getAsString();
+            if ("undo_prepare".equals(type))
+                openCount.merge(undoId, 1, Integer::sum);
+            else if ("undo_result".equals(type))
+                openCount.merge(undoId, -1, Integer::sum);
+            else if ("undo_commit".equals(type)) {
+                int left = openCount.getOrDefault(undoId, 0);
+                if (left <= 0) committedComplete.put(undoId, Boolean.TRUE);
+            }
+        }
+        List<JsonObject> out = new ArrayList<>();
+        for (JsonObject row : rows) {
+            if (!row.has("type") || !"undo_result".equals(row.get("type").getAsString())) continue;
+            if (!row.has("undo_id") || !row.has("pos")) continue;
+            if (row.has("lsn") && row.get("lsn").getAsLong() <= checkpointLsn) continue;
+            String undoId = row.get("undo_id").getAsString();
+            if (Boolean.TRUE.equals(committedComplete.get(undoId))) continue;
+            out.add(row);
+        }
+        return List.copyOf(out);
+    }
+
+    /**
+     * U18: undo WAL rows that must be retained as whole undo_id spans during compact.
+     * Incomplete / uncommitted undo transactions are never partially dropped.
+     */
+    public static void markUndoRowsToKeep(
+            List<JsonObject> rows,
+            long compactLsn,
+            IdentityHashMap<JsonObject, Boolean> keep) {
+        if (rows == null || rows.isEmpty() || keep == null) return;
+        Map<String, List<JsonObject>> byUndo = new LinkedHashMap<>();
+        for (JsonObject row : rows) {
+            if (!row.has("type") || !row.has("undo_id")) continue;
+            String type = row.get("type").getAsString();
+            if (!type.startsWith("undo_")) continue;
+            byUndo.computeIfAbsent(row.get("undo_id").getAsString(), k -> new ArrayList<>()).add(row);
+        }
+        for (var entry : byUndo.entrySet()) {
+            List<JsonObject> span = entry.getValue();
+            boolean hasCommit = false;
+            Map<String, JsonObject> open = new LinkedHashMap<>();
+            long spanMax = 0;
+            boolean missingLsn = false;
+            for (JsonObject row : span) {
+                String type = row.get("type").getAsString();
+                if (!row.has("lsn")) missingLsn = true;
+                else spanMax = Math.max(spanMax, row.get("lsn").getAsLong());
+                if ("undo_commit".equals(type)) hasCommit = true;
+                if (!row.has("pos") || !row.get("pos").isJsonArray()) continue;
+                JsonArray pos = row.getAsJsonArray("pos");
+                if (pos.size() < 3) continue;
+                String key = pos.get(0).getAsInt() + "," + pos.get(1).getAsInt() + "," + pos.get(2).getAsInt();
+                if ("undo_prepare".equals(type)) open.put(key, row);
+                else if ("undo_result".equals(type)) open.remove(key);
+            }
+            boolean incomplete = !open.isEmpty() || !hasCommit;
+            if (incomplete || missingLsn || spanMax > compactLsn) {
+                for (JsonObject row : span) keep.put(row, Boolean.TRUE);
+            }
+        }
     }
 
     /**
