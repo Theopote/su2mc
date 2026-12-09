@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "su2mc-core"
-version = "0.10.13"
+version = "0.10.14"
 description = "Local SketchUp to Minecraft incremental voxel bridge"
 requires-python = ">=3.12"
 dependencies = []

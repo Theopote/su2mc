@@ -143,18 +143,19 @@ public final class ChunkImportScheduler {
     }
 
     /**
-     * I03 demand-priority window: keep focus + remaining-op chunks + ahead prefetch;
-     * never evict a chunk that still has remaining ops.
+     * J01 demand-priority window: protect only {@code protectedChunks} (focus + PREPARED / prior WAITING),
+     * admit limited {@code ahead} prefetch. Never put the full remaining WAITING set into protect —
+     * that filtered every prefetch candidate (Wave B P1-01).
      */
-    public void syncWindow(ChunkPos newFocus, Collection<ChunkPos> remainingOps, Collection<ChunkPos> ahead) {
+    public void syncWindow(ChunkPos newFocus, Collection<ChunkPos> protectedChunks, Collection<ChunkPos> ahead) {
         if (level == null) return;
         Set<ChunkPos> mustKeep = new LinkedHashSet<>();
         if (newFocus != null) {
             focus = newFocus;
             mustKeep.add(newFocus);
         }
-        if (remainingOps != null) {
-            for (ChunkPos c : remainingOps) {
+        if (protectedChunks != null) {
+            for (ChunkPos c : protectedChunks) {
                 if (c != null) mustKeep.add(c);
             }
         }
@@ -166,10 +167,14 @@ public final class ChunkImportScheduler {
                 prefetchTargets.add(c);
             }
         }
+        // desired = protect first, then ahead trimmed to maxTickets.
         Set<ChunkPos> desired = new LinkedHashSet<>(mustKeep);
-        desired.addAll(prefetchTargets);
+        List<ChunkPos> admittedPrefetch = new ArrayList<>();
+        for (ChunkPos c : prefetchTargets) {
+            if (desired.size() >= maxTickets) break;
+            if (desired.add(c)) admittedPrefetch.add(c);
+        }
 
-        // Release tickets no longer needed (no remaining ops and not in window).
         for (ChunkPos heldChunk : new ArrayList<>(held.keySet())) {
             if (!desired.contains(heldChunk)) {
                 release(heldChunk, mustKeep);
@@ -177,7 +182,7 @@ public final class ChunkImportScheduler {
         }
 
         if (newFocus != null) ensure(newFocus, true);
-        for (ChunkPos c : prefetchTargets) {
+        for (ChunkPos c : admittedPrefetch) {
             if (!held.containsKey(c) && !isChunkLoaded(c)) {
                 requestTicket(c, false, mustKeep);
             } else {

@@ -273,6 +273,19 @@ public final class SyncBridge {
     private boolean checkpointMaintenancePending;
     private String checkpointMaintenanceError;
     private ChunkImportScheduler chunkImports = new ChunkImportScheduler();
+    /** J02: ordered unique chunks in current batch (accept/rebuild). */
+    private final List<ChunkPos> batchChunkOrder = new ArrayList<>();
+    /** J02: remaining WAITING ops per chunk. */
+    private final Map<ChunkPos, Integer> waitingChunkOps = new LinkedHashMap<>();
+    /** J02: remaining PREPARED ops per chunk (must retain tickets). */
+    private final Map<ChunkPos, Integer> preparedChunkOps = new LinkedHashMap<>();
+    /** Last focus used for chunk-change-driven window sync. */
+    private ChunkPos windowSyncedFocus;
+    /** J07: monotonic stamp incremented once per SyncBridge.tick(). */
+    private long bridgeTickSeq;
+    /** J03: backoff for async checkpoint maintenance retries. */
+    private long nextCheckpointRetryAt;
+    private int checkpointRetryFailures;
     /** GameTest / McPerf Experiment A — replace scheduler window size (I09). */
     public void replaceChunkImportsForTest(ChunkImportScheduler scheduler) {
         if (scheduler == null) throw new IllegalArgumentException("scheduler");
@@ -458,7 +471,7 @@ public final class SyncBridge {
     private CompletableFuture<?> importChunkFuture;
     private void bindChunkScheduler() {
         chunkImports.bindLevel(level);
-        chunkImports.setWaitListener(perf::addChunkWaitTick);
+        chunkImports.setWaitListener(() -> perf.addChunkWaitTick(bridgeTickSeq));
         chunkImports.setWaitCheckListener(n -> perf.addChunkWaitCheck(n));
         chunkImports.setTicketRequestListener(n -> perf.addChunkTicketRequest(n));
         chunkImports.setTicketReleaseListener(n -> perf.addChunkTicketRelease(n));
@@ -476,41 +489,112 @@ public final class SyncBridge {
     private void releaseImportChunk() {
         chunkImports.releaseAll();
         syncImportChunkAlias();
-    }
-    /** Build ordered unique chunk list from remaining WAITING/PREPARED ops (I02/I03). */
-    private List<ChunkPos> remainingOpChunks() {
-        List<ChunkPos> out = new ArrayList<>();
-        if (batch == null || !batch.has("operations") || !batch.has("op_states")) return out;
-        JsonArray operations = batch.getAsJsonArray("operations");
-        JsonArray states = batch.getAsJsonArray("op_states");
-        for (int i = 0; i < states.size(); i++) {
-            String st = states.get(i).getAsString();
-            if (!(OP_WAITING.equals(st) || OP_PREPARED.equals(st))) continue;
-            ChunkPos c = ChunkImportScheduler.chunkOf(pos(operations.get(i).getAsJsonObject().getAsJsonArray("pos")));
-            if (!out.contains(c)) out.add(c);
-        }
-        return out;
+        windowSyncedFocus = null;
     }
 
-    /** I02/I03: keep demand window — focus + remaining + ahead prefetch. */
+    /** J02: rebuild ordered chunk index + WAITING/PREPARED counts from current batch. */
+    private void rebuildBatchChunkIndex() {
+        batchChunkOrder.clear();
+        waitingChunkOps.clear();
+        preparedChunkOps.clear();
+        windowSyncedFocus = null;
+        if (batch == null || !batch.has("operations") || !batch.has("op_states")) return;
+        JsonArray operations = batch.getAsJsonArray("operations");
+        JsonArray states = batch.getAsJsonArray("op_states");
+        Set<ChunkPos> seen = new LinkedHashSet<>();
+        for (int i = 0; i < states.size(); i++) {
+            String st = states.get(i).getAsString();
+            ChunkPos c = ChunkImportScheduler.chunkOf(pos(operations.get(i).getAsJsonObject().getAsJsonArray("pos")));
+            if (seen.add(c)) batchChunkOrder.add(c);
+            if (OP_WAITING.equals(st)) waitingChunkOps.merge(c, 1, Integer::sum);
+            else if (OP_PREPARED.equals(st)) preparedChunkOps.merge(c, 1, Integer::sum);
+        }
+    }
+
+    private void clearBatchChunkIndex() {
+        batchChunkOrder.clear();
+        waitingChunkOps.clear();
+        preparedChunkOps.clear();
+        windowSyncedFocus = null;
+    }
+
+    private boolean chunkHasRemainingOps(ChunkPos c) {
+        return waitingChunkOps.getOrDefault(c, 0) > 0 || preparedChunkOps.getOrDefault(c, 0) > 0;
+    }
+
+    /** J02: track op state transitions for the chunk window index. */
+    private void setOpState(int index, String newState) {
+        if (batch == null || !batch.has("op_states")) return;
+        JsonArray states = batch.getAsJsonArray("op_states");
+        String old = states.get(index).getAsString();
+        if (Objects.equals(old, newState)) return;
+        states.set(index, new JsonPrimitive(newState));
+        if (!batch.has("operations")) return;
+        ChunkPos c = ChunkImportScheduler.chunkOf(
+                pos(batch.getAsJsonArray("operations").get(index).getAsJsonObject().getAsJsonArray("pos")));
+        boolean oldWaiting = OP_WAITING.equals(old);
+        boolean oldPrepared = OP_PREPARED.equals(old);
+        boolean newWaiting = OP_WAITING.equals(newState);
+        boolean newPrepared = OP_PREPARED.equals(newState);
+        if (oldWaiting) decChunkCount(waitingChunkOps, c);
+        if (oldPrepared) decChunkCount(preparedChunkOps, c);
+        if (newWaiting) waitingChunkOps.merge(c, 1, Integer::sum);
+        if (newPrepared) preparedChunkOps.merge(c, 1, Integer::sum);
+        if ((oldWaiting || oldPrepared) && !newWaiting && !newPrepared && !chunkHasRemainingOps(c)) {
+            // Chunk drained — refresh window so focus can release and admit next prefetch.
+            maybeSyncImportWindow(windowSyncedFocus != null ? windowSyncedFocus : c, true);
+        }
+    }
+
+    private static void decChunkCount(Map<ChunkPos, Integer> map, ChunkPos c) {
+        Integer n = map.get(c);
+        if (n == null) return;
+        if (n <= 1) map.remove(c);
+        else map.put(c, n - 1);
+    }
+
+    /**
+     * J01/J02: demand window — protect focus + PREPARED + prior WAITING; prefetch limited ahead.
+     * Recalculate only on focus change or forced events (drain / fail / resume / rebuild).
+     */
+    private void maybeSyncImportWindow(ChunkPos focusChunk, boolean force) {
+        if (!force && focusChunk != null && focusChunk.equals(windowSyncedFocus)) return;
+        syncImportWindow(focusChunk);
+    }
+
     private void syncImportWindow(ChunkPos focusChunk) {
         bindChunkScheduler();
-        List<ChunkPos> remaining = remainingOpChunks();
+        List<ChunkPos> protectedChunks = new ArrayList<>();
+        if (focusChunk != null) protectedChunks.add(focusChunk);
+        // Prior chunks that still have work must not be evicted while focus advances.
+        for (ChunkPos c : batchChunkOrder) {
+            if (focusChunk != null && c.equals(focusChunk)) break;
+            if (chunkHasRemainingOps(c)) protectedChunks.add(c);
+        }
+        for (ChunkPos c : preparedChunkOps.keySet()) {
+            if (preparedChunkOps.getOrDefault(c, 0) > 0 && !protectedChunks.contains(c))
+                protectedChunks.add(c);
+        }
         List<ChunkPos> ahead = new ArrayList<>();
         boolean pastFocus = focusChunk == null;
-        for (ChunkPos c : remaining) {
+        for (ChunkPos c : batchChunkOrder) {
+            if (!chunkHasRemainingOps(c)) continue;
             if (!pastFocus) {
                 if (c.equals(focusChunk)) pastFocus = true;
                 continue;
             }
             ahead.add(c);
+            if (ahead.size() >= chunkImports.prefetchLimit()) break;
         }
-        chunkImports.syncWindow(focusChunk, remaining, ahead);
+        chunkImports.syncWindow(focusChunk, protectedChunks, ahead);
+        windowSyncedFocus = focusChunk;
         syncImportChunkAlias();
     }
 
     private boolean ensureImportChunk(BlockPos p) {
         bindChunkScheduler();
+        ChunkPos chunk = ChunkImportScheduler.chunkOf(p);
+        maybeSyncImportWindow(chunk, false);
         if (chunkImports.ensure(p)) {
             chunkLoadFailed = false;
             syncImportChunkAlias();
@@ -521,10 +605,10 @@ public final class SyncBridge {
             chunkLoadFailed = true;
             blockPersistence(PersistenceBlockReason.CHUNK_LOAD, "区块加载失败，已暂停；可继续重试");
             chunkImports.releaseAll();
+            windowSyncedFocus = null;
             syncImportChunkAlias();
             return false;
         }
-        ChunkPos chunk = ChunkImportScheduler.chunkOf(p);
         status = "正在加载模型区块 " + chunk.x + ", " + chunk.z + "…";
         return false;
     }
@@ -1268,7 +1352,9 @@ public final class SyncBridge {
                 chunkImports.clearFailed();
                 clearPersistenceBlock();
                 status = "正在重试区块加载…";
+                windowSyncedFocus = null;
                 if (importChunk != null) ensureImportChunk(new BlockPos(importChunk.getStartX(), 0, importChunk.getStartZ()));
+                else if (!batchChunkOrder.isEmpty()) maybeSyncImportWindow(batchChunkOrder.get(0), true);
                 else syncImportChunkAlias();
             }
             case WAL_FORCE -> {
@@ -1317,28 +1403,48 @@ public final class SyncBridge {
         }
     }
 
-    /** I04: independent checkpoint / compact maintenance retry. */
+    /** J03: async checkpoint / compact maintenance retry with backoff (no blocking encode on tick). */
     private void retryCheckpointMaintenance() {
         if (!checkpointMaintenancePending && persistenceBlockReason != PersistenceBlockReason.CHECKPOINT) {
             clearPersistenceBlock();
             return;
         }
+        long now = System.currentTimeMillis();
+        if (now < nextCheckpointRetryAt) {
+            status = "检查点维护等待重试…";
+            return;
+        }
+        if (batchPersistPhase == BatchPersistPhase.CHECKPOINT_PENDING || forceInFlight()) {
+            status = "检查点仍在进行中…";
+            return;
+        }
         try {
-            if (batchPersistPhase == BatchPersistPhase.CHECKPOINT_PENDING || forceInFlight()) {
-                status = "检查点仍在进行中…";
-                return;
-            }
-            maybeOwnedCheckpoint(true);
-            checkpointMaintenancePending = false;
-            checkpointMaintenanceError = null;
-            clearPersistenceBlock();
-            status = "检查点维护已重试";
+            status = "正在异步重试检查点维护…";
+            // Do not clear pending/block here — only after Worker success (noteCheckpointMaintenanceSucceeded).
+            writeOwnedCheckpoint();
         } catch (IOException e) {
             checkpointMaintenancePending = true;
             checkpointMaintenanceError = concise(e);
+            checkpointRetryFailures++;
+            nextCheckpointRetryAt = now + checkpointRetryBackoffMs();
             blockPersistence(PersistenceBlockReason.CHECKPOINT,
                     "检查点维护重试失败，已暂停：" + checkpointMaintenanceError);
         }
+    }
+
+    private long checkpointRetryBackoffMs() {
+        if (checkpointRetryFailures <= 1) return 1_000L;
+        if (checkpointRetryFailures == 2) return 5_000L;
+        return 10_000L;
+    }
+
+    private void noteCheckpointMaintenanceSucceeded() {
+        checkpointMaintenancePending = false;
+        checkpointMaintenanceError = null;
+        checkpointRetryFailures = 0;
+        nextCheckpointRetryAt = 0;
+        if (persistenceBlockReason == PersistenceBlockReason.CHECKPOINT)
+            clearPersistenceBlock();
     }
 
     public void stop(MinecraftServer target) {
@@ -1476,6 +1582,7 @@ public final class SyncBridge {
 
     public void tick(MinecraftServer target) {
         if (target != server) return;
+        bridgeTickSeq++;
         if(referencePlayer!=null) {
             ServerPlayerEntity player=target.getPlayerManager().getPlayer(referencePlayer);
             if(player!=null && !player.isInCreativeMode()) {
@@ -1548,10 +1655,12 @@ public final class SyncBridge {
             retryPendingForce();
         else if (batchPersistPhase == BatchPersistPhase.BEGIN_PENDING && !forceInFlight())
             retryPendingBegin();
-        // I04: maintenance retry does not require canGenerate — user may still be unpaused.
+        // J03: async maintenance retry with backoff — does not require canGenerate.
         if (checkpointMaintenancePending && !userPaused && !forceInFlight()
                 && batchPersistPhase != BatchPersistPhase.CHECKPOINT_PENDING
-                && persistenceBlockReason == PersistenceBlockReason.CHECKPOINT)
+                && (persistenceBlockReason == PersistenceBlockReason.CHECKPOINT
+                        || persistenceBlockReason == PersistenceBlockReason.NONE)
+                && System.currentTimeMillis() >= nextCheckpointRetryAt)
             retryCheckpointMaintenance();
         if (!connected) {
             if (bindAfterRecovery && !busy) {
@@ -1818,6 +1927,9 @@ public final class SyncBridge {
                 pendingPrepareRows = null;
                 pendingApplyResultRows = null;
                 batch = reply; results = emptyResults(operations.size()); cursor = 0;
+                rebuildBatchChunkIndex();
+                // J02: index only here — window sync runs on first ensure/apply (tickets must not fail accept).
+                windowSyncedFocus = null;
                 status = "正在生成…";
                 return true;
             } catch (Exception e) {
@@ -2276,7 +2388,7 @@ public final class SyncBridge {
             JsonObject operation = operations.get(i).getAsJsonObject();
             BlockPos workPos = pos(operation.getAsJsonArray("pos"));
             if (!level.isInBuildLimit(workPos) || !level.getWorldBorder().contains(workPos)) {
-                states.set(i, new JsonPrimitive(OP_SKIPPED));
+                setOpState(i, OP_SKIPPED);
                 setResult(i, "conflict");
                 earlyResultRows.add(resultRow(i, OP_SKIPPED, "conflict"));
                 grouped++;
@@ -2292,9 +2404,7 @@ public final class SyncBridge {
                 grouped++;
                 continue;
             }
-            ChunkPos workChunk = ChunkImportScheduler.chunkOf(workPos);
-            // I02: actively maintain window while generating current chunk (not only on wait).
-            syncImportWindow(workChunk);
+            // J02: window sync is chunk-change driven inside ensureImportChunk / maybeSyncImportWindow.
             if (!ensureImportChunk(workPos)) break;
             BlockState actual = level.getBlockState(workPos);
             boolean ownedHere = owned.containsKey(workPos);
@@ -2303,7 +2413,7 @@ public final class SyncBridge {
             beforeBlocks.set(i, new JsonPrimitive(beforeId));
             beforeOwned.set(i, new JsonPrimitive(ownedHere));
             beforeAir.set(i, new JsonPrimitive(air));
-            states.set(i, new JsonPrimitive(OP_PREPARED));
+            setOpState(i, OP_PREPARED);
             prepareRows.add(prepareRow(i, beforeId, ownedHere, air));
             prepared.add(i);
             grouped++;
@@ -2329,13 +2439,15 @@ public final class SyncBridge {
                     outcome -> handleWalGroupFailure(outcome, () -> {
                         for (JsonObject row : earlySnap) {
                             int index = row.get("index").getAsInt();
-                            states.set(index, new JsonPrimitive(OP_WAITING));
+                            setOpState(index, OP_WAITING);
                             setResult(index, "");
                         }
                         for (JsonObject row : prepSnap)
-                            states.set(row.get("index").getAsInt(), new JsonPrimitive(OP_WAITING));
+                            setOpState(row.get("index").getAsInt(), OP_WAITING);
                         preparedGroup.clear();
                         pendingPrepareRows = null;
+                        rebuildBatchChunkIndex();
+                        windowSyncedFocus = null;
                     }));
             perf.recordNanos(McPerfStats.APPLY_TICK, System.nanoTime() - tickStarted);
             return;
@@ -2394,11 +2506,11 @@ public final class SyncBridge {
             if (!hasLoadedChunk(preview) && firstWaiting == null) firstWaiting = c;
         }
         if (firstWaiting != null) {
-            syncImportWindow(firstWaiting);
+            maybeSyncImportWindow(firstWaiting, true);
             ensureImportChunk(new BlockPos(firstWaiting.getStartX(), 0, firstWaiting.getStartZ()));
         } else if (!preparedGroup.isEmpty()) {
             BlockPos first = pos(operations.get(preparedGroup.get(0)).getAsJsonObject().getAsJsonArray("pos"));
-            syncImportWindow(ChunkImportScheduler.chunkOf(first));
+            maybeSyncImportWindow(ChunkImportScheduler.chunkOf(first), true);
         }
         for (int index : preparedGroup) {
             if (!OP_PREPARED.equals(states.get(index).getAsString())) continue;
@@ -2424,7 +2536,7 @@ public final class SyncBridge {
             // Recheck prepare evidence — mismatch is conflict/skip, not a prepare rewrite.
             if (!release && (air != currentlyAir || ownedHere != currentlyOwned
                     || (air && !beforeId.equals(actualId)))) {
-                states.set(index, new JsonPrimitive(OP_SKIPPED));
+                setOpState(index, OP_SKIPPED);
                 String result = currentlyAir ? "conflict" : "skipped";
                 setResult(index, result);
                 resultRows.add(resultRow(index, OP_SKIPPED, result));
@@ -2437,13 +2549,13 @@ public final class SyncBridge {
             String ownedSet = null;
             Boolean ownedRemove = null;
             if (ok) {
-                states.set(index, new JsonPrimitive(OP_APPLIED));
+                setOpState(index, OP_APPLIED);
                 result = "ok";
                 appliedThisTick++;
                 if (release) ownedRemove = true;
                 else ownedSet = operation.get("block").getAsString();
             } else {
-                states.set(index, new JsonPrimitive(OP_SKIPPED));
+                setOpState(index, OP_SKIPPED);
                 result = level.getBlockState(workPos).isAir() ? "conflict" : "skipped";
             }
             setResult(index, result);
@@ -2506,6 +2618,7 @@ public final class SyncBridge {
         }
         if (!allTerminal || !pendingResultWal.isEmpty()) return;
             releaseImportChunk();
+            clearBatchChunkIndex();
             try {
             validateAckResults(operations.size(), states);
             for (int i = 0; i < states.size(); i++) {
@@ -2660,6 +2773,9 @@ public final class SyncBridge {
                 batchPersistPhase = BatchPersistPhase.IDLE;
                 return;
             }
+            // J04: clear only the METADATA_CLEAR block we just resolved (not STRUCTURAL/CHECKPOINT).
+            if (persistenceBlockReason == PersistenceBlockReason.METADATA_CLEAR)
+                clearPersistenceBlock();
             try {
                 completedBatchesSinceCheckpoint++;
                 if (ownedCheckpointDue()) {
@@ -2675,6 +2791,8 @@ public final class SyncBridge {
                 // Periodic checkpoint/compact failure — ACK committed batch; retry maintenance independently.
                 checkpointMaintenancePending = true;
                 checkpointMaintenanceError = concise(maintenanceFail);
+                checkpointRetryFailures++;
+                nextCheckpointRetryAt = System.currentTimeMillis() + checkpointRetryBackoffMs();
                 blockPersistence(PersistenceBlockReason.CHECKPOINT,
                         "批次已提交，检查点维护失败，已暂停：" + checkpointMaintenanceError);
                 batchPersistPhase = BatchPersistPhase.IDLE;
@@ -3000,7 +3118,7 @@ public final class SyncBridge {
 
     private void blockWalRecovery(String message) {
         walRecoveryBlocked = true;
-        blockPersistence(PersistenceBlockReason.OTHER, status);
+        blockPersistence(PersistenceBlockReason.STRUCTURAL, message);
         walRecoveryError = message;
         status = message;
         SU2MC.LOGGER.error("SU2MC WAL recovery blocked: {}", message);
@@ -3823,6 +3941,8 @@ public final class SyncBridge {
                     } catch (IOException e) {
                         checkpointMaintenancePending = true;
                         checkpointMaintenanceError = concise(e);
+                        checkpointRetryFailures++;
+                        nextCheckpointRetryAt = System.currentTimeMillis() + checkpointRetryBackoffMs();
                         blockPersistence(PersistenceBlockReason.CHECKPOINT, "检查点后续维护失败：" + concise(e));
                         batchPersistPhase = BatchPersistPhase.IDLE;
                         // G04: durable COMMIT ACK is independent of checkpoint maintenance.
@@ -3832,6 +3952,8 @@ public final class SyncBridge {
                 err -> {
                     checkpointMaintenancePending = true;
                     checkpointMaintenanceError = concise(err);
+                    checkpointRetryFailures++;
+                    nextCheckpointRetryAt = System.currentTimeMillis() + checkpointRetryBackoffMs();
                     blockPersistence(PersistenceBlockReason.CHECKPOINT, "检查点写入失败：" + concise(err));
                     batchPersistPhase = BatchPersistPhase.IDLE;
                     runPendingAckAfterCheckpoint();
@@ -3848,12 +3970,17 @@ public final class SyncBridge {
         } catch (IOException e) {
             ownedCheckpointLsn = coveredLsn;
             completedBatchesSinceCheckpoint = 0;
+            boolean metaOk = true;
             try { writeState(pendingBatch); }
             catch (IOException metaFail) {
+                metaOk = false;
                 checkpointMaintenancePending = true;
                 checkpointMaintenanceError = concise(metaFail);
+                checkpointRetryFailures++;
+                nextCheckpointRetryAt = System.currentTimeMillis() + checkpointRetryBackoffMs();
                 blockPersistence(PersistenceBlockReason.CHECKPOINT, "检查点元数据写入失败：" + concise(metaFail));
             }
+            if (metaOk) noteCheckpointMaintenanceSucceeded();
             recordOwnedCheckpointPerf(ownedCountSnap, started);
             batchPersistPhase = BatchPersistPhase.IDLE;
             runPendingAckAfterCheckpoint();
@@ -3863,12 +3990,17 @@ public final class SyncBridge {
         completedBatchesSinceCheckpoint = 0;
         if (backupLsn < 0) {
             walBytesSinceCheckpoint = Files.isRegularFile(batchWalFile()) ? Files.size(batchWalFile()) : 0;
+            boolean metaOk = true;
             try { writeState(pendingBatch); }
             catch (IOException metaFail) {
+                metaOk = false;
                 checkpointMaintenancePending = true;
                 checkpointMaintenanceError = concise(metaFail);
+                checkpointRetryFailures++;
+                nextCheckpointRetryAt = System.currentTimeMillis() + checkpointRetryBackoffMs();
                 blockPersistence(PersistenceBlockReason.CHECKPOINT, "检查点元数据写入失败：" + concise(metaFail));
             }
+            if (metaOk) noteCheckpointMaintenanceSucceeded();
             recordOwnedCheckpointPerf(ownedCountSnap, started);
             batchPersistPhase = BatchPersistPhase.IDLE;
             runPendingAckAfterCheckpoint();
@@ -3876,20 +4008,27 @@ public final class SyncBridge {
         }
         long compactLsn = Math.min(primaryLsn, backupLsn);
         compactWalThroughAsync(compactLsn, () -> {
+            boolean metaOk = true;
             try {
                 writeState(pendingBatch);
                 recordOwnedCheckpointPerf(ownedCountSnap, started);
             } catch (IOException e) {
+                metaOk = false;
                 checkpointMaintenancePending = true;
                 checkpointMaintenanceError = concise(e);
+                checkpointRetryFailures++;
+                nextCheckpointRetryAt = System.currentTimeMillis() + checkpointRetryBackoffMs();
                 blockPersistence(PersistenceBlockReason.CHECKPOINT, "检查点元数据写入失败：" + concise(e));
             }
+            if (metaOk) noteCheckpointMaintenanceSucceeded();
             batchPersistPhase = BatchPersistPhase.IDLE;
             // G04 independent-maintenance: ACK even when post-compact metadata fails.
             runPendingAckAfterCheckpoint();
         }, err -> {
             checkpointMaintenancePending = true;
             checkpointMaintenanceError = concise(err);
+            checkpointRetryFailures++;
+            nextCheckpointRetryAt = System.currentTimeMillis() + checkpointRetryBackoffMs();
             blockPersistence(PersistenceBlockReason.CHECKPOINT, "WAL 压缩失败：" + concise(err));
             batchPersistPhase = BatchPersistPhase.IDLE;
             runPendingAckAfterCheckpoint();

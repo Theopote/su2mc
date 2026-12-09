@@ -1,6 +1,6 @@
 # Phase 2.3d.1 Wave B — Chunk Scheduling & Locality
 
-Version **0.10.13**. Continues after Wave A persistence finale (`0.10.12`).
+Version **0.10.14** (J01–J10 final wrap-up). Continues after Wave A persistence finale (`0.10.12`) and Wave B `0.10.13`.
 Does **not** change default `WAL_GROUP` (still 64). Does **not** change Core `_queue_key` production order.
 
 ## Changes
@@ -8,21 +8,24 @@ Does **not** change default `WAL_GROUP` (still 64). Does **not** change Core `_q
 | ID | Change |
 | --- | --- |
 | H01 | After disk gate frees, `WAIT_OLD_DISK_TASK` re-runs `prepareWorld` when `!worldLoaded` before connect |
-| H02/I04 | Critical clear vs checkpoint maintenance; tick `retryCheckpointMaintenance` |
+| H02/I04/J03 | Critical clear vs checkpoint maintenance; async `writeOwnedCheckpoint` retry + backoff |
 | H03/I01 | `userPaused` / `persistenceBlocked` + typed `PersistenceBlockReason`; `togglePause` resumes or retries |
 | I05 | `prepareWorld` clears only `ARCHIVE_GATE` blocks; keeps structural / WAL recovery blocks |
 | I06 | `CHUNK_LOAD` retry clears scheduler failed flag and re-requests |
-| G07/I03 | `ChunkImportScheduler` demand-priority `syncWindow` (no LRU eviction of remaining-op chunks) |
+| J01 | Protect set ≠ full remaining WAITING; ahead prefetch admitted into `desiredWindow` |
+| J02 | Chunk-change-driven window + WAITING/PREPARED index (no per-op full Batch rescan) |
+| J04 | `METADATA_CLEAR` success clears only that block |
+| J05 | `blockWalRecovery` uses `STRUCTURAL` |
+| G07/I03 | `ChunkImportScheduler` demand-priority `syncWindow` |
 | G08/G15 | Unified `releaseAll` on pause, park, pairing redirect, stop, batch/undo complete |
 | G09/G14/I02 | Fixed PREPARED focus + **active** prefetch while generating current chunk |
-| G10/I07 | Load latency vs ticket hold latency; wait tick ≤1/tick; prefetch hit once; active max on request/release |
+| G10/I07/J07 | Load vs hold latency; wait tick deduped by SyncBridge tick seq; prefetch hit once |
 | G11 | Keep chunk-major Core `_queue_key`; serpentine control tests only |
-| G12 | Defaults: focus 1 + prefetch 2 (max 3 tickets) |
-| I08 | Multi-chunk advance / distant no-thrash / mid-prefetch release / pause+typed retry GameTests; McPerfBaseline timeouts report `userPaused` / `persistenceBlocked` / reason |
-| I09–I11 | `SU2MC_MC_PERF=1` runs Experiment A (prefetch 0–3) + B (Group 64/128/256 on A2) via `replaceChunkImportsForTest` / `setWalGroupForTest` |
-| I12 | Production defaults remain focus=1, prefetch=2, maxTickets=3, WAL_GROUP=64 |
+| G12/I12 | Defaults: focus 1 + prefetch 2 (max 3 tickets) — **provisional** |
+| J06 | Exact held-set GameTests (A0–A3 cold windows) |
+| J08–J10 | Cold 10k A / Real Tick Group B / 100k D harness |
 
-## Defaults (I12)
+## Defaults (I12 / J10 — provisional)
 
 | Parameter | Value |
 | --- | --- |
@@ -32,15 +35,17 @@ Does **not** change default `WAL_GROUP` (still 64). Does **not** change Core `_q
 | WAL Group default | 64 |
 | Tick apply budget | 2 ms |
 
-## Verification (wrap-up)
+Not labeled “winner” until cold A/B medians show a clear stable win.
 
-- Core unittest green (incl. G11) — 194 tests
-- `runPanelGameTest` green (H01/H03/G09/G12/G15/I01/I08 + persistence)
-- `tools/package.py` + `check_package.py` for `0.10.13`
-- Perf matrix / I12: [`docs/phase23d1-wave-b-perf-notes.md`](phase23d1-wave-b-perf-notes.md)
+## Verification
+
+- Core unittest green (incl. G11)
+- `runPanelGameTest` green (incl. J06 exact-window)
+- Package JAR/RBZ `0.10.14`
+- Perf matrix: [`docs/phase23d1-wave-b-perf-notes.md`](phase23d1-wave-b-perf-notes.md)
 
 ## Out of scope
 
 - User panel scheduler settings
 - Production Core serpentine sort
-- Phase 2.3d.2 undo crash window
+- Phase 2.3d.2 undo crash window (next phase)

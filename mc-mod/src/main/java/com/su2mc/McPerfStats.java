@@ -64,7 +64,8 @@ public final class McPerfStats {
     private long chunkTicketHoldSamples;
     private long chunkPrefetchHits;
     private long chunkActiveTicketsMax;
-    private long lastChunkWaitTickNanos;
+    /** J07: last SyncBridge.tick seq that counted a wait (not wall-clock 45ms). */
+    private long lastChunkWaitTickSeq = -1;
     private long blocksApplied;
     private long wallStartNanos;
     private long ackReadyNanos;
@@ -103,7 +104,7 @@ public final class McPerfStats {
         chunkTicketHoldSamples = 0;
         chunkPrefetchHits = 0;
         chunkActiveTicketsMax = 0;
-        lastChunkWaitTickNanos = 0;
+        lastChunkWaitTickSeq = -1;
         blocksApplied = 0;
         wallStartNanos = 0;
         ackReadyNanos = 0;
@@ -195,12 +196,20 @@ public final class McPerfStats {
         if (callbackNanos >= 0) recordNanos("persist_callback_ms", callbackNanos);
         if (e2eNanos >= 0) recordNanos("persist_e2e_ms", e2eNanos);
     }
-    /** I07: at most one wait tick per ~50ms game-tick window. */
+    /** @deprecated use {@link #addChunkWaitTick(long)} with SyncBridge tick seq. */
+    @Deprecated
     public void addChunkWaitTick() {
+        addChunkWaitTick(System.nanoTime());
+    }
+
+    /**
+     * J07: at most one wait tick per SyncBridge.tick() sequence.
+     * {@code chunk_load_latency_ms} remains first-observed loaded time (not Future completion).
+     */
+    public void addChunkWaitTick(long bridgeTickSeq) {
         if (!enabled) return;
-        long now = System.nanoTime();
-        if (lastChunkWaitTickNanos != 0 && now - lastChunkWaitTickNanos < 45_000_000L) return;
-        lastChunkWaitTickNanos = now;
+        if (bridgeTickSeq == lastChunkWaitTickSeq) return;
+        lastChunkWaitTickSeq = bridgeTickSeq;
         chunkWaitTicks++;
     }
     public void addChunkWaitCheck(long n) { if (enabled) chunkWaitChecks += Math.max(0, n); }

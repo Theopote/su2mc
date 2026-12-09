@@ -1354,7 +1354,7 @@ public final class PanelGameTest implements FabricClientGameTest {
                                             || !g09.status().contains("结构损坏"),
                                     "I01 continue did not attempt CHUNK_LOAD retry");
                             check(!g09.userPaused(),"I01 continue must not set userPaused");
-                            // I08: 20-chunk demand window stays within max tickets and advances focus.
+                            // I08/J06: demand window on cold chunks — exact held sets, not only caps.
                             var i08=new com.su2mc.SyncBridge();
                             for(String name:new String[]{"server","level","session","worldId","anchor","stateFile","worldLoaded","connected"}) {
                                 var f=com.su2mc.SyncBridge.class.getDeclaredField(name); f.setAccessible(true);
@@ -1365,31 +1365,69 @@ public final class PanelGameTest implements FabricClientGameTest {
                                 });
                             }
                             var i08SchedField=com.su2mc.SyncBridge.class.getDeclaredField("chunkImports"); i08SchedField.setAccessible(true);
-                            var i08Sched=(com.su2mc.ChunkImportScheduler)i08SchedField.get(i08);
+                            // J06 A0–A3: held() equals focus + N ahead on unloaded chunks.
+                            // Distinct bases per cell so prior A* tickets do not leave later focus already loaded.
+                            for(int prefetch=0;prefetch<=3;prefetch++) {
+                                int maxTickets=1+prefetch;
+                                var cfgSched=new com.su2mc.ChunkImportScheduler(maxTickets, prefetch);
+                                cfgSched.bindLevel(level);
+                                java.util.List<net.minecraft.util.math.ChunkPos> coldChain=new java.util.ArrayList<>();
+                                int baseX=(pos.getX()>>4)+400+prefetch*64;
+                                int baseZ=(pos.getZ()>>4)+400+prefetch*64;
+                                for(int n=0;n<8;n++) coldChain.add(new net.minecraft.util.math.ChunkPos(baseX+n*4, baseZ));
+                                java.util.List<net.minecraft.util.math.ChunkPos> protect=java.util.List.of(coldChain.get(0));
+                                java.util.List<net.minecraft.util.math.ChunkPos> ahead=coldChain.subList(1, coldChain.size());
+                                cfgSched.syncWindow(coldChain.get(0), protect, ahead);
+                                java.util.Set<net.minecraft.util.math.ChunkPos> expected=new java.util.LinkedHashSet<>();
+                                expected.add(coldChain.get(0));
+                                for(int i=1;i<=prefetch && i<coldChain.size();i++) expected.add(coldChain.get(i));
+                                check(cfgSched.heldCount()==expected.size() && cfgSched.held().equals(expected),
+                                        "J06 A"+prefetch+" held="+cfgSched.held()+" expected="+expected);
+                                cfgSched.releaseAll();
+                                check(cfgSched.heldCount()==0,"J06 A"+prefetch+" releaseAll left tickets");
+                            }
+                            java.util.List<net.minecraft.util.math.ChunkPos> coldChain=new java.util.ArrayList<>();
+                            for(int n=0;n<8;n++) coldChain.add(new net.minecraft.util.math.ChunkPos((pos.getX()>>4)+700+n*4, (pos.getZ()>>4)+700));
+                            var i08Sched=new com.su2mc.ChunkImportScheduler(3, 2);
                             i08Sched.bindLevel(level);
+                            i08SchedField.set(i08, i08Sched);
+                            // 20-step slide: protect=focus only; ahead=next prefetchLimit; assert exact window.
                             java.util.List<net.minecraft.util.math.ChunkPos> chain=new java.util.ArrayList<>();
-                            for(int n=0;n<20;n++) chain.add(new net.minecraft.util.math.ChunkPos((pos.getX()>>4)+n*8, pos.getZ()>>4));
+                            for(int n=0;n<20;n++) chain.add(new net.minecraft.util.math.ChunkPos((pos.getX()>>4)+280+n*4, (pos.getZ()>>4)+280));
                             for(int n=0;n<20;n++) {
                                 net.minecraft.util.math.ChunkPos focus=chain.get(n);
-                                java.util.List<net.minecraft.util.math.ChunkPos> remaining=chain.subList(n, chain.size());
-                                java.util.List<net.minecraft.util.math.ChunkPos> ahead=n+1<chain.size()?chain.subList(n+1, Math.min(n+1+i08Sched.prefetchLimit(), chain.size())):java.util.List.of();
-                                i08Sched.syncWindow(focus, remaining, ahead);
-                                check(i08Sched.heldCount()<=i08Sched.maxTickets(),"I08 held exceeded max at step "+n);
-                                check(focus.equals(i08Sched.focus()) || i08Sched.focus()==null || remaining.contains(i08Sched.focus()),
-                                        "I08 focus did not advance at step "+n);
+                                java.util.List<net.minecraft.util.math.ChunkPos> ahead=n+1<chain.size()
+                                        ?chain.subList(n+1, Math.min(n+1+i08Sched.prefetchLimit(), chain.size())):java.util.List.of();
+                                i08Sched.syncWindow(focus, java.util.List.of(focus), ahead);
+                                java.util.Set<net.minecraft.util.math.ChunkPos> expected=new java.util.LinkedHashSet<>();
+                                expected.add(focus);
+                                expected.addAll(ahead);
+                                check(expected.size()<=i08Sched.maxTickets(),"I08 fixture window exceeds max at step "+n);
+                                check(i08Sched.held().equals(expected),"I08/J06 window mismatch at step "+n+" held="+i08Sched.held()+" expected="+expected);
+                                check(focus.equals(i08Sched.focus()),"I08 focus did not advance at step "+n);
                             }
-                            // ≥3 waiting chunks still caps tickets.
-                            check(chain.size()>=3,"I08 fixture needs ≥3 chunks");
-                            i08Sched.syncWindow(chain.get(0), chain, chain.subList(1, Math.min(4, chain.size())));
-                            check(i08Sched.heldCount()<=i08Sched.maxTickets(),"I08 ≥3 waiting exceeded maxTickets");
-                            // Multi distant chunks: no thrash (held set stable across identical sync).
+                            // Identical sync twice: stable held, no thrash.
                             java.util.List<net.minecraft.util.math.ChunkPos> sparse=new java.util.ArrayList<>();
-                            for(int n=0;n<6;n++) sparse.add(new net.minecraft.util.math.ChunkPos((pos.getX()>>4)+n*64, (pos.getZ()>>4)+n*64));
-                            i08Sched.syncWindow(sparse.get(0), sparse, sparse.subList(1, Math.min(1+i08Sched.prefetchLimit(), sparse.size())));
+                            for(int n=0;n<6;n++) sparse.add(new net.minecraft.util.math.ChunkPos((pos.getX()>>4)+320+n*64, (pos.getZ()>>4)+320+n*64));
+                            i08Sched.syncWindow(sparse.get(0), java.util.List.of(sparse.get(0)), sparse.subList(1, Math.min(1+i08Sched.prefetchLimit(), sparse.size())));
                             java.util.Set<net.minecraft.util.math.ChunkPos> heldOnce=new java.util.LinkedHashSet<>(i08Sched.held());
-                            i08Sched.syncWindow(sparse.get(0), sparse, sparse.subList(1, Math.min(1+i08Sched.prefetchLimit(), sparse.size())));
+                            i08Sched.syncWindow(sparse.get(0), java.util.List.of(sparse.get(0)), sparse.subList(1, Math.min(1+i08Sched.prefetchLimit(), sparse.size())));
                             check(heldOnce.equals(i08Sched.held()),"I08 distant sync thrash changed held set");
                             check(i08Sched.heldCount()<=i08Sched.maxTickets(),"I08 distant held exceeded max");
+                            // Prefetch hit: fresh cold chain so syncWindow actually tickets ahead (not already loaded).
+                            i08Sched.releaseAll();
+                            java.util.List<net.minecraft.util.math.ChunkPos> hitChain=new java.util.ArrayList<>();
+                            for(int n=0;n<4;n++) hitChain.add(new net.minecraft.util.math.ChunkPos((pos.getX()>>4)+900+n*4, (pos.getZ()>>4)+900));
+                            long[] hits={0};
+                            i08Sched.setPrefetchHitListener(n -> hits[0]+=n);
+                            i08Sched.syncWindow(hitChain.get(0), java.util.List.of(hitChain.get(0)), hitChain.subList(1, 3));
+                            check(i08Sched.held().contains(hitChain.get(1)),"J06 prefetch ticket missing for ahead");
+                            net.minecraft.util.math.ChunkPos pref=hitChain.get(1);
+                            level.getChunk(pref.x, pref.z);
+                            check(i08Sched.ensure(pref, true),"J06 prefetch ensure failed");
+                            check(hits[0]==1,"J06 prefetch hit expected 1 got "+hits[0]);
+                            i08Sched.ensure(pref, true);
+                            check(hits[0]==1,"J06 prefetch hit double-counted");
                             // Prefetch failure then I01/I06 retry clears failed and re-requests.
                             i08Sched.releaseAll();
                             var failFlag=com.su2mc.ChunkImportScheduler.class.getDeclaredField("failed");
@@ -1416,10 +1454,8 @@ public final class PanelGameTest implements FabricClientGameTest {
                                             || !i08.persistenceBlocked()
                                             || i08.status().contains("重试"),
                                     "I08 continue did not enter WAL_FORCE retry path");
-                            // Exit mid-prefetch: releaseAll → held == 0 (use unloaded far chunks so tickets are requested).
-                            java.util.List<net.minecraft.util.math.ChunkPos> cold=new java.util.ArrayList<>();
-                            for(int n=0;n<5;n++) cold.add(new net.minecraft.util.math.ChunkPos((pos.getX()>>4)+200+n*3, (pos.getZ()>>4)+200));
-                            i08Sched.syncWindow(cold.get(0), cold, cold.subList(1, Math.min(1+i08Sched.prefetchLimit(), cold.size())));
+                            // Exit mid-prefetch: releaseAll → held == 0.
+                            i08Sched.syncWindow(coldChain.get(0), java.util.List.of(coldChain.get(0)), coldChain.subList(1, Math.min(1+i08Sched.prefetchLimit(), coldChain.size())));
                             check(i08Sched.heldCount()>0,"I08 mid-prefetch held expected >0");
                             i08Sched.releaseAll();
                             check(i08Sched.heldCount()==0,"I08 exit mid-prefetch left tickets");
@@ -1730,9 +1766,17 @@ public final class PanelGameTest implements FabricClientGameTest {
                     check((boolean)bindAfterFlag.get(bindBridge),"bindAfterRecovery cleared without successful bind");
                     check(!(boolean)bindConnectedFlag.get(bindBridge),"offline bind incorrectly marked connected");
                     level.setBlockState(pos,net.minecraft.block.Blocks.AIR.getDefaultState(),3);
-                    distant[0]=undoReload; far[0]=pos.add(512,5,0);
+                    // Far beyond J06 cold/prefetch fixtures (chunk bases ~400–900) so the region stays unloaded.
+                    distant[0]=undoReload; far[0]=pos.add(48_000,5,48_000);
                     var ensure=com.su2mc.SyncBridge.class.getDeclaredMethod("ensureImportChunk",net.minecraft.util.math.BlockPos.class); ensure.setAccessible(true);
-                    check(!(boolean)ensure.invoke(reloaded,far[0]),"distant region was already loaded");
+                    int farCx=far[0].getX()>>4, farCz=far[0].getZ()>>4;
+                    check(!level.getChunkManager().isChunkLoaded(farCx, farCz),"distant region was already loaded");
+                    ensure.invoke(reloaded,far[0]);
+                    var reloadedSchedField=com.su2mc.SyncBridge.class.getDeclaredField("chunkImports"); reloadedSchedField.setAccessible(true);
+                    var reloadedSched=(com.su2mc.ChunkImportScheduler)reloadedSchedField.get(reloaded);
+                    check(reloadedSched.held().contains(new net.minecraft.util.math.ChunkPos(farCx, farCz))
+                                    || level.getChunkManager().isChunkLoaded(farCx, farCz),
+                            "ensureImportChunk did not ticket distant region");
                 } catch(Exception e) { throw new RuntimeException(e); }
             });
             waitForServer(c,world.getServer(),server->server.getOverworld().getChunkManager().isChunkLoaded(far[0].getX()>>4,far[0].getZ()>>4),600);

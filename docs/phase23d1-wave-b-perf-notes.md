@@ -1,7 +1,8 @@
-# Phase 2.3d.1 Wave B — Performance Notes (I09–I12)
+# Phase 2.3d.1 Wave B — Performance Notes (J08–J10)
 
-Version **0.10.13** wrap-up. Prior 0.10.10 / 0.10.11 numbers are **reference only**.
-`chunk_wait_ticks` after I07 is **not comparable** to the historical 2,974 count.
+Version **0.10.14**. Prior 0.10.10 / 0.10.11 / 0.10.13 numbers are **reference only**.
+`chunk_wait_ticks` after J07 is **not comparable** to the historical 2,974 count (deduped by SyncBridge tick seq).
+`chunk_load_latency_ms` = first observed loaded time (not Future completion).
 
 ## Reference baselines (not this build)
 
@@ -12,43 +13,28 @@ Version **0.10.13** wrap-up. Prior 0.10.10 / 0.10.11 numbers are **reference onl
 | 100k Fast Drain | 19.682 s |
 | 1k Real Tick throughput | 277/s |
 
-## Experiment A — preload quantity (WAL Group fixed = 64)
+## Experiment matrix (harness)
 
-Use `SyncBridge.replaceChunkImportsForTest(new ChunkImportScheduler(maxTickets, prefetch))`.
-
-| ID | Focus | Prefetch | Max tickets |
+| ID | Scene | Mode | Gate |
 | --- | --- | --- | --- |
-| A0 | 1 | 0 | 1 |
-| A1 | 1 | 1 | 2 |
-| A2 | 1 | 2 | 3 |
-| A3 | 1 | 3 | 4 |
+| J08 A0–A3 | 10k continuous **cold** (`preload=false`), Group 64 | Fast Drain + scheduler | `SU2MC_MC_PERF=1` |
+| J09 B | Cold Real Tick, prefetch=2 / max=3 | Group 64/128/256 | PERF → 1k; `SU2MC_MC_PERF_LARGE=1` → 10k |
+| J10 D | 100k cold-ish, A2 / Group 64 | Fast Drain | `SU2MC_MC_PERF_LARGE=1` |
 
-## Experiment B — WAL Group (winning A config)
-
-Use `SyncBridge.setWalGroupForTest(size)`.
-
-| ID | WAL Group |
-| --- | --- |
-| B0 | 64 |
-| B1 | 128 |
-| B2 | 256 |
-
-Scenes per cell: loaded Fast Drain 1k under `SU2MC_MC_PERF=1` (`I09_A_prefetch_*`, `I09_B_group_*` in McPerfBaseline). Record wall time, `chunk_wait_ticks` (I07), `chunk_load_latency_ms`, `chunk_ticket_hold_ms`, `chunk_ticket_requests` / `releases`, `chunk_active_tickets_max`, blocks/s.
+Fast Drain force-loads ticketed chunks in the test pump, so **prefetch wall-time gains are muted** there; `chunk_active_tickets_max` still proves the window size. Prefer Real Tick / LARGE for scheduling benefit.
 
 ## How to measure
 
 ```text
 cd mc-mod
-# Java 25
 set SU2MC_MC_PERF=1
 .\gradlew.bat runPanelGameTest --no-daemon -I ../tools/panel-smoke/smoke.gradle
+set SU2MC_MC_PERF_LARGE=1
 ```
 
-Rows land in `mc-baseline-latest.json` / phase23c3-wrapup-perf writer; copy A/B cells into the table below when refreshing this note.
+## I12 / J10 default decision — provisional
 
-## I12 default decision (this wrap-up)
-
-No same-environment matrix yet overturned A2. **Production defaults remain**:
+Cold Fast Drain A cells do **not** show a clear stable win for A3 over A2 (A0 can look “faster” under force-load). Real Tick 1k Group contrast favors 128 in one run but is noisy. **Provisional production defaults** (not labeled “winner”):
 
 | Parameter | Value |
 | --- | --- |
@@ -57,22 +43,17 @@ No same-environment matrix yet overturned A2. **Production defaults remain**:
 | Max tickets | 3 |
 | WAL Group | 64 |
 
-Rationale: A2 matches Wave B ticket budget (1 focus + 2 prefetch); Group 64 is the Wave A production default with no user panel knob. Prefer stability over speculative A3/B2 until Real Tick / unloaded scenes show a clear win.
-
-No user-facing scheduler settings. Do not change Core `_queue_key`.
-
-## Measured results
-
-Harness cells (`I09_A_*` / `I09_B_*`) are emitted when `SU2MC_MC_PERF=1`. Default CI GameTest keeps S1 + PREPARED only (fast gate). Fill numeric cells from a local `SU2MC_MC_PERF=1` run when comparing machines.
+## Measured results (local `SU2MC_MC_PERF=1`, 2026-12-09)
 
 | Cell | Wall s | wait_ticks | load_ms | hold_ms | tickets_max | blocks/s | Notes |
 | --- | --- | --- | --- | --- | --- | --- | --- |
-| A0 | — | — | — | — | ≤1 | — | harness: `I09_A_prefetch_0` |
-| A1 | — | — | — | — | ≤2 | — | harness: `I09_A_prefetch_1` |
-| A2 | — | — | — | — | ≤3 | — | **default / I12 winner** |
-| A3 | — | — | — | — | ≤4 | — | harness: `I09_A_prefetch_3` |
-| B0 | — | — | — | — | ≤3 | — | A2 + Group 64 |
-| B1 | — | — | — | — | ≤3 | — | A2 + Group 128 |
-| B2 | — | — | — | — | ≤3 | — | A2 + Group 256 |
+| A0 | 2.119 | 1 | 0.002 | 3.8 | **1** | 4719 | cold 10k FD — J01 window size OK |
+| A1 | 2.710 | 1 | 0.0 | 8.9 | **2** | 3690 | cold 10k FD |
+| A2 | 2.516 | 1 | 0.0 | 10.8 | **3** | 3975 | **provisional default** |
+| A3 | 2.292 | 1 | 0.0 | 13.1 | **4** | 4362 | cold 10k FD |
+| B0 RT | 2.937 | 1 | 0.0 | 423 | 3 | 341 | cold RT 1k Group 64 |
+| B1 RT | 1.879 | 1 | 0.0 | 334 | 3 | 532 | cold RT 1k Group 128 |
+| B2 RT | 2.446 | 1 | 0.056 | 333 | 3 | 409 | cold RT 1k Group 256 |
+| D | — | — | — | — | — | — | requires `SU2MC_MC_PERF_LARGE=1` |
 
-Wrap-up acceptance for I09–I12: hooks + I12 default locked; optional numeric fill is operator-local, not a packaging gate.
+J01 confirmation: A0–A3 `chunk_active_tickets_max` matches 1/2/3/4 (prefetch candidates are no longer fully filtered).

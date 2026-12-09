@@ -67,49 +67,70 @@ final class McPerfBaseline {
                     SyncBridge.setWalGroupForTest(0);
                 }
             }
-            // I09 Experiment A: preload/prefetch quantity (WAL Group fixed 64).
+            // J08 Experiment A: 10k continuous cold chunks (preload=false), Group 64, prefetch 0–3.
+            // Fresh X/Z offsets so prior cells do not warm the next cold region.
             SyncBridge.setWalGroupForTest(64);
             try {
                 int[][] experimentA = {{1, 0}, {2, 1}, {3, 2}, {4, 3}};
+                int ax = 0;
                 for (int[] cfg : experimentA) {
                     int maxTickets = cfg[0];
                     int prefetch = cfg[1];
+                    BlockPos coldOrigin = anchor.add(256 + ax * 384, 0, 256);
                     JsonObject a = drainSceneWithScheduler(
-                            server, anchor.withY(y), 1000, "A" + prefetch,
-                            false, true, true, maxTickets, prefetch);
+                            server, coldOrigin, 10_000, "A" + prefetch,
+                            false, true, false, maxTickets, prefetch);
                     a.addProperty("wal_group", 64);
                     a.addProperty("max_tickets", maxTickets);
                     a.addProperty("prefetch", prefetch);
-                    rows.put("I09_A_prefetch_" + prefetch, a);
-                    y += 2;
+                    a.addProperty("cold", true);
+                    rows.put("J08_A_prefetch_" + prefetch, a);
+                    ax++;
                 }
             } finally {
                 SyncBridge.setWalGroupForTest(0);
             }
-            // I09 Experiment B: WAL group on winning A2 (focus=1, prefetch=2, max=3).
+            // Fast Drain Group contrast on provisional A2 (cold 10k) — Real Tick 10k is GameTest-thread.
+            int bx = 0;
             for (int group : new int[]{64, 128, 256}) {
                 SyncBridge.setWalGroupForTest(group);
                 try {
+                    BlockPos coldOrigin = anchor.add(1800 + bx * 384, 0, 256);
                     JsonObject b = drainSceneWithScheduler(
-                            server, anchor.withY(y), 1000, "B" + group,
-                            false, true, true, 3, 2);
+                            server, coldOrigin, 10_000, "Bfd" + group,
+                            false, true, false, 3, 2);
                     b.addProperty("wal_group", group);
                     b.addProperty("max_tickets", 3);
                     b.addProperty("prefetch", 2);
-                    rows.put("I09_B_group_" + group, b);
-                    y += 2;
+                    b.addProperty("cold", true);
+                    rows.put("J09_B_fastdrain_group_" + group, b);
+                    bx++;
                 } finally {
                     SyncBridge.setWalGroupForTest(0);
                 }
             }
         }
         if (large) {
+            // J10: 100k under provisional production scheduler (A2).
+            SyncBridge.setWalGroupForTest(64);
+            try {
+                JsonObject d = drainSceneWithScheduler(
+                        server, anchor.add(3200, 8, 256), 100_000, "D100k",
+                        false, true, false, 3, 2);
+                d.addProperty("wal_group", 64);
+                d.addProperty("max_tickets", 3);
+                d.addProperty("prefetch", 2);
+                d.addProperty("cold", true);
+                rows.put("J10_D_100k", d);
+            } finally {
+                SyncBridge.setWalGroupForTest(0);
+            }
             rows.put("S3_100k_loaded", drainScene(server, anchor.withY(anchor.getY() + 8), 100_000, "S3", false, true, true));
             rows.put("S4_distant_chunks", drainScene(server, anchor.add(512, 0, 512), 2048, "S4", true, true, false));
             rows.put("S6_undo_large", undoScene(server, anchor.withY(anchor.getY() + 12), 2048, playerId, "S6L"));
         }
 
-        // Latest numbers land in the active phase doc; do not clobber historical phase23a/b narratives.
+        // JSON always; markdown only when SU2MC_MC_PERF_WRITE_DOCS=1 (do not clobber wave-b narrative).
         writeReport(rows, "phase23c3-wrapup-perf.md");
     }
 
@@ -129,6 +150,13 @@ final class McPerfBaseline {
     static JsonObject runRealTickSample(
             ClientGameTestContext c, TestSingleplayerContext world, BlockPos origin, int count, String reportKey)
             throws Exception {
+        return runRealTickSample(c, world, origin, count, reportKey, true, -1, -1);
+    }
+
+    static JsonObject runRealTickSample(
+            ClientGameTestContext c, TestSingleplayerContext world, BlockPos origin, int count, String reportKey,
+            boolean preload, int maxTickets, int prefetch)
+            throws Exception {
         Path dir = Files.createTempDirectory("su2mc-mcperf-RT-");
         List<BlockPos> positions = grid(origin, count);
         SyncBridge[] bridgeHolder = new SyncBridge[1];
@@ -138,7 +166,9 @@ final class McPerfBaseline {
                 ServerWorld level = server.getOverworld();
                 levelHolder[0] = level;
                 SyncBridge bridge = newBridge(server, level, origin, dir);
-                preloadChunks(level, positions);
+                if (maxTickets > 0)
+                    bridge.replaceChunkImportsForTest(new com.su2mc.ChunkImportScheduler(maxTickets, Math.max(0, prefetch)));
+                if (preload) preloadChunks(level, positions);
                 bridge.enablePerfStats();
                 bridge.resetPerfStats();
                 bridge.perfStats().markWallStart();
@@ -245,26 +275,43 @@ final class McPerfBaseline {
         return snap;
     }
 
-    /** F10: Real Tick group contrast (256 blocks) for WAL_GROUP 64/128/256. */
+    /**
+     * J09: Real Tick Group contrast on provisional prefetch=2 / maxTickets=3.
+     * {@code SU2MC_MC_PERF=1} → 1k cold cells; {@code SU2MC_MC_PERF_LARGE=1} → 10k.
+     */
     static void runRealTickGroupContrast(ClientGameTestContext c, TestSingleplayerContext world, BlockPos origin)
+            throws Exception {
+        int count = "1".equals(System.getenv("SU2MC_MC_PERF_LARGE")) ? 10_000 : 1_000;
+        runRealTickGroupContrast(c, world, origin, count);
+    }
+
+    static void runRealTickGroupContrast(
+            ClientGameTestContext c, TestSingleplayerContext world, BlockPos origin, int count)
             throws Exception {
         int[] groups = {64, 128, 256};
         int y = origin.getY();
+        int span = Math.max(64, (int) Math.ceil(Math.sqrt(count)) + 16);
         for (int group : groups) {
             SyncBridge.setWalGroupForTest(group);
             try {
-                JsonObject snap = runRealTickSample(c, world, origin.withY(y), 256, null);
+                // Offset each cell so prior Real Tick cells do not warm later ones.
+                BlockPos cell = origin.add((group - 64) * span, 0, 128);
+                // Cold Real Tick + provisional A2 scheduler (prefetch benefit is invisible if preloaded).
+                JsonObject snap = runRealTickSample(c, world, cell.withY(y), count, null, false, 3, 2);
                 snap.addProperty("wal_group", group);
-                snap.addProperty("scene", "RT_g" + group);
+                snap.addProperty("prefetch", 2);
+                snap.addProperty("max_tickets", 3);
+                snap.addProperty("cold", true);
+                snap.addProperty("scene", "J09_RT_g" + group);
                 Path latest = findRepoRoot().resolve(".su2mc").resolve("mc-baseline-latest.json");
                 JsonObject report = Files.isRegularFile(latest)
                         ? com.google.gson.JsonParser.parseString(Files.readString(latest)).getAsJsonObject()
                         : new JsonObject();
-                report.add("RT_group_" + group, snap);
+                report.add("J09_B_group_" + group, snap);
                 Files.writeString(latest, new GsonBuilder().setPrettyPrinting().create().toJson(report),
                         StandardCharsets.UTF_8);
                 if ("1".equals(System.getenv("SU2MC_MC_PERF_WRITE_DOCS"))) {
-                    writeDocs(findRepoRoot().resolve("docs").resolve("phase23c3-wrapup-perf.md"), report);
+                    writeDocs(findRepoRoot().resolve("docs").resolve("phase23d1-wave-b-perf-notes.md"), report);
                 }
             } finally {
                 SyncBridge.setWalGroupForTest(0);
