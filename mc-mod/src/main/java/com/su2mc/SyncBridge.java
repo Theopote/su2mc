@@ -7,7 +7,6 @@ import net.minecraft.network.packet.s2c.play.OverlayMessageS2CPacket;
 import net.minecraft.registry.Registries;
 import net.minecraft.server.MinecraftServer;
 import net.minecraft.server.network.ServerPlayerEntity;
-import net.minecraft.server.world.ChunkTicketType;
 import net.minecraft.server.world.ServerWorld;
 import net.minecraft.text.Text;
 import net.minecraft.util.Identifier;
@@ -21,7 +20,6 @@ import net.minecraft.util.math.ChunkSectionPos;
 import com.su2mc.persistence.ActivePersistenceTask;
 import com.su2mc.persistence.ArchiveDiskGate;
 import com.su2mc.persistence.PersistenceContext;
-import com.su2mc.persistence.PersistenceIoFault;
 import com.su2mc.persistence.PersistenceResult;
 import com.su2mc.persistence.PersistenceTask;
 import com.su2mc.persistence.PersistenceWorker;
@@ -573,7 +571,7 @@ public final class SyncBridge {
         int processed = 0;
         while (!undoRecoveryQueue.isEmpty() && processed < 256 && System.nanoTime() < deadline) {
             JsonObject prep = undoRecoveryQueue.peek();
-            if (!prep.has("pos") || !prep.has("expected")) {
+            if (prep != null && (!prep.has("pos") || !prep.has("expected"))) {
                 undoRecoveryQueue.poll();
                 continue;
             }
@@ -934,13 +932,13 @@ public final class SyncBridge {
     private void bindChunkScheduler() {
         chunkImports.bindLevel(level);
         chunkImports.setWaitListener(() -> perf.addChunkWaitTick(bridgeTickSeq));
-        chunkImports.setWaitCheckListener(n -> perf.addChunkWaitCheck(n));
-        chunkImports.setTicketRequestListener(n -> perf.addChunkTicketRequest(n));
-        chunkImports.setTicketReleaseListener(n -> perf.addChunkTicketRelease(n));
-        chunkImports.setReloadListener(n -> perf.addChunkReload(n));
-        chunkImports.setPrefetchHitListener(n -> perf.addChunkPrefetchHit(n));
-        chunkImports.setLoadLatencyListener(ms -> perf.addChunkLoadLatencyMs(ms));
-        chunkImports.setHoldLatencyListener(ms -> perf.addChunkTicketHoldMs(ms));
+        chunkImports.setWaitCheckListener(perf::addChunkWaitCheck);
+        chunkImports.setTicketRequestListener(perf::addChunkTicketRequest);
+        chunkImports.setTicketReleaseListener(perf::addChunkTicketRelease);
+        chunkImports.setReloadListener(perf::addChunkReload);
+        chunkImports.setPrefetchHitListener(perf::addChunkPrefetchHit);
+        chunkImports.setLoadLatencyListener(perf::addChunkLoadLatencyMs);
+        chunkImports.setHoldLatencyListener(perf::addChunkTicketHoldMs);
         chunkImports.setActiveTicketsListener(perf::noteActiveTickets);
         perf.noteActiveTickets(chunkImports.heldCount());
     }
