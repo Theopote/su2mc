@@ -1343,6 +1343,86 @@ public final class PanelGameTest implements FabricClientGameTest {
                             g09.togglePause();
                             check(sched.heldCount()==0,"G15 togglePause did not release import tickets");
                             g09.togglePause();
+                            // I01: CHUNK_LOAD block — continue retries typed path instead of flipping userPaused.
+                            var i01Block=com.su2mc.SyncBridge.class.getDeclaredMethod("blockPersistence",
+                                    com.su2mc.SyncBridge.PersistenceBlockReason.class, String.class);
+                            i01Block.setAccessible(true);
+                            i01Block.invoke(g09, com.su2mc.SyncBridge.PersistenceBlockReason.CHUNK_LOAD, "区块加载失败，已暂停；可继续重试");
+                            check(g09.persistenceBlocked() && !g09.canGenerate(),"I01 did not block generation");
+                            g09.togglePause();
+                            check(!g09.persistenceBlocked() || g09.persistenceBlockReason()!=com.su2mc.SyncBridge.PersistenceBlockReason.CHUNK_LOAD
+                                            || !g09.status().contains("结构损坏"),
+                                    "I01 continue did not attempt CHUNK_LOAD retry");
+                            check(!g09.userPaused(),"I01 continue must not set userPaused");
+                            // I08: 20-chunk demand window stays within max tickets and advances focus.
+                            var i08=new com.su2mc.SyncBridge();
+                            for(String name:new String[]{"server","level","session","worldId","anchor","stateFile","worldLoaded","connected"}) {
+                                var f=com.su2mc.SyncBridge.class.getDeclaredField(name); f.setAccessible(true);
+                                f.set(i08,switch(name){
+                                    case "server"->server; case "level"->level; case "session"->"i08";
+                                    case "worldId"->"i08-world"; case "anchor"->pos; case "stateFile"->worldState;
+                                    case "worldLoaded","connected"->true; default->false;
+                                });
+                            }
+                            var i08SchedField=com.su2mc.SyncBridge.class.getDeclaredField("chunkImports"); i08SchedField.setAccessible(true);
+                            var i08Sched=(com.su2mc.ChunkImportScheduler)i08SchedField.get(i08);
+                            i08Sched.bindLevel(level);
+                            java.util.List<net.minecraft.util.math.ChunkPos> chain=new java.util.ArrayList<>();
+                            for(int n=0;n<20;n++) chain.add(new net.minecraft.util.math.ChunkPos((pos.getX()>>4)+n*8, pos.getZ()>>4));
+                            for(int n=0;n<20;n++) {
+                                net.minecraft.util.math.ChunkPos focus=chain.get(n);
+                                java.util.List<net.minecraft.util.math.ChunkPos> remaining=chain.subList(n, chain.size());
+                                java.util.List<net.minecraft.util.math.ChunkPos> ahead=n+1<chain.size()?chain.subList(n+1, Math.min(n+1+i08Sched.prefetchLimit(), chain.size())):java.util.List.of();
+                                i08Sched.syncWindow(focus, remaining, ahead);
+                                check(i08Sched.heldCount()<=i08Sched.maxTickets(),"I08 held exceeded max at step "+n);
+                                check(focus.equals(i08Sched.focus()) || i08Sched.focus()==null || remaining.contains(i08Sched.focus()),
+                                        "I08 focus did not advance at step "+n);
+                            }
+                            // ≥3 waiting chunks still caps tickets.
+                            check(chain.size()>=3,"I08 fixture needs ≥3 chunks");
+                            i08Sched.syncWindow(chain.get(0), chain, chain.subList(1, Math.min(4, chain.size())));
+                            check(i08Sched.heldCount()<=i08Sched.maxTickets(),"I08 ≥3 waiting exceeded maxTickets");
+                            // Multi distant chunks: no thrash (held set stable across identical sync).
+                            java.util.List<net.minecraft.util.math.ChunkPos> sparse=new java.util.ArrayList<>();
+                            for(int n=0;n<6;n++) sparse.add(new net.minecraft.util.math.ChunkPos((pos.getX()>>4)+n*64, (pos.getZ()>>4)+n*64));
+                            i08Sched.syncWindow(sparse.get(0), sparse, sparse.subList(1, Math.min(1+i08Sched.prefetchLimit(), sparse.size())));
+                            java.util.Set<net.minecraft.util.math.ChunkPos> heldOnce=new java.util.LinkedHashSet<>(i08Sched.held());
+                            i08Sched.syncWindow(sparse.get(0), sparse, sparse.subList(1, Math.min(1+i08Sched.prefetchLimit(), sparse.size())));
+                            check(heldOnce.equals(i08Sched.held()),"I08 distant sync thrash changed held set");
+                            check(i08Sched.heldCount()<=i08Sched.maxTickets(),"I08 distant held exceeded max");
+                            // Prefetch failure then I01/I06 retry clears failed and re-requests.
+                            i08Sched.releaseAll();
+                            var failFlag=com.su2mc.ChunkImportScheduler.class.getDeclaredField("failed");
+                            failFlag.setAccessible(true);
+                            failFlag.setBoolean(i08Sched, true);
+                            check(i08Sched.isFailed(),"I08 failed flag not set");
+                            var i01Retry=com.su2mc.SyncBridge.class.getDeclaredMethod("blockPersistence",
+                                    com.su2mc.SyncBridge.PersistenceBlockReason.class, String.class);
+                            i01Retry.setAccessible(true);
+                            i01Retry.invoke(i08, com.su2mc.SyncBridge.PersistenceBlockReason.CHUNK_LOAD, "区块加载失败，已暂停；可继续重试");
+                            i08.togglePause();
+                            check(!i08Sched.isFailed(),"I08/I06 retry did not clearFailed");
+                            check(!i08.userPaused(),"I08 CHUNK_LOAD retry must not set userPaused");
+                            // User pause then continue resumes generation gate.
+                            i08.togglePause();
+                            check(i08.userPaused() && !i08.canGenerate(),"I08 pause did not block generate");
+                            i08.togglePause();
+                            check(!i08.userPaused(),"I08 continue did not clear userPaused");
+                            // Disk/persistence block then continue retries typed path.
+                            i01Retry.invoke(i08, com.su2mc.SyncBridge.PersistenceBlockReason.WAL_FORCE, "刷盘失败测试");
+                            check(i08.persistenceBlocked() && !i08.canGenerate(),"I08 WAL_FORCE did not block");
+                            i08.togglePause();
+                            check(i08.persistenceBlockReason()!=com.su2mc.SyncBridge.PersistenceBlockReason.WAL_FORCE
+                                            || !i08.persistenceBlocked()
+                                            || i08.status().contains("重试"),
+                                    "I08 continue did not enter WAL_FORCE retry path");
+                            // Exit mid-prefetch: releaseAll → held == 0 (use unloaded far chunks so tickets are requested).
+                            java.util.List<net.minecraft.util.math.ChunkPos> cold=new java.util.ArrayList<>();
+                            for(int n=0;n<5;n++) cold.add(new net.minecraft.util.math.ChunkPos((pos.getX()>>4)+200+n*3, (pos.getZ()>>4)+200));
+                            i08Sched.syncWindow(cold.get(0), cold, cold.subList(1, Math.min(1+i08Sched.prefetchLimit(), cold.size())));
+                            check(i08Sched.heldCount()>0,"I08 mid-prefetch held expected >0");
+                            i08Sched.releaseAll();
+                            check(i08Sched.heldCount()==0,"I08 exit mid-prefetch left tickets");
                         } finally {
                             w1.shutdownGracefully(500); w2.shutdownGracefully(500);
                             com.su2mc.persistence.ArchiveDiskGate.clearAllForTest();

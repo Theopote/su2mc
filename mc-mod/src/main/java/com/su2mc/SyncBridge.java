@@ -184,7 +184,7 @@ public final class SyncBridge {
                 undoRunning = false; undoIterator = null; undoCurrent = null;
                 undoOwnedWalBlocked = !pendingUndoOwnedWal.isEmpty();
                 undoPersistPhase = UndoPersistPhase.OWNED_WAL_PENDING;
-                persistenceBlocked = true;
+                blockPersistence(PersistenceBlockReason.UNDO_LOG, status);
                 if (batchWalDirty) {
                     try { forceBatchWal(); } catch (IOException ignored) { /* keep pause below */ }
                 }
@@ -231,7 +231,7 @@ public final class SyncBridge {
         } catch (IOException e) {
             undoOwnedWalBlocked = !pendingUndoOwnedWal.isEmpty()
                     || undoPersistPhase == UndoPersistPhase.OWNED_WAL_PENDING;
-            persistenceBlocked = true;
+            blockPersistence(PersistenceBlockReason.UNDO_LOG, status);
             if (batchWalDirty) {
                 try { forceBatchWal(); } catch (IOException ignored) { /* keep pause below */ }
             }
@@ -272,7 +272,14 @@ public final class SyncBridge {
     /** Independent of batch FSM: periodic owned-checkpoint / compact maintenance (H02). */
     private boolean checkpointMaintenancePending;
     private String checkpointMaintenanceError;
-    private final ChunkImportScheduler chunkImports = new ChunkImportScheduler();
+    private ChunkImportScheduler chunkImports = new ChunkImportScheduler();
+    /** GameTest / McPerf Experiment A — replace scheduler window size (I09). */
+    public void replaceChunkImportsForTest(ChunkImportScheduler scheduler) {
+        if (scheduler == null) throw new IllegalArgumentException("scheduler");
+        chunkImports.releaseAll();
+        chunkImports = scheduler;
+        if (level != null) bindChunkScheduler();
+    }
     private volatile int ownedCount, conflictCount, pendingCount, skippedCount;
     private MinecraftServer server;
     private ServerWorld level;
@@ -458,6 +465,8 @@ public final class SyncBridge {
         chunkImports.setReloadListener(n -> perf.addChunkReload(n));
         chunkImports.setPrefetchHitListener(n -> perf.addChunkPrefetchHit(n));
         chunkImports.setLoadLatencyListener(ms -> perf.addChunkLoadLatencyMs(ms));
+        chunkImports.setHoldLatencyListener(ms -> perf.addChunkTicketHoldMs(ms));
+        chunkImports.setActiveTicketsListener(perf::noteActiveTickets);
         perf.noteActiveTickets(chunkImports.heldCount());
     }
     private void syncImportChunkAlias() {
@@ -468,6 +477,38 @@ public final class SyncBridge {
         chunkImports.releaseAll();
         syncImportChunkAlias();
     }
+    /** Build ordered unique chunk list from remaining WAITING/PREPARED ops (I02/I03). */
+    private List<ChunkPos> remainingOpChunks() {
+        List<ChunkPos> out = new ArrayList<>();
+        if (batch == null || !batch.has("operations") || !batch.has("op_states")) return out;
+        JsonArray operations = batch.getAsJsonArray("operations");
+        JsonArray states = batch.getAsJsonArray("op_states");
+        for (int i = 0; i < states.size(); i++) {
+            String st = states.get(i).getAsString();
+            if (!(OP_WAITING.equals(st) || OP_PREPARED.equals(st))) continue;
+            ChunkPos c = ChunkImportScheduler.chunkOf(pos(operations.get(i).getAsJsonObject().getAsJsonArray("pos")));
+            if (!out.contains(c)) out.add(c);
+        }
+        return out;
+    }
+
+    /** I02/I03: keep demand window — focus + remaining + ahead prefetch. */
+    private void syncImportWindow(ChunkPos focusChunk) {
+        bindChunkScheduler();
+        List<ChunkPos> remaining = remainingOpChunks();
+        List<ChunkPos> ahead = new ArrayList<>();
+        boolean pastFocus = focusChunk == null;
+        for (ChunkPos c : remaining) {
+            if (!pastFocus) {
+                if (c.equals(focusChunk)) pastFocus = true;
+                continue;
+            }
+            ahead.add(c);
+        }
+        chunkImports.syncWindow(focusChunk, remaining, ahead);
+        syncImportChunkAlias();
+    }
+
     private boolean ensureImportChunk(BlockPos p) {
         bindChunkScheduler();
         if (chunkImports.ensure(p)) {
@@ -478,7 +519,7 @@ public final class SyncBridge {
         syncImportChunkAlias();
         if (chunkImports.isFailed()) {
             chunkLoadFailed = true;
-            blockPersistence("区块加载失败，已暂停；可继续重试");
+            blockPersistence(PersistenceBlockReason.CHUNK_LOAD, "区块加载失败，已暂停；可继续重试");
             chunkImports.releaseAll();
             syncImportChunkAlias();
             return false;
@@ -541,11 +582,24 @@ public final class SyncBridge {
     public boolean userPaused() { return userPaused; }
     public boolean persistenceBlocked() { return persistenceBlocked; }
     public boolean canGenerate() { return !userPaused && !persistenceBlocked; }
+    public PersistenceBlockReason persistenceBlockReason() { return persistenceBlockReason; }
+    /** Typed persistence / disk failure reasons for resume (I01). */
+    public enum PersistenceBlockReason {
+        NONE, CHUNK_LOAD, WAL_APPEND, WAL_FORCE, CHECKPOINT, METADATA_CLEAR, ARCHIVE_GATE, STRUCTURAL, UNDO_LOG, OTHER
+    }
+    private PersistenceBlockReason persistenceBlockReason = PersistenceBlockReason.NONE;
     private void blockPersistence(String message) {
+        blockPersistence(PersistenceBlockReason.OTHER, message);
+    }
+    private void blockPersistence(PersistenceBlockReason reason, String message) {
         persistenceBlocked = true;
+        persistenceBlockReason = reason == null ? PersistenceBlockReason.OTHER : reason;
         if (message != null) status = message;
     }
-    private void clearPersistenceBlock() { persistenceBlocked = false; }
+    private void clearPersistenceBlock() {
+        persistenceBlocked = false;
+        persistenceBlockReason = PersistenceBlockReason.NONE;
+    }
     public String counts() { return "已管理 " + ownedCount + "  待处理 " + pendingCount + "  跳过 " + skippedCount + "  失败 " + conflictCount; }
     public String anchorDescription() { return anchorDescription; }
     public BlockPos referenceAnchor() { return anchor; }
@@ -616,7 +670,7 @@ public final class SyncBridge {
                     unfinished.remove("commit_appended");
                     writeState(unfinished);
                 } catch (IOException forceFail) {
-                    persistenceBlocked = true;
+                    blockPersistence(PersistenceBlockReason.WAL_FORCE, status);
                     commitWalPhase = CommitWalPhase.APPENDED;
                     forceRetryKind = ForceRetryKind.COMMIT;
                     batchPersistPhase = BatchPersistPhase.FORCE_RETRY_PENDING;
@@ -925,14 +979,12 @@ public final class SyncBridge {
         if (!ArchiveDiskGate.tryAcquire(stateFile, persistenceWorker)
                 && !ArchiveDiskGate.tryReclaimTerminated(stateFile, persistenceWorker)) {
             archiveWriteBlocked = true;
-            persistenceBlocked = true;
-            status = "存档磁盘门仍被旧 Worker 占用，已暂停写入";
+            blockPersistence(PersistenceBlockReason.ARCHIVE_GATE, "存档磁盘门仍被旧 Worker 占用，已暂停写入");
             // G05: do not clear recovery state or load owned/WAL while another Worker holds the archive.
             return player;
         }
         if (archiveWriteBlocked && !tryRefreshArchiveGate()) {
-            persistenceBlocked = true;
-            status = "上一存档磁盘任务未结束，已暂停写入";
+            blockPersistence(PersistenceBlockReason.ARCHIVE_GATE, "上一存档磁盘任务未结束，已暂停写入");
             return player;
         }
         archiveWriteBlocked = false;
@@ -972,8 +1024,7 @@ public final class SyncBridge {
             if (loadedCp.dualCorruptQuarantined()) {
                 // J-03: primary+bak isolated — do not invent ownership; pause generation.
                 ownedCheckpointBlocked = true;
-                persistenceBlocked = true;
-                status = "所有权检查点主备均损坏已隔离，请重新同步后再生成";
+                blockPersistence(PersistenceBlockReason.CHECKPOINT, "所有权检查点主备均损坏已隔离，请重新同步后再生成");
                 SU2MC.LOGGER.error("SU2MC owned checkpoint primary and bak quarantined; generation paused");
             } else if (loadedCp.source() != null) {
                 ownedCheckpointLsn = loadedCp.lsn();
@@ -1006,7 +1057,7 @@ public final class SyncBridge {
             // Persist recovery block across world re-entry even after WAL quarantine (T06).
             if (saved.has("wal_recovery_blocked") && saved.get("wal_recovery_blocked").getAsBoolean()) {
                 walRecoveryBlocked = true;
-                persistenceBlocked = true;
+                blockPersistence(PersistenceBlockReason.OTHER, status);
                 if (saved.has("wal_recovery_error"))
                     walRecoveryError = saved.get("wal_recovery_error").getAsString();
                 if (saved.has("wal_quarantine_path"))
@@ -1016,7 +1067,7 @@ public final class SyncBridge {
             }
             if (saved.has("owned_checkpoint_blocked") && saved.get("owned_checkpoint_blocked").getAsBoolean()) {
                 ownedCheckpointBlocked = true;
-                persistenceBlocked = true;
+                blockPersistence(PersistenceBlockReason.CHECKPOINT, status);
                 if (status == null || status.isBlank() || "已连接".equals(status))
                     status = "所有权检查点主备均损坏已隔离，请重新同步后再生成";
             }
@@ -1086,9 +1137,15 @@ public final class SyncBridge {
             userPaused=false; persistenceBlocked=false;
         }
         worldLoaded=true; ownedCount=owned.size(); updateAnchorDescription();
-        // Gate acquired and archive initialized — drop transient disk block (keep userPaused).
-        clearPersistenceBlock();
+        // I05: only clear temporary archive-gate blocks — keep structural / WAL recovery blocks.
         archiveWriteBlocked = false;
+        if (persistenceBlockReason == PersistenceBlockReason.ARCHIVE_GATE) {
+            clearPersistenceBlock();
+        }
+        if (walRecoveryBlocked || ownedCheckpointBlocked) {
+            blockPersistence(PersistenceBlockReason.STRUCTURAL,
+                    walRecoveryError != null ? walRecoveryError : "存档恢复未完成，生成已阻断");
+        }
         // J-08: world reload is the repair/rebind path — clear append block like Core repair_wal_tail.
         if (persistenceWorker != null) persistenceWorker.clearAppendBlock();
         return player;
@@ -1174,15 +1231,113 @@ public final class SyncBridge {
         if(undoRunning || undoRequested) { status="正在撤销，请等待完成"; return; }
         if(undoNotice != null) { status="撤销尚未完成对账，无法恢复生成"; return; }
         if(stateFile==null || !worldLoaded) { status="请先连接当前世界"; return; }
-        boolean previous=userPaused;
-        userPaused=!userPaused;
-        if (userPaused) releaseImportChunk(); // G15: drop tickets while user-paused
+        // I01: continue clears user pause OR retries typed persistence block — never flip blindly.
+        if (userPaused) {
+            boolean previous = true;
+            userPaused = false;
+            try {
+                saveWorldMetadata();
+                status = "生成已继续";
+            } catch (IOException e) {
+                userPaused = previous;
+                status = "暂停状态保存失败：" + concise(e);
+            }
+            return;
+        }
+        if (persistenceBlocked) {
+            retryPersistenceBlock();
+            return;
+        }
+        userPaused = true;
+        releaseImportChunk(); // G15
         try {
             saveWorldMetadata();
-            status=userPaused ? "生成已暂停" : "生成已继续";
-        } catch(IOException e) {
-            userPaused=previous;
-            status="暂停状态保存失败："+concise(e);
+            status = "生成已暂停";
+        } catch (IOException e) {
+            userPaused = false;
+            status = "暂停状态保存失败：" + concise(e);
+        }
+    }
+
+    /** I01/I06: resume path for persistenceBlocked — typed, never blind clear. */
+    private void retryPersistenceBlock() {
+        PersistenceBlockReason reason = persistenceBlockReason;
+        switch (reason) {
+            case CHUNK_LOAD -> {
+                chunkLoadFailed = false;
+                chunkImports.clearFailed();
+                clearPersistenceBlock();
+                status = "正在重试区块加载…";
+                if (importChunk != null) ensureImportChunk(new BlockPos(importChunk.getStartX(), 0, importChunk.getStartZ()));
+                else syncImportChunkAlias();
+            }
+            case WAL_FORCE -> {
+                clearPersistenceBlock();
+                status = "正在重试 WAL force…";
+                if (batchPersistPhase == BatchPersistPhase.FORCE_RETRY_PENDING) retryPendingForce();
+            }
+            case WAL_APPEND -> {
+                clearPersistenceBlock();
+                status = "正在重试 WAL 追加…";
+                if (batchPersistPhase == BatchPersistPhase.BEGIN_PENDING) retryPendingBegin();
+                else if (batchPersistPhase == BatchPersistPhase.FORCE_RETRY_PENDING) retryPendingForce();
+            }
+            case CHECKPOINT -> {
+                status = "正在重试检查点维护…";
+                retryCheckpointMaintenance();
+            }
+            case METADATA_CLEAR -> {
+                status = "正在重试清除 pending 元数据…";
+                try {
+                    finishBatchMetadataAndAck();
+                    if (!persistenceBlocked) status = "元数据已恢复";
+                } catch (RuntimeException e) {
+                    blockPersistence(PersistenceBlockReason.METADATA_CLEAR, "元数据重试失败：" + concise(e));
+                }
+            }
+            case ARCHIVE_GATE -> {
+                if (tryRefreshArchiveGate()) {
+                    archiveWriteBlocked = false;
+                    clearPersistenceBlock();
+                    status = "存档磁盘门已恢复";
+                } else {
+                    status = "存档磁盘门仍被占用，请稍后再试";
+                }
+            }
+            case STRUCTURAL -> status = "存档结构损坏，无法直接恢复；请按提示处理隔离文件";
+            case UNDO_LOG -> {
+                clearPersistenceBlock();
+                status = "已解除撤销日志阻断，请继续或重试撤销";
+            }
+            case OTHER, NONE -> {
+                // Allow tick-driven retries for transient OTHER after user confirms.
+                clearPersistenceBlock();
+                status = "已尝试恢复生成，请观察同步状态";
+            }
+        }
+    }
+
+    /** I04: independent checkpoint / compact maintenance retry. */
+    private void retryCheckpointMaintenance() {
+        if (!checkpointMaintenancePending && persistenceBlockReason != PersistenceBlockReason.CHECKPOINT) {
+            clearPersistenceBlock();
+            return;
+        }
+        try {
+            if (batchPersistPhase == BatchPersistPhase.CHECKPOINT_PENDING || forceInFlight()) {
+                status = "检查点仍在进行中…";
+                return;
+            }
+            maybeOwnedCheckpoint(true);
+            checkpointMaintenancePending = false;
+            checkpointMaintenanceError = null;
+            clearPersistenceBlock();
+            status = "检查点维护已重试";
+        } catch (IOException e) {
+            checkpointMaintenancePending = true;
+            checkpointMaintenanceError = concise(e);
+            blockPersistence(PersistenceBlockReason.CHECKPOINT,
+                    "检查点维护重试失败，已暂停：" + checkpointMaintenanceError);
         }
     }
 
@@ -1220,7 +1375,7 @@ public final class SyncBridge {
                 }
             }
         }
-        connected = false; reachable = false; busy = false; userPaused = false; persistenceBlocked = false; checkpointMaintenancePending=false; checkpointMaintenanceError=null; bindCleanupPending=false; pendingRecovered=false; bindAfterRecovery=false; recoveryWalReplayed=false; recoveryFocusChunk=null;
+        connected = false; reachable = false; busy = false; userPaused = false; persistenceBlocked = false; persistenceBlockReason=PersistenceBlockReason.NONE; checkpointMaintenancePending=false; checkpointMaintenanceError=null; bindCleanupPending=false; pendingRecovered=false; bindAfterRecovery=false; recoveryWalReplayed=false; recoveryFocusChunk=null;
         creativeParked=false; parkedWantedConnect=false;
         pairingChangeVotes=0; pendingPairingPort=0; pendingPairingToken=null;
         // Keep walRecoveryBlocked / error / quarantine path in lean state — restore on next prepareWorld (T06).
@@ -1393,6 +1548,11 @@ public final class SyncBridge {
             retryPendingForce();
         else if (batchPersistPhase == BatchPersistPhase.BEGIN_PENDING && !forceInFlight())
             retryPendingBegin();
+        // I04: maintenance retry does not require canGenerate — user may still be unpaused.
+        if (checkpointMaintenancePending && !userPaused && !forceInFlight()
+                && batchPersistPhase != BatchPersistPhase.CHECKPOINT_PENDING
+                && persistenceBlockReason == PersistenceBlockReason.CHECKPOINT)
+            retryCheckpointMaintenance();
         if (!connected) {
             if (bindAfterRecovery && !busy) {
                 // Recover until owned is final; then only retry bind — never re-enter recover on null pending.
@@ -1526,7 +1686,7 @@ public final class SyncBridge {
 
     private void recoverOwnershipTick() {
         if (walRecoveryBlocked) {
-            persistenceBlocked = true;
+            blockPersistence(PersistenceBlockReason.OTHER, status);
             status = status == null || status.isBlank()
                     ? "所有权日志恢复失败，已暂停生成"
                     : status;
@@ -1536,8 +1696,7 @@ public final class SyncBridge {
         if (pendingBatch == null) return;
         // F02: seal/clear needs the archive gate — wait/retry if a prior Worker still holds it.
         if (!tryRefreshArchiveGate()) {
-            persistenceBlocked = true;
-            status = "存档磁盘门仍被旧 Worker 占用，已暂停写入";
+            blockPersistence(PersistenceBlockReason.OTHER, "存档磁盘门仍被旧 Worker 占用，已暂停写入");
             return;
         }
         try {
@@ -1571,8 +1730,7 @@ public final class SyncBridge {
         } catch (IOException e) {
             // Gate / in-flight Worker contention is transient — do not quarantine the WAL (F02).
             if (isTransientArchiveIoFailure(e)) {
-                persistenceBlocked = true;
-                status = concise(e);
+                blockPersistence(PersistenceBlockReason.OTHER, concise(e));
                 return;
             }
             blockWalRecovery("所有权恢复失败，已暂停：" + concise(e));
@@ -1775,8 +1933,7 @@ public final class SyncBridge {
     private void enterForceRetry(ForceRetryKind kind, String detail) {
         forceRetryKind = kind;
         batchPersistPhase = BatchPersistPhase.FORCE_RETRY_PENDING;
-        persistenceBlocked = true;
-        status = detail;
+        blockPersistence(PersistenceBlockReason.WAL_FORCE, detail);
     }
 
     /** Tick/unpause: retry outstanding force without allowing PREPARE→apply (F01). */
@@ -1831,8 +1988,7 @@ public final class SyncBridge {
         }
         // NOT_APPENDED — keep bytes and stay in BEGIN_PENDING for tick retry.
         batchPersistPhase = BatchPersistPhase.BEGIN_PENDING;
-        persistenceBlocked = true;
-        status = "batch_begin 未落盘，等待重试：" + status;
+        blockPersistence(PersistenceBlockReason.OTHER, "batch_begin 未落盘，等待重试：" + status);
     }
 
     private record SerializedWal(byte[] bytes, WalGroupRange range) {}
@@ -1869,8 +2025,7 @@ public final class SyncBridge {
                 try {
                     WalDisk.appendBytes(journal, bytes, resultWal ? "result-wal" : "prepare-wal", blocked);
                 } catch (IOException appendFail) {
-                    persistenceBlocked = true;
-                    status = "同步 WAL 追加失败：" + concise(appendFail);
+                    blockPersistence(PersistenceBlockReason.WAL_APPEND, "同步 WAL 追加失败：" + concise(appendFail));
                     batchPersistPhase = BatchPersistPhase.IDLE;
                     WalWriteOutcome outcome = blocked.get()
                             ? WalWriteOutcome.TRUNCATION_FAILED : WalWriteOutcome.NOT_APPENDED;
@@ -1880,8 +2035,7 @@ public final class SyncBridge {
                 try {
                     WalDisk.force(journal, "batch-wal-force");
                 } catch (IOException forceFail) {
-                    persistenceBlocked = true;
-                    status = "同步 WAL 刷盘失败：" + concise(forceFail);
+                    blockPersistence(PersistenceBlockReason.WAL_FORCE, "同步 WAL 刷盘失败：" + concise(forceFail));
                     batchPersistPhase = BatchPersistPhase.IDLE;
                     if (onFailure != null) onFailure.accept(WalWriteOutcome.APPENDED_NOT_DURABLE);
                     return;
@@ -1890,8 +2044,7 @@ public final class SyncBridge {
                 batchPersistPhase = successPhase;
                 if (onSuccess != null) onSuccess.run();
             } catch (IOException e) {
-                persistenceBlocked = true;
-                status = "同步 WAL 失败：" + concise(e);
+                blockPersistence(PersistenceBlockReason.WAL_APPEND, "同步 WAL 失败：" + concise(e));
                 batchPersistPhase = BatchPersistPhase.IDLE;
                 if (onFailure != null) onFailure.accept(WalWriteOutcome.NOT_APPENDED);
             }
@@ -1919,7 +2072,7 @@ public final class SyncBridge {
             boolean blocked = persistenceWorker != null && persistenceWorker.appendBlocked();
             WalWriteOutcome outcome = WalWriteOutcome.fromChain(error, result, blocked);
             if (outcome != WalWriteOutcome.DURABLE) {
-                persistenceBlocked = true;
+                blockPersistence(PersistenceBlockReason.WAL_APPEND, status);
                 status = "异步 WAL 失败（" + outcome + "）：" + concise(
                         error instanceof Exception ex ? ex
                                 : (result != null && result.error() != null ? result.error() : new IOException("wal failed")));
@@ -2139,22 +2292,10 @@ public final class SyncBridge {
                 grouped++;
                 continue;
             }
-            if (!ensureImportChunk(workPos)) {
-                // G12: keep focus; prefetch later unloaded chunks in this group.
-                List<ChunkPos> ahead = new ArrayList<>();
-                for (int j = i + 1; j < states.size() && ahead.size() < chunkImports.prefetchLimit(); j++) {
-                    if (!OP_WAITING.equals(states.get(j).getAsString())) continue;
-                    BlockPos later = pos(operations.get(j).getAsJsonObject().getAsJsonArray("pos"));
-                    if (hasLoadedChunk(later)) continue;
-                    ChunkPos c = ChunkImportScheduler.chunkOf(later);
-                    if (!ahead.contains(c)) ahead.add(c);
-                }
-                if (!ahead.isEmpty()) {
-                    chunkImports.prefetch(ahead);
-                    syncImportChunkAlias();
-                }
-                break;
-            }
+            ChunkPos workChunk = ChunkImportScheduler.chunkOf(workPos);
+            // I02: actively maintain window while generating current chunk (not only on wait).
+            syncImportWindow(workChunk);
+            if (!ensureImportChunk(workPos)) break;
             BlockState actual = level.getBlockState(workPos);
             boolean ownedHere = owned.containsKey(workPos);
             boolean air = actual.isAir();
@@ -2211,7 +2352,7 @@ public final class SyncBridge {
         try { flushUndoLog(); }
         catch (IOException e) {
             if (batchWalDirty) scheduleForceBatchWalAsync();
-            persistenceBlocked = true; status = "撤销日志保存失败，已暂停：" + concise(e);
+            blockPersistence(PersistenceBlockReason.UNDO_LOG, "撤销日志保存失败，已暂停：" + concise(e));
             perf.recordNanos(McPerfStats.APPLY_TICK, System.nanoTime() - tickStarted);
             return;
         }
@@ -2244,24 +2385,20 @@ public final class SyncBridge {
         List<Integer> stillWaiting = new ArrayList<>();
         int appliedThisTick = 0;
         long applyStarted = System.nanoTime();
-        // G09/G14: stable focus + prefetch; never thrash tickets across waiting ops.
+        // G09/G14/I02/I03: demand window — fixed focus + remaining PREPARED chunks.
         ChunkPos firstWaiting = null;
-        List<ChunkPos> upcoming = new ArrayList<>();
         for (int index : preparedGroup) {
             if (!OP_PREPARED.equals(states.get(index).getAsString())) continue;
             BlockPos preview = pos(operations.get(index).getAsJsonObject().getAsJsonArray("pos"));
-            if (!hasLoadedChunk(preview)) {
-                ChunkPos c = ChunkImportScheduler.chunkOf(preview);
-                if (firstWaiting == null) firstWaiting = c;
-                if (!upcoming.contains(c)) upcoming.add(c);
-            }
+            ChunkPos c = ChunkImportScheduler.chunkOf(preview);
+            if (!hasLoadedChunk(preview) && firstWaiting == null) firstWaiting = c;
         }
         if (firstWaiting != null) {
+            syncImportWindow(firstWaiting);
             ensureImportChunk(new BlockPos(firstWaiting.getStartX(), 0, firstWaiting.getStartZ()));
-            if (upcoming.size() > 1) {
-                chunkImports.prefetch(upcoming.subList(1, upcoming.size()));
-                syncImportChunkAlias();
-            }
+        } else if (!preparedGroup.isEmpty()) {
+            BlockPos first = pos(operations.get(preparedGroup.get(0)).getAsJsonObject().getAsJsonArray("pos"));
+            syncImportWindow(ChunkImportScheduler.chunkOf(first));
         }
         for (int index : preparedGroup) {
             if (!OP_PREPARED.equals(states.get(index).getAsString())) continue;
@@ -2346,7 +2483,7 @@ public final class SyncBridge {
         try { flushUndoLog(); }
         catch (IOException e) {
             if (batchWalDirty) scheduleForceBatchWalAsync();
-            persistenceBlocked = true; status = "撤销日志保存失败，已暂停：" + concise(e);
+            blockPersistence(PersistenceBlockReason.UNDO_LOG, "撤销日志保存失败，已暂停：" + concise(e));
             perf.recordNanos(McPerfStats.APPLY_TICK, System.nanoTime() - tickStarted);
             return;
         }
@@ -2376,8 +2513,7 @@ public final class SyncBridge {
                     states.set(i, new JsonPrimitive(OP_COMMITTED));
             }
             if (!flushPendingUndoOwnedWal()) {
-                persistenceBlocked = true;
-                status = "撤销所有权尚未落盘，已暂停批次提交：" + status;
+                blockPersistence(PersistenceBlockReason.UNDO_LOG, "撤销所有权尚未落盘，已暂停批次提交：" + status);
                 return;
             }
             if (commitWalPhase == CommitWalPhase.DURABLE) {
@@ -2402,8 +2538,7 @@ public final class SyncBridge {
                             pendingBatch.remove("commit_appended");
                             try { writeState(pendingBatch); }
                             catch (IOException e) {
-                                persistenceBlocked = true;
-                                status = "COMMIT 元数据标记失败，已暂停：" + concise(e);
+                                blockPersistence(PersistenceBlockReason.OTHER, "COMMIT 元数据标记失败，已暂停：" + concise(e));
                                 batchPersistPhase = BatchPersistPhase.IDLE;
                                 return;
                             }
@@ -2439,7 +2574,7 @@ public final class SyncBridge {
                         batchPersistPhase = BatchPersistPhase.IDLE;
                     });
         } catch (IllegalStateException e) {
-            persistenceBlocked = true; status = "批次结果不完整，已暂停：" + concise(e);
+            blockPersistence(PersistenceBlockReason.OTHER, "批次结果不完整，已暂停：" + concise(e));
         }
     }
 
@@ -2499,8 +2634,7 @@ public final class SyncBridge {
                 pendingBatch.remove("commit_appended");
                 try { writeState(pendingBatch); }
                 catch (IOException e) {
-                    persistenceBlocked = true;
-                    status = "COMMIT 元数据标记失败，已暂停：" + concise(e);
+                    blockPersistence(PersistenceBlockReason.OTHER, "COMMIT 元数据标记失败，已暂停：" + concise(e));
                     batchPersistPhase = BatchPersistPhase.IDLE;
                     return;
                 }
@@ -2522,7 +2656,7 @@ public final class SyncBridge {
                 clearCommittedBatch();
             } catch (IOException clearFail) {
                 // Critical lean-pending clear failed — do not pretend ACK cleared durable pending.
-                blockPersistence("批次已提交，但清除 pending 元数据失败，已暂停：" + concise(clearFail));
+                blockPersistence(PersistenceBlockReason.METADATA_CLEAR, "批次已提交，但清除 pending 元数据失败，已暂停：" + concise(clearFail));
                 batchPersistPhase = BatchPersistPhase.IDLE;
                 return;
             }
@@ -2541,7 +2675,8 @@ public final class SyncBridge {
                 // Periodic checkpoint/compact failure — ACK committed batch; retry maintenance independently.
                 checkpointMaintenancePending = true;
                 checkpointMaintenanceError = concise(maintenanceFail);
-                blockPersistence("批次已提交，检查点维护失败，已暂停：" + checkpointMaintenanceError);
+                blockPersistence(PersistenceBlockReason.CHECKPOINT,
+                        "批次已提交，检查点维护失败，已暂停：" + checkpointMaintenanceError);
                 batchPersistPhase = BatchPersistPhase.IDLE;
                 batchCommitMetaDurable = true;
                 publishBatchAck();
@@ -2741,8 +2876,7 @@ public final class SyncBridge {
         if (idle) return;
         // Fail closed — do not block the server thread waiting or pumping the execute queue.
         archiveWriteBlocked = true;
-        persistenceBlocked = true;
-        status = "上一存档磁盘任务未结束，已暂停写入";
+        blockPersistence(PersistenceBlockReason.OTHER, "上一存档磁盘任务未结束，已暂停写入");
     }
 
     /** Production-safe callback flush (no Future.get / sleep / test drain). */
@@ -2809,8 +2943,7 @@ public final class SyncBridge {
         PersistenceContext ctx = currentPersistenceContext();
         if (ctx.stateFile() == null || persistenceWorker == null || persistenceWorker.isShutdown()) {
             try { doForceBatchWal(); } catch (IOException e) {
-                persistenceBlocked = true;
-                status = "刷盘失败：" + concise(e);
+                blockPersistence(PersistenceBlockReason.WAL_FORCE, "刷盘失败：" + concise(e));
             }
             return;
         }
@@ -2843,8 +2976,7 @@ public final class SyncBridge {
                 return;
             }
             if (error != null) {
-                persistenceBlocked = true;
-                status = "异步刷盘失败：" + concise(error instanceof Exception ex ? ex : new IOException(error));
+                blockPersistence(PersistenceBlockReason.WAL_FORCE, "异步刷盘失败：" + concise(error instanceof Exception ex ? ex : new IOException(error)));
                 return;
             }
             if (result == null) return;
@@ -2857,8 +2989,7 @@ public final class SyncBridge {
                     busy = false;
                 }
             } else {
-                persistenceBlocked = true;
-                status = "异步刷盘失败：" + concise(result.error() != null ? result.error() : new IOException("force failed"));
+                blockPersistence(PersistenceBlockReason.WAL_FORCE, "异步刷盘失败：" + concise(result.error() != null ? result.error() : new IOException("force failed")));
             }
         }, command -> dispatchPersistenceCallback(target, command));
     }
@@ -2869,7 +3000,7 @@ public final class SyncBridge {
 
     private void blockWalRecovery(String message) {
         walRecoveryBlocked = true;
-        persistenceBlocked = true;
+        blockPersistence(PersistenceBlockReason.OTHER, status);
         walRecoveryError = message;
         status = message;
         SU2MC.LOGGER.error("SU2MC WAL recovery blocked: {}", message);
@@ -2894,8 +3025,7 @@ public final class SyncBridge {
             return true;
         } catch (IOException e) {
             undoOwnedWalBlocked = true;
-            persistenceBlocked = true;
-            status = "撤销所有权尚未落盘：" + concise(e);
+            blockPersistence(PersistenceBlockReason.UNDO_LOG, "撤销所有权尚未落盘：" + concise(e));
             return false;
         }
     }
@@ -3691,16 +3821,18 @@ public final class SyncBridge {
                     try {
                         finishOwnedCheckpointAfterDisk(coveredLsn, ownedCountSnap, started);
                     } catch (IOException e) {
-                        persistenceBlocked = true;
-                        status = "检查点后续维护失败：" + concise(e);
+                        checkpointMaintenancePending = true;
+                        checkpointMaintenanceError = concise(e);
+                        blockPersistence(PersistenceBlockReason.CHECKPOINT, "检查点后续维护失败：" + concise(e));
                         batchPersistPhase = BatchPersistPhase.IDLE;
                         // G04: durable COMMIT ACK is independent of checkpoint maintenance.
                         runPendingAckAfterCheckpoint();
                     }
                 },
                 err -> {
-                    persistenceBlocked = true;
-                    status = "检查点写入失败：" + concise(err);
+                    checkpointMaintenancePending = true;
+                    checkpointMaintenanceError = concise(err);
+                    blockPersistence(PersistenceBlockReason.CHECKPOINT, "检查点写入失败：" + concise(err));
                     batchPersistPhase = BatchPersistPhase.IDLE;
                     runPendingAckAfterCheckpoint();
                 });
@@ -3718,8 +3850,9 @@ public final class SyncBridge {
             completedBatchesSinceCheckpoint = 0;
             try { writeState(pendingBatch); }
             catch (IOException metaFail) {
-                persistenceBlocked = true;
-                status = "检查点元数据写入失败：" + concise(metaFail);
+                checkpointMaintenancePending = true;
+                checkpointMaintenanceError = concise(metaFail);
+                blockPersistence(PersistenceBlockReason.CHECKPOINT, "检查点元数据写入失败：" + concise(metaFail));
             }
             recordOwnedCheckpointPerf(ownedCountSnap, started);
             batchPersistPhase = BatchPersistPhase.IDLE;
@@ -3732,8 +3865,9 @@ public final class SyncBridge {
             walBytesSinceCheckpoint = Files.isRegularFile(batchWalFile()) ? Files.size(batchWalFile()) : 0;
             try { writeState(pendingBatch); }
             catch (IOException metaFail) {
-                persistenceBlocked = true;
-                status = "检查点元数据写入失败：" + concise(metaFail);
+                checkpointMaintenancePending = true;
+                checkpointMaintenanceError = concise(metaFail);
+                blockPersistence(PersistenceBlockReason.CHECKPOINT, "检查点元数据写入失败：" + concise(metaFail));
             }
             recordOwnedCheckpointPerf(ownedCountSnap, started);
             batchPersistPhase = BatchPersistPhase.IDLE;
@@ -3746,15 +3880,17 @@ public final class SyncBridge {
                 writeState(pendingBatch);
                 recordOwnedCheckpointPerf(ownedCountSnap, started);
             } catch (IOException e) {
-                persistenceBlocked = true;
-                status = "检查点元数据写入失败：" + concise(e);
+                checkpointMaintenancePending = true;
+                checkpointMaintenanceError = concise(e);
+                blockPersistence(PersistenceBlockReason.CHECKPOINT, "检查点元数据写入失败：" + concise(e));
             }
             batchPersistPhase = BatchPersistPhase.IDLE;
             // G04 independent-maintenance: ACK even when post-compact metadata fails.
             runPendingAckAfterCheckpoint();
         }, err -> {
-            persistenceBlocked = true;
-            status = "WAL 压缩失败：" + concise(err);
+            checkpointMaintenancePending = true;
+            checkpointMaintenanceError = concise(err);
+            blockPersistence(PersistenceBlockReason.CHECKPOINT, "WAL 压缩失败：" + concise(err));
             batchPersistPhase = BatchPersistPhase.IDLE;
             runPendingAckAfterCheckpoint();
         });

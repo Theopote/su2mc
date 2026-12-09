@@ -67,6 +67,41 @@ final class McPerfBaseline {
                     SyncBridge.setWalGroupForTest(0);
                 }
             }
+            // I09 Experiment A: preload/prefetch quantity (WAL Group fixed 64).
+            SyncBridge.setWalGroupForTest(64);
+            try {
+                int[][] experimentA = {{1, 0}, {2, 1}, {3, 2}, {4, 3}};
+                for (int[] cfg : experimentA) {
+                    int maxTickets = cfg[0];
+                    int prefetch = cfg[1];
+                    JsonObject a = drainSceneWithScheduler(
+                            server, anchor.withY(y), 1000, "A" + prefetch,
+                            false, true, true, maxTickets, prefetch);
+                    a.addProperty("wal_group", 64);
+                    a.addProperty("max_tickets", maxTickets);
+                    a.addProperty("prefetch", prefetch);
+                    rows.put("I09_A_prefetch_" + prefetch, a);
+                    y += 2;
+                }
+            } finally {
+                SyncBridge.setWalGroupForTest(0);
+            }
+            // I09 Experiment B: WAL group on winning A2 (focus=1, prefetch=2, max=3).
+            for (int group : new int[]{64, 128, 256}) {
+                SyncBridge.setWalGroupForTest(group);
+                try {
+                    JsonObject b = drainSceneWithScheduler(
+                            server, anchor.withY(y), 1000, "B" + group,
+                            false, true, true, 3, 2);
+                    b.addProperty("wal_group", group);
+                    b.addProperty("max_tickets", 3);
+                    b.addProperty("prefetch", 2);
+                    rows.put("I09_B_group_" + group, b);
+                    y += 2;
+                } finally {
+                    SyncBridge.setWalGroupForTest(0);
+                }
+            }
         }
         if (large) {
             rows.put("S3_100k_loaded", drainScene(server, anchor.withY(anchor.getY() + 8), 100_000, "S3", false, true, true));
@@ -118,8 +153,10 @@ final class McPerfBaseline {
         applyTick.setAccessible(true);
         Field ackField = SyncBridge.class.getDeclaredField("ack");
         ackField.setAccessible(true);
-        Field pausedField = SyncBridge.class.getDeclaredField("userPaused");
-        pausedField.setAccessible(true);
+        Field userPausedField = SyncBridge.class.getDeclaredField("userPaused");
+        userPausedField.setAccessible(true);
+        Field persistBlockedField = SyncBridge.class.getDeclaredField("persistenceBlocked");
+        persistBlockedField.setAccessible(true);
 
         int batchSize = 512;
         int batchId = 0;
@@ -142,12 +179,16 @@ final class McPerfBaseline {
                     catch (Exception e) { throw new RuntimeException(e); }
                 });
                 if (ack != null) break;
-                Boolean paused = world.getServer().computeOnServer(s -> {
-                    try { return (Boolean) pausedField.get(bridge); }
-                    catch (Exception e) { throw new RuntimeException(e); }
+                Boolean blocked = world.getServer().computeOnServer(s -> {
+                    try {
+                        return !bridge.canGenerate();
+                    } catch (Exception e) { throw new RuntimeException(e); }
                 });
-                if (Boolean.TRUE.equals(paused))
-                    throw new AssertionError("bridge paused during real-tick drain: " + bridge.status());
+                if (Boolean.TRUE.equals(blocked))
+                    throw new AssertionError("bridge blocked during real-tick drain: status=" + bridge.status()
+                            + " userPaused=" + userPausedField.get(bridge)
+                            + " persistenceBlocked=" + persistBlockedField.get(bridge)
+                            + " reason=" + bridge.persistenceBlockReason());
                 world.getServer().runOnServer(s -> {
                     try { applyTick.invoke(bridge); }
                     catch (Exception e) { throw new RuntimeException(e); }
@@ -263,9 +304,19 @@ final class McPerfBaseline {
 
     private static JsonObject drainScene(MinecraftServer server, BlockPos origin, int count, String label,
                                         boolean distant, boolean cleanup, boolean preload) throws Exception {
+        return drainSceneWithScheduler(server, origin, count, label, distant, cleanup, preload, -1, -1);
+    }
+
+    private static JsonObject drainSceneWithScheduler(
+            MinecraftServer server, BlockPos origin, int count, String label,
+            boolean distant, boolean cleanup, boolean preload,
+            int maxTickets, int prefetch) throws Exception {
         ServerWorld level = server.getOverworld();
         Path dir = Files.createTempDirectory("su2mc-mcperf-" + label + "-");
         SyncBridge bridge = newBridge(server, level, origin, dir);
+        if (maxTickets > 0) {
+            bridge.replaceChunkImportsForTest(new com.su2mc.ChunkImportScheduler(maxTickets, Math.max(0, prefetch)));
+        }
         bridge.enablePerfStats();
         bridge.resetPerfStats();
         bridge.perfStats().markWallStart();
@@ -291,6 +342,10 @@ final class McPerfBaseline {
         snap.addProperty("distant", distant);
         snap.addProperty("preloaded", preload);
         snap.addProperty("mode", "fast_drain");
+        if (maxTickets > 0) {
+            snap.addProperty("max_tickets", maxTickets);
+            snap.addProperty("prefetch", prefetch);
+        }
         if (cleanup) {
             for (BlockPos p : positions) {
                 if (level.isChunkLoaded(p)) level.setBlockState(p, Blocks.AIR.getDefaultState(), 3);
@@ -540,8 +595,10 @@ final class McPerfBaseline {
         ackField.setAccessible(true);
         Field batchField = SyncBridge.class.getDeclaredField("batch");
         batchField.setAccessible(true);
-        Field pausedField = SyncBridge.class.getDeclaredField("userPaused");
-        pausedField.setAccessible(true);
+        Field userPausedField = SyncBridge.class.getDeclaredField("userPaused");
+        userPausedField.setAccessible(true);
+        Field persistBlockedField = SyncBridge.class.getDeclaredField("persistenceBlocked");
+        persistBlockedField.setAccessible(true);
         Field futureField = SyncBridge.class.getDeclaredField("importChunkFuture");
         futureField.setAccessible(true);
         Field importChunkField = SyncBridge.class.getDeclaredField("importChunk");
@@ -549,8 +606,11 @@ final class McPerfBaseline {
         ServerWorld level = server.getOverworld();
         for (int i = 0; i < maxTicks; i++) {
             if (ackField.get(bridge) != null) return;
-            if ((boolean) pausedField.get(bridge))
-                throw new AssertionError("bridge paused during perf drain: " + bridge.status());
+            if (!bridge.canGenerate())
+                throw new AssertionError("bridge blocked during perf drain: status=" + bridge.status()
+                        + " userPaused=" + userPausedField.get(bridge)
+                        + " persistenceBlocked=" + persistBlockedField.get(bridge)
+                        + " reason=" + bridge.persistenceBlockReason());
             Object batchObj = batchField.get(bridge);
             if (batchObj == null)
                 throw new AssertionError("batch cleared without ack; status=" + bridge.status());

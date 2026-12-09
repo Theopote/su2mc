@@ -1,25 +1,25 @@
 package com.su2mc;
 
+import net.minecraft.server.world.ChunkTicketType;
 import net.minecraft.server.world.ServerWorld;
 import net.minecraft.util.math.BlockPos;
 import net.minecraft.util.math.ChunkPos;
 import net.minecraft.util.math.ChunkSectionPos;
-import net.minecraft.server.world.ChunkTicketType;
 
 import java.util.ArrayList;
 import java.util.Collection;
 import java.util.Collections;
+import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
-import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
 import java.util.concurrent.CompletableFuture;
 import java.util.function.LongConsumer;
 
 /**
- * Multi-ticket sliding window for import/undo/recovery (Phase 2.3d.1 Wave B G07–G15).
+ * Multi-ticket demand-priority sliding window (Wave B wrap-up I02/I03/I07).
  * Loads early but never mutates blocks — SyncBridge keeps Batch/WAL ordering.
  */
 public final class ChunkImportScheduler {
@@ -31,17 +31,21 @@ public final class ChunkImportScheduler {
     private ServerWorld level;
     private final int maxTickets;
     private final int prefetchLimit;
-    /** Insertion order = LRU for eviction (eldest first). */
     private final LinkedHashMap<ChunkPos, Held> held = new LinkedHashMap<>();
+    /** Chunks previously ticketed this world bind — used for reload counting. */
+    private final Set<ChunkPos> everRequested = new HashSet<>();
     private ChunkPos focus;
     private boolean failed;
-    private Runnable waitListener;
+    private LongConsumer activeTicketsListener;
     private LongConsumer ticketRequestListener;
     private LongConsumer ticketReleaseListener;
     private LongConsumer reloadListener;
     private LongConsumer prefetchHitListener;
     private LongConsumer waitCheckListener;
     private LongConsumer loadLatencyListener;
+    private LongConsumer holdLatencyListener;
+    /** Wait-tick callback — SyncBridge dedupes to once per game tick. */
+    private Runnable waitTickListener;
 
     public ChunkImportScheduler() {
         this(DEFAULT_MAX_TICKETS, DEFAULT_PREFETCH);
@@ -55,20 +59,24 @@ public final class ChunkImportScheduler {
     public void bindLevel(ServerWorld level) {
         if (this.level != level) {
             releaseAll();
+            everRequested.clear();
             this.level = level;
         }
     }
 
-    public void setWaitListener(Runnable waitListener) { this.waitListener = waitListener; }
+    public void setWaitListener(Runnable waitTickListener) { this.waitTickListener = waitTickListener; }
     public void setTicketRequestListener(LongConsumer listener) { this.ticketRequestListener = listener; }
     public void setTicketReleaseListener(LongConsumer listener) { this.ticketReleaseListener = listener; }
     public void setReloadListener(LongConsumer listener) { this.reloadListener = listener; }
     public void setPrefetchHitListener(LongConsumer listener) { this.prefetchHitListener = listener; }
     public void setWaitCheckListener(LongConsumer listener) { this.waitCheckListener = listener; }
     public void setLoadLatencyListener(LongConsumer listener) { this.loadLatencyListener = listener; }
+    public void setHoldLatencyListener(LongConsumer listener) { this.holdLatencyListener = listener; }
+    public void setActiveTicketsListener(LongConsumer listener) { this.activeTicketsListener = listener; }
 
     public ChunkPos focus() { return focus; }
     public boolean isFailed() { return failed; }
+    public void clearFailed() { failed = false; }
     public int heldCount() { return held.size(); }
     public int maxTickets() { return maxTickets; }
     public int prefetchLimit() { return prefetchLimit; }
@@ -77,7 +85,6 @@ public final class ChunkImportScheduler {
         return Collections.unmodifiableSet(new LinkedHashSet<>(held.keySet()));
     }
 
-    /** Compatibility: current focus ticket chunk (may be null). */
     public ChunkPos importChunk() { return focus; }
 
     public CompletableFuture<?> importChunkFuture() {
@@ -94,11 +101,6 @@ public final class ChunkImportScheduler {
         return level != null && isChunkLoaded(chunk);
     }
 
-    /**
-     * Pin {@code pos}'s chunk as the loading focus. Does not replace an in-flight focus
-     * ticket for a different chunk (G09) — callers should wait for the current focus.
-     * Returns true when the chunk is already loaded.
-     */
     public boolean ensure(BlockPos pos) {
         return ensure(chunkOf(pos), true);
     }
@@ -107,23 +109,19 @@ public final class ChunkImportScheduler {
         return ensure(chunk, true);
     }
 
-    /**
-     * @param asFocus when true, treats this as the execution focus; when false, prefetch only.
-     */
     public boolean ensure(ChunkPos chunk, boolean asFocus) {
         Objects.requireNonNull(chunk, "chunk");
         if (level == null) return false;
+        noteReady(chunk);
         if (isChunkLoaded(chunk)) {
             if (asFocus) focus = chunk;
-            if (held.containsKey(chunk) && prefetchHitListener != null) prefetchHitListener.accept(1);
-            touch(chunk);
+            consumePrefetchHit(chunk);
             return true;
         }
         if (waitCheckListener != null) waitCheckListener.accept(1);
-        if (waitListener != null) waitListener.run();
+        if (waitTickListener != null) waitTickListener.run();
 
         if (asFocus) {
-            // G09: keep an unfinished focus ticket; do not thrash within a PREPARED group.
             if (focus != null && !focus.equals(chunk) && held.containsKey(focus) && !isChunkLoaded(focus)) {
                 return false;
             }
@@ -134,102 +132,182 @@ public final class ChunkImportScheduler {
         if (existing != null) {
             if (existing.future != null && existing.future.isCompletedExceptionally()) {
                 failed = true;
-                release(chunk);
+                release(chunk, Set.of());
                 return false;
             }
-            touch(chunk);
             return false;
         }
 
-        requestTicket(chunk, asFocus);
+        requestTicket(chunk, asFocus, Set.of(chunk));
         return false;
     }
 
-    /** Prefetch upcoming chunks after the current focus (G12). */
+    /**
+     * I03 demand-priority window: keep focus + remaining-op chunks + ahead prefetch;
+     * never evict a chunk that still has remaining ops.
+     */
+    public void syncWindow(ChunkPos newFocus, Collection<ChunkPos> remainingOps, Collection<ChunkPos> ahead) {
+        if (level == null) return;
+        Set<ChunkPos> mustKeep = new LinkedHashSet<>();
+        if (newFocus != null) {
+            focus = newFocus;
+            mustKeep.add(newFocus);
+        }
+        if (remainingOps != null) {
+            for (ChunkPos c : remainingOps) {
+                if (c != null) mustKeep.add(c);
+            }
+        }
+        List<ChunkPos> prefetchTargets = new ArrayList<>();
+        if (ahead != null) {
+            for (ChunkPos c : ahead) {
+                if (c == null || mustKeep.contains(c)) continue;
+                if (prefetchTargets.size() >= prefetchLimit) break;
+                prefetchTargets.add(c);
+            }
+        }
+        Set<ChunkPos> desired = new LinkedHashSet<>(mustKeep);
+        desired.addAll(prefetchTargets);
+
+        // Release tickets no longer needed (no remaining ops and not in window).
+        for (ChunkPos heldChunk : new ArrayList<>(held.keySet())) {
+            if (!desired.contains(heldChunk)) {
+                release(heldChunk, mustKeep);
+            }
+        }
+
+        if (newFocus != null) ensure(newFocus, true);
+        for (ChunkPos c : prefetchTargets) {
+            if (!held.containsKey(c) && !isChunkLoaded(c)) {
+                requestTicket(c, false, mustKeep);
+            } else {
+                noteReady(c);
+            }
+        }
+        noteActive();
+    }
+
+    /** Prefetch helpers for callers that have not built a full window yet. */
     public void prefetch(Collection<ChunkPos> upcoming) {
         if (level == null || prefetchLimit <= 0 || upcoming == null || upcoming.isEmpty()) return;
+        Set<ChunkPos> keep = new HashSet<>();
+        if (focus != null) keep.add(focus);
+        keep.addAll(held.keySet());
         int added = 0;
         for (ChunkPos chunk : upcoming) {
-            if (chunk == null) continue;
-            if (focus != null && chunk.equals(focus)) continue;
+            if (chunk == null || (focus != null && chunk.equals(focus))) continue;
             if (isChunkLoaded(chunk) || held.containsKey(chunk)) {
-                if (isChunkLoaded(chunk) && held.containsKey(chunk) && prefetchHitListener != null)
-                    prefetchHitListener.accept(1);
+                noteReady(chunk);
                 continue;
             }
             if (added >= prefetchLimit) break;
-            if (held.size() >= maxTickets && !evictFor(chunk)) break;
-            requestTicket(chunk, false);
-            added++;
+            if (requestTicket(chunk, false, keep)) added++;
         }
     }
 
     public void release(ChunkPos chunk) {
-        if (chunk == null) return;
-        Held removed = held.remove(chunk);
-        if (removed != null && level != null) {
-            level.getChunkManager().removeTicket(IMPORT_TICKET, chunk, 0);
-            if (ticketReleaseListener != null) ticketReleaseListener.accept(1);
-            recordLatency(removed);
-        }
-        if (chunk.equals(focus)) focus = null;
+        release(chunk, Set.of());
     }
 
     public void releaseAll() {
         List<ChunkPos> keys = new ArrayList<>(held.keySet());
-        for (ChunkPos chunk : keys) release(chunk);
+        for (ChunkPos chunk : keys) release(chunk, Set.of());
         focus = null;
         failed = false;
+        noteActive();
     }
 
-    /** Drop prefetch tickets that are no longer needed; keep focus. */
     public void releasePrefetchOnly() {
         List<ChunkPos> drop = new ArrayList<>();
         for (ChunkPos chunk : held.keySet()) {
             if (focus == null || !chunk.equals(focus)) drop.add(chunk);
         }
-        for (ChunkPos chunk : drop) release(chunk);
+        for (ChunkPos chunk : drop) release(chunk, focus == null ? Set.of() : Set.of(focus));
     }
 
-    private void requestTicket(ChunkPos chunk, boolean asFocus) {
-        if (held.size() >= maxTickets && !held.containsKey(chunk) && !evictFor(chunk)) return;
-        if (held.containsKey(chunk)) {
-            if (reloadListener != null) reloadListener.accept(1);
-            touch(chunk);
-            return;
+    private void release(ChunkPos chunk, Set<ChunkPos> protectedChunks) {
+        if (chunk == null) return;
+        if (protectedChunks != null && protectedChunks.contains(chunk)) return;
+        Held removed = held.remove(chunk);
+        if (removed != null && level != null) {
+            level.getChunkManager().removeTicket(IMPORT_TICKET, chunk, 0);
+            if (ticketReleaseListener != null) ticketReleaseListener.accept(1);
+            recordHoldLatency(removed);
         }
+        if (chunk.equals(focus)) focus = null;
+        noteActive();
+    }
+
+    private boolean requestTicket(ChunkPos chunk, boolean asFocus, Set<ChunkPos> protectedChunks) {
+        if (held.containsKey(chunk)) {
+            noteReady(chunk);
+            return true;
+        }
+        while (held.size() >= maxTickets && !held.containsKey(chunk)) {
+            if (!evictOne(protectedChunks, chunk)) return false;
+        }
+        boolean reload = everRequested.contains(chunk);
         long now = System.nanoTime();
         CompletableFuture<?> future = level.getChunkManager().addChunkLoadingTicket(IMPORT_TICKET, chunk, 0);
-        held.put(chunk, new Held(future, now));
+        Held entry = new Held(future, now, !asFocus);
+        held.put(chunk, entry);
+        everRequested.add(chunk);
         if (ticketRequestListener != null) ticketRequestListener.accept(1);
+        if (reload && reloadListener != null) reloadListener.accept(1);
         if (asFocus) focus = chunk;
+        noteActive();
         if (future.isCompletedExceptionally()) {
             failed = true;
-            release(chunk);
+            release(chunk, Set.of());
+            return false;
         }
+        if (isChunkLoaded(chunk)) noteReady(chunk);
+        return true;
     }
 
-    private boolean evictFor(ChunkPos needed) {
-        // Never evict current focus or the chunk we are about to pin.
-        for (Map.Entry<ChunkPos, Held> entry : new ArrayList<>(held.entrySet())) {
-            ChunkPos candidate = entry.getKey();
+    /** Evict a non-protected, non-focus prefetch/idle ticket. Never evict remaining-ops chunks. */
+    private boolean evictOne(Set<ChunkPos> protectedChunks, ChunkPos needed) {
+        for (ChunkPos candidate : new ArrayList<>(held.keySet())) {
             if (candidate.equals(needed)) return true;
             if (focus != null && candidate.equals(focus)) continue;
-            release(candidate);
-            if (held.size() < maxTickets) return true;
+            if (protectedChunks != null && protectedChunks.contains(candidate)) continue;
+            release(candidate, protectedChunks);
+            return held.size() < maxTickets;
         }
         return held.size() < maxTickets || held.containsKey(needed);
     }
 
-    private void touch(ChunkPos chunk) {
-        Held h = held.remove(chunk);
-        if (h != null) held.put(chunk, h);
+    private void noteReady(ChunkPos chunk) {
+        Held h = held.get(chunk);
+        if (h == null) return;
+        if (h.loadedAtNanos == 0 && isChunkLoaded(chunk)) {
+            h.loadedAtNanos = System.nanoTime();
+            if (loadLatencyListener != null) {
+                long ms = Math.max(0L, (h.loadedAtNanos - h.requestedAtNanos) / 1_000_000L);
+                loadLatencyListener.accept(ms);
+            }
+        }
+        if (h.prefetch && !h.prefetchConsumed && isChunkLoaded(chunk)) {
+            // Prefetch hit counted on first ensure/window consumption of a ready prefetch ticket.
+            // Actual hit signal is raised from consumePrefetchHit when used as focus/work.
+        }
     }
 
-    private void recordLatency(Held heldChunk) {
-        if (loadLatencyListener == null || heldChunk == null) return;
+    private void consumePrefetchHit(ChunkPos chunk) {
+        Held h = held.get(chunk);
+        if (h == null || !h.prefetch || h.prefetchConsumed) return;
+        h.prefetchConsumed = true;
+        if (prefetchHitListener != null) prefetchHitListener.accept(1);
+    }
+
+    private void recordHoldLatency(Held heldChunk) {
+        if (holdLatencyListener == null || heldChunk == null) return;
         long ms = Math.max(0L, (System.nanoTime() - heldChunk.requestedAtNanos) / 1_000_000L);
-        loadLatencyListener.accept(ms);
+        holdLatencyListener.accept(ms);
+    }
+
+    private void noteActive() {
+        if (activeTicketsListener != null) activeTicketsListener.accept(held.size());
     }
 
     private boolean isChunkLoaded(ChunkPos chunk) {
@@ -243,10 +321,14 @@ public final class ChunkImportScheduler {
     private static final class Held {
         final CompletableFuture<?> future;
         final long requestedAtNanos;
+        final boolean prefetch;
+        long loadedAtNanos;
+        boolean prefetchConsumed;
 
-        Held(CompletableFuture<?> future, long requestedAtNanos) {
+        Held(CompletableFuture<?> future, long requestedAtNanos, boolean prefetch) {
             this.future = future;
             this.requestedAtNanos = requestedAtNanos;
+            this.prefetch = prefetch;
         }
     }
 }
