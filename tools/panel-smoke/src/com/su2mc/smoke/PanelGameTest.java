@@ -1930,9 +1930,13 @@ public final class PanelGameTest implements FabricClientGameTest {
                         pendingBytes.set(u11, null);
                         var activeGroup = com.su2mc.SyncBridge.class.getDeclaredField("undoActiveGroup"); activeGroup.setAccessible(true);
                         activeGroup.set(u11, new java.util.ArrayList<>());
+                        var pendingRows = com.su2mc.SyncBridge.class.getDeclaredField("pendingUndoResultRows");
+                        pendingRows.setAccessible(true);
+                        pendingRows.set(u11, new java.util.ArrayList<>());
                         var blockedField = com.su2mc.SyncBridge.class.getDeclaredField("persistenceBlocked"); blockedField.setAccessible(true);
                         blockedField.set(u11, false);
                         nextLsn.set(u11, 9051L);
+                        long u21SubmitsBefore = u11.undoWalSubmitCountForTest();
                         com.su2mc.persistence.PersistenceIoFault.failNextForces(1);
                         try {
                             u11UndoTick.invoke(u11);
@@ -1941,8 +1945,11 @@ public final class PanelGameTest implements FabricClientGameTest {
                         }
                         check(level.getBlockState(forcePos).isOf(net.minecraft.block.Blocks.STONE),
                                 "U21 PREPARE force-fail mutated world");
+                        // Async path: submit parks with pending bytes / in-flight before callback sets forceOnly.
                         check(u11.persistenceBlocked() || u11.status().contains("PREPARE") || u11.status().contains("force")
-                                        || Boolean.TRUE.equals(forceOnly.get(u11)),
+                                        || Boolean.TRUE.equals(forceOnly.get(u11))
+                                        || pendingBytes.get(u11) != null
+                                        || u11.undoWalSubmitCountForTest() > u21SubmitsBefore,
                                 "U21 PREPARE force-fail did not park; status="+u11.status());
                         // U30: after force fault clears, resume to full completion (same undo_id, AIR, RESULT).
                         blockedField.set(u11, false);
@@ -2016,6 +2023,113 @@ public final class PanelGameTest implements FabricClientGameTest {
                         recoveryActive.setAccessible(true); recoveryActive.set(u11, true);
                         check(!u11.canStartUndo(), "U19 canStartUndo allowed during recovery");
                         recoveryActive.set(u11, false);
+                        // U41: gate tests while bridge is still live (before stop).
+                        {
+                            var delayPos = u11Pos.add(7, 0, 0);
+                            com.su2mc.persistence.PersistenceIoFault.clear();
+                            var activePersist = com.su2mc.SyncBridge.class.getDeclaredField("activePersistence");
+                            activePersist.setAccessible(true); activePersist.set(u11, null);
+                            var activeFuture = com.su2mc.SyncBridge.class.getDeclaredField("activePersistenceFuture");
+                            activeFuture.setAccessible(true); activeFuture.set(u11, null);
+                            var walBlocked = com.su2mc.SyncBridge.class.getDeclaredField("walRecoveryBlocked");
+                            walBlocked.setAccessible(true); walBlocked.set(u11, false);
+                            blockedField.set(u11, false);
+                            forceOnly.set(u11, false);
+                            pendingBytes.set(u11, null);
+                            pendingRows.set(u11, new java.util.ArrayList<>());
+                            activeGroup.set(u11, new java.util.ArrayList<>());
+                            ((java.util.ArrayDeque<?>) recoveryQ.get(u11)).clear();
+                            u21RecoveryActive.set(u11, false);
+                            @SuppressWarnings("unchecked")
+                            var workQueue = (java.util.ArrayDeque<java.util.Map.Entry<net.minecraft.util.math.BlockPos, String>>) workQ.get(u11);
+                            workQueue.clear();
+                            var ctxField = com.su2mc.SyncBridge.class.getDeclaredMethod("currentPersistenceContext");
+                            ctxField.setAccessible(true);
+                            var ctx = ctxField.invoke(u11);
+                            var epochField = com.su2mc.SyncBridge.class.getDeclaredField("walAppendEpoch");
+                            epochField.setAccessible(true);
+                            long epoch = epochField.getLong(u11);
+                            activePersist.set(u11, new com.su2mc.persistence.ActivePersistenceTask(999L,
+                                    (com.su2mc.persistence.PersistenceContext) ctx, epoch));
+                            for (Object ep : execPhaseField.getType().getEnumConstants())
+                                if (ep.toString().equals("PREPARE_PENDING")) execPhaseField.set(u11, ep);
+                            runningField.set(u11, true);
+                            workQueue.add(java.util.Map.entry(delayPos, "minecraft:stone"));
+                            long gatedBefore = u11.undoWalSubmitCountForTest();
+                            u11UndoTick.invoke(u11);
+                            check(u11.undoWalSubmitCountForTest() == gatedBefore,
+                                    "U41 submitted Undo WAL while forceInFlight");
+                            activePersist.set(u11, null);
+                            var commitPhaseField = com.su2mc.SyncBridge.class.getDeclaredField("undoCommitPhase");
+                            commitPhaseField.setAccessible(true);
+                            for (Object cp : commitPhaseField.getType().getEnumConstants())
+                                if (cp.toString().equals("NOT_WRITTEN")) commitPhaseField.set(u11, cp);
+                            for (Object ep : execPhaseField.getType().getEnumConstants())
+                                if (ep.toString().equals("COMMIT_PENDING")) execPhaseField.set(u11, ep);
+                            ensureNotice.invoke(u11);
+                            var noticeObj = (com.google.gson.JsonObject) noticeFieldU11.get(u11);
+                            noticeObj.addProperty("undo_id", "u41-commit");
+                            var positions = new com.google.gson.JsonArray();
+                            positions.add(com.google.gson.JsonParser.parseString(
+                                    "[" + delayPos.getX() + "," + delayPos.getY() + "," + delayPos.getZ() + "]"));
+                            noticeObj.add("positions", positions);
+                            groupIdField.set(u11, "u41-commit");
+                            runningField.set(u11, false);
+                            workQueue.clear();
+                            Files.writeString(u11Wal, "{\"type\":\"undo_begin\",\"undo_id\":\"u41-commit\",\"lsn\":9500}\n"
+                                    + "{\"type\":\"undo_result\",\"undo_id\":\"u41-commit\",\"pos\":["
+                                    + delayPos.getX() + "," + delayPos.getY() + "," + delayPos.getZ()
+                                    + "],\"expected\":\"minecraft:stone\",\"state\":\"REMOVED\",\"lsn\":9501}\n");
+                            nextLsn.set(u11, 9502L);
+                            var writeCommit = com.su2mc.SyncBridge.class.getDeclaredMethod("writeUndoCommitIfNeeded");
+                            writeCommit.setAccessible(true);
+                            boolean durableNow = (boolean) writeCommit.invoke(u11);
+                            Object phaseAfterSubmit = commitPhaseField.get(u11);
+                            check(!durableNow || "DURABLE".equals(String.valueOf(phaseAfterSubmit)),
+                                    "U41 writeUndoCommit returned true without DURABLE");
+                            if (pendingBytes.get(u11) != null || activePersist.get(u11) != null) {
+                                check(!"DURABLE".equals(String.valueOf(phaseAfterSubmit)),
+                                        "U41 COMMIT marked DURABLE before Worker finished");
+                                check(!durableNow, "U41 writeUndoCommit returned true while async in flight");
+                            }
+                            u11.drainPersistenceForTest(server);
+                            check("DURABLE".equals(String.valueOf(commitPhaseField.get(u11))),
+                                    "U41 COMMIT not DURABLE after drain");
+                            var noticeAck = new com.google.gson.JsonObject();
+                            noticeAck.addProperty("undo_id", "u41-ack");
+                            noticeAck.addProperty("epoch", 1);
+                            noticeAck.add("positions", positions.deepCopy());
+                            noticeFieldU11.set(u11, noticeAck);
+                            for (Object ep : execPhaseField.getType().getEnumConstants())
+                                if (ep.toString().equals("READY_TO_SEND")) execPhaseField.set(u11, ep);
+                            for (Object u11Phase : phaseField.getType().getEnumConstants())
+                                if (u11Phase.toString().equals("READY_TO_SEND")) phaseField.set(u11, u11Phase);
+                            runningField.set(u11, false);
+                            forceOnly.set(u11, false);
+                            pendingBytes.set(u11, null);
+                            activePersist.set(u11, null);
+                            activeFuture.set(u11, null);
+                            var confirm = com.su2mc.SyncBridge.class.getDeclaredMethod(
+                                    "confirmUndoFromCore", com.google.gson.JsonObject.class, com.google.gson.JsonObject.class);
+                            confirm.setAccessible(true);
+                            var ackReply = new com.google.gson.JsonObject();
+                            ackReply.addProperty("pending", 0);
+                            ackReply.addProperty("conflicts", 0);
+                            ackReply.addProperty("skipped", 0);
+                            var u11UndoCount = com.su2mc.SyncBridge.class.getDeclaredField("undoCount");
+                            u11UndoCount.setAccessible(true); u11UndoCount.set(u11, 1);
+                            var u11UndoBlocks = com.su2mc.SyncBridge.class.getDeclaredField("undoBlocks");
+                            u11UndoBlocks.setAccessible(true);
+                            @SuppressWarnings("unchecked")
+                            var undoBlocksMap = (java.util.Map<net.minecraft.util.math.BlockPos, String>) u11UndoBlocks.get(u11);
+                            undoBlocksMap.put(delayPos, "minecraft:stone");
+                            confirm.invoke(u11, ackReply, noticeAck);
+                            check("ACKED".equals(String.valueOf(execPhaseField.get(u11)))
+                                            || "IDLE".equals(String.valueOf(execPhaseField.get(u11))),
+                                    "U41 Core ACK did not enter ACKED/IDLE");
+                            check(noticeFieldU11.get(u11) == null, "U41 Core ACK left notice");
+                            check(u11.canStartUndo(), "U41 Core ACK did not reopen canStartUndo");
+                        }
                         // Exit mid-undo: stop releases tickets (held == 0).
                         var u11SchedField = com.su2mc.SyncBridge.class.getDeclaredField("chunkImports"); u11SchedField.setAccessible(true);
                         var u11Sched = (com.su2mc.ChunkImportScheduler) u11SchedField.get(u11);
