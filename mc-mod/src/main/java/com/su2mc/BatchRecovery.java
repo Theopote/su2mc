@@ -585,7 +585,8 @@ public final class BatchRecovery {
     }
 
     /**
-     * U13: durable undo_result rows after {@code checkpointLsn}, newest undo_id preferred for Notice rebuild.
+     * U13/U26: durable undo_result rows for Notice/history rebuild.
+     * Ignores {@code checkpointLsn} (ownership uses {@link #collectOwnedDeltasInWalOrder} separately).
      * Skips results that are followed by a complete undo_commit with no remaining open prepares.
      */
     public static List<JsonObject> durableUndoResultsForRebuild(List<JsonObject> rows, long checkpointLsn) {
@@ -609,7 +610,7 @@ public final class BatchRecovery {
         for (JsonObject row : rows) {
             if (!row.has("type") || !"undo_result".equals(row.get("type").getAsString())) continue;
             if (!row.has("undo_id") || !row.has("pos")) continue;
-            if (row.has("lsn") && row.get("lsn").getAsLong() <= checkpointLsn) continue;
+            // U26: notice rebuild ignores ownedCheckpointLsn (param retained for call-site compat).
             String undoId = row.get("undo_id").getAsString();
             if (Boolean.TRUE.equals(committedComplete.get(undoId))) continue;
             out.add(row);
