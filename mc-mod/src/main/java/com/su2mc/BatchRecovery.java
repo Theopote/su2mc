@@ -9,6 +9,7 @@ import com.google.gson.JsonPrimitive;
 import net.minecraft.util.math.BlockPos;
 
 import java.util.ArrayList;
+import java.util.Collection;
 import java.util.IdentityHashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -619,14 +620,25 @@ public final class BatchRecovery {
     }
 
     /**
-     * U18: undo WAL rows that must be retained as whole undo_id spans during compact.
+     * U18/U44: undo WAL rows that must be retained as whole undo_id spans during compact.
      * Incomplete / uncommitted undo transactions are never partially dropped.
+     * {@code protectUndoIds}: committed-but-unacked notice ids kept until Core ACK.
      */
     public static void markUndoRowsToKeep(
             List<JsonObject> rows,
             long compactLsn,
             IdentityHashMap<JsonObject, Boolean> keep) {
+        markUndoRowsToKeep(rows, compactLsn, keep, null);
+    }
+
+    public static void markUndoRowsToKeep(
+            List<JsonObject> rows,
+            long compactLsn,
+            IdentityHashMap<JsonObject, Boolean> keep,
+            Collection<String> protectUndoIds) {
         if (rows == null || rows.isEmpty() || keep == null) return;
+        Set<String> protect = protectUndoIds == null || protectUndoIds.isEmpty()
+                ? Set.of() : Set.copyOf(protectUndoIds);
         Map<String, List<JsonObject>> byUndo = new LinkedHashMap<>();
         for (JsonObject row : rows) {
             if (!row.has("type") || !row.has("undo_id")) continue;
@@ -635,6 +647,7 @@ public final class BatchRecovery {
             byUndo.computeIfAbsent(row.get("undo_id").getAsString(), k -> new ArrayList<>()).add(row);
         }
         for (var entry : byUndo.entrySet()) {
+            String undoId = entry.getKey();
             List<JsonObject> span = entry.getValue();
             boolean hasCommit = false;
             Map<String, JsonObject> open = new LinkedHashMap<>();
@@ -653,7 +666,8 @@ public final class BatchRecovery {
                 else if ("undo_result".equals(type)) open.remove(key);
             }
             boolean incomplete = !open.isEmpty() || !hasCommit;
-            if (incomplete || missingLsn || spanMax > compactLsn) {
+            boolean protectedId = protect.contains(undoId);
+            if (incomplete || missingLsn || spanMax > compactLsn || protectedId) {
                 for (JsonObject row : span) keep.put(row, Boolean.TRUE);
             }
         }

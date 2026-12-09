@@ -2130,6 +2130,123 @@ public final class PanelGameTest implements FabricClientGameTest {
                             check(noticeFieldU11.get(u11) == null, "U41 Core ACK left notice");
                             check(u11.canStartUndo(), "U41 Core ACK did not reopen canStartUndo");
                         }
+                        // U47: real slow-disk multi-tick (delayNextForces) + U43 tickets + U44 compact protect.
+                        {
+                            var slowPos = u11Pos.add(8, 0, 0);
+                            level.setBlockState(slowPos, net.minecraft.block.Blocks.STONE.getDefaultState(), 3);
+                            u11OwnedMap.put(slowPos, "minecraft:stone");
+                            recordU11.invoke(u11, slowPos, "minecraft:stone", null);
+                            Files.deleteIfExists(u11Dir.resolve("su2mc-undo-notice.jsonl"));
+                            for (Object u11Phase : phaseField.getType().getEnumConstants())
+                                if (u11Phase.toString().equals("IDLE")) phaseField.set(u11, u11Phase);
+                            for (Object ep : execPhaseField.getType().getEnumConstants())
+                                if (ep.toString().equals("IDLE")) execPhaseField.set(u11, ep);
+                            var commitPhaseU47 = com.su2mc.SyncBridge.class.getDeclaredField("undoCommitPhase");
+                            commitPhaseU47.setAccessible(true);
+                            for (Object cp : commitPhaseU47.getType().getEnumConstants())
+                                if (cp.toString().equals("NOT_WRITTEN")) commitPhaseU47.set(u11, cp);
+                            runningField.set(u11, false);
+                            forceOnly.set(u11, false);
+                            pendingBytes.set(u11, null);
+                            pendingRows.set(u11, new java.util.ArrayList<>());
+                            activeGroup.set(u11, new java.util.ArrayList<>());
+                            ((java.util.ArrayDeque<?>) recoveryQ.get(u11)).clear();
+                            u21RecoveryActive.set(u11, false);
+                            @SuppressWarnings("unchecked")
+                            var slowQ = (java.util.ArrayDeque<java.util.Map.Entry<net.minecraft.util.math.BlockPos, String>>) workQ.get(u11);
+                            slowQ.clear();
+                            var activePersistU47 = com.su2mc.SyncBridge.class.getDeclaredField("activePersistence");
+                            activePersistU47.setAccessible(true); activePersistU47.set(u11, null);
+                            var activeFutureU47 = com.su2mc.SyncBridge.class.getDeclaredField("activePersistenceFuture");
+                            activeFutureU47.setAccessible(true); activeFutureU47.set(u11, null);
+                            var walBlockedU47 = com.su2mc.SyncBridge.class.getDeclaredField("walRecoveryBlocked");
+                            walBlockedU47.setAccessible(true); walBlockedU47.set(u11, false);
+                            blockedField.set(u11, false);
+                            var openKeys = com.su2mc.SyncBridge.class.getDeclaredField("openUndoPrepareKeys");
+                            openKeys.setAccessible(true);
+                            ((java.util.Collection<?>) openKeys.get(u11)).clear();
+                            ensureNotice.invoke(u11);
+                            var slowNotice = (com.google.gson.JsonObject) noticeFieldU11.get(u11);
+                            String slowUndoId = slowNotice.get("undo_id").getAsString();
+                            Files.writeString(u11Wal, "{\"type\":\"undo_begin\",\"undo_id\":\"" + slowUndoId
+                                    + "\",\"group_id\":\"u47\",\"session_id\":\"u11\",\"lsn\":9600}\n");
+                            nextLsn.set(u11, 9601L);
+                            groupIdField.set(u11, "u47");
+                            runningField.set(u11, true);
+                            for (Object ep : execPhaseField.getType().getEnumConstants())
+                                if (ep.toString().equals("PREPARE_PENDING")) execPhaseField.set(u11, ep);
+                            slowQ.add(java.util.Map.entry(slowPos, "minecraft:stone"));
+                            com.su2mc.persistence.PersistenceIoFault.clear();
+                            com.su2mc.persistence.PersistenceIoFault.delayNextForces(1, 250L);
+                            long submitsAtDelay;
+                            try {
+                                u11UndoTick.invoke(u11);
+                                submitsAtDelay = u11.undoWalSubmitCountForTest();
+                                check(submitsAtDelay > 0, "U47 did not submit PREPARE under delay");
+                                check(level.getBlockState(slowPos).isOf(net.minecraft.block.Blocks.STONE),
+                                        "U47 mutated world before PREPARE durable");
+                                for (int t = 0; t < 4; t++) {
+                                    u11UndoTick.invoke(u11);
+                                    check(u11.undoWalSubmitCountForTest() == submitsAtDelay,
+                                            "U47 duplicate submit while slow force in flight");
+                                    check(level.getBlockState(slowPos).isOf(net.minecraft.block.Blocks.STONE),
+                                            "U47 world mutate while force delayed");
+                                    check(!"READY_TO_SEND".equals(String.valueOf(execPhaseField.get(u11))),
+                                            "U47 reached READY_TO_SEND before drain");
+                                }
+                            } finally {
+                                com.su2mc.persistence.PersistenceIoFault.clear();
+                            }
+                            u11.drainPersistenceForTest(server);
+                            for (int uDrain = 0; uDrain < 24 && !level.getBlockState(slowPos).isAir(); uDrain++) {
+                                u11UndoTick.invoke(u11);
+                                u11.drainPersistenceForTest(server);
+                            }
+                            check(level.getBlockState(slowPos).isAir(), "U47 slow-disk undo did not clear block");
+                            var u47Sched = (com.su2mc.ChunkImportScheduler) u11SchedBind.get(u11);
+                            check(u47Sched.heldCount() == 0, "U43 tickets still held after undo drain");
+                            // U44: protect committed-but-unacked span across compact.
+                            String protectWal = "{\"type\":\"undo_begin\",\"undo_id\":\"u44-protect\",\"group_id\":\"g\",\"session_id\":\"u11\",\"lsn\":9700}\n"
+                                    + "{\"type\":\"undo_result\",\"undo_id\":\"u44-protect\",\"pos\":["
+                                    + slowPos.getX() + "," + slowPos.getY() + "," + slowPos.getZ()
+                                    + "],\"expected\":\"minecraft:stone\",\"state\":\"REMOVED\",\"lsn\":9701}\n"
+                                    + "{\"type\":\"undo_commit\",\"undo_id\":\"u44-protect\",\"lsn\":9702}\n";
+                            Files.writeString(u11Wal, protectWal);
+                            var protectNotice = new com.google.gson.JsonObject();
+                            protectNotice.addProperty("undo_id", "u44-protect");
+                            protectNotice.addProperty("epoch", 1);
+                            var protectPos = new com.google.gson.JsonArray();
+                            protectPos.add(com.google.gson.JsonParser.parseString(
+                                    "[" + slowPos.getX() + "," + slowPos.getY() + "," + slowPos.getZ() + "]"));
+                            protectNotice.add("positions", protectPos);
+                            noticeFieldU11.set(u11, protectNotice);
+                            var reconcileU44 = com.su2mc.SyncBridge.class.getDeclaredField("undoReconcilePending");
+                            reconcileU44.setAccessible(true); reconcileU44.set(u11, true);
+                            for (Object ep : execPhaseField.getType().getEnumConstants())
+                                if (ep.toString().equals("READY_TO_SEND")) execPhaseField.set(u11, ep);
+                            for (Object cp : commitPhaseU47.getType().getEnumConstants())
+                                if (cp.toString().equals("DURABLE")) commitPhaseU47.set(u11, cp);
+                            nextLsn.set(u11, 9703L);
+                            var compactAsync = com.su2mc.SyncBridge.class.getDeclaredMethod(
+                                    "compactWalThroughAsync", long.class, Runnable.class, java.util.function.Consumer.class);
+                            compactAsync.setAccessible(true);
+                            java.util.concurrent.atomic.AtomicBoolean compactDone = new java.util.concurrent.atomic.AtomicBoolean(false);
+                            java.util.concurrent.atomic.AtomicReference<java.io.IOException> compactFail =
+                                    new java.util.concurrent.atomic.AtomicReference<>();
+                            compactAsync.invoke(u11, 99999L, (Runnable) () -> compactDone.set(true),
+                                    (java.util.function.Consumer<java.io.IOException>) compactFail::set);
+                            u11.drainPersistenceForTest(server);
+                            for (int i = 0; i < 40 && !compactDone.get() && compactFail.get() == null; i++) {
+                                Thread.sleep(10);
+                                u11.drainPersistenceForTest(server);
+                            }
+                            check(compactFail.get() == null, "U44 compact failed: " + compactFail.get());
+                            String afterCompact = Files.isRegularFile(u11Wal) ? Files.readString(u11Wal) : "";
+                            check(afterCompact.contains("\"undo_commit\"") && afterCompact.contains("u44-protect"),
+                                    "U44 compact dropped protected undo span before ACK");
+                            int commitCount = afterCompact.split("\"undo_commit\"").length - 1;
+                            check(commitCount == 1, "U44 duplicate COMMIT after protect compact");
+                        }
                         // Exit mid-undo: stop releases tickets (held == 0).
                         var u11SchedField = com.su2mc.SyncBridge.class.getDeclaredField("chunkImports"); u11SchedField.setAccessible(true);
                         var u11Sched = (com.su2mc.ChunkImportScheduler) u11SchedField.get(u11);
@@ -3073,6 +3190,10 @@ public final class PanelGameTest implements FabricClientGameTest {
                 try {
                     McPerfBaseline.runRealTickSample(c, world, perfOrigin[0].withY(perfOrigin[0].getY() + 14), 1000);
                     McPerfBaseline.runRealTickGroupContrast(c, world, perfOrigin[0].withY(perfOrigin[0].getY() + 20));
+                    McPerfBaseline.runRealTickUndo(c, world, perfOrigin[0].add(2400, 32, 0), 1000, "S-U1");
+                    if ("1".equals(System.getenv("SU2MC_MC_PERF_LARGE"))) {
+                        McPerfBaseline.runRealTickUndo(c, world, perfOrigin[0].add(2800, 34, 0), 10_000, "S-U2");
+                    }
                 } catch (Exception e) {
                     throw new RuntimeException(e);
                 }

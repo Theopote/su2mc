@@ -211,7 +211,8 @@ public final class PersistenceWorker {
             case COMPACT_WAL -> {
                 PersistenceIoFault.maybeFailWrite(task.failToken());
                 WalCompactCompute.Result compact = WalCompactCompute.compute(
-                        task.target(), task.compactLsn(), task.ownedCheckpointLsn());
+                        task.target(), task.compactLsn(), task.ownedCheckpointLsn(),
+                        task.protectUndoIds());
                 if (compact.deleteJournal()) {
                     Files.deleteIfExists(task.target());
                 } else {

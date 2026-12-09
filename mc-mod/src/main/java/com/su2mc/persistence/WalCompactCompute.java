@@ -8,6 +8,7 @@ import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
+import java.util.Collection;
 import java.util.IdentityHashMap;
 import java.util.List;
 
@@ -21,6 +22,16 @@ public final class WalCompactCompute {
     public record Result(byte[] bytes, boolean deleteJournal) {}
 
     public static Result compute(Path journal, long compactLsn, long ownedCheckpointLsn) throws IOException {
+        return compute(journal, compactLsn, ownedCheckpointLsn, null);
+    }
+
+    /** U44: {@code protectUndoIds} keeps committed-but-unacked undo spans until Core ACK. */
+    public static Result compute(
+            Path journal,
+            long compactLsn,
+            long ownedCheckpointLsn,
+            Collection<String> protectUndoIds
+    ) throws IOException {
         if (!Files.isRegularFile(journal))
             return new Result(new byte[0], true);
         List<String> lines = Files.readAllLines(journal, StandardCharsets.UTF_8);
@@ -54,8 +65,8 @@ public final class WalCompactCompute {
             long lsn = row.has("lsn") ? row.get("lsn").getAsLong() : Long.MAX_VALUE;
             if (lsn > compactLsn) keep.put(row, Boolean.TRUE);
         }
-        // U18: incomplete / uncommitted undo transactions retained as whole undo_id spans.
-        BatchRecovery.markUndoRowsToKeep(rows, compactLsn, keep);
+        // U18/U44: incomplete / uncommitted / unacked undo transactions retained as whole spans.
+        BatchRecovery.markUndoRowsToKeep(rows, compactLsn, keep, protectUndoIds);
         if (grouping.open != null) {
             for (JsonObject row : grouping.open.rows) keep.put(row, Boolean.TRUE);
         }

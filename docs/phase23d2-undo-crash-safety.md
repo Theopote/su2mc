@@ -1,7 +1,8 @@
-# Phase 2.3d.2 — Undo Crash Safety (through async finalization / 0.10.19)
+# Phase 2.3d.2 — Undo Crash Safety + Performance Closeout (0.10.20)
 
-Version **0.10.19**. Builds on UndoExecPhase + Worker async (`0.10.18` / U23–U30, U04) by fixing async completion semantics (U31–U41).
-Defaults stay prefetch=2, maxTickets=3, `WAL_GROUP=64`. U08 prefetch / U09 notice trim / U12 perf matrix remain deferred.
+Version **0.10.20**. Builds on UndoExecPhase + Worker async (`0.10.18`–`0.10.19` / U23–U41) with local reliability (U42–U48), chunk-ordered undo + prefetch (U08), Notice-from-RESULT (U09), and U12 perf matrix.
+
+Defaults stay prefetch=2, maxTickets=3, `WAL_GROUP=64`.
 
 ## Contract
 
@@ -33,6 +34,18 @@ UNDO_BEGIN → UNDO_PREPARE (+force) → WORLD_REMOVE (recheck) → UNDO_RESULT 
 8. Undo disk busy blocks Batch background force (one authoritative task per archive).
 9. WAL `undo_commit` restores `undoCommitPhase = DURABLE` on seed (no duplicate COMMIT).
 
+### Closeout reliability + performance (U42–U48, U08, U09, U12)
+
+1. Structural / archive blocks freeze all Undo retries and clear pending WAL bytes (U42).
+2. Import tickets release at drain / finish — not after Core ACK (U43).
+3. Compact protects open notice / reconcile `undo_id` spans until Core ACK (U44).
+4. Notice file cleanup is bound to `undo_id` (U45); disk admit precedes pending-state replace; durable callbacks match task identity (U46).
+5. Slow-disk multi-tick GameTests use `PersistenceIoFault.delayNextForces` (U47).
+6. Hot-path COMMIT uses in-memory `openUndoPrepareKeys` (U48); WAL scan only on seed/recovery.
+7. Undo work queue is chunk-ordered with `ChunkImportScheduler` prefetch=2 for live + recovery (U08).
+8. Notice is persisted once at drain / READY_TO_SEND from RESULT-backed positions — no per-group full rewrite (U09).
+9. Perf matrix S-U1..S-U6 in `docs/phase23d2-undo-perf.md` (U12).
+
 ### Invariants
 
 1. No world mutate without durable PREPARE.
@@ -40,31 +53,26 @@ UNDO_BEGIN → UNDO_PREPARE (+force) → WORLD_REMOVE (recheck) → UNDO_RESULT 
 3. Unloaded chunks wait via `undoRecoveryQueue` — never early COMMIT.
 4. COMMIT only when queues empty, no open PREPARE; DURABLE only in success callback.
 5. Same `undo_id` Notice immutable until Core ACK; multiple unfinished ids → STRUCTURAL.
-6. Incomplete undo spans are never partially compacted (`WalCompactCompute` + `markUndoRowsToKeep`).
+6. Incomplete / unacked undo spans are never partially compacted (`WalCompactCompute` + `markUndoRowsToKeep` + protect ids).
 7. Chunk-lag REMOVED: finish AIR only via `canModifyOwnedBlock`; never blind-delete.
 
-## Changes in 0.10.19
+## Changes in 0.10.20
 
 | ID | Change |
 | --- | --- |
-| U31 | COMMIT DURABLE only in success callback |
-| U32 | No duplicate WAL submit while `forceInFlight` |
-| U33 | RESULT success clears rows + resumes/drains |
-| U34 | Recovery one RESULT task at a time |
-| U35 | WORLD_REMOVE chunk-loaded recheck |
-| U36 | Active-group execution cursor |
-| U37 | Core ACK → `finishUndoTransaction` / ACKED |
-| U38 | Chunk-load failure keeps transaction |
-| U39 | Unified Undo vs Batch disk gate |
-| U40 | Restore COMMIT phase from WAL |
-| U41 | Slow-disk / ACK GameTests + `PersistenceIoFault` delay |
-
-## Deferred
-
-U08 undo prefetch · U09 incremental Notice · U12 1k/10k/100k undo perf.
+| U42 | Structural gate freezes Undo retries / pending bytes |
+| U43 | Release import tickets after world work (drain/finish) |
+| U44 | Compact protects committed-but-unacked undo spans |
+| U45 | Notice cleanup bound to undo_id |
+| U46 | Disk admit before pending mutate; task-id callback match |
+| U47 | Real slow-disk multi-tick GameTests |
+| U48 | Open-PREPARE index (no hot-path full WAL scan) |
+| U08 | Chunk-ordered undo queue + prefetch window |
+| U09 | Notice once from RESULT at drain |
+| U12 | S-U1..S-U6 perf report |
 
 ## Verification
 
 - Core unittest green
-- `runPanelGameTest` green (U31–U41)
-- Package JAR/RBZ **0.10.19**
+- `runPanelGameTest` green (U42–U48 / U08 / U09 gates)
+- Package JAR/RBZ **0.10.20**

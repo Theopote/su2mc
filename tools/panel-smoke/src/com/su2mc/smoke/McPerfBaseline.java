@@ -134,6 +134,30 @@ final class McPerfBaseline {
             rows.put("S6_undo_large", undoScene(server, anchor.withY(anchor.getY() + 12), 2048, playerId, "S6L"));
         }
 
+        // U12: undo perf matrix (Group 64). Real Tick rows filled from GameTest thread when env set.
+        if (perf || large) {
+            Map<String, JsonObject> undoRows = new LinkedHashMap<>();
+            SyncBridge.setWalGroupForTest(64);
+            try {
+                undoRows.put("S-U2_10k_fast", annotateUndo(undoScene(
+                        server, anchor.add(400, 20, 0), 10_000, playerId, "SU2"), "S-U2", 10_000, "fast_drain"));
+                if (large) {
+                    undoRows.put("S-U3_100k_fast", annotateUndo(undoScene(
+                            server, anchor.add(800, 24, 0), 100_000, playerId, "SU3"), "S-U3", 100_000, "fast_drain"));
+                }
+                undoRows.put("S-U4_10k_cold", annotateUndo(undoSceneCold(
+                        server, anchor.add(1200, 0, 400), 10_000, playerId, "SU4"), "S-U4", 10_000, "fast_drain_cold"));
+                undoRows.put("S-U5_player_edit", annotateUndo(undoPlayerEditMix(
+                        server, anchor.add(1600, 28, 0), 10_000, playerId, "SU5"), "S-U5", 10_000, "correctness"));
+                undoRows.put("S-U6_1k_slow_disk", annotateUndo(undoSlowDisk(
+                        server, anchor.add(2000, 30, 0), 1000, playerId, "SU6"), "S-U6", 1000, "fault_inject"));
+            } finally {
+                SyncBridge.setWalGroupForTest(0);
+            }
+            writeReport(undoRows, "phase23d2-undo-perf.md");
+            rows.putAll(undoRows);
+        }
+
         // JSON always; markdown only when SU2MC_MC_PERF_WRITE_DOCS=1 (do not clobber wave-b narrative).
         writeReport(rows, "phase23c3-wrapup-perf.md");
     }
@@ -327,6 +351,107 @@ final class McPerfBaseline {
         }
     }
 
+    /**
+     * U12 S-U1/S-U2: Real Tick undo — build via Fast Drain, then one undoTick per client waitTick.
+     */
+    static JsonObject runRealTickUndo(
+            ClientGameTestContext c, TestSingleplayerContext world, BlockPos origin, int count, String scenarioId)
+            throws Exception {
+        Path dir = Files.createTempDirectory("su2mc-mcperf-" + scenarioId + "-");
+        List<BlockPos> positions = gridChunkMajor(origin, count);
+        SyncBridge[] bridgeHolder = new SyncBridge[1];
+        UUID[] playerHolder = new UUID[1];
+        world.getServer().runOnServer(server -> {
+            try {
+                ServerWorld level = server.getOverworld();
+                SyncBridge bridge = newBridge(server, level, origin, dir);
+                preloadChunks(level, positions);
+                Method accept = SyncBridge.class.getDeclaredMethod("acceptBatch", JsonObject.class);
+                accept.setAccessible(true);
+                int batchSize = 512;
+                int batchId = 0;
+                for (int offset = 0; offset < positions.size(); ) {
+                    int end = Math.min(positions.size(), offset + batchSize);
+                    if (!(boolean) accept.invoke(bridge, syntheticBatch("rt-undo-build-" + batchId++,
+                            positions.subList(offset, end), "minecraft:white_concrete")))
+                        throw new AssertionError(scenarioId + " build acceptBatch failed");
+                    driveUntilAck(bridge, server, 8_000);
+                    clearAck(bridge);
+                    offset = end;
+                }
+                bridge.enablePerfStats();
+                bridge.resetPerfStats();
+                bridge.perfStats().markWallStart();
+                bridgeHolder[0] = bridge;
+                playerHolder[0] = server.getPlayerManager().getPlayerList().getFirst().getUuid();
+            } catch (Exception e) { throw new RuntimeException(e); }
+        });
+        SyncBridge bridge = bridgeHolder[0];
+        Method undoTick = SyncBridge.class.getDeclaredMethod("undoTick");
+        undoTick.setAccessible(true);
+        Field undoRunning = SyncBridge.class.getDeclaredField("undoRunning");
+        undoRunning.setAccessible(true);
+        Field undoRequested = SyncBridge.class.getDeclaredField("undoRequested");
+        undoRequested.setAccessible(true);
+        Field execPhase = SyncBridge.class.getDeclaredField("undoExecPhase");
+        execPhase.setAccessible(true);
+        world.getServer().runOnServer(server -> bridge.undoImport(server, playerHolder[0]));
+        int[] ticks = {0};
+        for (int i = 0; i < Math.max(5_000, count * 4); i++) {
+            world.getServer().runOnServer(server -> {
+                try {
+                    undoTick.invoke(bridge);
+                    bridge.drainPersistenceForTest(server);
+                } catch (Exception e) { throw new RuntimeException(e); }
+            });
+            c.waitTick();
+            ticks[0]++;
+            boolean[] done = {false};
+            world.getServer().runOnServer(server -> {
+                try {
+                    boolean running = (boolean) undoRunning.get(bridge) || (boolean) undoRequested.get(bridge);
+                    String phase = String.valueOf(execPhase.get(bridge));
+                    done[0] = !running && !"PREPARE_PENDING".equals(phase) && !"WORLD_REMOVE_READY".equals(phase)
+                            && !"RESULT_PENDING".equals(phase) && !"BEGIN_PENDING".equals(phase)
+                            && !"COMMIT_PENDING".equals(phase);
+                } catch (Exception e) { throw new RuntimeException(e); }
+            });
+            if (done[0]) break;
+        }
+        JsonObject[] snapHolder = {null};
+        world.getServer().runOnServer(server -> {
+            try {
+                if ((boolean) undoRunning.get(bridge) || (boolean) undoRequested.get(bridge))
+                    throw new AssertionError(scenarioId + " real-tick undo timed out; status=" + bridge.status());
+                com.su2mc.ChunkImportScheduler sched = (com.su2mc.ChunkImportScheduler) field(bridge, "chunkImports");
+                JsonObject snap = annotateUndo(bridge.perfSnapshot(), scenarioId, count, "real_tick");
+                snap.addProperty("scene", scenarioId);
+                snap.addProperty("real_tick_count", ticks[0]);
+                snap.addProperty("residual_tickets", sched.heldCount());
+                int cleared = 0;
+                @SuppressWarnings("unchecked")
+                Map<BlockPos, String> owned = (Map<BlockPos, String>) field(bridge, "owned");
+                for (BlockPos p : positions) {
+                    if (!owned.containsKey(p)) cleared++;
+                }
+                snap.addProperty("undo_blocks_cleared", cleared);
+                snapHolder[0] = snap;
+            } catch (Exception e) { throw new RuntimeException(e); }
+        });
+        JsonObject snap = snapHolder[0];
+        Path latest = findRepoRoot().resolve(".su2mc").resolve("mc-baseline-latest.json");
+        JsonObject report = Files.isRegularFile(latest)
+                ? com.google.gson.JsonParser.parseString(Files.readString(latest)).getAsJsonObject()
+                : new JsonObject();
+        report.add(scenarioId, snap);
+        Files.createDirectories(latest.getParent());
+        Files.writeString(latest, new GsonBuilder().setPrettyPrinting().create().toJson(report), StandardCharsets.UTF_8);
+        if ("1".equals(System.getenv("SU2MC_MC_PERF_WRITE_DOCS"))) {
+            writeDocs(findRepoRoot().resolve("docs").resolve("phase23d2-undo-perf.md"), report);
+        }
+        return snap;
+    }
+
     private static void writeReport(Map<String, JsonObject> rows, String docName) throws Exception {
         Path repoRoot = findRepoRoot();
         Path outDir = repoRoot.resolve(".su2mc");
@@ -470,14 +595,52 @@ final class McPerfBaseline {
         return snap;
     }
 
+    private static JsonObject annotateUndo(JsonObject snap, String id, int blocks, String mode) {
+        snap.addProperty("scenario_id", id);
+        snap.addProperty("target_blocks", blocks);
+        snap.addProperty("mode", mode);
+        snap.addProperty("wal_group", 64);
+        return snap;
+    }
+
     /** Build via production path, reset perf, then real undoImport/undoTick. */
     private static JsonObject undoScene(MinecraftServer server, BlockPos origin, int count, UUID playerId, String label)
             throws Exception {
+        return undoSceneInternal(server, origin, count, playerId, label, true, false, false);
+    }
+
+    private static JsonObject undoSceneCold(MinecraftServer server, BlockPos origin, int count, UUID playerId, String label)
+            throws Exception {
+        return undoSceneInternal(server, origin, count, playerId, label, false, false, false);
+    }
+
+    /** S-U5: player edits a subset; undo must preserve dirt and clear the rest. */
+    private static JsonObject undoPlayerEditMix(MinecraftServer server, BlockPos origin, int count, UUID playerId, String label)
+            throws Exception {
+        return undoSceneInternal(server, origin, count, playerId, label, true, true, false);
+    }
+
+    /** S-U6: delay force once during undo to exercise slow-disk parking. */
+    private static JsonObject undoSlowDisk(MinecraftServer server, BlockPos origin, int count, UUID playerId, String label)
+            throws Exception {
+        return undoSceneInternal(server, origin, count, playerId, label, true, false, true);
+    }
+
+    private static JsonObject undoSceneInternal(
+            MinecraftServer server,
+            BlockPos origin,
+            int count,
+            UUID playerId,
+            String label,
+            boolean preload,
+            boolean playerEditMix,
+            boolean slowDisk
+    ) throws Exception {
         ServerWorld level = server.getOverworld();
         Path dir = Files.createTempDirectory("su2mc-mcperf-" + label + "-");
         SyncBridge bridge = newBridge(server, level, origin, dir);
-        List<BlockPos> positions = grid(origin, count);
-        preloadChunks(level, positions);
+        List<BlockPos> positions = gridChunkMajor(origin, count);
+        if (preload) preloadChunks(level, positions);
         Method accept = SyncBridge.class.getDeclaredMethod("acceptBatch", JsonObject.class);
         accept.setAccessible(true);
         int batchSize = 512;
@@ -496,33 +659,61 @@ final class McPerfBaseline {
         if (undoBlocks.isEmpty())
             throw new AssertionError(label + " undoBlocks empty after build");
 
+        java.util.HashSet<BlockPos> edited = new java.util.HashSet<>();
+        if (playerEditMix) {
+            for (int i = 0; i < positions.size(); i += 17) {
+                BlockPos p = positions.get(i);
+                level.setBlockState(p, Blocks.DIRT.getDefaultState(), 3);
+                edited.add(p);
+            }
+        }
+
         bridge.enablePerfStats();
         bridge.resetPerfStats();
         bridge.perfStats().markWallStart();
-        bridge.undoImport(server, playerId);
-        Method undoTick = SyncBridge.class.getDeclaredMethod("undoTick");
-        undoTick.setAccessible(true);
-        Field undoRunning = SyncBridge.class.getDeclaredField("undoRunning");
-        undoRunning.setAccessible(true);
-        Field undoRequested = SyncBridge.class.getDeclaredField("undoRequested");
-        undoRequested.setAccessible(true);
-        for (int i = 0; i < 50_000; i++) {
-            undoTick.invoke(bridge);
-            if (!(boolean) undoRunning.get(bridge) && !(boolean) undoRequested.get(bridge)) break;
-            Object future = field(bridge, "importChunkFuture");
-            if (future instanceof java.util.concurrent.CompletableFuture<?> cf && !cf.isDone()) {
-                Object ticket = field(bridge, "importChunk");
-                if (ticket instanceof net.minecraft.util.math.ChunkPos chunk) level.getChunk(chunk.x, chunk.z);
-                level.getChunkManager().tick(() -> true, true);
+        if (slowDisk) com.su2mc.persistence.PersistenceIoFault.delayNextForces(1, 40L);
+        try {
+            bridge.undoImport(server, playerId);
+            Method undoTick = SyncBridge.class.getDeclaredMethod("undoTick");
+            undoTick.setAccessible(true);
+            Field undoRunning = SyncBridge.class.getDeclaredField("undoRunning");
+            undoRunning.setAccessible(true);
+            Field undoRequested = SyncBridge.class.getDeclaredField("undoRequested");
+            undoRequested.setAccessible(true);
+            Field execPhase = SyncBridge.class.getDeclaredField("undoExecPhase");
+            execPhase.setAccessible(true);
+            for (int i = 0; i < 80_000; i++) {
+                undoTick.invoke(bridge);
+                bridge.drainPersistenceForTest(server);
+                boolean running = (boolean) undoRunning.get(bridge) || (boolean) undoRequested.get(bridge);
+                String phase = String.valueOf(execPhase.get(bridge));
+                if (!running && !"PREPARE_PENDING".equals(phase) && !"WORLD_REMOVE_READY".equals(phase)
+                        && !"RESULT_PENDING".equals(phase) && !"BEGIN_PENDING".equals(phase)
+                        && !"COMMIT_PENDING".equals(phase))
+                    break;
+                Object future = field(bridge, "importChunkFuture");
+                if (future instanceof java.util.concurrent.CompletableFuture<?> cf && !cf.isDone()) {
+                    Object ticket = field(bridge, "importChunk");
+                    if (ticket instanceof net.minecraft.util.math.ChunkPos chunk) level.getChunk(chunk.x, chunk.z);
+                    level.getChunkManager().tick(() -> true, true);
+                }
             }
+            if ((boolean) undoRunning.get(bridge) || (boolean) undoRequested.get(bridge))
+                throw new AssertionError(label + " undo timed out; status=" + bridge.status());
+        } finally {
+            if (slowDisk) com.su2mc.persistence.PersistenceIoFault.clear();
         }
-        if ((boolean) undoRunning.get(bridge) || (boolean) undoRequested.get(bridge))
-            throw new AssertionError(label + " undo timed out; status=" + bridge.status());
 
         @SuppressWarnings("unchecked")
         Map<BlockPos, String> owned = (Map<BlockPos, String>) field(bridge, "owned");
         int stillOwned = 0;
+        int preservedEdits = 0;
         for (BlockPos p : positions) {
+            if (edited.contains(p)) {
+                if (level.getBlockState(p).isOf(Blocks.DIRT)) preservedEdits++;
+                else throw new AssertionError(label + " player edit not preserved at " + p);
+                continue;
+            }
             if (owned.containsKey(p)) stillOwned++;
             else if (level.isChunkLoaded(p) && !level.getBlockState(p).isAir()
                     && Registries.BLOCK.getId(level.getBlockState(p).getBlock()).toString().equals("minecraft:white_concrete"))
@@ -530,13 +721,16 @@ final class McPerfBaseline {
         }
         if (stillOwned != 0)
             throw new AssertionError(label + " expected all undo targets cleared, remaining_owned=" + stillOwned);
+        com.su2mc.ChunkImportScheduler sched = (com.su2mc.ChunkImportScheduler) field(bridge, "chunkImports");
         JsonObject snap = bridge.perfSnapshot();
         snap.addProperty("scene", label);
         snap.addProperty("target_blocks", count);
-        snap.addProperty("mode", "fast_drain");
+        snap.addProperty("mode", preload ? "fast_drain" : "fast_drain_cold");
         snap.addProperty("measured", "undo_only");
         snap.addProperty("remaining_owned", stillOwned);
-        int cleared = count - stillOwned;
+        snap.addProperty("preserved_player_edits", preservedEdits);
+        snap.addProperty("residual_tickets", sched.heldCount());
+        int cleared = count - stillOwned - edited.size();
         double wall = snap.has("wall_seconds") ? snap.get("wall_seconds").getAsDouble() : 0;
         snap.addProperty("undo_blocks_cleared", cleared);
         snap.addProperty("undo_blocks_per_second", wall > 0 ? Math.round((cleared / wall) * 1000.0) / 1000.0 : 0.0);
