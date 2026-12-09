@@ -197,7 +197,12 @@ public final class BatchRecovery {
                 return new WalGrouping(List.of(), null, "WAL row missing required fields");
             String type = row.get("type").getAsString();
             // Undo / standalone ownership events sit outside batch transaction structure.
-            if ("owned_delta".equals(type)) {
+            // U01: undo_begin/prepare/result/commit have undo_id, not batch_id — never fail grouping.
+            if ("owned_delta".equals(type)
+                    || "undo_begin".equals(type)
+                    || "undo_prepare".equals(type)
+                    || "undo_result".equals(type)
+                    || "undo_commit".equals(type)) {
                 ownershipDeltas.add(row);
                 continue;
             }
@@ -510,6 +515,33 @@ public final class BatchRecovery {
     }
 
     /**
+     * U06: undo_prepare rows that lack a later matching undo_result for the same undo_id+pos,
+     * and are not closed by a later undo_commit for that undo_id.
+     */
+    public static List<JsonObject> openUndoPrepares(List<JsonObject> rows) {
+        if (rows == null || rows.isEmpty()) return List.of();
+        Map<String, JsonObject> open = new LinkedHashMap<>();
+        for (JsonObject row : rows) {
+            if (!row.has("type")) continue;
+            String type = row.get("type").getAsString();
+            if ("undo_commit".equals(type)) {
+                if (!row.has("undo_id")) continue;
+                String undoId = row.get("undo_id").getAsString();
+                open.entrySet().removeIf(e -> e.getKey().startsWith(undoId + "|"));
+                continue;
+            }
+            if (!row.has("undo_id") || !row.has("pos") || !row.get("pos").isJsonArray()) continue;
+            String undoId = row.get("undo_id").getAsString();
+            JsonArray pos = row.getAsJsonArray("pos");
+            if (pos.size() < 3) continue;
+            String key = undoId + "|" + pos.get(0).getAsInt() + "," + pos.get(1).getAsInt() + "," + pos.get(2).getAsInt();
+            if ("undo_prepare".equals(type)) open.put(key, row);
+            else if ("undo_result".equals(type)) open.remove(key);
+        }
+        return List.copyOf(open.values());
+    }
+
+    /**
      * Last-write-wins per (type,index). Validates batch/session identity against pending when present.
      * Mutates pending op_states / before_* in place when identity matches.
      * Incomplete execution evidence is rejected — never defaulted to APPLIED.
@@ -537,9 +569,11 @@ public final class BatchRecovery {
             if (pendingSession != null && !pendingSession.equals(sessionId))
                 return new WalMerge(true, "WAL session_id mismatch", 0, 0);
             String type = row.get("type").getAsString();
-            // Phase 2.3b transaction markers / ownership deltas — identity only, no op_states merge.
+            // Phase 2.3b transaction markers / ownership deltas / undo markers — identity only.
             if ("batch_begin".equals(type) || "batch_commit".equals(type)
-                    || "batch_recovered".equals(type) || "owned_delta".equals(type)) continue;
+                    || "batch_recovered".equals(type) || "owned_delta".equals(type)
+                    || "undo_begin".equals(type) || "undo_prepare".equals(type)
+                    || "undo_result".equals(type) || "undo_commit".equals(type)) continue;
             if (!row.has("index"))
                 throw new IllegalArgumentException("WAL row missing index for type " + type);
             int index = row.get("index").getAsInt();

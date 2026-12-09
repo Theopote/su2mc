@@ -65,6 +65,21 @@ public final class PanelGameTest implements FabricClientGameTest {
     private static void saveMeta(com.su2mc.SyncBridge bridge) {
         try {
             // Lean metadata no longer embeds owned — force an owned checkpoint before writing state.
+            // U04 async undo CP may leave maintenance/pending; wait for Worker idle then force sync CP.
+            var maint=com.su2mc.SyncBridge.class.getDeclaredField("checkpointMaintenancePending");
+            maint.setAccessible(true); maint.set(bridge,false);
+            var phase=com.su2mc.SyncBridge.class.getDeclaredField("batchPersistPhase");
+            phase.setAccessible(true);
+            for(Object c:phase.getType().getEnumConstants()) if(c.toString().equals("IDLE")) phase.set(bridge,c);
+            var workerField=com.su2mc.SyncBridge.class.getDeclaredField("persistenceWorker");
+            workerField.setAccessible(true);
+            var worker=(com.su2mc.persistence.PersistenceWorker)workerField.get(bridge);
+            long deadline=System.nanoTime()+2_000_000_000L;
+            while(worker!=null && !worker.isShutdown() && !worker.isIdle() && System.nanoTime()<deadline) {
+                try { Thread.sleep(5L); } catch(InterruptedException e) { Thread.currentThread().interrupt(); break; }
+            }
+            var invalidate=com.su2mc.SyncBridge.class.getDeclaredMethod("invalidateActivePersistence");
+            invalidate.setAccessible(true); invalidate.invoke(bridge);
             var forceCp=com.su2mc.SyncBridge.class.getDeclaredMethod("maybeOwnedCheckpoint",boolean.class);
             forceCp.setAccessible(true);
             forceCp.invoke(bridge,true);
@@ -157,6 +172,12 @@ public final class PanelGameTest implements FabricClientGameTest {
                     }
                     bridge.undoImport(server,server.getPlayerManager().getPlayerList().getFirst().getUuid());
                     var undoTick=com.su2mc.SyncBridge.class.getDeclaredMethod("undoTick"); undoTick.setAccessible(true); undoTick.invoke(bridge);
+                    // U04 async checkpoint after undo — drain before further undo/WAL writes on this bridge.
+                    bridge.drainPersistenceForTest(server);
+                    for(int uDrain=0;uDrain<8 && (bridge.persistenceBlocked() || !level.getBlockState(pos).isAir());uDrain++) {
+                        undoTick.invoke(bridge);
+                        bridge.drainPersistenceForTest(server);
+                    }
                     check(level.getBlockState(pos).isAir(),"undo did not remove imported block");
                     check(level.getBlockState(edited).isOf(net.minecraft.block.Blocks.DIRT),"undo deleted player edit");
                     check(!bridge.canUndo() && bridge.paused(),"undo did not consume history and pause generation");
@@ -209,10 +230,18 @@ public final class PanelGameTest implements FabricClientGameTest {
                     // Simulate Core ACK of the prior undo notice so a new undo transaction may start.
                     noticeField.set(bridge,null);
                     Files.deleteIfExists(undoDir.resolve("su2mc-undo-notice.jsonl"));
+                    bridge.drainPersistenceForTest(server);
+                    var undoPhaseRetry=com.su2mc.SyncBridge.class.getDeclaredField("undoPersistPhase"); undoPhaseRetry.setAccessible(true);
+                    for(Object ph:undoPhaseRetry.getType().getEnumConstants()) if(ph.toString().equals("IDLE")) undoPhaseRetry.set(bridge,ph);
                     var requestedUndo=com.su2mc.SyncBridge.class.getDeclaredField("undoRequested"); requestedUndo.setAccessible(true); requestedUndo.set(bridge,true);
                     var connectedField=com.su2mc.SyncBridge.class.getDeclaredField("connected"); connectedField.setAccessible(true); connectedField.set(bridge,true);
                     var nextHeartbeat=com.su2mc.SyncBridge.class.getDeclaredField("nextHeartbeat"); nextHeartbeat.setAccessible(true); nextHeartbeat.set(bridge,Long.MAX_VALUE);
                     bridge.tick(server);
+                    bridge.drainPersistenceForTest(server);
+                    for(int uDrain=0;uDrain<8 && !level.getBlockState(undoDuringRetry).isAir();uDrain++) {
+                        undoTick.invoke(bridge);
+                        bridge.drainPersistenceForTest(server);
+                    }
                     check(level.getBlockState(undoDuringRetry).isAir(),"failed bind cleanup blocked running undo");
                     check((boolean)cleanupPending.get(bridge) && pending.get(bridge)!=null,"undo discarded failed bind cleanup");
                     stateField.set(bridge,undoState);
@@ -225,9 +254,11 @@ public final class PanelGameTest implements FabricClientGameTest {
                     check(batchAfterCleanup.get(bridge)==null,"bind cleanup resumed an old batch under the new session");
                     var recordSource=new com.google.gson.JsonObject(); recordSource.addProperty("session_id","rebuild"); recordSource.addProperty("revision",1);
                     record.invoke(bridge,pos,"minecraft:stone",recordSource);
+                    bridge.drainPersistenceForTest(server);
                     saveMeta(bridge);
                     var missingLog=undoDir.resolve("su2mc-undo.jsonl");
                     Files.delete(missingLog);
+                    bridge.drainPersistenceForTest(server);
                     saveMeta(bridge);
                     var rebuilt=Files.readAllLines(missingLog);
                     check(rebuilt.size()==2 && rebuilt.get(0).contains("rebuild:1") && rebuilt.get(1).contains("minecraft:stone"),"missing undo journal did not restore in-memory history");
@@ -1746,6 +1777,129 @@ public final class PanelGameTest implements FabricClientGameTest {
                     }
                     try(var walk=Files.walk(emptyDir)) {
                         walk.sorted(java.util.Comparator.reverseOrder()).forEach(p->{ try{Files.deleteIfExists(p);}catch(Exception ignored){} });
+                    }
+                    // U11: undo crash-safety fault injection (PREPARE-before-world, player skip, force-fail, notice, held==0).
+                    {
+                        Path u11Dir = Files.createTempDirectory("su2mc-u11-undo-");
+                        Path u11State = u11Dir.resolve("su2mc-state.json");
+                        var u11 = new com.su2mc.SyncBridge();
+                        var u11Pos = pos.add(21, 8, 21);
+                        level.setBlockState(u11Pos, net.minecraft.block.Blocks.AIR.getDefaultState(), 3);
+                        for (String name : new String[]{"server", "level", "session", "worldId", "anchor", "stateFile", "worldLoaded", "connected"}) {
+                            var f = com.su2mc.SyncBridge.class.getDeclaredField(name); f.setAccessible(true);
+                            f.set(u11, switch (name) {
+                                case "server" -> server; case "level" -> level; case "session" -> "u11";
+                                case "worldId" -> "u11-world"; case "anchor" -> pos; case "stateFile" -> u11State;
+                                case "worldLoaded", "connected" -> true; default -> false;
+                            });
+                        }
+                        var u11Cp = com.su2mc.SyncBridge.class.getDeclaredField("ownedCheckpoint"); u11Cp.setAccessible(true);
+                        u11Cp.set(u11, new com.su2mc.OwnedCheckpoint(u11State));
+                        var u11Owned = com.su2mc.SyncBridge.class.getDeclaredField("owned"); u11Owned.setAccessible(true);
+                        @SuppressWarnings("unchecked")
+                        var u11OwnedMap = (java.util.Map<net.minecraft.util.math.BlockPos, String>) u11Owned.get(u11);
+                        var place = new com.google.gson.JsonObject();
+                        var placeXyz = new com.google.gson.JsonArray(); placeXyz.add(u11Pos.getX()); placeXyz.add(u11Pos.getY()); placeXyz.add(u11Pos.getZ());
+                        place.add("pos", placeXyz); place.addProperty("op", "set"); place.addProperty("block", "minecraft:stone");
+                        check(applyOp(u11, level, place), "U11 placement failed");
+                        var u11Edited = u11Pos.add(1, 0, 0);
+                        level.setBlockState(u11Edited, net.minecraft.block.Blocks.AIR.getDefaultState(), 3);
+                        placeXyz.set(0, new com.google.gson.JsonPrimitive(u11Edited.getX()));
+                        check(applyOp(u11, level, place), "U11 second placement failed");
+                        level.setBlockState(u11Edited, net.minecraft.block.Blocks.DIRT.getDefaultState(), 3);
+                        placeXyz.set(0, new com.google.gson.JsonPrimitive(u11Pos.getX()));
+                        // Player-modified skip: dirt at edited must survive undo.
+                        u11.undoImport(server, server.getPlayerManager().getPlayerList().getFirst().getUuid());
+                        var u11UndoTick = com.su2mc.SyncBridge.class.getDeclaredMethod("undoTick"); u11UndoTick.setAccessible(true);
+                        u11UndoTick.invoke(u11);
+                        u11.drainPersistenceForTest(server);
+                        check(level.getBlockState(u11Pos).isAir(), "U11 undo did not remove owned stone");
+                        check(level.getBlockState(u11Edited).isOf(net.minecraft.block.Blocks.DIRT), "U11 undo deleted player-modified block");
+                        Path u11Wal = u11Dir.resolve("su2mc-batch.jsonl");
+                        check(Files.isRegularFile(u11Wal) && Files.readString(u11Wal).contains("\"undo_prepare\""),
+                                "U11 PREPARE not durable in batch WAL");
+                        check(Files.readString(u11Wal).contains("\"undo_result\""), "U11 RESULT missing from WAL");
+                        // PREPARE-before-world: inject prepare-only row, crash-resume must not leave owned claim on air.
+                        var resumePos = u11Pos.add(2, 0, 0);
+                        level.setBlockState(resumePos, net.minecraft.block.Blocks.STONE.getDefaultState(), 3);
+                        u11OwnedMap.put(resumePos, "minecraft:stone");
+                        String prepareOnly = "{\"type\":\"undo_begin\",\"undo_id\":\"u11-resume\",\"group_id\":\"g1\",\"session_id\":\"u11\",\"lsn\":9001}\n"
+                                + "{\"type\":\"undo_prepare\",\"undo_id\":\"u11-resume\",\"group_id\":\"g1\",\"pos\":["
+                                + resumePos.getX() + "," + resumePos.getY() + "," + resumePos.getZ()
+                                + "],\"expected\":\"minecraft:stone\",\"lsn\":9002}\n";
+                        Files.writeString(u11Wal, prepareOnly);
+                        var resume = com.su2mc.SyncBridge.class.getDeclaredMethod("resumeIncompleteUndoFromWal");
+                        resume.setAccessible(true);
+                        var noticeFieldU11 = com.su2mc.SyncBridge.class.getDeclaredField("undoNotice"); noticeFieldU11.setAccessible(true);
+                        noticeFieldU11.set(u11, null);
+                        var nextLsn = com.su2mc.SyncBridge.class.getDeclaredField("nextWalLsn"); nextLsn.setAccessible(true);
+                        nextLsn.set(u11, 9003L);
+                        resume.invoke(u11);
+                        u11.drainPersistenceForTest(server);
+                        check(level.getBlockState(resumePos).isAir(), "U11 resume did not remove PREPARE target");
+                        check(!u11OwnedMap.containsKey(resumePos), "U11 resume left owned claim");
+                        check(Files.readString(u11Wal).contains("\"undo_result\""), "U11 resume did not append RESULT");
+                        // Force-fail-only: PREPARE force fault parks without mutating world.
+                        var forcePos = u11Pos.add(3, 0, 0);
+                        level.setBlockState(forcePos, net.minecraft.block.Blocks.STONE.getDefaultState(), 3);
+                        u11OwnedMap.put(forcePos, "minecraft:stone");
+                        var recordU11 = com.su2mc.SyncBridge.class.getDeclaredMethod("recordUndo",
+                                net.minecraft.util.math.BlockPos.class, String.class, com.google.gson.JsonObject.class);
+                        recordU11.setAccessible(true);
+                        recordU11.invoke(u11, forcePos, "minecraft:stone", null);
+                        noticeFieldU11.set(u11, null);
+                        Files.deleteIfExists(u11Dir.resolve("su2mc-undo-notice.jsonl"));
+                        var phaseField = com.su2mc.SyncBridge.class.getDeclaredField("undoPersistPhase"); phaseField.setAccessible(true);
+                        for (Object u11Phase : phaseField.getType().getEnumConstants())
+                            if (u11Phase.toString().equals("IDLE")) phaseField.set(u11, u11Phase);
+                        var requested = com.su2mc.SyncBridge.class.getDeclaredField("undoRequested"); requested.setAccessible(true);
+                        requested.set(u11, true);
+                        com.su2mc.persistence.PersistenceIoFault.failNextForces(8);
+                        try {
+                            u11UndoTick.invoke(u11);
+                        } finally {
+                            com.su2mc.persistence.PersistenceIoFault.clear();
+                        }
+                        check(level.getBlockState(forcePos).isOf(net.minecraft.block.Blocks.STONE),
+                                "U11 force-fail mutated world before durable PREPARE");
+                        check(u11.persistenceBlocked() || u11.status().contains("PREPARE") || u11.status().contains("BEGIN"),
+                                "U11 force-fail did not park undo persist");
+                        // Notice retry: READY_TO_SEND notice survives lost Core ACK (identity unchanged).
+                        var noticeRetry = new com.google.gson.JsonObject();
+                        noticeRetry.addProperty("undo_id", "u11-notice");
+                        noticeRetry.addProperty("epoch", 1);
+                        var u11NoticePos = new com.google.gson.JsonArray();
+                        u11NoticePos.add(com.google.gson.JsonParser.parseString("[" + u11Pos.getX() + "," + u11Pos.getY() + "," + u11Pos.getZ() + "]"));
+                        noticeRetry.add("positions", u11NoticePos);
+                        noticeFieldU11.set(u11, noticeRetry);
+                        for (Object u11Phase : phaseField.getType().getEnumConstants())
+                            if (u11Phase.toString().equals("READY_TO_SEND")) phaseField.set(u11, u11Phase);
+                        var beforeId = ((com.google.gson.JsonObject) noticeFieldU11.get(u11)).get("undo_id").getAsString();
+                        // Simulate another tick without Core ACK — identity must stay.
+                        u11UndoTick.invoke(u11);
+                        check(noticeFieldU11.get(u11) != null
+                                        && beforeId.equals(((com.google.gson.JsonObject) noticeFieldU11.get(u11)).get("undo_id").getAsString()),
+                                "U11 notice retry changed undo_id without Core ACK");
+                        // Exit mid-undo: stop releases tickets (held == 0).
+                        var u11SchedField = com.su2mc.SyncBridge.class.getDeclaredField("chunkImports"); u11SchedField.setAccessible(true);
+                        var u11Sched = (com.su2mc.ChunkImportScheduler) u11SchedField.get(u11);
+                        u11Sched.bindLevel(level);
+                        // Use a distant unloaded chunk so ensure/syncWindow must take a ticket.
+                        var midChunk = new net.minecraft.util.math.ChunkPos((forcePos.getX() >> 4) + 256, (forcePos.getZ() >> 4) + 256);
+                        u11Sched.syncWindow(midChunk, java.util.List.of(midChunk), java.util.List.of());
+                        if (u11Sched.heldCount() == 0) u11Sched.ensure(midChunk, true);
+                        check(u11Sched.heldCount() > 0, "U11 mid-undo ticket setup failed");
+                        u11.stop(server);
+                        check(u11Sched.heldCount() == 0, "U11 exit mid-undo left held tickets");
+                        level.setBlockState(u11Pos, net.minecraft.block.Blocks.AIR.getDefaultState(), 3);
+                        level.setBlockState(u11Edited, net.minecraft.block.Blocks.AIR.getDefaultState(), 3);
+                        level.setBlockState(resumePos, net.minecraft.block.Blocks.AIR.getDefaultState(), 3);
+                        level.setBlockState(forcePos, net.minecraft.block.Blocks.AIR.getDefaultState(), 3);
+                        try (var walk = Files.walk(u11Dir)) {
+                            walk.sorted(java.util.Comparator.reverseOrder()).forEach(p -> {
+                                try { Files.deleteIfExists(p); } catch (Exception ignored) {}
+                            });
+                        }
                     }
                     // Bind-after-recovery: completed recover + offline bind must not NPE on null pending.
                     var bindBridge=new com.su2mc.SyncBridge();

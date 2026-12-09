@@ -52,8 +52,9 @@ final class McPerfBaseline {
             rows.put("S2_10k_loaded", drainScene(server, anchor.withY(anchor.getY() + 2), 10_000, "S2", false, true, true));
             rows.put("S5_material_replace", materialReplace(server, anchor.withY(anchor.getY() + 4), 1000));
             rows.put("S6_undo_subset", undoScene(server, anchor.withY(anchor.getY() + 6), 512, playerId, "S6"));
-            // Cold nearby: no preload; force-load via driveUntilAck so chunk_wait_ticks > 0.
-            rows.put("S4_nearby_unloaded", drainScene(server, anchor.add(48, 2, 48), 64, "S4n", false, true, false));
+            // Cold nearby row-major thrash (K05 stress); primary A/B/D use chunk-major.
+            rows.put("S4_nearby_unloaded", drainSceneWithScheduler(
+                    server, anchor.add(48, 2, 48), 64, "S4n", false, true, false, -1, -1, false));
             // E12: WAL group size contrast (Fast Drain 1k; production default remains 64).
             int y = anchor.getY() + 16;
             for (int group : new int[]{32, 64, 128, 256}) {
@@ -84,6 +85,7 @@ final class McPerfBaseline {
                     a.addProperty("max_tickets", maxTickets);
                     a.addProperty("prefetch", prefetch);
                     a.addProperty("cold", true);
+                    a.addProperty("layout", "chunk_major");
                     rows.put("J08_A_prefetch_" + prefetch, a);
                     ax++;
                 }
@@ -103,6 +105,7 @@ final class McPerfBaseline {
                     b.addProperty("max_tickets", 3);
                     b.addProperty("prefetch", 2);
                     b.addProperty("cold", true);
+                    b.addProperty("layout", "chunk_major");
                     rows.put("J09_B_fastdrain_group_" + group, b);
                     bx++;
                 } finally {
@@ -121,6 +124,7 @@ final class McPerfBaseline {
                 d.addProperty("max_tickets", 3);
                 d.addProperty("prefetch", 2);
                 d.addProperty("cold", true);
+                d.addProperty("layout", "chunk_major");
                 rows.put("J10_D_100k", d);
             } finally {
                 SyncBridge.setWalGroupForTest(0);
@@ -158,7 +162,8 @@ final class McPerfBaseline {
             boolean preload, int maxTickets, int prefetch)
             throws Exception {
         Path dir = Files.createTempDirectory("su2mc-mcperf-RT-");
-        List<BlockPos> positions = grid(origin, count);
+        // K05: Real Tick primary layout matches Core chunk-major production order.
+        List<BlockPos> positions = gridChunkMajor(origin, count);
         SyncBridge[] bridgeHolder = new SyncBridge[1];
         ServerWorld[] levelHolder = new ServerWorld[1];
         world.getServer().runOnServer(server -> {
@@ -220,8 +225,10 @@ final class McPerfBaseline {
                             + " persistenceBlocked=" + persistBlockedField.get(bridge)
                             + " reason=" + bridge.persistenceBlockReason());
                 world.getServer().runOnServer(s -> {
-                    try { applyTick.invoke(bridge); }
-                    catch (Exception e) { throw new RuntimeException(e); }
+                    try {
+                        bridge.notePerfTick(); // K04: advance wait-tick seq without full SyncBridge.tick()
+                        applyTick.invoke(bridge);
+                    } catch (Exception e) { throw new RuntimeException(e); }
                 });
                 c.waitTick();
                 realTicks[0]++;
@@ -351,13 +358,20 @@ final class McPerfBaseline {
 
     private static JsonObject drainScene(MinecraftServer server, BlockPos origin, int count, String label,
                                         boolean distant, boolean cleanup, boolean preload) throws Exception {
-        return drainSceneWithScheduler(server, origin, count, label, distant, cleanup, preload, -1, -1);
+        return drainSceneWithScheduler(server, origin, count, label, distant, cleanup, preload, -1, -1, false);
     }
 
     private static JsonObject drainSceneWithScheduler(
             MinecraftServer server, BlockPos origin, int count, String label,
             boolean distant, boolean cleanup, boolean preload,
             int maxTickets, int prefetch) throws Exception {
+        return drainSceneWithScheduler(server, origin, count, label, distant, cleanup, preload, maxTickets, prefetch, true);
+    }
+
+    private static JsonObject drainSceneWithScheduler(
+            MinecraftServer server, BlockPos origin, int count, String label,
+            boolean distant, boolean cleanup, boolean preload,
+            int maxTickets, int prefetch, boolean chunkMajor) throws Exception {
         ServerWorld level = server.getOverworld();
         Path dir = Files.createTempDirectory("su2mc-mcperf-" + label + "-");
         SyncBridge bridge = newBridge(server, level, origin, dir);
@@ -368,7 +382,7 @@ final class McPerfBaseline {
         bridge.resetPerfStats();
         bridge.perfStats().markWallStart();
 
-        List<BlockPos> positions = grid(origin, count);
+        List<BlockPos> positions = chunkMajor ? gridChunkMajor(origin, count) : grid(origin, count);
         if (preload) preloadChunks(level, positions);
         int batchSize = 512;
         int batchId = 0;
@@ -388,6 +402,7 @@ final class McPerfBaseline {
         snap.addProperty("target_blocks", count);
         snap.addProperty("distant", distant);
         snap.addProperty("preloaded", preload);
+        snap.addProperty("chunk_major", chunkMajor);
         snap.addProperty("mode", "fast_drain");
         if (maxTickets > 0) {
             snap.addProperty("max_tickets", maxTickets);
@@ -590,6 +605,7 @@ final class McPerfBaseline {
         return bridge;
     }
 
+    /** Row-major square — chunk thrash stress (K05). */
     private static List<BlockPos> grid(BlockPos origin, int count) {
         List<BlockPos> out = new ArrayList<>(count);
         int side = (int) Math.ceil(Math.sqrt(count));
@@ -600,6 +616,38 @@ final class McPerfBaseline {
                     origin.getX() - half + (i % side),
                     y,
                     origin.getZ() - half + (i / side)));
+        }
+        return out;
+    }
+
+    /**
+     * K05 chunk-major: finish one 16×16 chunk before the next (matches Core production order).
+     * Chunks traverse in serpentine chunk-XZ; within each chunk, local x then z.
+     */
+    private static List<BlockPos> gridChunkMajor(BlockPos origin, int count) {
+        List<BlockPos> out = new ArrayList<>(count);
+        int y = origin.getY();
+        int placed = 0;
+        int chunkX = net.minecraft.util.math.ChunkSectionPos.getSectionCoord(origin.getX());
+        int chunkZ = net.minecraft.util.math.ChunkSectionPos.getSectionCoord(origin.getZ());
+        int ring = 0;
+        while (placed < count) {
+            // Expand in +X then +Z strips of chunks.
+            for (int cz = chunkZ; cz <= chunkZ + ring && placed < count; cz++) {
+                for (int cx = chunkX; cx <= chunkX + ring && placed < count; cx++) {
+                    if (ring > 0 && cx < chunkX + ring && cz < chunkZ + ring) continue; // only new outer L
+                    int baseX = cx << 4;
+                    int baseZ = cz << 4;
+                    for (int lz = 0; lz < 16 && placed < count; lz++) {
+                        for (int lx = 0; lx < 16 && placed < count; lx++) {
+                            out.add(new BlockPos(baseX + lx, y, baseZ + lz));
+                            placed++;
+                        }
+                    }
+                }
+            }
+            ring++;
+            if (ring > 4096) break;
         }
         return out;
     }
@@ -661,6 +709,7 @@ final class McPerfBaseline {
             Object batchObj = batchField.get(bridge);
             if (batchObj == null)
                 throw new AssertionError("batch cleared without ack; status=" + bridge.status());
+            bridge.notePerfTick(); // K04
             applyTick.invoke(bridge);
             // D11: pump Worker callbacks queued via server.execute so async PREPARE/RESULT/COMMIT can finish.
             bridge.drainPersistenceForTest(server);

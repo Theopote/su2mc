@@ -1,3 +1,3 @@
 """SU2MC local bridge."""
 
-__version__ = "0.10.14"
+__version__ = "0.10.16"

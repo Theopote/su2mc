@@ -109,61 +109,112 @@ public final class SyncBridge {
         undoRequested=true; undoStatus=status="正在准备撤销，生成已暂停";
     }
 
+    /** U01–U03: undo work queue (group PREPARE-before-AIR). */
+    private final ArrayDeque<Map.Entry<BlockPos, String>> undoWorkQueue = new ArrayDeque<>();
+    private String undoGroupId;
+
     private void undoTick() {
         if(undoRequested) {
             if(busy) return;
             undoRequested=false;
             if(undoNotice!=null) { undoStatus=status="请等待上一份撤销确认后再继续"; return; }
             if(batch!=null || ack!=null || pendingCount>0) { undoStatus=status="有新的生成任务，请完成后再撤销"; return; }
-            undoIterator=undoBlocks.entrySet().iterator(); undoCurrent=null; undoRunning=true; undoRemoved=undoPreserved=0;
+            undoWorkQueue.clear();
+            undoWorkQueue.addAll(undoBlocks.entrySet());
+            undoIterator=null; undoCurrent=null; undoRunning=true; undoRemoved=undoPreserved=0;
+            undoGroupId = UUID.randomUUID().toString();
+            ensureUndoNoticeTransaction();
+            // U01 BEGIN — durable identity before any world mutate.
+            try {
+                JsonObject begin = new JsonObject();
+                begin.addProperty("type", "undo_begin");
+                begin.addProperty("undo_id", undoNotice.get("undo_id").getAsString());
+                begin.addProperty("group_id", undoGroupId);
+                begin.addProperty("session_id", session != null ? session : "");
+                appendBatchWalGroup(List.of(begin), false, true);
+            } catch (IOException e) {
+                undoRunning = false; undoWorkQueue.clear();
+                blockPersistence(PersistenceBlockReason.UNDO_LOG, "撤销 BEGIN 落盘失败：" + concise(e));
+                undoStatus = status = "撤销 BEGIN 落盘失败：" + concise(e);
+                return;
+            }
         }
         if(!undoRunning) return;
         long undoTickStarted=System.nanoTime();
         long deadline=undoTickStarted+2_000_000L; int processed=0;
-        while((undoCurrent!=null || undoIterator.hasNext()) && processed++<256 && System.nanoTime()<deadline) {
-            if(undoCurrent==null) undoCurrent=undoIterator.next();
-            var entry=undoCurrent; var p=entry.getKey();
-            if(!ensureImportChunk(p)) {
-                if(chunkLoadFailed) { undoRunning=false; undoIterator=null; undoCurrent=null; undoStatus=status="撤销区块加载失败，可重试"; }
+        while (!undoWorkQueue.isEmpty() && processed < 256 && System.nanoTime() < deadline) {
+            // Collect one WAL group of loaded targets (PREPARE before AIR).
+            List<Map.Entry<BlockPos, String>> group = new ArrayList<>();
+            while (!undoWorkQueue.isEmpty() && group.size() < walGroupSize && System.nanoTime() < deadline) {
+                Map.Entry<BlockPos, String> entry = undoWorkQueue.peek();
+                BlockPos p = entry.getKey();
+                if (!ensureImportChunk(p)) {
+                    if (chunkLoadFailed) {
+                        undoRunning = false; undoWorkQueue.clear();
+                        undoStatus = status = "撤销区块加载失败，可重试";
+                    }
+                    break;
+                }
+                group.add(undoWorkQueue.poll());
+            }
+            if (group.isEmpty()) break;
+            processed += group.size();
+            try {
+                persistUndoPrepareGroup(group);
+            } catch (IOException e) {
+                // World untouched for this group — requeue and pause.
+                for (int i = group.size() - 1; i >= 0; i--) undoWorkQueue.addFirst(group.get(i));
+                undoRunning = false;
+                blockPersistence(PersistenceBlockReason.UNDO_LOG, "撤销 PREPARE 落盘失败：" + concise(e));
+                undoStatus = status = "撤销 PREPARE 落盘失败：" + concise(e);
                 break;
             }
-            boolean removedOwned=false;
-            // Only delete while SU2MC still owns the cell and the world matches the
-            // last written undo expectation. Released/unowned history must not erase
-            // a player's later identical block.
-            if(canModifyOwnedBlock(p, entry.getValue())) {
-                // Identity only before the first delete — never persist empty positions.
-                ensureUndoNoticeTransaction();
-                if(!level.setBlockState(p,Blocks.AIR.getDefaultState(),3)) { undoRunning=false; undoIterator=null; undoStatus=status="方块移除失败，请重试撤销"; break; }
-                owned.remove(p); undoRemoved++;
-                perf.addBlocksApplied(1);
-                removedOwned=true;
-                undoNotice.getAsJsonArray("positions").add(xyz(p));
-                undoNoticeDirty++;
-                JsonObject delta=new JsonObject();
-                delta.addProperty("type","owned_delta");
-                delta.addProperty("cause","undo");
-                delta.addProperty("owned_remove",true);
-                delta.add("pos",xyz(p));
-                pendingUndoOwnedWal.add(delta);
-            } else undoPreserved++;
-            JsonObject removed=new JsonObject(); removed.add("remove",xyz(p)); undoLogPending.add(removed);
-            if(removedOwned) removed.addProperty("owned_removed",true);
-            undoIterator.remove(); undoCurrent=null;
-            // Grouped notice flush — reuse wal group cadence, not per-block full rewrite.
+            List<JsonObject> resultRows = new ArrayList<>();
+            for (Map.Entry<BlockPos, String> entry : group) {
+                BlockPos p = entry.getKey();
+                String expected = entry.getValue();
+                boolean removedOwned;
+                try {
+                    // U03: re-check after durable PREPARE — player edits must not be deleted.
+                    removedOwned = applyUndoPreparedTarget(p, expected);
+                } catch (IllegalStateException e) {
+                    undoRunning = false; undoWorkQueue.clear();
+                    undoStatus = status = e.getMessage();
+                    break;
+                }
+                JsonObject result = new JsonObject();
+                result.addProperty("type", "undo_result");
+                result.addProperty("undo_id", undoNotice.get("undo_id").getAsString());
+                result.addProperty("group_id", undoGroupId);
+                result.add("pos", xyz(p));
+                result.addProperty("state", removedOwned ? "REMOVED" : "SKIPPED");
+                resultRows.add(result);
+            }
+            if (!resultRows.isEmpty()) {
+                try {
+                    appendBatchWalGroup(resultRows, true, true);
+                } catch (IOException e) {
+                    // World may already be mutated — keep deltas queued for retry.
+                    undoRunning = false; undoWorkQueue.clear();
+                    undoOwnedWalBlocked = !pendingUndoOwnedWal.isEmpty();
+                    undoPersistPhase = UndoPersistPhase.OWNED_WAL_PENDING;
+                    blockPersistence(PersistenceBlockReason.UNDO_LOG, "撤销 RESULT 落盘失败：" + concise(e));
+                    undoStatus = status = "撤销 RESULT 落盘失败：" + concise(e);
+                    break;
+                }
+            }
             if (undoNoticeDirty >= walGroupSize) {
                 try { persistUndoNoticeDelta(); }
-                catch(IOException e) {
-                    undoRunning=false; undoIterator=null; undoCurrent=null;
-                    undoStatus=status="撤销记录保存失败："+concise(e);
+                catch (IOException e) {
+                    undoRunning = false; undoWorkQueue.clear();
+                    undoStatus = status = "撤销记录保存失败：" + concise(e);
                     break;
                 }
             }
         }
         undoCount=undoBlocks.size(); ownedCount=owned.size();
-        if (undoIterator != null && undoRunning && undoCurrent == null && !undoIterator.hasNext()) {
+        if (undoRunning && undoWorkQueue.isEmpty()) {
             undoRunning = false;
-            undoIterator = null;
             undoStatus = status = "撤销完成：移除 " + undoRemoved + "，保留已变更 " + undoPreserved + "；生成保持暂停";
         }
         if(!undoRunning) releaseImportChunk();
@@ -181,7 +232,7 @@ public final class SyncBridge {
                     throw new IOException(status != null ? status : "undo owned_delta flush failed");
                 if (undoNoticeDirty >= walGroupSize) persistUndoNoticeDelta();
             } catch (IOException e) {
-                undoRunning = false; undoIterator = null; undoCurrent = null;
+                undoRunning = false; undoWorkQueue.clear();
                 undoOwnedWalBlocked = !pendingUndoOwnedWal.isEmpty();
                 undoPersistPhase = UndoPersistPhase.OWNED_WAL_PENDING;
                 blockPersistence(PersistenceBlockReason.UNDO_LOG, status);
@@ -192,6 +243,135 @@ public final class SyncBridge {
             }
         }
         perf.recordNanos(McPerfStats.UNDO_TICK, System.nanoTime() - undoTickStarted);
+    }
+
+    /** U02: durable PREPARE for a group before any AIR mutate. */
+    private void persistUndoPrepareGroup(List<Map.Entry<BlockPos, String>> group) throws IOException {
+        if (group == null || group.isEmpty()) return;
+        ensureUndoNoticeTransaction();
+        List<JsonObject> rows = new ArrayList<>(group.size());
+        for (Map.Entry<BlockPos, String> entry : group) {
+            JsonObject row = new JsonObject();
+            row.addProperty("type", "undo_prepare");
+            row.addProperty("undo_id", undoNotice.get("undo_id").getAsString());
+            row.addProperty("group_id", undoGroupId != null ? undoGroupId : "");
+            row.add("pos", xyz(entry.getKey()));
+            row.addProperty("expected", entry.getValue());
+            rows.add(row);
+        }
+        appendBatchWalGroup(rows, false, true);
+    }
+
+    /**
+     * U03/U06: apply one prepared undo target after durable PREPARE.
+     * Rechecks ownership/block; crash-after-AIR (owned + air) completes as REMOVED without blind delete.
+     * @return true when ownership was removed
+     */
+    private boolean applyUndoPreparedTarget(BlockPos p, String expected) {
+        boolean removedOwned = false;
+        if (canModifyOwnedBlock(p, expected)) {
+            if (!level.setBlockState(p, Blocks.AIR.getDefaultState(), 3))
+                throw new IllegalStateException("方块移除失败，请重试撤销");
+            owned.remove(p);
+            undoRemoved++;
+            perf.addBlocksApplied(1);
+            removedOwned = true;
+        } else if (expected != null && expected.equals(owned.get(p)) && level.getBlockState(p).isAir()) {
+            // Interrupted after AIR, before RESULT — finish ownership clear from world truth.
+            owned.remove(p);
+            undoRemoved++;
+            removedOwned = true;
+        } else {
+            undoPreserved++;
+        }
+        if (removedOwned) {
+            if (undoNotice != null) {
+                undoNotice.getAsJsonArray("positions").add(xyz(p));
+                undoNoticeDirty++;
+            }
+            JsonObject delta = new JsonObject();
+            delta.addProperty("type", "owned_delta");
+            delta.addProperty("cause", "undo");
+            delta.addProperty("owned_remove", true);
+            delta.add("pos", xyz(p));
+            pendingUndoOwnedWal.add(delta);
+        }
+        JsonObject removed = new JsonObject();
+        removed.add("remove", xyz(p));
+        if (removedOwned) removed.addProperty("owned_removed", true);
+        undoLogPending.add(removed);
+        undoBlocks.remove(p);
+        return removedOwned;
+    }
+
+    /** U06: resume PREPARE-without-RESULT rows from batch WAL using live world state. */
+    private void resumeIncompleteUndoFromWal() throws IOException {
+        Path journal = batchWalFile();
+        if (!Files.isRegularFile(journal)) return;
+        List<String> lines = Files.readAllLines(journal, StandardCharsets.UTF_8);
+        List<JsonObject> rows;
+        try {
+            rows = BatchRecovery.parseWalLines(lines, ownedCheckpointLsn);
+        } catch (IllegalArgumentException e) {
+            blockWalRecovery("批次 WAL 损坏，原文件已保留：" + concise(e));
+            throw new IOException(status, e);
+        }
+        List<JsonObject> open = BatchRecovery.openUndoPrepares(rows);
+        if (open.isEmpty()) return;
+        String resumeUndoId = open.get(0).has("undo_id") ? open.get(0).get("undo_id").getAsString() : null;
+        if (resumeUndoId != null) {
+            if (undoNotice == null) {
+                ensureUndoNoticeTransaction();
+                undoNotice.addProperty("undo_id", resumeUndoId);
+            } else if (!resumeUndoId.equals(undoNotice.get("undo_id").getAsString())) {
+                // Prefer durable WAL identity for the open group.
+                undoNotice.addProperty("undo_id", resumeUndoId);
+            }
+            if (open.get(0).has("group_id"))
+                undoGroupId = open.get(0).get("group_id").getAsString();
+        } else {
+            ensureUndoNoticeTransaction();
+        }
+        List<JsonObject> resultRows = new ArrayList<>(open.size());
+        for (JsonObject prep : open) {
+            if (!prep.has("pos") || !prep.has("expected")) continue;
+            BlockPos p = pos(prep.getAsJsonArray("pos"));
+            String expected = prep.get("expected").getAsString();
+            if (!ensureImportChunk(p)) {
+                if (chunkLoadFailed) {
+                    blockPersistence(PersistenceBlockReason.CHUNK_LOAD, "撤销恢复区块加载失败，可重试");
+                    return;
+                }
+                continue;
+            }
+            boolean removedOwned;
+            try {
+                removedOwned = applyUndoPreparedTarget(p, expected);
+            } catch (IllegalStateException e) {
+                blockPersistence(PersistenceBlockReason.OTHER, e.getMessage());
+                undoStatus = status = e.getMessage();
+                return;
+            }
+            JsonObject result = new JsonObject();
+            result.addProperty("type", "undo_result");
+            result.addProperty("undo_id", undoNotice.get("undo_id").getAsString());
+            if (undoGroupId != null) result.addProperty("group_id", undoGroupId);
+            result.add("pos", xyz(p));
+            result.addProperty("state", removedOwned ? "REMOVED" : "SKIPPED");
+            resultRows.add(result);
+        }
+        releaseImportChunk();
+        if (!resultRows.isEmpty())
+            appendBatchWalGroup(resultRows, true, true);
+        undoCount = undoBlocks.size();
+        ownedCount = owned.size();
+        // Drive OWNED_WAL → NOTICE → COMMIT so Core notice stays idempotent after resume.
+        if (undoPersistPhase == UndoPersistPhase.IDLE
+                && (undoNotice != null || !pendingUndoOwnedWal.isEmpty() || !undoLogPending.isEmpty() || undoNoticeDirty > 0))
+            undoPersistPhase = UndoPersistPhase.OWNED_WAL_PENDING;
+        if (undoPersistPhase != UndoPersistPhase.IDLE && undoPersistPhase != UndoPersistPhase.READY_TO_SEND)
+            advanceUndoPersist();
+        undoStatus = status = "撤销恢复完成：移除 " + undoRemoved + "，保留已变更 " + undoPreserved;
     }
 
     /**
@@ -217,7 +397,24 @@ public final class SyncBridge {
                                 && !undoNotice.getAsJsonArray("positions").isEmpty()
                                 && undoNoticePersistedCount != undoNotice.getAsJsonArray("positions").size()))
                             persistUndoNoticeDelta();
-                        maybeOwnedCheckpoint(true);
+                        // U01: COMMIT after durable notice intent — crash recovery treats NOTICE as closed.
+                        if (undoNotice != null && undoNotice.has("undo_id")) {
+                            JsonObject commit = new JsonObject();
+                            commit.addProperty("type", "undo_commit");
+                            commit.addProperty("undo_id", undoNotice.get("undo_id").getAsString());
+                            if (undoGroupId != null) commit.addProperty("group_id", undoGroupId);
+                            appendBatchWalGroup(List.of(commit), false, true);
+                        }
+                        // U04/U10: async checkpoint — notice durability already done; CP submit failure is maintenance.
+                        try {
+                            writeOwnedCheckpoint();
+                        } catch (IOException cpErr) {
+                            checkpointMaintenancePending = true;
+                            checkpointMaintenanceError = concise(cpErr);
+                            checkpointRetryFailures++;
+                            nextCheckpointRetryAt = System.currentTimeMillis() + checkpointRetryBackoffMs();
+                            blockPersistence(PersistenceBlockReason.CHECKPOINT, "撤销后检查点提交失败：" + concise(cpErr));
+                        }
                         writeState(pendingBatch);
                         undoPersistPhase = UndoPersistPhase.READY_TO_SEND;
                         undoOwnedWalBlocked = false;
@@ -541,9 +738,28 @@ public final class SyncBridge {
         if (newWaiting) waitingChunkOps.merge(c, 1, Integer::sum);
         if (newPrepared) preparedChunkOps.merge(c, 1, Integer::sum);
         if ((oldWaiting || oldPrepared) && !newWaiting && !newPrepared && !chunkHasRemainingOps(c)) {
-            // Chunk drained — refresh window so focus can release and admit next prefetch.
-            maybeSyncImportWindow(windowSyncedFocus != null ? windowSyncedFocus : c, true);
+            // K03: advance focus after drain — but not mid WORLD_APPLY (G09 fixed PREPARED focus).
+            if (batchPersistPhase == BatchPersistPhase.WORLD_APPLY_READY
+                    || batchPersistPhase == BatchPersistPhase.RESULT_PENDING
+                    || batchPersistPhase == BatchPersistPhase.PREPARE_PENDING) {
+                return;
+            }
+            ChunkPos nextFocus = nextRemainingChunkFocus();
+            if (nextFocus == null) {
+                releaseImportChunk();
+                clearBatchChunkIndex();
+            } else {
+                maybeSyncImportWindow(nextFocus, true);
+            }
         }
+    }
+
+    /** First batch chunk that still has WAITING/PREPARED ops, or null if none. */
+    private ChunkPos nextRemainingChunkFocus() {
+        for (ChunkPos c : batchChunkOrder) {
+            if (chunkHasRemainingOps(c)) return c;
+        }
+        return null;
     }
 
     private static void decChunkCount(Map<ChunkPos, Integer> map, ChunkPos c) {
@@ -564,6 +780,16 @@ public final class SyncBridge {
 
     private void syncImportWindow(ChunkPos focusChunk) {
         bindChunkScheduler();
+        // K03: if caller still passes a drained focus, promote to the next remaining chunk.
+        if (focusChunk != null && !chunkHasRemainingOps(focusChunk)) {
+            ChunkPos promoted = nextRemainingChunkFocus();
+            if (promoted == null) {
+                releaseImportChunk();
+                windowSyncedFocus = null;
+                return;
+            }
+            focusChunk = promoted;
+        }
         List<ChunkPos> protectedChunks = new ArrayList<>();
         if (focusChunk != null) protectedChunks.add(focusChunk);
         // Prior chunks that still have work must not be evicted while focus advances.
@@ -576,13 +802,15 @@ public final class SyncBridge {
                 protectedChunks.add(c);
         }
         List<ChunkPos> ahead = new ArrayList<>();
-        boolean pastFocus = focusChunk == null;
+        // If focus has no remaining ops (should be rare after promote), treat as already past.
+        boolean pastFocus = focusChunk == null || !chunkHasRemainingOps(focusChunk);
         for (ChunkPos c : batchChunkOrder) {
             if (!chunkHasRemainingOps(c)) continue;
             if (!pastFocus) {
                 if (c.equals(focusChunk)) pastFocus = true;
                 continue;
             }
+            if (focusChunk != null && c.equals(focusChunk)) continue;
             ahead.add(c);
             if (ahead.size() >= chunkImports.prefetchLimit()) break;
         }
@@ -676,8 +904,18 @@ public final class SyncBridge {
         blockPersistence(PersistenceBlockReason.OTHER, message);
     }
     private void blockPersistence(PersistenceBlockReason reason, String message) {
+        PersistenceBlockReason next = reason == null ? PersistenceBlockReason.OTHER : reason;
+        // K02: STRUCTURAL / dual-corrupt owned must not be downgraded by temporary CHECKPOINT/WAL/OTHER.
+        if (persistenceBlockReason == PersistenceBlockReason.STRUCTURAL
+                || walRecoveryBlocked
+                || ownedCheckpointBlocked) {
+            if (next != PersistenceBlockReason.STRUCTURAL) {
+                if (message != null) status = message;
+                return;
+            }
+        }
         persistenceBlocked = true;
-        persistenceBlockReason = reason == null ? PersistenceBlockReason.OTHER : reason;
+        persistenceBlockReason = next;
         if (message != null) status = message;
     }
     private void clearPersistenceBlock() {
@@ -1209,8 +1447,11 @@ public final class SyncBridge {
             loadUndoNotice(stateHasUndoNotice);
             // Quarantine may clear undoNotice while leaving reconcile pending across restarts.
             if (savedUndoReconcilePending) undoReconcilePending = true;
+            // U06: finish PREPARE groups that crashed before RESULT (world recheck; never blind delete).
+            if (!walRecoveryBlocked) resumeIncompleteUndoFromWal();
             // Loaded notice already on disk — allow Core send without re-running persist stages.
-            if (undoNotice != null) undoPersistPhase = UndoPersistPhase.READY_TO_SEND;
+            if (undoNotice != null && undoPersistPhase == UndoPersistPhase.IDLE)
+                undoPersistPhase = UndoPersistPhase.READY_TO_SEND;
             // Only after pending + WAL + undo recovery: migrate legacy owned / compact history.
             if (needPostLoadCheckpoint && !walRecoveryBlocked) maybeOwnedCheckpoint(true);
             owned.entrySet().removeIf(e -> hasLoadedChunk(e.getKey())
@@ -1423,6 +1664,9 @@ public final class SyncBridge {
             // Do not clear pending/block here — only after Worker success (noteCheckpointMaintenanceSucceeded).
             writeOwnedCheckpoint();
         } catch (IOException e) {
+            // K01: never leave a dead CHECKPOINT_PENDING that blocks all future retries.
+            if (batchPersistPhase == BatchPersistPhase.CHECKPOINT_PENDING)
+                batchPersistPhase = BatchPersistPhase.IDLE;
             checkpointMaintenancePending = true;
             checkpointMaintenanceError = concise(e);
             checkpointRetryFailures++;
@@ -1498,6 +1742,7 @@ public final class SyncBridge {
         automaticConnect=false; referencePlayer=null;
         owned.clear(); ownedCount = 0; undoLogPending.clear(); resetUndoLog=false;
         undoBlocks.clear(); undoCount=0; undoRunning=false; undoRequested=false; undoIterator=null;
+        undoWorkQueue.clear(); undoCurrent=null;
         status = "世界已关闭 · 重新进入后连接";
     }
 
@@ -1578,6 +1823,11 @@ public final class SyncBridge {
         } catch(Exception ignored) {
             return false;
         }
+    }
+
+    /** K04: GameTest / McPerf Fast Drain & Real Tick — advance wait-tick stamp without full tick(). */
+    public void notePerfTick() {
+        bridgeTickSeq++;
     }
 
     public void tick(MinecraftServer target) {
@@ -3933,31 +4183,42 @@ public final class SyncBridge {
         // G06: snapshot on server; sort/JSON encode on Worker.
         Map<BlockPos, String> ownedSnap = Map.copyOf(owned);
         final int ownedCountSnap = ownedSnap.size();
-        batchPersistPhase = BatchPersistPhase.CHECKPOINT_PENDING;
-        saveOwnedCheckpointEncodeAsync(coveredLsn, ownedSnap,
-                () -> {
-                    try {
-                        finishOwnedCheckpointAfterDisk(coveredLsn, ownedCountSnap, started);
-                    } catch (IOException e) {
+        // K01: only enter CHECKPOINT_PENDING after encode task is successfully queued.
+        try {
+            saveOwnedCheckpointEncodeAsync(coveredLsn, ownedSnap,
+                    () -> {
+                        try {
+                            finishOwnedCheckpointAfterDisk(coveredLsn, ownedCountSnap, started);
+                        } catch (IOException e) {
+                            checkpointMaintenancePending = true;
+                            checkpointMaintenanceError = concise(e);
+                            checkpointRetryFailures++;
+                            nextCheckpointRetryAt = System.currentTimeMillis() + checkpointRetryBackoffMs();
+                            blockPersistence(PersistenceBlockReason.CHECKPOINT, "检查点后续维护失败：" + concise(e));
+                            batchPersistPhase = BatchPersistPhase.IDLE;
+                            // G04: durable COMMIT ACK is independent of checkpoint maintenance.
+                            runPendingAckAfterCheckpoint();
+                        }
+                    },
+                    err -> {
                         checkpointMaintenancePending = true;
-                        checkpointMaintenanceError = concise(e);
+                        checkpointMaintenanceError = concise(err);
                         checkpointRetryFailures++;
                         nextCheckpointRetryAt = System.currentTimeMillis() + checkpointRetryBackoffMs();
-                        blockPersistence(PersistenceBlockReason.CHECKPOINT, "检查点后续维护失败：" + concise(e));
+                        blockPersistence(PersistenceBlockReason.CHECKPOINT, "检查点写入失败：" + concise(err));
                         batchPersistPhase = BatchPersistPhase.IDLE;
-                        // G04: durable COMMIT ACK is independent of checkpoint maintenance.
                         runPendingAckAfterCheckpoint();
-                    }
-                },
-                err -> {
-                    checkpointMaintenancePending = true;
-                    checkpointMaintenanceError = concise(err);
-                    checkpointRetryFailures++;
-                    nextCheckpointRetryAt = System.currentTimeMillis() + checkpointRetryBackoffMs();
-                    blockPersistence(PersistenceBlockReason.CHECKPOINT, "检查点写入失败：" + concise(err));
-                    batchPersistPhase = BatchPersistPhase.IDLE;
-                    runPendingAckAfterCheckpoint();
-                });
+                    });
+            batchPersistPhase = BatchPersistPhase.CHECKPOINT_PENDING;
+        } catch (IOException submitFail) {
+            batchPersistPhase = BatchPersistPhase.IDLE;
+            checkpointMaintenancePending = true;
+            checkpointMaintenanceError = concise(submitFail);
+            checkpointRetryFailures++;
+            nextCheckpointRetryAt = System.currentTimeMillis() + checkpointRetryBackoffMs();
+            blockPersistence(PersistenceBlockReason.CHECKPOINT, "检查点任务提交失败：" + concise(submitFail));
+            throw submitFail;
+        }
     }
 
     /** After owned checkpoint bytes are durable — compact + lean state (F06/G04). */
@@ -4085,13 +4346,19 @@ public final class SyncBridge {
                 }
                 if (onSuccess != null) onSuccess.run();
             } catch (IOException e) {
+                boolean structural = false;
                 if (e.getMessage() != null && e.getMessage().startsWith("WAL compact parse")) {
                     blockWalRecovery("WAL 压缩时发现损坏行，已保留原文件：" + concise(e));
+                    structural = true;
                 } else if (e.getMessage() != null && e.getMessage().startsWith("WAL compact structure")) {
                     blockWalRecovery("WAL 压缩时结构异常，已保留原文件：" + concise(e));
+                    structural = true;
                 }
-                if (onFailure != null) onFailure.accept(e);
-                else throw e;
+                if (!structural && onFailure != null) onFailure.accept(e);
+                else if (structural) {
+                    batchPersistPhase = BatchPersistPhase.IDLE;
+                    runPendingAckAfterCheckpoint();
+                } else throw e;
             }
             return;
         }
@@ -4115,11 +4382,20 @@ public final class SyncBridge {
                         : (result != null && result.error() != null ? result.error()
                         : new IOException("WAL compact worker failed", error));
                 String msg = fail.getMessage() == null ? "" : fail.getMessage();
-                if (msg.contains("WAL compact parse") || msg.contains("损坏"))
+                boolean structural = false;
+                if (msg.contains("WAL compact parse") || msg.contains("损坏")) {
                     blockWalRecovery("WAL 压缩时发现损坏行，已保留原文件：" + concise(fail));
-                else if (msg.contains("WAL compact structure") || msg.contains("结构"))
+                    structural = true;
+                } else if (msg.contains("WAL compact structure") || msg.contains("结构")) {
                     blockWalRecovery("WAL 压缩时结构异常，已保留原文件：" + concise(fail));
-                if (onFailure != null) onFailure.accept(fail);
+                    structural = true;
+                }
+                // K02: do not let temporary CHECKPOINT onFailure overwrite STRUCTURAL.
+                if (!structural && onFailure != null) onFailure.accept(fail);
+                else if (structural) {
+                    batchPersistPhase = BatchPersistPhase.IDLE;
+                    runPendingAckAfterCheckpoint();
+                }
                 return;
             }
             recordPersistenceTiming(result, 0);
