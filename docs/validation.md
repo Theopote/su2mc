@@ -1,9 +1,18 @@
+## 最新状态（2026-12-10 · Phase 2.3e Wave E-D / E26 · 0.10.30）
+
+- ED-R05：`CANCEL_FAILED` 经 Connect 手动恢复（保留 Undo Notice）、`payloadRecoveryCycles` 上限、取消观察者替代静态 Token 字段。
+- E25 补强：Core 侧无变化 / 重叠 Revision；MC 禁止 E25-07 假补发；撤销与 `prepareWorld` 重进收紧。
+- E26：Scene / Owned Bind / Undo Notice 分段传输 CI 矩阵（小夹具）；大规模压力不进默认 CI。
+- 本机核验：Core **243 OK (skip 1)**；`runPanelGameTest` **BUILD SUCCESSFUL**；结果 JSON 含 `ED-R05 and E25 harden` / `E26 segmented transfer`。
+- 报告：`docs/phase23e-e26-acceptance.md`。SketchUp 真机未跑。下一步 E27–E28 真机端到端。
+- 架构冻结不变。
+
 ## 最新状态（2026-12-10 · Phase 2.3e Wave E-D · 0.10.29）
 
 - ED-R01–R04：StagingCorrupt 异步取消状态机（禁 Server `Future.get`）、配对切换旧连接 Cancel、`CoreHttpException` 结构化错误。
 - E25：连续增量同步 GameTest（`Phase23eEdChecks`）；SketchUp 真机未跑。
 - 本机核验：Core **227 OK (skip 1)**；`runPanelGameTest` **BUILD SUCCESSFUL**；结果 JSON 含 `phase23e E-D ED-R01-R04 and E25 continuous sync`。
-- 报告：`docs/phase23e-ed25-acceptance.md`。下一步 E26 大型分段传输。
+- 报告：`docs/phase23e-ed25-acceptance.md`。
 - 架构冻结不变。
 
 ## 最新状态（2026-12-10 · Phase 2.3e Wave E-D Entry · 0.10.28）

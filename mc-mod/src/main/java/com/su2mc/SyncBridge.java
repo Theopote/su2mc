@@ -1653,14 +1653,19 @@ public final class SyncBridge {
      */
     private PayloadCancelIdentity payloadCancelIdentity;
 
-    private record PayloadCancelIdentity(
+    /** Snapshot of cancel identity; public so GameTest observers can inspect without static token copies. */
+    public record PayloadCancelIdentity(
             String session, String requestId, String kind, String token, int port, int generation) {}
 
     /** ED-R01/R02: async StagingCorrupt cancel — never block the server thread. */
     private enum PayloadCancelPhase { IDLE, CANCEL_PENDING, CANCEL_RETRY_WAIT, CANCEL_FAILED }
 
+    private static final int MAX_PAYLOAD_RECOVERY_CYCLES = 3;
+
     private PayloadCancelPhase payloadCancelPhase = PayloadCancelPhase.IDLE;
     private int payloadCancelAttempts;
+    /** Full cancel→remint cycles for one logical upload (ED-R05 / P2-01). */
+    private int payloadRecoveryCycles;
     private long nextPayloadCancelAt;
     private long payloadCancelSerial;
     private long payloadCancelTicket;
@@ -1668,9 +1673,11 @@ public final class SyncBridge {
     public static volatile long testCancelHttpDelayMs;
     /** Test-only: force cancel HTTP failure (ED-R02). */
     public static volatile boolean testCancelHttpForceFail;
-    /** Test-only: last cancel port/token observed by sendCancelHttp (ED-R03). */
-    public static volatile int testLastCancelPort;
-    public static volatile String testLastCancelToken;
+    /**
+     * Test-only observer invoked from sendCancelHttp (ED-R03/R05).
+     * Production never retains a static token copy — tests capture in their own fields.
+     */
+    public static volatile Consumer<PayloadCancelIdentity> testOnCancelHttp;
 
     /** Terminal: oversized undo/bind must not reserialize every tick. */
     private boolean payloadOversized;
@@ -2054,6 +2061,11 @@ public final class SyncBridge {
     public void toggleReferenceAbove() { referenceAbove = !referenceAbove; }
 
     public void connect(MinecraftServer target, UUID playerId) {
+        // ED-R05: CANCEL_FAILED recovery must work while still connected / with undo notice.
+        if (payloadCancelPhase == PayloadCancelPhase.CANCEL_FAILED) {
+            retryFailedPayloadCancelRecovery();
+            return;
+        }
         if (connected && !reachable && !busy) { nextPoll=0; nextHeartbeat=0; status="正在重试连接，保留当前批次…"; return; }
         if (undoRunning || undoRequested) { status="请等待撤销完成"; return; }
         if (connected || busy) { status = "已有连接，请使用暂停/继续"; return; }
@@ -2283,8 +2295,34 @@ public final class SyncBridge {
         payloadCancelIdentity = null;
         payloadCancelPhase = PayloadCancelPhase.IDLE;
         payloadCancelAttempts = 0;
+        payloadRecoveryCycles = 0;
         nextPayloadCancelAt = 0;
         payloadCancelTicket = 0;
+    }
+
+    /**
+     * ED-R05: user Connect while CANCEL_FAILED — retry cancel without dropping undo notice
+     * or running a full reconnect. Does not reset {@link #payloadRecoveryCycles}.
+     */
+    private void retryFailedPayloadCancelRecovery() {
+        if (payloadParts == null || payloadCommit == null || payloadKind == null) {
+            status = "分段取消失败，缺少上传上下文，无法恢复";
+            return;
+        }
+        if (payloadCancelIdentity == null) capturePayloadCancelIdentity();
+        if (payloadCancelIdentity == null) {
+            status = "分段取消失败，缺少连接快照，无法恢复";
+            return;
+        }
+        if (payloadRecoveryCycles >= MAX_PAYLOAD_RECOVERY_CYCLES) {
+            status = "分段暂存损坏，恢复次数已用尽（请停止上传或稍后重试）";
+            return;
+        }
+        payloadCancelAttempts = 0;
+        payloadPartIndex = 0;
+        status = "分段取消失败，正在手动恢复取消…";
+        reachable = true;
+        schedulePayloadCancelAttempt();
     }
 
     private void capturePayloadCancelIdentity() {
@@ -2421,6 +2459,15 @@ public final class SyncBridge {
             clearPayloadContext();
             return;
         }
+        // ED-R05 / P2-01: cancel success must not infinitely remint the same logical upload.
+        if (payloadRecoveryCycles >= MAX_PAYLOAD_RECOVERY_CYCLES) {
+            payloadCancelPhase = PayloadCancelPhase.CANCEL_FAILED;
+            status = "分段暂存损坏，恢复次数已用尽（请重连或稍后重试）";
+            reachable = true;
+            nextPoll = 0;
+            return;
+        }
+        payloadRecoveryCycles++;
         payloadRequestId = UUID.randomUUID().toString();
         payloadPartIndex = 0;
         payloadCancelPhase = PayloadCancelPhase.IDLE;
@@ -2441,8 +2488,14 @@ public final class SyncBridge {
     }
 
     private void sendCancelHttp(PayloadCancelIdentity snap) throws Exception {
-        testLastCancelPort = snap.port();
-        testLastCancelToken = snap.token();
+        Consumer<PayloadCancelIdentity> observer = testOnCancelHttp;
+        if (observer != null) {
+            try {
+                observer.accept(snap);
+            } catch (RuntimeException ignored) {
+                // Test observers must not break cancel HTTP.
+            }
+        }
         if (testCancelHttpDelayMs > 0L) {
             try {
                 Thread.sleep(testCancelHttpDelayMs);

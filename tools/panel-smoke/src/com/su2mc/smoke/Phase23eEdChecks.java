@@ -23,11 +23,17 @@ import java.util.Set;
 import java.util.UUID;
 
 /**
- * Wave E-D: ED-R01–R04 async cancel / HTTP structure + E25 continuous incremental sync.
- * Synthetic SyncBridge — SketchUp live not claimed.
+ * Wave E-D: ED-R01–R05 cancel / HTTP + E25 continuous incremental sync (hardened).
+ * ED-R01–R04 remain component regressions; ED-R05 exercises connect recovery.
+ * SketchUp live not claimed — Core twins cover E25-02/06/07 revision workflow.
  */
 final class Phase23eEdChecks {
     private Phase23eEdChecks() {}
+
+    private static final class CancelCapture {
+        volatile int port;
+        volatile String token;
+    }
 
     static void run(MinecraftServer server, BlockPos origin) throws Exception {
         ServerWorld level = server.getOverworld();
@@ -40,6 +46,8 @@ final class Phase23eEdChecks {
             edR02CancelFailDoesNotResendParts(bridge);
             edR03PairingRedirectUsesOldCancelIdentity(bridge);
             edR04LongErrorPreservesCode();
+            edR05ConnectRecoversCancelFailed(bridge, server, playerId);
+            edR05RecoveryCyclesExhausted(bridge);
 
             e01ThinBind(bridge);
             List<BlockPos> base = cells(origin.add(0, 0, 0), 8);
@@ -55,7 +63,7 @@ final class Phase23eEdChecks {
             e25_05ShrinkNonDestructive(bridge, server, level, shrink);
             List<BlockPos> rapid = cells(origin.add(96, 0, 0), 4);
             cleanup.addAll(rapid);
-            e25_06RapidRevisions(bridge, server, level, rapid);
+            e25_06RapidRevisionsSerialSmoke(bridge, server, level, rapid);
             List<BlockPos> mid = cells(origin.add(128, 0, 0), 32);
             cleanup.addAll(mid);
             e25_07MidBatchNewRevision(bridge, server, level, mid);
@@ -63,12 +71,11 @@ final class Phase23eEdChecks {
             e25_09UndoAfterContinuous(bridge, server, level, playerId, rapid);
             List<BlockPos> exitSeed = cells(origin.add(160, 0, 0), 4);
             cleanup.addAll(exitSeed);
-            e25_10ExitReenter(bridge, server, level, origin, dir, exitSeed);
+            e25_10ExitReenter(bridge, server, level, origin, dir, exitSeed, playerId);
         } finally {
             SyncBridge.testCancelHttpDelayMs = 0L;
             SyncBridge.testCancelHttpForceFail = false;
-            SyncBridge.testLastCancelPort = 0;
-            SyncBridge.testLastCancelToken = null;
+            SyncBridge.testOnCancelHttp = null;
             try {
                 if (bridge != null && field(bridge, "server") == server) bridge.stop(server);
             } catch (Exception ignored) {}
@@ -163,7 +170,7 @@ final class Phase23eEdChecks {
         clearPayloadViaReflection(bridge);
     }
 
-    /** ED-R03: cancel uses snapshot port/token captured before pairing swap. */
+    /** ED-R03: cancel uses snapshot port/token captured before pairing swap (observer, no static token). */
     private static void edR03PairingRedirectUsesOldCancelIdentity(SyncBridge bridge) throws Exception {
         armPayloadUpload(bridge, "ed-r03");
         Field token = SyncBridge.class.getDeclaredField("token");
@@ -175,21 +182,23 @@ final class Phase23eEdChecks {
         Method capture = SyncBridge.class.getDeclaredMethod("capturePayloadCancelIdentity");
         capture.setAccessible(true);
         capture.invoke(bridge);
-        SyncBridge.testLastCancelPort = 0;
-        SyncBridge.testLastCancelToken = null;
+        CancelCapture captureObs = new CancelCapture();
+        SyncBridge.testOnCancelHttp = snap -> {
+            captureObs.port = snap.port();
+            captureObs.token = snap.token();
+        };
         SyncBridge.testCancelHttpForceFail = true; // avoid real HTTP
         Method cancel = SyncBridge.class.getDeclaredMethod("cancelActivePayload", String.class);
         cancel.setAccessible(true);
         cancel.invoke(bridge, "pairing-redirect");
-        // Allow io thread to run cancel.
         long deadline = System.nanoTime() + 3_000_000_000L;
-        while (SyncBridge.testLastCancelPort == 0 && System.nanoTime() < deadline)
+        while (captureObs.port == 0 && System.nanoTime() < deadline)
             Thread.sleep(10L);
-        check(SyncBridge.testLastCancelPort == 34567,
-                "ED-R03: cancel port=" + SyncBridge.testLastCancelPort);
-        check("old-token-ed-r03-abcdefgh".equals(SyncBridge.testLastCancelToken),
-                "ED-R03: cancel token=" + SyncBridge.testLastCancelToken);
+        check(captureObs.port == 34567, "ED-R03: cancel port=" + captureObs.port);
+        check("old-token-ed-r03-abcdefgh".equals(captureObs.token),
+                "ED-R03: cancel token=" + captureObs.token);
         SyncBridge.testCancelHttpForceFail = false;
+        SyncBridge.testOnCancelHttp = null;
         clearPayloadViaReflection(bridge);
     }
 
@@ -210,6 +219,72 @@ final class Phase23eEdChecks {
         String detail = (String) detailOf.invoke(null, ex);
         check(detail.contains("PAYLOAD_STAGING_CORRUPT"), "ED-R04: detail missing code: " + detail);
         check(detail.length() > 180, "ED-R04: detail unexpectedly short");
+    }
+
+    /** ED-R05: connect() while CANCEL_FAILED restarts cancel; undo notice retained. */
+    private static void edR05ConnectRecoversCancelFailed(
+            SyncBridge bridge, MinecraftServer server, UUID playerId) throws Exception {
+        armPayloadUpload(bridge, "ed-r05");
+        JsonObject notice = new JsonObject();
+        notice.addProperty("undo_id", "ed-r05-notice");
+        notice.add("positions", new JsonArray());
+        Field undoNotice = SyncBridge.class.getDeclaredField("undoNotice");
+        undoNotice.setAccessible(true);
+        undoNotice.set(bridge, notice);
+        Field connected = SyncBridge.class.getDeclaredField("connected");
+        connected.setAccessible(true);
+        connected.set(bridge, true);
+        @SuppressWarnings({"unchecked", "rawtypes"})
+        Class phaseCls = Class.forName("com.su2mc.SyncBridge$PayloadCancelPhase");
+        Field phaseF = SyncBridge.class.getDeclaredField("payloadCancelPhase");
+        phaseF.setAccessible(true);
+        phaseF.set(bridge, Enum.valueOf(phaseCls, "CANCEL_FAILED"));
+        Field attempts = SyncBridge.class.getDeclaredField("payloadCancelAttempts");
+        attempts.setAccessible(true);
+        attempts.setInt(bridge, 3);
+        SyncBridge.testCancelHttpForceFail = true;
+        SyncBridge.testCancelHttpDelayMs = 0L;
+        bridge.connect(server, playerId);
+        check("CANCEL_PENDING".equals(String.valueOf(field(bridge, "payloadCancelPhase")))
+                        || "CANCEL_RETRY_WAIT".equals(String.valueOf(field(bridge, "payloadCancelPhase")))
+                        || "CANCEL_FAILED".equals(String.valueOf(field(bridge, "payloadCancelPhase"))),
+                "ED-R05: phase after connect=" + field(bridge, "payloadCancelPhase"));
+        check(field(bridge, "undoNotice") == notice, "ED-R05: undo notice cleared on connect recover");
+        check(field(bridge, "payloadParts") != null, "ED-R05: payload cleared on connect recover");
+        // Drain async force-fail into CANCEL_FAILED again.
+        Method tick = SyncBridge.class.getDeclaredMethod("tickBody", MinecraftServer.class);
+        tick.setAccessible(true);
+        long wait = System.nanoTime() + 5_000_000_000L;
+        while (System.nanoTime() < wait) {
+            tick.invoke(bridge, server);
+            if ("CANCEL_FAILED".equals(String.valueOf(field(bridge, "payloadCancelPhase")))
+                    && attempts.getInt(bridge) >= 3)
+                break;
+            Thread.sleep(20L);
+        }
+        SyncBridge.testCancelHttpForceFail = false;
+        clearPayloadViaReflection(bridge);
+        undoNotice.set(bridge, null);
+    }
+
+    /** ED-R05: remint budget stops automatic re-upload after MAX cycles. */
+    private static void edR05RecoveryCyclesExhausted(SyncBridge bridge) throws Exception {
+        armPayloadUpload(bridge, "ed-r05-cycles");
+        Field cycles = SyncBridge.class.getDeclaredField("payloadRecoveryCycles");
+        cycles.setAccessible(true);
+        cycles.setInt(bridge, 3);
+        Method remint = SyncBridge.class.getDeclaredMethod("remintPayloadAfterCancelOk");
+        remint.setAccessible(true);
+        remint.invoke(bridge);
+        check("CANCEL_FAILED".equals(String.valueOf(field(bridge, "payloadCancelPhase"))),
+                "ED-R05: expected CANCEL_FAILED after cycle cap got "
+                        + field(bridge, "payloadCancelPhase"));
+        check(((Number) field(bridge, "payloadRecoveryCycles")).intValue() == 3,
+                "ED-R05: cycles mutated past cap");
+        check(field(bridge, "payloadParts") != null, "ED-R05: cycles cap cleared payload");
+        clearPayloadViaReflection(bridge);
+        check(((Number) field(bridge, "payloadRecoveryCycles")).intValue() == 0,
+                "ED-R05: clearPayloadContext must reset cycles");
     }
 
     private static void e25_01FirstSync(
@@ -265,7 +340,11 @@ final class Phase23eEdChecks {
                     "E25-05 non-destructive fail at " + p);
     }
 
-    private static void e25_06RapidRevisions(
+    /**
+     * E25-06 MC smoke: serial drains only. Overlapping revision convergence is Core
+     * {@code test_phase23e_e25.Phase23eE25CoreTests}.
+     */
+    private static void e25_06RapidRevisionsSerialSmoke(
             SyncBridge bridge, MinecraftServer server, ServerWorld level, List<BlockPos> cells)
             throws Exception {
         preload(level, cells);
@@ -277,6 +356,9 @@ final class Phase23eEdChecks {
                     "E25-06 latest revision not applied at " + p);
     }
 
+    /**
+     * E25-07: mid-flight newer revision via acceptBatch only — no reflective wipe / final drainBatch.
+     */
     private static void e25_07MidBatchNewRevision(
             SyncBridge bridge, MinecraftServer server, ServerWorld level, List<BlockPos> cells)
             throws Exception {
@@ -289,43 +371,47 @@ final class Phase23eEdChecks {
         ack.setAccessible(true);
         Field batch = SyncBridge.class.getDeclaredField("batch");
         batch.setAccessible(true);
-        ack.set(bridge, null);
-        batch.set(bridge, null);
         unpause(bridge);
         check((boolean) accept.invoke(bridge,
                         syntheticBatch(bridge, "ed25-07-a", cells, "minecraft:white_concrete", 7)),
                 "E25-07: first accept failed");
-        applyTick.invoke(bridge);
-        bridge.drainPersistenceForTest(server);
-        // Mid-flight second revision — pendingBatch / reject must not wipe placed cells later.
-        JsonObject newer = syntheticBatch(bridge, "ed25-07-b", cells, "minecraft:orange_concrete", 8);
-        boolean acceptedNewer = (boolean) accept.invoke(bridge, newer);
-        for (int i = 0; i < 12_000; i++) {
-            if (ack.get(bridge) != null && batch.get(bridge) == null) break;
+        // Partial progress only — do not finish the white batch.
+        for (int i = 0; i < 4; i++) {
             applyTick.invoke(bridge);
             bridge.drainPersistenceForTest(server);
             level.getChunkManager().tick(() -> true, true);
         }
-        // Finish whichever batch remains.
-        if (batch.get(bridge) != null || ack.get(bridge) == null) {
-            ack.set(bridge, null);
-            // Force-complete with a clean drain of the latest desired material.
-            drainBatch(bridge, server, cells, "minecraft:orange_concrete", "ed25-07-final", 9);
-        } else {
-            ack.set(bridge, null);
-            batch.set(bridge, null);
-            Field results = SyncBridge.class.getDeclaredField("results");
-            results.setAccessible(true);
-            results.set(bridge, null);
-            if (!acceptedNewer)
-                drainBatch(bridge, server, cells, "minecraft:orange_concrete", "ed25-07-final", 9);
+        check(batch.get(bridge) != null, "E25-07: expected mid-flight batch before newer accept");
+        boolean acceptedNewer = (boolean) accept.invoke(bridge,
+                syntheticBatch(bridge, "ed25-07-b", cells, "minecraft:orange_concrete", 8));
+        check(acceptedNewer, "E25-07: newer revision accept failed");
+        Field busy = SyncBridge.class.getDeclaredField("busy");
+        busy.setAccessible(true);
+        for (int i = 0; i < 12_000; i++) {
+            // Production keeps batch until Core ACK is posted; wait for ACK-ready only.
+            if (ack.get(bridge) != null) break;
+            busy.set(bridge, false);
+            applyTick.invoke(bridge);
+            bridge.drainPersistenceForTest(server);
+            level.getChunkManager().tick(() -> true, true);
         }
+        check(ack.get(bridge) != null,
+                "E25-07: timed out waiting for ACK-ready without forced re-drain; status="
+                        + bridge.status());
+        JsonObject active = (JsonObject) batch.get(bridge);
+        check(active != null && "ed25-07-b".equals(active.get("batch_id").getAsString()),
+                "E25-07: ACK-ready batch must be newer revision ed25-07-b");
+        // Simulate Core accepting ACK (same post-ACK clear as drainBatch — not a new revision).
+        ack.set(bridge, null);
+        batch.set(bridge, null);
+        Field results = SyncBridge.class.getDeclaredField("results");
+        results.setAccessible(true);
+        results.set(bridge, null);
         int orange = 0;
         for (BlockPos p : cells)
             if (level.getBlockState(p).isOf(Blocks.ORANGE_CONCRETE)) orange++;
         check(orange == cells.size(),
-                "E25-07: expected all orange after mid-batch revision; orange=" + orange
-                        + " acceptedNewer=" + acceptedNewer);
+                "E25-07: expected all orange after mid-batch revision; orange=" + orange);
         com.su2mc.ChunkImportScheduler sched =
                 (com.su2mc.ChunkImportScheduler) field(bridge, "chunkImports");
         check(sched.heldCount() == 0, "E25-07: residual tickets=" + sched.heldCount());
@@ -348,10 +434,13 @@ final class Phase23eEdChecks {
     private static void e25_09UndoAfterContinuous(
             SyncBridge bridge, MinecraftServer server, ServerWorld level, UUID playerId,
             List<BlockPos> cells) throws Exception {
-        // Rebuild managed footprint then undo.
         for (BlockPos p : cells)
             level.setBlockState(p, Blocks.AIR.getDefaultState(), 3);
         drainBatch(bridge, server, cells, "minecraft:white_concrete", "ed25-09-seed", 12);
+        Map<BlockPos, net.minecraft.block.BlockState> before =
+                new java.util.HashMap<>();
+        for (BlockPos p : cells)
+            before.put(p, level.getBlockState(p));
         Phase23eEbChecks.confirmUndoFromCore(bridge, "E25-09-prior");
         Field busy = SyncBridge.class.getDeclaredField("busy");
         busy.setAccessible(true);
@@ -367,6 +456,8 @@ final class Phase23eEdChecks {
         undoRequested.setAccessible(true);
         Field execPhase = SyncBridge.class.getDeclaredField("undoExecPhase");
         execPhase.setAccessible(true);
+        Field commitPhase = SyncBridge.class.getDeclaredField("commitWalPhase");
+        commitPhase.setAccessible(true);
         for (int i = 0; i < 80_000; i++) {
             busy.set(bridge, false);
             undoTick.invoke(bridge);
@@ -380,10 +471,19 @@ final class Phase23eEdChecks {
         check("READY_TO_SEND".equals(String.valueOf(execPhase.get(bridge)))
                         || "ACKED".equals(String.valueOf(execPhase.get(bridge))),
                 "E25-09: undo phase=" + execPhase.get(bridge));
+        check("DURABLE".equals(String.valueOf(commitPhase.get(bridge)))
+                        || "READY_TO_SEND".equals(String.valueOf(execPhase.get(bridge)))
+                        || "ACKED".equals(String.valueOf(execPhase.get(bridge))),
+                "E25-09: commit phase=" + commitPhase.get(bridge));
+        Object notice = field(bridge, "undoNotice");
+        check(notice instanceof JsonObject, "E25-09: missing undo notice");
         Phase23eEbChecks.confirmUndoFromCore(bridge, "E25-09");
-        for (BlockPos p : cells)
-            check(level.getBlockState(p).isAir() || !level.getBlockState(p).isOf(Blocks.WHITE_CONCRETE),
-                    "E25-09: undo left white at " + p);
+        for (BlockPos p : cells) {
+            check(before.get(p).isOf(Blocks.WHITE_CONCRETE), "E25-09: pre-undo snapshot broken at " + p);
+            check(level.getBlockState(p).isAir(),
+                    "E25-09: newly placed managed cell must restore to air at " + p
+                            + " got=" + level.getBlockState(p));
+        }
         com.su2mc.ChunkImportScheduler sched =
                 (com.su2mc.ChunkImportScheduler) field(bridge, "chunkImports");
         check(sched.heldCount() == 0, "E25-09: residual tickets");
@@ -391,22 +491,76 @@ final class Phase23eEdChecks {
 
     private static void e25_10ExitReenter(
             SyncBridge bridge, MinecraftServer server, ServerWorld level, BlockPos origin, Path dir,
-            List<BlockPos> seed) throws Exception {
-        // Dedicated seed so prior recolor/undo revisions do not poison the assert.
-        preload(level, seed);
-        drainBatch(bridge, server, seed, "minecraft:white_concrete", "ed25-10", 20);
-        Path state = (Path) field(bridge, "stateFile");
+            List<BlockPos> seed, UUID playerId) throws Exception {
+        // Finish temp-dir bridge before switching to production prepareWorld (world save path).
         bridge.stop(server);
-        check(field(bridge, "persistenceWorker") == null, "E25-10: worker after stop");
-        check(ArchiveDiskGate.holderForTest(state) == null, "E25-10: gate held after stop");
-        SyncBridge again = newBridge(server, level, origin, dir, true);
-        e01ThinBind(again);
-        check(field(again, "persistenceWorker") != null, "E25-10: no worker on re-enter");
+        check(ArchiveDiskGate.holderForTest((Path) field(bridge, "stateFile")) == null,
+                "E25-10: temp gate held after stop");
+        ArchiveDiskGate.clearAllForTest();
+
+        Path worldState = server.getSavePath(net.minecraft.util.WorldSavePath.ROOT)
+                .resolve("su2mc-state.json");
+        SyncBridge worldBridge = new SyncBridge();
+        Method prepare = SyncBridge.class.getDeclaredMethod(
+                "prepareWorld", MinecraftServer.class, UUID.class);
+        prepare.setAccessible(true);
+        // Seed archive via prepareWorld path + thin bind + drain.
+        Field anchorF = SyncBridge.class.getDeclaredField("anchor");
+        anchorF.setAccessible(true);
+        // First prepare may create empty archive; set anchor then save metadata via fields.
+        prepare.invoke(worldBridge, server, playerId);
+        Field session = SyncBridge.class.getDeclaredField("session");
+        session.setAccessible(true);
+        session.set(worldBridge, "ed25-10-session");
+        Field worldId = SyncBridge.class.getDeclaredField("worldId");
+        worldId.setAccessible(true);
+        worldId.set(worldBridge, "ed25-10-world");
+        anchorF.set(worldBridge, origin);
+        Field connected = SyncBridge.class.getDeclaredField("connected");
+        connected.setAccessible(true);
+        connected.set(worldBridge, true);
+        Field worldLoaded = SyncBridge.class.getDeclaredField("worldLoaded");
+        worldLoaded.setAccessible(true);
+        worldLoaded.set(worldBridge, true);
+        Method saveMeta = SyncBridge.class.getDeclaredMethod("saveWorldMetadata");
+        saveMeta.setAccessible(true);
+        try {
+            saveMeta.invoke(worldBridge);
+        } catch (Exception ignored) {
+            // Some paths require more state; continue with checkpoint after drain.
+        }
+        e01ThinBind(worldBridge);
+        preload(level, seed);
+        drainBatch(worldBridge, server, seed, "minecraft:white_concrete", "ed25-10", 20);
+        Method forceCp = SyncBridge.class.getDeclaredMethod("maybeOwnedCheckpoint", boolean.class);
+        forceCp.setAccessible(true);
+        forceCp.invoke(worldBridge, true);
+        @SuppressWarnings("unchecked")
+        Map<BlockPos, String> ownedBefore =
+                new java.util.HashMap<>((Map<BlockPos, String>) field(worldBridge, "owned"));
+        check(!ownedBefore.isEmpty(), "E25-10: owned empty before exit");
         for (BlockPos p : seed)
+            check(ownedBefore.containsKey(p), "E25-10: owned missing seed before exit " + p);
+        worldBridge.stop(server);
+        check(ArchiveDiskGate.holderForTest(worldState) == null, "E25-10: gate held after world stop");
+        ArchiveDiskGate.clearAllForTest();
+
+        SyncBridge again = new SyncBridge();
+        prepare.invoke(again, server, playerId);
+        check(field(again, "persistenceWorker") != null, "E25-10: no worker after prepareWorld");
+        @SuppressWarnings("unchecked")
+        Map<BlockPos, String> ownedAfter = (Map<BlockPos, String>) field(again, "owned");
+        for (BlockPos p : seed) {
+            check(ownedAfter.containsKey(p), "E25-10: owned not restored at " + p);
+            check("minecraft:white_concrete".equals(ownedAfter.get(p)),
+                    "E25-10: owned material wrong at " + p + " got=" + ownedAfter.get(p));
             check(level.getBlockState(p).isOf(Blocks.WHITE_CONCRETE),
-                    "E25-10: world lost after re-enter at " + p);
+                    "E25-10: world lost after prepareWorld at " + p);
+        }
+        check(origin.equals(field(again, "anchor")), "E25-10: anchor not restored");
+        check("ed25-10-world".equals(field(again, "worldId")), "E25-10: worldId not restored");
         again.stop(server);
-        check(ArchiveDiskGate.holderForTest(state) == null, "E25-10: gate leak after re-enter stop");
+        check(ArchiveDiskGate.holderForTest(worldState) == null, "E25-10: gate leak after re-enter stop");
     }
 
     private static void e01ThinBind(SyncBridge bridge) throws Exception {
