@@ -52,6 +52,8 @@ final class McPerfBaseline {
             rows.put("S2_10k_loaded", drainScene(server, anchor.withY(anchor.getY() + 2), 10_000, "S2", false, true, true));
             rows.put("S5_material_replace", materialReplace(server, anchor.withY(anchor.getY() + 4), 1000));
             rows.put("S6_undo_subset", undoScene(server, anchor.withY(anchor.getY() + 6), 512, playerId, "S6"));
+            // L21: per-material setBlockState cost (measurement only; no production flag changes).
+            rows.putAll(blockTypeMutateCost(server, anchor.add(2200, 10, 0), 64));
             // Cold nearby row-major thrash (K05 stress); primary A/B/D use chunk-major.
             rows.put("S4_nearby_unloaded", drainSceneWithScheduler(
                     server, anchor.add(48, 2, 48), 64, "S4n", false, true, false, -1, -1, false));
@@ -206,6 +208,9 @@ final class McPerfBaseline {
         });
         SyncBridge bridge = bridgeHolder[0];
         ServerWorld level = levelHolder[0];
+        // L13: full server MSPT from END_SERVER_TICK → probe while Real Tick waits.
+        SyncBridge.setPerfProbe(bridge);
+        try {
         Method accept = SyncBridge.class.getDeclaredMethod("acceptBatch", JsonObject.class);
         accept.setAccessible(true);
         Method applyTick = SyncBridge.class.getDeclaredMethod("applyTick");
@@ -281,7 +286,10 @@ final class McPerfBaseline {
                 snap.addProperty("mode", "real_tick");
                 snap.addProperty("real_tick_count", tickCount);
                 snap.addProperty("blocks_per_real_second", wallSeconds > 0 ? Math.round(count / wallSeconds * 1000.0) / 1000.0 : 0.0);
-                snap.addProperty("note", "apply_tick_ms is apply-path cost only, not full server MSPT");
+                snap.addProperty("ops_per_s", wallSeconds > 0 ? Math.round(count / wallSeconds * 1000.0) / 1000.0 : 0.0);
+                snap.addProperty("mutations_per_s",
+                        wallSeconds > 0 ? Math.round(bridge.perfStats().worldMutations() / wallSeconds * 1000.0) / 1000.0 : 0.0);
+                snap.addProperty("note", "server_mspt_ms via L13 perf probe; apply_tick_ms is apply-path only");
                 for (BlockPos p : positions) {
                     if (level.isChunkLoaded(p)) level.setBlockState(p, Blocks.AIR.getDefaultState(), 3);
                 }
@@ -304,6 +312,9 @@ final class McPerfBaseline {
             }
         }
         return snap;
+        } finally {
+            SyncBridge.clearPerfProbe();
+        }
     }
 
     /**
@@ -322,27 +333,41 @@ final class McPerfBaseline {
         int[] groups = {64, 128, 256};
         int y = origin.getY();
         int span = Math.max(64, (int) Math.ceil(Math.sqrt(count)) + 16);
+        // L22: three controlled repeats for production G64; contrast groups once (cost control).
         for (int group : groups) {
+            int repeats = group == 64 ? 3 : 1;
             SyncBridge.setWalGroupForTest(group);
             try {
-                // Offset each cell so prior Real Tick cells do not warm later ones.
-                BlockPos cell = origin.add((group - 64) * span, 0, 128);
-                // Cold Real Tick + provisional A2 scheduler (prefetch benefit is invisible if preloaded).
-                JsonObject snap = runRealTickSample(c, world, cell.withY(y), count, null, false, 3, 2);
-                snap.addProperty("wal_group", group);
-                snap.addProperty("prefetch", 2);
-                snap.addProperty("max_tickets", 3);
-                snap.addProperty("cold", true);
-                snap.addProperty("scene", "J09_RT_g" + group);
-                Path latest = findRepoRoot().resolve(".su2mc").resolve("mc-baseline-latest.json");
-                JsonObject report = Files.isRegularFile(latest)
-                        ? com.google.gson.JsonParser.parseString(Files.readString(latest)).getAsJsonObject()
-                        : new JsonObject();
-                report.add("J09_B_group_" + group, snap);
-                Files.writeString(latest, new GsonBuilder().setPrettyPrinting().create().toJson(report),
-                        StandardCharsets.UTF_8);
-                if ("1".equals(System.getenv("SU2MC_MC_PERF_WRITE_DOCS"))) {
-                    writeDocs(findRepoRoot().resolve("docs").resolve("phase23d1-wave-b-perf-notes.md"), report);
+                double[] applyMax = new double[repeats];
+                JsonObject last = null;
+                for (int rep = 0; rep < repeats; rep++) {
+                    BlockPos cell = origin.add((group - 64) * span + rep * (span + 32), 0, 128 + rep * 8);
+                    JsonObject snap = runRealTickSample(c, world, cell.withY(y), count, null, false, 3, 2);
+                    snap.addProperty("wal_group", group);
+                    snap.addProperty("prefetch", 2);
+                    snap.addProperty("max_tickets", 3);
+                    snap.addProperty("cold", true);
+                    snap.addProperty("scene", "J09_RT_g" + group);
+                    snap.addProperty("repeat", rep + 1);
+                    applyMax[rep] = snap.has("apply_tick_ms") && snap.getAsJsonObject("apply_tick_ms").has("max")
+                            ? snap.getAsJsonObject("apply_tick_ms").get("max").getAsDouble() : 0;
+                    last = snap;
+                }
+                java.util.Arrays.sort(applyMax);
+                if (last != null) {
+                    last.addProperty("apply_tick_max_median", applyMax[repeats / 2]);
+                    last.addProperty("apply_tick_max_of_repeats", applyMax[repeats - 1]);
+                    last.addProperty("repeats", repeats);
+                    Path latest = findRepoRoot().resolve(".su2mc").resolve("mc-baseline-latest.json");
+                    JsonObject report = Files.isRegularFile(latest)
+                            ? com.google.gson.JsonParser.parseString(Files.readString(latest)).getAsJsonObject()
+                            : new JsonObject();
+                    report.add("J09_B_group_" + group, last);
+                    Files.writeString(latest, new GsonBuilder().setPrettyPrinting().create().toJson(report),
+                            StandardCharsets.UTF_8);
+                    if ("1".equals(System.getenv("SU2MC_MC_PERF_WRITE_DOCS"))) {
+                        writeDocs(findRepoRoot().resolve("docs").resolve("phase23d1-wave-b-perf-notes.md"), report);
+                    }
                 }
             } finally {
                 SyncBridge.setWalGroupForTest(0);
@@ -387,6 +412,8 @@ final class McPerfBaseline {
             } catch (Exception e) { throw new RuntimeException(e); }
         });
         SyncBridge bridge = bridgeHolder[0];
+        SyncBridge.setPerfProbe(bridge);
+        try {
         Method undoTick = SyncBridge.class.getDeclaredMethod("undoTick");
         undoTick.setAccessible(true);
         Field undoRunning = SyncBridge.class.getDeclaredField("undoRunning");
@@ -447,6 +474,9 @@ final class McPerfBaseline {
             writeUndoDocs(findRepoRoot().resolve("docs").resolve("phase23d2-undo-perf.md"), report);
         }
         return snap;
+        } finally {
+            SyncBridge.clearPerfProbe();
+        }
     }
 
     private static void writeReport(Map<String, JsonObject> rows, String docName) throws Exception {
@@ -482,20 +512,36 @@ final class McPerfBaseline {
 
     private static JsonObject drainScene(MinecraftServer server, BlockPos origin, int count, String label,
                                         boolean distant, boolean cleanup, boolean preload) throws Exception {
-        return drainSceneWithScheduler(server, origin, count, label, distant, cleanup, preload, -1, -1, false);
+        return drainSceneWithScheduler(server, origin, count, label, distant, cleanup, preload, -1, -1, false,
+                "minecraft:white_concrete");
+    }
+
+    private static JsonObject drainScene(MinecraftServer server, BlockPos origin, int count, String label,
+                                        boolean distant, boolean cleanup, boolean preload, String blockId)
+            throws Exception {
+        return drainSceneWithScheduler(server, origin, count, label, distant, cleanup, preload, -1, -1, true, blockId);
     }
 
     private static JsonObject drainSceneWithScheduler(
             MinecraftServer server, BlockPos origin, int count, String label,
             boolean distant, boolean cleanup, boolean preload,
             int maxTickets, int prefetch) throws Exception {
-        return drainSceneWithScheduler(server, origin, count, label, distant, cleanup, preload, maxTickets, prefetch, true);
+        return drainSceneWithScheduler(server, origin, count, label, distant, cleanup, preload, maxTickets, prefetch, true,
+                "minecraft:white_concrete");
     }
 
     private static JsonObject drainSceneWithScheduler(
             MinecraftServer server, BlockPos origin, int count, String label,
             boolean distant, boolean cleanup, boolean preload,
             int maxTickets, int prefetch, boolean chunkMajor) throws Exception {
+        return drainSceneWithScheduler(server, origin, count, label, distant, cleanup, preload, maxTickets, prefetch,
+                chunkMajor, "minecraft:white_concrete");
+    }
+
+    private static JsonObject drainSceneWithScheduler(
+            MinecraftServer server, BlockPos origin, int count, String label,
+            boolean distant, boolean cleanup, boolean preload,
+            int maxTickets, int prefetch, boolean chunkMajor, String blockId) throws Exception {
         ServerWorld level = server.getOverworld();
         Path dir = Files.createTempDirectory("su2mc-mcperf-" + label + "-");
         SyncBridge bridge = newBridge(server, level, origin, dir);
@@ -512,9 +558,10 @@ final class McPerfBaseline {
         int batchId = 0;
         Method accept = SyncBridge.class.getDeclaredMethod("acceptBatch", JsonObject.class);
         accept.setAccessible(true);
+        String placeBlock = blockId == null || blockId.isBlank() ? "minecraft:white_concrete" : blockId;
         for (int offset = 0; offset < positions.size(); ) {
             int end = Math.min(positions.size(), offset + batchSize);
-            JsonObject batch = syntheticBatch("perf-" + label + "-" + batchId++, positions.subList(offset, end), "minecraft:white_concrete");
+            JsonObject batch = syntheticBatch("perf-" + label + "-" + batchId++, positions.subList(offset, end), placeBlock);
             if (!(boolean) accept.invoke(bridge, batch))
                 throw new AssertionError("acceptBatch failed for " + label);
             driveUntilAck(bridge, server, distant ? 20_000 : 8_000);
@@ -773,6 +820,7 @@ final class McPerfBaseline {
             noticePositions = notice.getAsJsonArray("positions").size();
         long worldMutations = bridge.perfStats().worldMutations();
         long recoveredAir = bridge.perfStats().recoveredAir();
+        long ownershipChanges = bridge.perfStats().ownershipChanges();
         snap.addProperty("undo_removed", removed);
         snap.addProperty("undo_preserved", preserved);
         snap.addProperty("preserved_player_edits", edited.size());
@@ -785,11 +833,32 @@ final class McPerfBaseline {
         snap.addProperty("undo_world_air", airCount);
         snap.addProperty("world_mutations", worldMutations);
         snap.addProperty("recovered_air", recoveredAir);
+        snap.addProperty("ownership_changes", ownershipChanges);
         snap.addProperty("remaining_owned", remaining);
         double wall = snap.has("wall_seconds") ? snap.get("wall_seconds").getAsDouble() : 0;
-        // Throughput from real setBlockState mutations when available; else owned_cleared.
-        double rateBase = worldMutations > 0 ? worldMutations : ownedCleared;
-        snap.addProperty("undo_blocks_per_second", wall > 0 ? Math.round((rateBase / wall) * 1000.0) / 1000.0 : 0.0);
+        // L19: never fall back mutations→owned_cleared; emit separate rates.
+        snap.addProperty("mutations_per_s", wall > 0 ? Math.round((worldMutations / wall) * 1000.0) / 1000.0 : 0.0);
+        snap.addProperty("ownership_changes_per_s",
+                wall > 0 ? Math.round((ownershipChanges / wall) * 1000.0) / 1000.0 : 0.0);
+        snap.addProperty("ops_per_s",
+                wall > 0 ? Math.round((ownedCleared / wall) * 1000.0) / 1000.0 : 0.0);
+        snap.addProperty("undo_blocks_per_second",
+                wall > 0 ? Math.round((worldMutations / wall) * 1000.0) / 1000.0 : 0.0);
+    }
+
+    /** L19: metric p95 for markdown — missing → N/A (never 0). */
+    private static String metricP95OrNa(JsonObject row, String key) {
+        if (row == null || !row.has(key) || !row.get(key).isJsonObject()) return "N/A";
+        JsonObject m = row.getAsJsonObject(key);
+        if (!m.has("p95") || !m.has("count") || m.get("count").getAsLong() <= 0) return "N/A";
+        return Double.toString(m.get("p95").getAsDouble());
+    }
+
+    private static String metricMaxOrNa(JsonObject row, String key) {
+        if (row == null || !row.has(key) || !row.get(key).isJsonObject()) return "N/A";
+        JsonObject m = row.getAsJsonObject(key);
+        if (!m.has("max") || !m.has("count") || m.get("count").getAsLong() <= 0) return "N/A";
+        return Double.toString(m.get("max").getAsDouble());
     }
 
     /** U53: drop forced tickets and tick so target chunks can unload before cold undo. */
@@ -823,6 +892,36 @@ final class McPerfBaseline {
         Field f = SyncBridge.class.getDeclaredField(name);
         f.setAccessible(true);
         return f.get(bridge);
+    }
+
+    /**
+     * L21: place a small grid per material class; report block_set_ms / block_set_max_ms.
+     * Measurement only — production setBlockState flags unchanged.
+     */
+    private static Map<String, JsonObject> blockTypeMutateCost(MinecraftServer server, BlockPos origin, int perClass)
+            throws Exception {
+        // Safe-block allowlist has no stairs/fence; use full blocks with distinct update profiles.
+        String[][] classes = {
+                {"solid", "minecraft:white_concrete"},
+                {"glass", "minecraft:glass"},
+                {"wool", "minecraft:white_wool"},
+                {"terracotta", "minecraft:white_terracotta"},
+                {"glazed", "minecraft:white_glazed_terracotta"},
+        };
+        Map<String, JsonObject> out = new LinkedHashMap<>();
+        int dx = 0;
+        for (String[] cls : classes) {
+            String name = cls[0];
+            String block = cls[1];
+            BlockPos cell = origin.add(dx, 0, 0);
+            JsonObject snap = drainScene(server, cell, perClass, "BT_" + name, false, true, true, block);
+            snap.addProperty("material_class", name);
+            snap.addProperty("block_id", block);
+            snap.addProperty("scene", "L21_" + name);
+            out.put("L21_" + name, snap);
+            dx += 48;
+        }
+        return out;
     }
 
     private static void runPreparedChunkRecheck(MinecraftServer server, BlockPos anchor) throws Exception {
@@ -1082,24 +1181,25 @@ final class McPerfBaseline {
         for (var e : rows.entrySet()) {
             JsonObject r = e.getValue().getAsJsonObject();
             if (!isUndoPerfRow(e.getKey(), r)) continue;
-            JsonObject undoTick = r.has("undo_tick_ms") ? r.getAsJsonObject("undo_tick_ms") : new JsonObject();
-            JsonObject mspt = r.has("server_mspt_ms") ? r.getAsJsonObject("server_mspt_ms") : new JsonObject();
-            JsonObject bridge = r.has("bridge_tick_ms") ? r.getAsJsonObject("bridge_tick_ms") : new JsonObject();
             md.append("| ").append(e.getKey())
                     .append(" | ").append(r.has("mode") ? r.get("mode").getAsString() : "")
                     .append(" | ").append(r.has("target_blocks") ? r.get("target_blocks").getAsInt() : 0)
                     .append(" | ").append(r.has("wall_seconds") ? r.get("wall_seconds").getAsDouble() : 0)
-                    .append(" | ").append(r.has("undo_blocks_per_second") ? r.get("undo_blocks_per_second").getAsDouble() : 0)
+                    .append(" | ").append(r.has("mutations_per_s") ? r.get("mutations_per_s").getAsDouble()
+                            : (r.has("undo_blocks_per_second") ? r.get("undo_blocks_per_second").getAsDouble() : 0))
                     .append(" | ").append(r.has("world_mutations") ? r.get("world_mutations").getAsLong() : 0)
                     .append(" | ").append(r.has("recovered_air") ? r.get("recovered_air").getAsLong() : 0)
                     .append(" | ").append(r.has("undo_owned_cleared") ? r.get("undo_owned_cleared").getAsInt() : 0)
                     .append(" | ").append(r.has("undo_remaining") ? r.get("undo_remaining").getAsInt() : 0)
                     .append(" | ").append(r.has("undo_notice_positions") ? r.get("undo_notice_positions").getAsInt() : 0)
-                    .append(" | ").append(undoTick.has("p95") ? undoTick.get("p95").getAsDouble() : 0)
-                    .append(" | ").append(undoTick.has("p99") ? undoTick.get("p99").getAsDouble() : 0)
-                    .append(" | ").append(undoTick.has("max") ? undoTick.get("max").getAsDouble() : 0)
-                    .append(" | ").append(mspt.has("p95") ? mspt.get("p95").getAsDouble() : 0)
-                    .append(" | ").append(bridge.has("p95") ? bridge.get("p95").getAsDouble() : 0)
+                    .append(" | ").append(metricP95OrNa(r, "undo_tick_ms"))
+                    .append(" | ").append(r.has("undo_tick_ms") && r.getAsJsonObject("undo_tick_ms").has("p99")
+                            && r.getAsJsonObject("undo_tick_ms").has("count")
+                            && r.getAsJsonObject("undo_tick_ms").get("count").getAsLong() > 0
+                            ? r.getAsJsonObject("undo_tick_ms").get("p99").getAsDouble() : "N/A")
+                    .append(" | ").append(metricMaxOrNa(r, "undo_tick_ms"))
+                    .append(" | ").append(metricP95OrNa(r, "server_mspt_ms"))
+                    .append(" | ").append(metricP95OrNa(r, "bridge_tick_ms"))
                     .append(" | ").append(r.has("undo_notice_bytes") ? r.get("undo_notice_bytes").getAsLong() : 0)
                     .append(" | ").append(r.has("batch_wal_bytes") ? r.get("batch_wal_bytes").getAsLong() : 0)
                     .append(" | ").append(r.has("total_persist_bytes") ? r.get("total_persist_bytes").getAsLong() : 0)
@@ -1108,7 +1208,9 @@ final class McPerfBaseline {
                     .append(" |\n");
         }
         md.append("\n`world_mutations` = successful setBlockState; `recovered_air` = already-air ownership recoveries; ");
-        md.append("`owned_cleared` / `remaining` are ownership outcomes. Throughput uses world_mutations when > 0.\n");
+        md.append("`owned_cleared` / `remaining` are ownership outcomes. ");
+        md.append("`mutations_per_s` uses world_mutations only (no owned_cleared fallback). ");
+        md.append("Missing MSPT/bridge metrics render as `N/A`.\n");
         Files.createDirectories(report.getParent());
         Files.writeString(report, md.toString(), StandardCharsets.UTF_8);
     }

@@ -102,6 +102,43 @@ public final class SyncBridge {
     public JsonObject perfSnapshot() { return perf.snapshot(); }
     public McPerfStats perfStats() { return perf; }
 
+    /**
+     * L13: GameTest / McPerfBaseline probe — END_SERVER_TICK also records MSPT onto this bridge
+     * without driving production {@link SU2MC#BRIDGE} world state.
+     */
+    private static volatile SyncBridge perfProbe;
+
+    public static void setPerfProbe(SyncBridge bridge) {
+        perfProbe = bridge;
+    }
+
+    public static void clearPerfProbe() {
+        perfProbe = null;
+    }
+
+    public static SyncBridge perfProbe() {
+        return perfProbe;
+    }
+
+    JsonObject slowTickContext(String phase, BlockPos focus, int mutationsDelta, int chunkRequests) {
+        JsonObject ctx = new JsonObject();
+        ctx.addProperty("wal_group", walGroupSize);
+        if (phase != null && !phase.isEmpty()) ctx.addProperty("phase", phase);
+        if (batch != null && batch.has("batch_id"))
+            ctx.addProperty("batch_id", batch.get("batch_id").getAsString());
+        else if (undoNotice != null && undoNotice.has("undo_id"))
+            ctx.addProperty("batch_id", undoNotice.get("undo_id").getAsString());
+        if (focus != null) {
+            JsonArray chunk = new JsonArray();
+            chunk.add(focus.getX() >> 4);
+            chunk.add(focus.getZ() >> 4);
+            ctx.add("chunk", chunk);
+        }
+        if (mutationsDelta >= 0) ctx.addProperty("world_mutations", mutationsDelta);
+        if (chunkRequests >= 0) ctx.addProperty("chunk_requests", chunkRequests);
+        return ctx;
+    }
+
     public void undoImport(MinecraftServer target, UUID playerId) {
         if(target!=server || !worldLoaded) { undoStatus=status="请先连接当前世界"; return; }
         var player=target.getPlayerManager().getPlayer(playerId);
@@ -424,7 +461,10 @@ public final class SyncBridge {
     private void finishUndoTick(long undoTickStarted) {
         long elapsed = System.nanoTime() - undoTickStarted;
         perf.recordNanos(McPerfStats.UNDO_TICK, elapsed);
-        perf.noteSlowTick("undo_tick", elapsed / 1_000_000.0, String.valueOf(undoExecPhase));
+        BlockPos focus = undoActiveGroup.isEmpty() ? null : undoActiveGroup.get(0).getKey();
+        if (focus == null && !undoWorkQueue.isEmpty()) focus = undoWorkQueue.peek().getKey();
+        perf.noteSlowTick("undo_tick", elapsed / 1_000_000.0, String.valueOf(undoExecPhase),
+                slowTickContext(String.valueOf(undoExecPhase), focus, -1, -1));
     }
 
     /**
@@ -507,20 +547,32 @@ public final class SyncBridge {
             undoExecPhase = UndoExecPhase.PREPARE_PENDING;
             return;
         }
+        // L20: budget starts at function entry (covers chunk checks + mutate).
         long removeStarted = System.nanoTime();
-        // U35: require loaded chunks before mutate (Batch PREPARED recheck style — no sync load).
+        long deadline = System.nanoTime() + worldMutateBudgetNanos;
+        perf.markGcBaseline();
+        // L20: one load-check per distinct chunk per tick (not per block).
+        LinkedHashSet<ChunkPos> checkedChunks = new LinkedHashSet<>();
+        int chunkRequests = 0;
+        BlockPos focusPos = null;
         for (Map.Entry<BlockPos, String> entry : undoActiveGroup) {
             BlockPos p = entry.getKey();
+            if (focusPos == null) focusPos = p;
+            ChunkPos chunk = ChunkImportScheduler.chunkOf(p);
+            if (!checkedChunks.add(chunk)) continue;
+            long reqStarted = System.nanoTime();
             if (!hasLoadedChunk(p)) {
                 ensureImportChunk(p);
+                chunkRequests++;
+                perf.recordNanos(McPerfStats.CHUNK_REQUEST, System.nanoTime() - reqStarted);
                 undoExecPhase = UndoExecPhase.WORLD_REMOVE_READY;
                 perf.recordNanos(McPerfStats.UNDO_WORLD_REMOVE, System.nanoTime() - removeStarted);
                 return;
             }
+            perf.recordNanos(McPerfStats.CHUNK_REQUEST, System.nanoTime() - reqStarted);
         }
-        // L03/L04: per-tick mutation budget (independent of walGroupSize); keep cursor on timeout.
-        long deadline = System.nanoTime() + worldMutateBudgetNanos;
         boolean budgetExhausted = false;
+        int mutationsThisTick = 0;
         // U36: execution cursor — remove each successful target; keep remainder on mid-group failure.
         java.util.Iterator<Map.Entry<BlockPos, String>> it = undoActiveGroup.iterator();
         while (it.hasNext()) {
@@ -533,7 +585,9 @@ public final class SyncBridge {
             String expected = entry.getValue();
             boolean removedOwned;
             try {
+                long beforeMut = perf.worldMutations();
                 removedOwned = applyUndoPreparedTarget(p, expected);
+                mutationsThisTick += (int) Math.max(0, perf.worldMutations() - beforeMut);
             } catch (IllegalStateException e) {
                 undoStatus = status = e.getMessage();
                 blockPersistence(PersistenceBlockReason.OTHER, e.getMessage());
@@ -551,12 +605,18 @@ public final class SyncBridge {
                 return;
             }
             // U28: retain each RESULT on the transaction queue immediately.
+            long buildStarted = System.nanoTime();
             pendingUndoResultRows.add(buildUndoResultRow(p, expected, removedOwned));
+            perf.recordNanos(McPerfStats.RESULT_BUILD, System.nanoTime() - buildStarted);
             it.remove();
             // U50: target completed — drop remaining count for its chunk.
             decChunkCount(undoRemainingByChunk, ChunkImportScheduler.chunkOf(p));
         }
         perf.recordNanos(McPerfStats.UNDO_WORLD_REMOVE, System.nanoTime() - removeStarted);
+        long removeMs = (System.nanoTime() - removeStarted) / 1_000_000L;
+        if (removeMs >= 10)
+            perf.noteSlowTick("undo_world_remove", removeMs, String.valueOf(undoExecPhase),
+                    slowTickContext(String.valueOf(undoExecPhase), focusPos, mutationsThisTick, chunkRequests));
         if (budgetExhausted && !undoActiveGroup.isEmpty()) {
             // Keep WORLD_REMOVE_READY; flush any completed RESULT rows this tick.
             if (!pendingUndoResultRows.isEmpty()) {
@@ -657,18 +717,27 @@ public final class SyncBridge {
      */
     private boolean applyUndoPreparedTarget(BlockPos p, String expected) {
         boolean removedOwned = false;
-        if (canModifyOwnedBlock(p, expected)) {
+        long readStarted = System.nanoTime();
+        boolean canModify = canModifyOwnedBlock(p, expected);
+        boolean alreadyAir = !canModify && expected != null && expected.equals(owned.get(p))
+                && level.getBlockState(p).isAir();
+        perf.recordNanos(McPerfStats.WORLD_READ, System.nanoTime() - readStarted);
+        if (canModify) {
+            long setStarted = System.nanoTime();
             if (!level.setBlockState(p, Blocks.AIR.getDefaultState(), 3))
                 throw new IllegalStateException("方块移除失败，请重试撤销");
+            perf.recordBlockSet(System.nanoTime() - setStarted);
             owned.remove(p);
             undoRemoved++;
             perf.addBlocksApplied(1);
             perf.addWorldMutation(1);
+            perf.addOwnershipChange(1);
             removedOwned = true;
-        } else if (expected != null && expected.equals(owned.get(p)) && level.getBlockState(p).isAir()) {
+        } else if (alreadyAir) {
             owned.remove(p);
             undoRemoved++;
             perf.addRecoveredAir(1);
+            perf.addOwnershipChange(1);
             removedOwned = true;
         } else {
             undoPreserved++;
@@ -678,11 +747,13 @@ public final class SyncBridge {
             undoNoticeDirty++;
             // L06: durable undo_result.owned_remove is the ownership evidence — no owned_delta enqueue.
         }
+        long buildStarted = System.nanoTime();
         JsonObject removed = new JsonObject();
         removed.add("remove", xyz(p));
         if (removedOwned) removed.addProperty("owned_removed", true);
         undoLogPending.add(removed);
         undoBlocks.remove(p);
+        perf.recordNanos(McPerfStats.RESULT_BUILD, System.nanoTime() - buildStarted);
         return removedOwned;
     }
 
@@ -2896,6 +2967,8 @@ public final class SyncBridge {
     /** K04: GameTest / McPerf Fast Drain & Real Tick — advance wait-tick stamp without full tick(). */
     public void notePerfTick() {
         bridgeTickSeq++;
+        perf.nextPerfTickSeq();
+        perf.markGcBaseline();
     }
 
     public void tick(MinecraftServer target) {
@@ -2908,7 +2981,8 @@ public final class SyncBridge {
             long elapsed = System.nanoTime() - bridgeTickStarted;
             perf.recordNanos(McPerfStats.BRIDGE_TICK, elapsed);
             perf.noteSlowTick("bridge_tick", elapsed / 1_000_000.0,
-                    undoExecPhase != UndoExecPhase.IDLE ? "undo=" + undoExecPhase : null);
+                    undoExecPhase != UndoExecPhase.IDLE ? "undo=" + undoExecPhase : null,
+                    slowTickContext(String.valueOf(undoExecPhase), null, -1, -1));
         }
     }
 
@@ -3862,21 +3936,31 @@ public final class SyncBridge {
         List<Integer> stillWaiting = new ArrayList<>();
         int appliedThisTick = 0;
         long applyStarted = System.nanoTime();
+        perf.markGcBaseline();
+        long mutationsBefore = perf.worldMutations();
+        int chunkRequests = 0;
+        BlockPos focusPos = null;
         // G09/G14/I02/I03: demand window — fixed focus + remaining PREPARED chunks.
         ChunkPos firstWaiting = null;
         for (int index : preparedGroup) {
             if (!OP_PREPARED.equals(states.get(index).getAsString())) continue;
             BlockPos preview = pos(operations.get(index).getAsJsonObject().getAsJsonArray("pos"));
-                ChunkPos c = ChunkImportScheduler.chunkOf(preview);
+            if (focusPos == null) focusPos = preview;
+            ChunkPos c = ChunkImportScheduler.chunkOf(preview);
             if (!hasLoadedChunk(preview) && firstWaiting == null) firstWaiting = c;
         }
+        long windowStarted = System.nanoTime();
         if (firstWaiting != null) {
             maybeSyncImportWindow(firstWaiting, true);
+            long reqStarted = System.nanoTime();
             ensureImportChunk(new BlockPos(firstWaiting.getStartX(), 0, firstWaiting.getStartZ()));
+            chunkRequests++;
+            perf.recordNanos(McPerfStats.CHUNK_REQUEST, System.nanoTime() - reqStarted);
         } else if (!preparedGroup.isEmpty()) {
             BlockPos first = pos(operations.get(preparedGroup.get(0)).getAsJsonObject().getAsJsonArray("pos"));
             maybeSyncImportWindow(ChunkImportScheduler.chunkOf(first), true);
         }
+        perf.recordNanos(McPerfStats.CHUNK_WINDOW, System.nanoTime() - windowStarted);
         for (int index : preparedGroup) {
             if (!OP_PREPARED.equals(states.get(index).getAsString())) continue;
             JsonObject operation = operations.get(index).getAsJsonObject();
@@ -3890,6 +3974,7 @@ public final class SyncBridge {
                 stillWaiting.add(index);
                 continue;
             }
+            long readStarted = System.nanoTime();
             boolean air = beforeAir.get(index).getAsBoolean();
             boolean ownedHere = beforeOwned.get(index).getAsBoolean();
             String beforeId = beforeBlocks.get(index).getAsString();
@@ -3898,18 +3983,22 @@ public final class SyncBridge {
             boolean currentlyOwned = owned.containsKey(workPos);
             String actualId = Registries.BLOCK.getId(actual.getBlock()).toString();
             boolean release = operation.get("op").getAsString().equals("release");
+            perf.recordNanos(McPerfStats.WORLD_READ, System.nanoTime() - readStarted);
             // Recheck prepare evidence — mismatch is conflict/skip, not a prepare rewrite.
             if (!release && (air != currentlyAir || ownedHere != currentlyOwned
                     || (air && !beforeId.equals(actualId)))) {
+                long buildStarted = System.nanoTime();
                 setOpState(index, OP_SKIPPED);
                 String result = currentlyAir ? "conflict" : "skipped";
                 setResult(index, result);
                 resultRows.add(resultRow(index, OP_SKIPPED, result));
+                perf.recordNanos(McPerfStats.RESULT_BUILD, System.nanoTime() - buildStarted);
                 continue;
             }
             boolean ok = false;
             try { ok = applyPrepared(operation, air, ownedHere); }
             catch (RuntimeException e) { SU2MC.LOGGER.warn("SU2MC block rejected", e); }
+            long buildStarted = System.nanoTime();
             String result;
             String ownedSet = null;
             Boolean ownedRemove = null;
@@ -3925,8 +4014,14 @@ public final class SyncBridge {
             }
             setResult(index, result);
             resultRows.add(resultRow(index, states.get(index).getAsString(), result, ownedSet, ownedRemove));
+            perf.recordNanos(McPerfStats.RESULT_BUILD, System.nanoTime() - buildStarted);
         }
         perf.recordNanos(McPerfStats.BLOCK_APPLY, System.nanoTime() - applyStarted);
+        long applyMs = (System.nanoTime() - applyStarted) / 1_000_000L;
+        if (applyMs >= 10)
+            perf.noteSlowTick("block_apply", applyMs, null,
+                    slowTickContext(String.valueOf(batchPersistPhase), focusPos,
+                            (int) Math.max(0, perf.worldMutations() - mutationsBefore), chunkRequests));
         perf.addBlocksApplied(appliedThisTick);
         preparedGroup.clear();
         preparedGroup.addAll(stillWaiting);
@@ -3972,8 +4067,17 @@ public final class SyncBridge {
     private void finishApplyTick(long tickStarted) {
         long elapsed = System.nanoTime() - tickStarted;
         perf.recordNanos(McPerfStats.APPLY_TICK, elapsed);
+        BlockPos focus = null;
+        if (!preparedGroup.isEmpty() && batch != null && batch.has("operations")) {
+            int idx = preparedGroup.get(0);
+            JsonArray ops = batch.getAsJsonArray("operations");
+            if (idx >= 0 && idx < ops.size())
+                focus = pos(ops.get(idx).getAsJsonObject().getAsJsonArray("pos"));
+        }
         perf.noteSlowTick("apply_tick", elapsed / 1_000_000.0,
-                batchPersistPhase != null ? String.valueOf(batchPersistPhase) : null);
+                batchPersistPhase != null ? String.valueOf(batchPersistPhase) : null,
+                slowTickContext(batchPersistPhase != null ? String.valueOf(batchPersistPhase) : null,
+                        focus, -1, -1));
     }
 
     /** D09/D10: durable COMMIT via Worker; ACK only after {@link BatchPersistPhase#ACK_READY}. */
@@ -4726,28 +4830,55 @@ public final class SyncBridge {
     private boolean applyPrepared(JsonObject op, boolean wasAir, boolean wasOwned) {
         BlockPos p = pos(op.getAsJsonArray("pos"));
         boolean release = op.get("op").getAsString().equals("release");
+        long readStarted = System.nanoTime();
         String ownedBlock = owned.get(p);
         boolean currentlyAir = level.getBlockState(p).isAir();
         if (release) {
-            if (!canModifyOwnedBlock(p, ownedBlock)) return false;
+            if (!canModifyOwnedBlock(p, ownedBlock)) {
+                perf.recordNanos(McPerfStats.WORLD_READ, System.nanoTime() - readStarted);
+                return false;
+            }
         } else {
             // Re-check live world — stale prepare-time wasAir must not authorize overwrites.
-            if (!(currentlyAir || canModifyOwnedBlock(p, ownedBlock))) return false;
+            if (!(currentlyAir || canModifyOwnedBlock(p, ownedBlock))) {
+                perf.recordNanos(McPerfStats.WORLD_READ, System.nanoTime() - readStarted);
+                return false;
+            }
             // Prepare evidence that no longer matches the world is a conflict, not a rewrite.
-            if (wasAir != currentlyAir) return false;
-            if (wasOwned != owned.containsKey(p)) return false;
+            if (wasAir != currentlyAir) {
+                perf.recordNanos(McPerfStats.WORLD_READ, System.nanoTime() - readStarted);
+                return false;
+            }
+            if (wasOwned != owned.containsKey(p)) {
+                perf.recordNanos(McPerfStats.WORLD_READ, System.nanoTime() - readStarted);
+                return false;
+            }
         }
         boolean created = !release && currentlyAir;
         BlockState target = release ? Blocks.AIR.getDefaultState() : state(op.get("block").getAsString());
-        if (!release && !target.canPlaceAt(level, p)) return false;
-        if (!level.getBlockState(p).equals(target) && !level.setBlockState(p, target, 3)) return false;
+        if (!release && !target.canPlaceAt(level, p)) {
+            perf.recordNanos(McPerfStats.WORLD_READ, System.nanoTime() - readStarted);
+            return false;
+        }
+        BlockState before = level.getBlockState(p);
+        boolean needsSet = !before.equals(target);
+        perf.recordNanos(McPerfStats.WORLD_READ, System.nanoTime() - readStarted);
+        if (needsSet) {
+            long setStarted = System.nanoTime();
+            if (!level.setBlockState(p, target, 3)) return false;
+            perf.recordBlockSet(System.nanoTime() - setStarted);
+            // L18: count only real world mutations (not same-material / ownership-only).
+            perf.addWorldMutation(1);
+        }
         if (!level.getBlockState(p).equals(target)) return false;
         if (release) {
             owned.remove(p);
             removeUndo(p);
+            perf.addOwnershipChange(1);
         } else {
             String block = op.get("block").getAsString();
-            owned.put(p, block);
+            String prev = owned.put(p, block);
+            if (prev == null || !prev.equals(block)) perf.addOwnershipChange(1);
             if (created) recordUndo(p, block, batch);
             else updateUndoExpected(p, block);
         }

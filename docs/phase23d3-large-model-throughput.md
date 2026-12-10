@@ -99,3 +99,27 @@ S-U2 Real Tick throughput rose ~328 → **482 blocks/s** after the budget split 
 | S-U1 1k Real Tick | 9.8 ms | within budget |
 
 Raising Group above 64 still does not reliably reduce Real Tick spikes (cold `setBlockState` / prepare). **Keep production `WAL_GROUP=64`, prefetch=2, `worldMutateBudgetNanos=2ms`.**
+
+## Wave C — Spike attribution harness (L13–L24)
+
+| ID | Focus | Status |
+| --- | --- | --- |
+| L13 | Full MSPT into perf probe bridges | **Done** — `SyncBridge.setPerfProbe` + `END_SERVER_TICK` dual record |
+| L14 | Split `block_set` / chunk / world_read / result_build | **Done** |
+| L15 | Slow-tick Batch/Chunk/Tick context | **Done** |
+| L16 | GC pause delta on slow samples | **Done** |
+| L17 | FIFO 32 + `slow_ticks_top` (10) | **Done** |
+| L18 | Generate-path `worldMutations` | **Done** |
+| L19 | N/A for missing MSPT/bridge; separate ops/mut/ownership rates | **Done** |
+| L20 | Undo unique-chunk load checks + budget at entry | **Done** |
+| L21 | Block-type mutate cost scene (`L21_*`) | **Done** (allowlist full blocks) |
+| L22 | Triple-run G64 cold Real Tick (median + max) | **Done** (PERF 1k; LARGE uses 10k) |
+| L23 | 100k Real Tick gen+undo | Harness via `SU2MC_MC_PERF_XLARGE=1` |
+| L24 | 500k stress | **Deferred** |
+
+### Wave C remasure notes (PERF, 2026-12-10)
+
+- Real Tick rows now show non-empty `server_mspt_ms` (e.g. S-U1 / RT_1k / J09_B G64). `bridge_tick_ms` remains **N/A** when scenes call `applyTick`/`undoTick` directly (by design).
+- `block_set_max_ms` observed up to ~20 ms on Undo Fast Drain — supports soft-budget spikes without claiming every 500 ms+ outlier is a single `setBlockState`.
+- Attribute large spikes as **world mutate / prepare-scan phase** until a sample’s `block_set_max_ms` ≈ path max.
+- Production defaults unchanged: Group **64**, prefetch **2**, mutate budget **2 ms**, maxTickets **3**.

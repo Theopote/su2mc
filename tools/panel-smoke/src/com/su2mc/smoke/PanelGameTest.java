@@ -3372,6 +3372,12 @@ public final class PanelGameTest implements FabricClientGameTest {
                     if ("1".equals(System.getenv("SU2MC_MC_PERF_LARGE"))) {
                         McPerfBaseline.runRealTickUndo(c, world, perfOrigin[0].add(2800, 34, 0), 10_000, "S-U2");
                     }
+                    // L23: 100k Real Tick generate + undo (MSPT probe). Opt-in — multi-hour wall time.
+                    if ("1".equals(System.getenv("SU2MC_MC_PERF_XLARGE"))) {
+                        McPerfBaseline.runRealTickSample(c, world, perfOrigin[0].add(3600, 40, 0), 100_000,
+                                "L23_100k_RT_gen", false, 3, 2);
+                        McPerfBaseline.runRealTickUndo(c, world, perfOrigin[0].add(4200, 42, 0), 100_000, "L23_100k_RT_undo");
+                    }
                 } catch (Exception e) {
                     throw new RuntimeException(e);
                 }

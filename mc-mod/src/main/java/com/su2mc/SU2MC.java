@@ -33,8 +33,11 @@ public class SU2MC implements ModInitializer {
 			BRIDGE.tick(server);
 			if (started > 0L) {
 				long elapsed = System.nanoTime() - started;
-				BRIDGE.perfStats().recordNanos(McPerfStats.SERVER_MSPT, elapsed);
-				BRIDGE.perfStats().noteSlowTick("server_mspt", elapsed / 1_000_000.0, null);
+				recordServerMspt(BRIDGE, elapsed);
+				// L13: GameTest perf probe receives the same full-tick wall clock.
+				SyncBridge probe = SyncBridge.perfProbe();
+				if (probe != null && probe != BRIDGE)
+					recordServerMspt(probe, elapsed);
 			}
 		});
 		ServerLifecycleEvents.SERVER_STOPPING.register(BRIDGE::stop);
@@ -43,5 +46,13 @@ public class SU2MC implements ModInitializer {
 
 	public static Identifier id(String path) {
 		return Identifier.of(MOD_ID, path);
+	}
+
+	private static void recordServerMspt(SyncBridge bridge, long elapsedNanos) {
+		McPerfStats stats = bridge.perfStats();
+		stats.markGcBaseline();
+		stats.nextPerfTickSeq();
+		stats.recordNanos(McPerfStats.SERVER_MSPT, elapsedNanos);
+		stats.noteSlowTick("server_mspt", elapsedNanos / 1_000_000.0, null);
 	}
 }

@@ -3,8 +3,13 @@ package com.su2mc;
 import com.google.gson.JsonArray;
 import com.google.gson.JsonObject;
 
+import java.lang.management.GarbageCollectorMXBean;
+import java.lang.management.ManagementFactory;
 import java.util.ArrayDeque;
+import java.util.ArrayList;
+import java.util.Comparator;
 import java.util.LinkedHashMap;
+import java.util.List;
 import java.util.Map;
 
 /**
@@ -15,6 +20,7 @@ import java.util.Map;
 public final class McPerfStats {
     private static final int SAMPLE_CAP = 1024;
     private static final int SLOW_SAMPLE_CAP = 32;
+    private static final int SLOW_TOP_CAP = 10;
 
     public static final String APPLY_TICK = "apply_tick_ms";
     public static final String BRIDGE_TICK = "bridge_tick_ms";
@@ -22,6 +28,18 @@ public final class McPerfStats {
     public static final String PREPARE_SCAN = "prepare_scan_ms";
     public static final String PREPARE_WAL = "prepare_wal_ms";
     public static final String BLOCK_APPLY = "block_apply_ms";
+    /** L14: import window sync inside apply/undo mutate. */
+    public static final String CHUNK_WINDOW = "chunk_window_ms";
+    /** L14: ticket / ensureImportChunk request cost. */
+    public static final String CHUNK_REQUEST = "chunk_request_ms";
+    /** L14: live world/owned reads before mutate. */
+    public static final String WORLD_READ = "world_read_ms";
+    /** L14: sum of setBlockState wall time. */
+    public static final String BLOCK_SET = "block_set_ms";
+    /** L14: slowest single setBlockState in the scene. */
+    public static final String BLOCK_SET_MAX = "block_set_max_ms";
+    /** L14: RESULT / history JSON build after mutate. */
+    public static final String RESULT_BUILD = "result_build_ms";
     public static final String RESULT_WAL = "result_wal_ms";
     public static final String UNDO_LOG = "undo_log_ms";
     public static final String UNDO_TICK = "undo_tick_ms";
@@ -49,6 +67,7 @@ public final class McPerfStats {
             || "1".equals(System.getenv("SU2MC_MC_PERF_LARGE"));
     private final Map<String, Metric> metrics = new LinkedHashMap<>();
     private final ArrayDeque<JsonObject> slowSamples = new ArrayDeque<>();
+    private final List<JsonObject> slowTop = new ArrayList<>();
     private long stateWriteBytes;
     private long stateWriteCalls;
     private long ownedCheckpointBytes;
@@ -82,8 +101,12 @@ public final class McPerfStats {
     private long blocksApplied;
     private long worldMutations;
     private long recoveredAir;
+    private long ownershipChanges;
     private long wallStartNanos;
     private long ackReadyNanos;
+    private double blockSetMaxMs;
+    private long gcMarkMillis = -1L;
+    private long perfTickSeq;
 
     public void enable() { enabled = true; }
     public void disable() { enabled = false; }
@@ -92,6 +115,7 @@ public final class McPerfStats {
     public void reset() {
         metrics.clear();
         slowSamples.clear();
+        slowTop.clear();
         stateWriteBytes = 0;
         stateWriteCalls = 0;
         ownedCheckpointBytes = 0;
@@ -124,8 +148,12 @@ public final class McPerfStats {
         blocksApplied = 0;
         worldMutations = 0;
         recoveredAir = 0;
+        ownershipChanges = 0;
         wallStartNanos = 0;
         ackReadyNanos = 0;
+        blockSetMaxMs = 0;
+        gcMarkMillis = -1L;
+        perfTickSeq = 0;
     }
 
     public void markWallStart() {
@@ -133,9 +161,32 @@ public final class McPerfStats {
         wallStartNanos = System.nanoTime();
     }
 
+    /** L16: snapshot GC collection time before a timed path. */
+    public void markGcBaseline() {
+        if (!enabled) return;
+        gcMarkMillis = totalGcMillis();
+    }
+
+    public long nextPerfTickSeq() {
+        return ++perfTickSeq;
+    }
+
+    public long perfTickSeq() {
+        return perfTickSeq;
+    }
+
     public void recordNanos(String name, long nanos) {
         if (!enabled || nanos < 0) return;
         metrics.computeIfAbsent(name, k -> new Metric()).add(nanos / 1_000_000.0);
+    }
+
+    /** L14: record one setBlockState wall sample into sum + scene max. */
+    public void recordBlockSet(long nanos) {
+        if (!enabled || nanos < 0) return;
+        double ms = nanos / 1_000_000.0;
+        metrics.computeIfAbsent(BLOCK_SET, k -> new Metric()).add(ms);
+        if (ms > blockSetMaxMs) blockSetMaxMs = ms;
+        metrics.computeIfAbsent(BLOCK_SET_MAX, k -> new Metric()).noteExtreme(ms);
     }
 
     /**
@@ -143,16 +194,31 @@ public final class McPerfStats {
      * (dev log + bounded ring for JSON export). Not shown on the user panel.
      */
     public void noteSlowTick(String path, double ms, String detail) {
+        noteSlowTick(path, ms, detail, null);
+    }
+
+    /** L15/L16/L17: slow sample with optional context + GC delta; FIFO 32 + top 10. */
+    public void noteSlowTick(String path, double ms, String detail, JsonObject context) {
         if (!enabled || ms < 10.0) return;
         String tier = ms >= 100.0 ? "100ms+" : (ms >= 50.0 ? "50ms+" : "10ms+");
         JsonObject sample = new JsonObject();
         sample.addProperty("path", path == null ? "?" : path);
         sample.addProperty("ms", round3(ms));
+        sample.addProperty("duration_ms", round3(ms));
         sample.addProperty("tier", tier);
         if (detail != null && !detail.isEmpty()) sample.addProperty("detail", detail);
         sample.addProperty("wall_nanos", System.nanoTime());
+        sample.addProperty("tick", perfTickSeq);
+        double gcDelta = gcPauseDeltaMs();
+        if (gcDelta >= 0) sample.addProperty("gc_pause_delta_ms", round3(gcDelta));
+        if (context != null) {
+            for (var e : context.entrySet()) {
+                if (!sample.has(e.getKey())) sample.add(e.getKey(), e.getValue());
+            }
+        }
         while (slowSamples.size() >= SLOW_SAMPLE_CAP) slowSamples.removeFirst();
         slowSamples.addLast(sample);
+        insertSlowTop(sample.deepCopy());
         SU2MC.LOGGER.info("SU2MC slow tick {}: {} ms ({}) {}", path, round3(ms), tier,
                 detail == null ? "" : detail);
     }
@@ -273,7 +339,7 @@ public final class McPerfStats {
         blocksApplied += count;
     }
 
-    /** L03 harness: successful setBlockState mutations (not ownership-only recoveries). */
+    /** Successful setBlockState mutations (not ownership-only recoveries). */
     public void addWorldMutation(int count) {
         if (!enabled || count <= 0) return;
         worldMutations += count;
@@ -283,6 +349,12 @@ public final class McPerfStats {
     public void addRecoveredAir(int count) {
         if (!enabled || count <= 0) return;
         recoveredAir += count;
+    }
+
+    /** L19: ownership map inserts/removes independent of world mutations. */
+    public void addOwnershipChange(int count) {
+        if (!enabled || count <= 0) return;
+        ownershipChanges += count;
     }
 
     public void markAckReady() {
@@ -302,6 +374,8 @@ public final class McPerfStats {
     public long blocksApplied() { return blocksApplied; }
     public long worldMutations() { return worldMutations; }
     public long recoveredAir() { return recoveredAir; }
+    public long ownershipChanges() { return ownershipChanges; }
+    public long chunkTicketRequests() { return chunkTicketRequests; }
 
     public JsonObject snapshot() {
         JsonObject out = new JsonObject();
@@ -309,6 +383,11 @@ public final class McPerfStats {
         out.addProperty("percentile_sample_cap", SAMPLE_CAP);
         for (var entry : metrics.entrySet()) {
             out.add(entry.getKey(), entry.getValue().toJson());
+        }
+        if (blockSetMaxMs > 0 && !out.has(BLOCK_SET_MAX)) {
+            Metric extreme = new Metric();
+            extreme.noteExtreme(blockSetMaxMs);
+            out.add(BLOCK_SET_MAX, extreme.toJson());
         }
         out.addProperty("state_write_bytes", stateWriteBytes);
         out.addProperty("state_write_calls", stateWriteCalls);
@@ -342,13 +421,42 @@ public final class McPerfStats {
         out.addProperty("blocks_applied", blocksApplied);
         out.addProperty("world_mutations", worldMutations);
         out.addProperty("recovered_air", recoveredAir);
+        out.addProperty("ownership_changes", ownershipChanges);
         double wallSec = wallStartNanos > 0 ? (System.nanoTime() - wallStartNanos) / 1_000_000_000.0 : 0.0;
         out.addProperty("wall_seconds", round3(wallSec));
         out.addProperty("blocks_per_second", wallSec > 0 ? round3(blocksApplied / wallSec) : 0.0);
+        out.addProperty("ops_per_s", wallSec > 0 ? round3(blocksApplied / wallSec) : 0.0);
+        out.addProperty("mutations_per_s", wallSec > 0 ? round3(worldMutations / wallSec) : 0.0);
+        out.addProperty("ownership_changes_per_s", wallSec > 0 ? round3(ownershipChanges / wallSec) : 0.0);
         JsonArray slow = new JsonArray();
         for (JsonObject sample : slowSamples) slow.add(sample);
         out.add("slow_ticks", slow);
+        JsonArray top = new JsonArray();
+        for (JsonObject sample : slowTop) top.add(sample);
+        out.add("slow_ticks_top", top);
         return out;
+    }
+
+    private void insertSlowTop(JsonObject sample) {
+        slowTop.add(sample);
+        slowTop.sort(Comparator.comparingDouble((JsonObject o) -> o.get("ms").getAsDouble()).reversed());
+        while (slowTop.size() > SLOW_TOP_CAP) slowTop.remove(slowTop.size() - 1);
+    }
+
+    private double gcPauseDeltaMs() {
+        if (gcMarkMillis < 0) return -1;
+        long now = totalGcMillis();
+        if (now < gcMarkMillis) return 0;
+        return now - gcMarkMillis;
+    }
+
+    private static long totalGcMillis() {
+        long sum = 0;
+        for (GarbageCollectorMXBean bean : ManagementFactory.getGarbageCollectorMXBeans()) {
+            long t = bean.getCollectionTime();
+            if (t > 0) sum += t;
+        }
+        return sum;
     }
 
     private static double round3(double value) {
@@ -370,6 +478,18 @@ public final class McPerfStats {
             samples[sampleIndex] = ms;
             sampleIndex = (sampleIndex + 1) % SAMPLE_CAP;
             if (sampleCount < SAMPLE_CAP) sampleCount++;
+        }
+
+        /** Extreme-only sample (used for block_set_max_ms). */
+        void noteExtreme(double ms) {
+            if (count == 0 || ms > max) {
+                sum = ms;
+                count = 1;
+                max = ms;
+                samples[0] = ms;
+                sampleCount = 1;
+                sampleIndex = 1 % SAMPLE_CAP;
+            }
         }
 
         JsonObject toJson() {
