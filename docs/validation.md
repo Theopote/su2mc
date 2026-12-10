@@ -1,3 +1,13 @@
+## 最新状态（2026-12-10 · Phase 2.3e Wave E-D / E27 · 0.10.31）
+
+- ED-R06：自动 remint 预算耗尽后 Connect **手动**恢复（重置 `payloadRecoveryCycles`，保留 upload / undoNotice）。
+- SceneUploads 与 PayloadUploads 共用 `staging_file`；TTL 不在 scene `computing` 时擦 staging。
+- E25/E26 断言收紧；E27：**真实 Core HTTP** ↔ SyncBridge 生产 poll/ack GameTest（组件 / 真 Core HTTP / GameTest 分层）。
+- E28：SketchUp 人工清单全部 **NOT RUN**（`docs/phase23e-e28-sketchup-checklist.md`）。
+- 可选传输压力：`SU2MC_TRANSFER_STRESS=1`（默认 CI 不跑）。
+- 本机核验：Core **250 OK (skip 3)**；`runPanelGameTest` **BUILD SUCCESSFUL**；结果 JSON 含 `phase23e E27 real Core HTTP`。
+- 报告：`docs/phase23e-e27-acceptance.md`。架构冻结不变。
+
 ## 最新状态（2026-12-10 · Phase 2.3e Wave E-D / E26 · 0.10.30）
 
 - ED-R05：`CANCEL_FAILED` 经 Connect 手动恢复（保留 Undo Notice）、`payloadRecoveryCycles` 上限、取消观察者替代静态 Token 字段。

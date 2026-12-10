@@ -13,10 +13,13 @@ from io import StringIO
 from pathlib import Path
 from .engine import Conflict
 from .lifecycle import process_alive
+from .staging_file import StagingFile, STAGING_CORRUPT, STAGING_WRITE_FAILED
 
 MAX_UPLOAD_BYTES = 64 * 1024 * 1024
 MAX_UPLOAD_PARTS = 1024
 UPLOAD_TTL_SECONDS = 300
+SCENE_STAGING_CORRUPT = "SCENE_STAGING_CORRUPT"
+SCENE_WRITE_FAILED = "SCENE_WRITE_FAILED"
 
 
 def _check_cancel(cancel):
@@ -332,9 +335,33 @@ class SceneUploads:
         self.started=False
         self.last_activity=0
         self.cancel_event=threading.Event()
+        self.staging_corrupt=False
+        self._staging=StagingFile(self.path)
 
     def close(self):
         self._cleanup()
+
+    def _sync_staging_flag(self):
+        self.staging_corrupt = self._staging.corrupt
+
+    def _wipe_receiving(self):
+        """Wipe receiving-stage file; never call while compute holds the staging file."""
+        self._staging.wipe(
+            code=SCENE_STAGING_CORRUPT,
+            message="Scene staging file clear failed; cancel required before retry",
+        )
+        self._sync_staging_flag()
+
+    def _scene_computing(self):
+        job = self.engine.scene_job
+        return bool(job and job.get("state") == "computing")
+
+    def _require_writable(self):
+        self._staging.corrupt = self.staging_corrupt
+        self._staging.require_writable(
+            code=SCENE_STAGING_CORRUPT,
+            message="Scene staging corrupt; cancel then resend from segment zero",
+        )
 
     def part(self, data):
         identity=(data['session_id'],data['request_id'])
@@ -343,17 +370,22 @@ class SceneUploads:
             raise ValueError('Invalid scene segment')
         self.engine.check(identity[0])
         with self.lock:
+            computing = self._scene_computing()
+            # E26-R02: TTL must not wipe staging while voxelize holds the file.
             if self.identity and time.monotonic()-self.last_activity > UPLOAD_TTL_SECONDS:
+                if computing or self.started:
+                    raise Conflict('Scene computing; retry shortly')
                 self.identity=None; self.hashes=[]; self.started=False; self.total_bytes=0
-                self.path.write_bytes(b'')
+                self._wipe_receiving()
             if identity!=self.identity:
-                if self.engine.scene_job and self.engine.scene_job['state']=='computing':
+                if computing:
                     raise Conflict('Scene computing; retry shortly')
                 if index!=0: raise Conflict('Upload restarted; resend from segment zero')
                 cleanup_abandoned(tempfile.gettempdir())
                 self.identity=identity; self.hashes=[]; self.started=False
                 self.total_bytes=0
-                self.path.write_bytes(b'')
+                self._wipe_receiving()
+            self._require_writable()
             self.last_activity=time.monotonic()
             fingerprint=hashlib.sha256(text.encode('utf-8')).hexdigest()
             if index<len(self.hashes):
@@ -364,7 +396,21 @@ class SceneUploads:
                     raise ValueError(f'Scene upload exceeds {MAX_UPLOAD_BYTES//1024//1024} MiB')
                 if len(self.hashes)>=MAX_UPLOAD_PARTS:
                     raise ValueError(f'Scene upload exceeds {MAX_UPLOAD_PARTS} parts')
-                with self.path.open('ab') as stream: stream.write(encoded)
+                self._staging.corrupt = self.staging_corrupt
+                try:
+                    self._staging.append(
+                        encoded,
+                        write_failed_code=SCENE_WRITE_FAILED,
+                        corrupt_code=SCENE_STAGING_CORRUPT,
+                        fail_mid_after=getattr(self, "_fail_mid_append_after", None),
+                        fail_next=bool(getattr(self, "_fail_next_append", False)),
+                    )
+                finally:
+                    self._sync_staging_flag()
+                    if hasattr(self, "_fail_mid_append_after"):
+                        self._fail_mid_append_after = None
+                    if getattr(self, "_fail_next_append", False):
+                        self._fail_next_append = False
                 self.hashes.append(fingerprint)
                 self.total_bytes+=len(encoded)
             else: raise Conflict('Scene segments must arrive in order')
@@ -374,6 +420,7 @@ class SceneUploads:
         identity=(data['session_id'],data['request_id'])
         with self.lock, self.engine.lock:
             self.engine.check(identity[0])
+            self._require_writable()
             if self.identity is not None and time.monotonic()-self.last_activity > UPLOAD_TTL_SECONDS:
                 raise Conflict('Scene upload expired; resend from segment zero')
             if identity!=self.identity or type(data['parts']) is not int or data['parts']!=len(self.hashes) or not self.hashes:
@@ -398,6 +445,19 @@ class SceneUploads:
         with self.lock, self.engine.lock:
             self.engine.check(identity[0])
             job=self.engine.scene_job
+            if self.staging_corrupt and (
+                self.identity is None or identity == self.identity
+            ):
+                # Allow cancel to clear corrupt receiving staging after compute release.
+                if not self._scene_computing():
+                    try:
+                        self._wipe_receiving()
+                    finally:
+                        self.identity = None
+                        self.hashes = []
+                        self.total_bytes = 0
+                        self.started = False
+                    return self.engine.status()
             if self.engine.cancel_scene(data):
                 return self.engine.status()
             if identity!=self.identity or not job or job.get('state')!='computing':
@@ -416,3 +476,12 @@ class SceneUploads:
         with self.engine.lock:
             self.engine.scene_job={'session_id':identity[0],'request_id':identity[1],**state}
             self.engine.persist()
+        # Compute released the file — wipe bytes on success only.
+        # Keep identity/hashes/started so commit remains idempotent until a new upload.
+        if state.get("state") == "complete":
+            with self.lock:
+                if self.identity == identity and self.started:
+                    try:
+                        self._wipe_receiving()
+                    except Conflict:
+                        pass

@@ -2301,8 +2301,10 @@ public final class SyncBridge {
     }
 
     /**
-     * ED-R05: user Connect while CANCEL_FAILED — retry cancel without dropping undo notice
-     * or running a full reconnect. Does not reset {@link #payloadRecoveryCycles}.
+     * ED-R05/R06: user Connect while CANCEL_FAILED — retry cancel without dropping undo notice
+     * or running a full reconnect. Manual Connect resets {@link #payloadRecoveryCycles} so the
+     * auto remint budget can open again (auto remint itself still caps at
+     * {@link #MAX_PAYLOAD_RECOVERY_CYCLES}).
      */
     private void retryFailedPayloadCancelRecovery() {
         if (payloadParts == null || payloadCommit == null || payloadKind == null) {
@@ -2314,13 +2316,11 @@ public final class SyncBridge {
             status = "分段取消失败，缺少连接快照，无法恢复";
             return;
         }
-        if (payloadRecoveryCycles >= MAX_PAYLOAD_RECOVERY_CYCLES) {
-            status = "分段暂存损坏，恢复次数已用尽（请停止上传或稍后重试）";
-            return;
-        }
+        // ED-R06: user-authorized Connect grants a fresh auto remint budget.
+        payloadRecoveryCycles = 0;
         payloadCancelAttempts = 0;
         payloadPartIndex = 0;
-        status = "分段取消失败，正在手动恢复取消…";
+        status = "分段取消失败，正在手动恢复取消（已重新开放恢复预算）…";
         reachable = true;
         schedulePayloadCancelAttempt();
     }

@@ -12,6 +12,7 @@ import time
 import unittest
 from http.server import ThreadingHTTPServer
 from pathlib import Path
+from unittest.mock import patch
 from urllib.request import Request, urlopen
 
 from su2mc_core.engine import Conflict, Engine, IDENTITY
@@ -60,7 +61,7 @@ def scene_body(request_id="scene", block="minecraft:white_concrete", x=0):
 
 class Phase23eE26CoreTests(unittest.TestCase):
     def setUp(self):
-        self.tmpdir = tempfile.TemporaryDirectory()
+        self.tmpdir = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
         self.engine = Engine(state_path=Path(self.tmpdir.name) / "core-state.json")
         self.engine.bind({
             "session_id": "s",
@@ -72,7 +73,10 @@ class Phase23eE26CoreTests(unittest.TestCase):
         self.payloads = PayloadUploads(self.engine)
 
     def tearDown(self):
-        self.payloads.close()
+        try:
+            self.payloads.close()
+        except Exception:
+            pass
         self.tmpdir.cleanup()
 
     def test_e26_01_scene_segments_complete(self):
@@ -133,12 +137,16 @@ class Phase23eE26CoreTests(unittest.TestCase):
         self.payloads.part({
             "session_id": "s", "request_id": "dup", "kind": "bind", "index": 0, "text": text,
         })
-        # Same index + same bytes must not Conflict.
+        size_before = self.payloads.path.stat().st_size
+        bytes_before = self.payloads.total_bytes
+        hashes_before = list(self.payloads.hashes)
         again = self.payloads.part({
             "session_id": "s", "request_id": "dup", "kind": "bind", "index": 0, "text": text,
         })
-        self.assertTrue(again.get("ok", True) or again.get("idempotent", True) or "index" in again
-                        or again is not None)
+        self.assertEqual(again.get("received"), 0)
+        self.assertEqual(self.payloads.path.stat().st_size, size_before)
+        self.assertEqual(self.payloads.total_bytes, bytes_before)
+        self.assertEqual(self.payloads.hashes, hashes_before)
 
     def test_e26_05_lost_part_response_retry_same_index(self):
         text = json.dumps(owned_entries(3), separators=(",", ":"))
@@ -245,6 +253,8 @@ class Phase23eE26CoreTests(unittest.TestCase):
         self.assertEqual(raised.exception.code, PAYLOAD_TOO_LARGE)
 
     def test_e26_11_repeated_transfers_clean_staging(self):
+        staging_dir = self.payloads.directory
+        staging_path = self.payloads.path
         for i in range(3):
             text = json.dumps(owned_entries(2, block="minecraft:orange_concrete"), separators=(",", ":"))
             rid = f"rep-{i}"
@@ -256,33 +266,87 @@ class Phase23eE26CoreTests(unittest.TestCase):
                 "world_id": "w", "dimension": "minecraft:overworld", "anchor": [0, 80, 0],
             })
             self.assertIsNone(self.payloads.identity)
-            staging = Path(self.tmpdir.name)
-            leftovers = list(staging.glob("**/payload*")) + list(staging.glob("**/*staging*"))
-            self.assertEqual(leftovers, [], f"staging leftovers after cycle {i}: {leftovers}")
+            self.assertEqual(self.payloads.hashes, [])
+            self.assertEqual(self.payloads.total_bytes, 0)
+            self.assertEqual(staging_path.stat().st_size, 0)
+            self.assertTrue(staging_dir.is_dir(), f"staging dir missing mid-cycle {i}")
+        self.payloads.close()
+        self.assertFalse(staging_dir.exists(), "E26-11: payloads.directory must disappear after close")
 
-    def test_e26_12_revision_and_upload_overlap(self):
+    def test_e26_12a_busy_while_computing(self):
         upload = SceneUploads(self.engine)
+        release = threading.Event()
+        started = threading.Event()
+
+        def delayed_scene(*args, **kwargs):
+            started.set()
+            if not release.wait(5):
+                raise TimeoutError("compute wait timed out")
+            return None
+
         try:
             text_a = json.dumps(scene_body("e26-12a", block="minecraft:white_concrete", x=1))
             upload.part({"session_id": "s", "request_id": "e26-12a", "index": 0, "text": text_a})
-            upload.commit({"session_id": "s", "request_id": "e26-12a", "parts": 1})
+            with patch.object(self.engine, "scene", side_effect=delayed_scene):
+                upload.commit({"session_id": "s", "request_id": "e26-12a", "parts": 1})
+                self.assertTrue(started.wait(5))
+                text_b = json.dumps(scene_body("e26-12b", block="minecraft:blue_concrete", x=2))
+                with self.assertRaises(Conflict) as raised:
+                    upload.part({
+                        "session_id": "s", "request_id": "e26-12b", "index": 0, "text": text_b,
+                    })
+                self.assertIn("computing", str(raised.exception).lower())
+                release.set()
+                deadline = time.monotonic() + 5
+                while self.engine.scene_job and self.engine.scene_job.get("state") == "computing":
+                    if time.monotonic() > deadline:
+                        self.fail("compute did not finish")
+                    time.sleep(0.01)
+        finally:
+            release.set()
+            upload.close()
+
+    def test_e26_12b_newer_scene_after_complete_before_ack_drain(self):
+        upload = SceneUploads(self.engine)
+        try:
+            text_a = json.dumps(scene_body("e26-12c", block="minecraft:white_concrete", x=1))
+            upload.part({"session_id": "s", "request_id": "e26-12c", "index": 0, "text": text_a})
+            upload.commit({"session_id": "s", "request_id": "e26-12c", "parts": 1})
             deadline = time.monotonic() + 5
             while self.engine.scene_job["state"] == "computing" and time.monotonic() < deadline:
                 time.sleep(0.01)
             self.assertEqual(self.engine.scene_job["state"], "complete")
+            batch = self.engine.batch("s")
+            self.assertEqual(batch["type"], "batch")
+            # Newer scene while prior construction batch still inflight (not yet acked).
             text_b = json.dumps({
-                **scene_body("e26-12b", block="minecraft:blue_concrete", x=1),
+                **scene_body("e26-12d", block="minecraft:blue_concrete", x=1),
                 "base_revision": self.engine.revision,
                 "replace": False,
             })
-            upload.part({"session_id": "s", "request_id": "e26-12b", "index": 0, "text": text_b})
-            upload.commit({"session_id": "s", "request_id": "e26-12b", "parts": 1})
+            upload.part({"session_id": "s", "request_id": "e26-12d", "index": 0, "text": text_b})
+            upload.commit({"session_id": "s", "request_id": "e26-12d", "parts": 1})
             deadline = time.monotonic() + 5
             while self.engine.scene_job["state"] == "computing" and time.monotonic() < deadline:
                 time.sleep(0.01)
             self.assertEqual(self.engine.scene_job["state"], "complete")
+            self.engine.ack({
+                "session_id": "s",
+                "batch_id": batch["batch_id"],
+                "results": ["ok"] * len(batch["operations"]),
+            })
+            for _ in range(100):
+                nxt = self.engine.batch("s")
+                if nxt["type"] == "idle":
+                    break
+                self.engine.ack({
+                    "session_id": "s",
+                    "batch_id": nxt["batch_id"],
+                    "results": ["ok"] * len(nxt["operations"]),
+                })
             for block in self.engine.desired.values():
                 self.assertEqual(block, "minecraft:blue_concrete")
+            self.assertEqual(self.engine.acknowledged, self.engine.desired)
         finally:
             upload.close()
 

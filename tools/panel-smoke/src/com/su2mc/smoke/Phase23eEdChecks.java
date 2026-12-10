@@ -357,7 +357,8 @@ final class Phase23eEdChecks {
     }
 
     /**
-     * E25-07: mid-flight newer revision via acceptBatch only — no reflective wipe / final drainBatch.
+     * E25-07 MC batch-replace smoke only (direct acceptBatch mid-flight).
+     * Cross-revision convergence via production ACK-NEXT is proven in E27, not here.
      */
     private static void e25_07MidBatchNewRevision(
             SyncBridge bridge, MinecraftServer server, ServerWorld level, List<BlockPos> cells)
@@ -456,8 +457,8 @@ final class Phase23eEdChecks {
         undoRequested.setAccessible(true);
         Field execPhase = SyncBridge.class.getDeclaredField("undoExecPhase");
         execPhase.setAccessible(true);
-        Field commitPhase = SyncBridge.class.getDeclaredField("commitWalPhase");
-        commitPhase.setAccessible(true);
+        Field undoCommit = SyncBridge.class.getDeclaredField("undoCommitPhase");
+        undoCommit.setAccessible(true);
         for (int i = 0; i < 80_000; i++) {
             busy.set(bridge, false);
             undoTick.invoke(bridge);
@@ -468,13 +469,10 @@ final class Phase23eEdChecks {
                 break;
             level.getChunkManager().tick(() -> true, true);
         }
-        check("READY_TO_SEND".equals(String.valueOf(execPhase.get(bridge)))
-                        || "ACKED".equals(String.valueOf(execPhase.get(bridge))),
-                "E25-09: undo phase=" + execPhase.get(bridge));
-        check("DURABLE".equals(String.valueOf(commitPhase.get(bridge)))
-                        || "READY_TO_SEND".equals(String.valueOf(execPhase.get(bridge)))
-                        || "ACKED".equals(String.valueOf(execPhase.get(bridge))),
-                "E25-09: commit phase=" + commitPhase.get(bridge));
+        check("READY_TO_SEND".equals(String.valueOf(execPhase.get(bridge))),
+                "E25-09: undoExecPhase=" + execPhase.get(bridge));
+        check("DURABLE".equals(String.valueOf(undoCommit.get(bridge))),
+                "E25-09: undoCommitPhase=" + undoCommit.get(bridge));
         Object notice = field(bridge, "undoNotice");
         check(notice instanceof JsonObject, "E25-09: missing undo notice");
         Phase23eEbChecks.confirmUndoFromCore(bridge, "E25-09");

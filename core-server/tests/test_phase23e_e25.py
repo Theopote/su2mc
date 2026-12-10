@@ -131,6 +131,11 @@ class Phase23eE25CoreTests(unittest.TestCase):
             self.assertEqual(block, "minecraft:blue_concrete", f"desired {pos}")
         self.assertFalse(self.engine.remaining)
         self.assertIsNone(self.engine.inflight)
+        self.assertEqual(
+            self.engine.acknowledged,
+            self.engine.desired,
+            "E25-06: acknowledged must match desired after converge",
+        )
 
     def test_e25_07_mid_inflight_newer_revision_without_fake_drain(self):
         """E25-07 Core twin: newer revision while inflight; normal ack-next converges."""

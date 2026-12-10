@@ -87,7 +87,14 @@ class PayloadUploads:
     def close(self):
         self._cleanup()
 
+    def _staging(self):
+        from .staging_file import StagingFile
+        file = StagingFile(self.path)
+        file.corrupt = self.staging_corrupt
+        return file
+
     def _wipe_payload_file(self) -> None:
+        """Empty staging bytes. Raises OSError so callers/tests can inject wipe faults."""
         self.path.write_bytes(b"")
 
     def _clear_staging(self):
@@ -124,50 +131,35 @@ class PayloadUploads:
         self.staging_bind_generation = self.engine.bind_generation
 
     def _require_staging_writable(self):
-        if self.staging_corrupt:
-            raise Conflict(
-                "Payload staging corrupt; cancel then resend from segment zero",
-                code=PAYLOAD_STAGING_CORRUPT,
-            )
+        self._staging().require_writable(
+            code=PAYLOAD_STAGING_CORRUPT,
+            message="Payload staging corrupt; cancel then resend from segment zero",
+        )
 
     def _truncate_to(self, prior: int) -> None:
         """Rollback staging file length after a failed append (WalDisk-style)."""
-        with self.path.open("r+b") as stream:
-            stream.truncate(prior)
-            stream.flush()
-            os.fsync(stream.fileno())
+        self._staging().truncate_to(prior)
 
     def _append_encoded(self, encoded: bytes) -> None:
-        """Append bytes; on failure truncate to prior size and do not update hashes."""
-        prior = self.path.stat().st_size if self.path.is_file() else 0
+        """Append bytes; on failure truncate via `_truncate_to` (monkeypatch seam)."""
+        staging = self._staging()
+        partial = getattr(self, "_fail_mid_append_after", None)
+        fail_next = getattr(self, "_fail_next_append", False)
         try:
-            # EC-R15: optional mid-write fault (partial bytes then raise).
-            partial = getattr(self, "_fail_mid_append_after", None)
-            with self.path.open("ab") as stream:
-                if isinstance(partial, int) and 0 < partial < len(encoded):
-                    stream.write(encoded[:partial])
-                    stream.flush()
-                    self._fail_mid_append_after = None
-                    raise OSError("injected mid-append failure")
-                stream.write(encoded)
-                stream.flush()
-                if getattr(self, "_fail_next_append", False):
-                    self._fail_next_append = False
-                    raise OSError("injected payload append failure")
-        except OSError as exc:
-            try:
-                self._truncate_to(prior)
-            except OSError as truncate_error:
-                self.staging_corrupt = True
-                raise Conflict(
-                    "Payload staging corrupt after failed append rollback; cancel then resend from segment zero",
-                    code=PAYLOAD_STAGING_CORRUPT,
-                ) from truncate_error
-            raise Conflict(
-                f"Payload segment write failed; staging rolled back: {exc}",
-                code=PAYLOAD_WRITE_FAILED,
-            ) from exc
-
+            staging.append(
+                encoded,
+                write_failed_code=PAYLOAD_WRITE_FAILED,
+                corrupt_code=PAYLOAD_STAGING_CORRUPT,
+                fail_mid_after=partial if isinstance(partial, int) else None,
+                fail_next=bool(fail_next),
+                truncate_fn=self._truncate_to,
+            )
+        finally:
+            self.staging_corrupt = staging.corrupt
+            if isinstance(partial, int):
+                self._fail_mid_append_after = None
+            if fail_next:
+                self._fail_next_append = False
     @staticmethod
     def _receipt_key(session_id, request_id, kind):
         return (session_id, request_id, kind)

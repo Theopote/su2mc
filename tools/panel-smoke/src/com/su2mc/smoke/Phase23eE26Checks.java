@@ -28,6 +28,7 @@ final class Phase23eE26Checks {
         SyncBridge bridge = newBridge(server, level, origin, dir);
         try {
             e26_08AsyncCancelThenManualRecover(bridge, server);
+            edR06ManualRecoverResetsCycleBudget(bridge, server);
             e26_08OldCallbackIgnoredAfterGenerationBump(bridge);
             e26_observerDoesNotRetainStaticToken();
         } finally {
@@ -74,6 +75,46 @@ final class Phase23eE26Checks {
         while (System.nanoTime() < deadline && cancels.get() == 0)
             Thread.sleep(20L);
         check(cancels.get() >= 1, "E26-08: connect recover did not fire cancel HTTP");
+        SyncBridge.testCancelHttpForceFail = false;
+        SyncBridge.testOnCancelHttp = null;
+        clearPayload(bridge);
+        undoNotice.set(bridge, null);
+    }
+
+    /** ED-R06: Connect after auto budget exhaust resets cycles and fires cancel. */
+    private static void edR06ManualRecoverResetsCycleBudget(SyncBridge bridge, MinecraftServer server)
+            throws Exception {
+        armPayload(bridge, "ed-r06");
+        JsonObject notice = new JsonObject();
+        notice.addProperty("undo_id", "ed-r06-notice");
+        Field undoNotice = SyncBridge.class.getDeclaredField("undoNotice");
+        undoNotice.setAccessible(true);
+        undoNotice.set(bridge, notice);
+        Field connected = SyncBridge.class.getDeclaredField("connected");
+        connected.setAccessible(true);
+        connected.set(bridge, true);
+        @SuppressWarnings({"unchecked", "rawtypes"})
+        Class phaseCls = Class.forName("com.su2mc.SyncBridge$PayloadCancelPhase");
+        Field phaseF = SyncBridge.class.getDeclaredField("payloadCancelPhase");
+        phaseF.setAccessible(true);
+        phaseF.set(bridge, Enum.valueOf(phaseCls, "CANCEL_FAILED"));
+        Field cycles = SyncBridge.class.getDeclaredField("payloadRecoveryCycles");
+        cycles.setAccessible(true);
+        cycles.setInt(bridge, 3);
+        AtomicInteger cancels = new AtomicInteger();
+        SyncBridge.testOnCancelHttp = snap -> cancels.incrementAndGet();
+        SyncBridge.testCancelHttpForceFail = true;
+        bridge.connect(server, server.getPlayerManager().getPlayerList().getFirst().getUuid());
+        check(((Number) field(bridge, "payloadRecoveryCycles")).intValue() == 0,
+                "ED-R06: cycles not reset on manual Connect");
+        check(field(bridge, "undoNotice") == notice, "ED-R06: undo notice cleared");
+        check(field(bridge, "payloadParts") != null, "ED-R06: payload cleared");
+        long deadline = System.nanoTime() + 5_000_000_000L;
+        while (System.nanoTime() < deadline && cancels.get() == 0)
+            Thread.sleep(20L);
+        check(cancels.get() >= 1, "ED-R06: manual recover did not fire cancel HTTP");
+        check(bridge.status() != null && bridge.status().contains("手动"),
+                "ED-R06: status should mark manual recover: " + bridge.status());
         SyncBridge.testCancelHttpForceFail = false;
         SyncBridge.testOnCancelHttp = null;
         clearPayload(bridge);
