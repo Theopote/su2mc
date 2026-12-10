@@ -1,11 +1,11 @@
-# SU2MC 0.10.20 开发预览版
+# SU2MC 0.10.21 开发预览版
 
 目标：SketchUp 2026、Minecraft Java 1.21.10 / Fabric、Windows 单人世界、Python 3.12。
 
 ## 安装与正常使用
 
-1. 将 su2mc-0.10.20.jar 放入 Minecraft 实例的 mods 文件夹，移走旧版 SU2MC JAR。需要匹配的 Fabric API 和 Java 25。
-2. 在 SketchUp 扩展管理器安装 su2mc-0.10.20.rbz，更新后重启 SketchUp。RBZ 已携带 Python 核心，不需要另行解压核心 ZIP。JAR 与 RBZ 必须同为 0.10.20，否则核心会反复换端口导致连不上。
+1. 将 su2mc-0.10.21.jar 放入 Minecraft 实例的 mods 文件夹，移走旧版 SU2MC JAR。需要匹配的 Fabric API 和 Java 25。
+2. 在 SketchUp 扩展管理器安装 su2mc-0.10.21.rbz，更新后重启 SketchUp。RBZ 已携带 Python 核心，不需要另行解压核心 ZIP。JAR 与 RBZ 必须同为 0.10.21，否则核心会反复换端口导致连不上。
 3. 在 SU2MC 工具条点击“启动并连接”，或打开面板点击同名按钮。已有服务时直接检查连接；未运行时后台启动，无需命令行。
 4. Minecraft 创造模式“工具与实用物品”中取得 SU2MC 同步工具，也可用 /give @s su2mc:sync_tool。手持工具右键一个方块，屏幕提示“模型参考点已确定”，自动尝试连接。
 5. SketchUp 默认同步整个模型。打开自动同步即可跟随建模操作，包括组内编辑、散面和新建对象。若只想导入部分模型，选择顶层组/组件并点击“同步所选组 / 组件”，范围会切为所选对象。范围下拉框可切回整个模型。

@@ -1,6 +1,6 @@
-# Phase 2.3d.2 — Undo Crash Safety + Performance Closeout (0.10.20)
+# Phase 2.3d.2 — Undo Crash Safety + Performance Closeout (0.10.21)
 
-Version **0.10.20**. Builds on UndoExecPhase + Worker async (`0.10.18`–`0.10.19` / U23–U41) with local reliability (U42–U48), chunk-ordered undo + prefetch (U08), Notice-from-RESULT (U09), and U12 perf matrix.
+Version **0.10.21**. Builds on UndoExecPhase + Worker async (`0.10.18`–`0.10.19` / U23–U41) with local reliability (U42–U48), chunk-ordered undo + prefetch (U08), Notice-from-RESULT (U09), U12 perf matrix, and closeout fixes U49–U54.
 
 Defaults stay prefetch=2, maxTickets=3, `WAL_GROUP=64`.
 
@@ -34,7 +34,7 @@ UNDO_BEGIN → UNDO_PREPARE (+force) → WORLD_REMOVE (recheck) → UNDO_RESULT 
 8. Undo disk busy blocks Batch background force (one authoritative task per archive).
 9. WAL `undo_commit` restores `undoCommitPhase = DURABLE` on seed (no duplicate COMMIT).
 
-### Closeout reliability + performance (U42–U48, U08, U09, U12)
+### Closeout reliability + performance (U42–U54, U08, U09, U12)
 
 1. Structural / archive blocks freeze all Undo retries and clear pending WAL bytes (U42).
 2. Import tickets release at drain / finish — not after Core ACK (U43).
@@ -45,6 +45,11 @@ UNDO_BEGIN → UNDO_PREPARE (+force) → WORLD_REMOVE (recheck) → UNDO_RESULT 
 7. Undo work queue is chunk-ordered with `ChunkImportScheduler` prefetch=2 for live + recovery (U08).
 8. Notice is persisted once at drain / READY_TO_SEND from RESULT-backed positions — no per-group full rewrite (U09).
 9. Perf matrix S-U1..S-U6 in `docs/phase23d2-undo-perf.md` (U12).
+10. `applyDurableUndoIndexDelta` unifies append+force and force-only success for open-PREPARE keys (U49).
+11. `undoRemainingByChunk` makes Undo window probes O(1) (U50).
+12. `advanceUndoPersist` respects structural disk blocks; force-only requires task-id match + archive gate (U51).
+13. GameTest covers RESULT force-only → index clear → COMMIT DURABLE (U52).
+14. Real Tick / cold / outcome counters corrected in McPerfBaseline (U53); Undo-specific markdown table (U54).
 
 ### Invariants
 
@@ -71,8 +76,20 @@ UNDO_BEGIN → UNDO_PREPARE (+force) → WORLD_REMOVE (recheck) → UNDO_RESULT 
 | U09 | Notice once from RESULT at drain |
 | U12 | S-U1..S-U6 perf report |
 
+## Changes in 0.10.21
+
+| ID | Change |
+| --- | --- |
+| U49 | Shared `applyDurableUndoIndexDelta` for append+force and force-only |
+| U50 | `undoRemainingByChunk` O(1) window remaining probe |
+| U51 | Structural block on `advanceUndoPersist`; force-only task-id + archive gate |
+| U52 | RESULT force-only → open-key clear → COMMIT DURABLE GameTest |
+| U53 | Production Real Tick, outcome counters, cold unload before S-U4 |
+| U54 | Undo-specific perf markdown columns |
+| U12 | Measured rows filled under `SU2MC_MC_PERF` / `WRITE_DOCS` |
+
 ## Verification
 
 - Core unittest green
-- `runPanelGameTest` green (U42–U48 / U08 / U09 gates)
-- Package JAR/RBZ **0.10.20**
+- `runPanelGameTest` green (U42–U54 / U08 / U09 gates)
+- Package JAR/RBZ **0.10.21**

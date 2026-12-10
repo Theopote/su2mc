@@ -6,7 +6,7 @@
 - G04：独立维护 ACK — COMMIT 已耐久后检查点失败仍可 ACK。
 - G05：未获存档门时 `prepareWorld` 不加载 owned/WAL。
 - G06：Owned 排序/JSON 与 WAL 压缩解析在 Worker 内完成。
-- 报告：`docs/phase23d1-persistence-finale.md`（Wave A，**0.10.12**）；`docs/phase23d1-wave-b-chunk-scheduling.md`（Wave B，**0.10.15**）；`docs/phase23d2-undo-crash-safety.md` / `docs/phase23d2-undo-perf.md`（Undo closeout，**0.10.20**）。
+- 报告：`docs/phase23d1-persistence-finale.md`（Wave A，**0.10.12**）；`docs/phase23d1-wave-b-chunk-scheduling.md`（Wave B，**0.10.15**）；`docs/phase23d2-undo-crash-safety.md` / `docs/phase23d2-undo-perf.md`（Undo closeout，**0.10.21**）。
 
 ## 最新状态（2026-12-08 · Phase 2.3c 收尾 F01–F10）
 

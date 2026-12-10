@@ -2247,6 +2247,151 @@ public final class PanelGameTest implements FabricClientGameTest {
                             int commitCount = afterCompact.split("\"undo_commit\"").length - 1;
                             check(commitCount == 1, "U44 duplicate COMMIT after protect compact");
                         }
+                        // U52: RESULT force-only must apply open-PREPARE index then reach COMMIT DURABLE.
+                        {
+                            var resultPos = u11Pos.add(9, 0, 0);
+                            level.setBlockState(resultPos, net.minecraft.block.Blocks.STONE.getDefaultState(), 3);
+                            u11OwnedMap.put(resultPos, "minecraft:stone");
+                            recordU11.invoke(u11, resultPos, "minecraft:stone", null);
+                            Files.deleteIfExists(u11Dir.resolve("su2mc-undo-notice.jsonl"));
+                            for (Object u11Phase : phaseField.getType().getEnumConstants())
+                                if (u11Phase.toString().equals("IDLE")) phaseField.set(u11, u11Phase);
+                            for (Object ep : execPhaseField.getType().getEnumConstants())
+                                if (ep.toString().equals("IDLE")) execPhaseField.set(u11, ep);
+                            var commitPhaseU52 = com.su2mc.SyncBridge.class.getDeclaredField("undoCommitPhase");
+                            commitPhaseU52.setAccessible(true);
+                            for (Object cp : commitPhaseU52.getType().getEnumConstants())
+                                if (cp.toString().equals("NOT_WRITTEN")) commitPhaseU52.set(u11, cp);
+                            runningField.set(u11, false);
+                            forceOnly.set(u11, false);
+                            pendingBytes.set(u11, null);
+                            pendingRows.set(u11, new java.util.ArrayList<>());
+                            activeGroup.set(u11, new java.util.ArrayList<>());
+                            ((java.util.ArrayDeque<?>) recoveryQ.get(u11)).clear();
+                            u21RecoveryActive.set(u11, false);
+                            @SuppressWarnings("unchecked")
+                            var resultQ = (java.util.ArrayDeque<java.util.Map.Entry<net.minecraft.util.math.BlockPos, String>>) workQ.get(u11);
+                            resultQ.clear();
+                            var activePersistU52 = com.su2mc.SyncBridge.class.getDeclaredField("activePersistence");
+                            activePersistU52.setAccessible(true); activePersistU52.set(u11, null);
+                            var activeFutureU52 = com.su2mc.SyncBridge.class.getDeclaredField("activePersistenceFuture");
+                            activeFutureU52.setAccessible(true); activeFutureU52.set(u11, null);
+                            var walBlockedU52 = com.su2mc.SyncBridge.class.getDeclaredField("walRecoveryBlocked");
+                            walBlockedU52.setAccessible(true); walBlockedU52.set(u11, false);
+                            blockedField.set(u11, false);
+                            var openKeysU52 = com.su2mc.SyncBridge.class.getDeclaredField("openUndoPrepareKeys");
+                            openKeysU52.setAccessible(true);
+                            ((java.util.Collection<?>) openKeysU52.get(u11)).clear();
+                            var remainingU52 = com.su2mc.SyncBridge.class.getDeclaredField("undoRemainingByChunk");
+                            remainingU52.setAccessible(true);
+                            @SuppressWarnings("unchecked")
+                            var remainingMap = (java.util.Map<net.minecraft.util.math.ChunkPos, Integer>) remainingU52.get(u11);
+                            remainingMap.clear();
+                            var chunkOrderU52 = com.su2mc.SyncBridge.class.getDeclaredField("undoChunkOrder");
+                            chunkOrderU52.setAccessible(true);
+                            @SuppressWarnings("unchecked")
+                            var chunkOrderList = (java.util.List<net.minecraft.util.math.ChunkPos>) chunkOrderU52.get(u11);
+                            chunkOrderList.clear();
+                            var resultChunk = new net.minecraft.util.math.ChunkPos(resultPos.getX() >> 4, resultPos.getZ() >> 4);
+                            chunkOrderList.add(resultChunk);
+                            remainingMap.put(resultChunk, 1);
+                            ensureNotice.invoke(u11);
+                            var resultNotice = (com.google.gson.JsonObject) noticeFieldU11.get(u11);
+                            String resultUndoId = resultNotice.get("undo_id").getAsString();
+                            Files.writeString(u11Wal, "{\"type\":\"undo_begin\",\"undo_id\":\"" + resultUndoId
+                                    + "\",\"group_id\":\"u52\",\"session_id\":\"u11\",\"lsn\":9800}\n");
+                            nextLsn.set(u11, 9801L);
+                            groupIdField.set(u11, "u52");
+                            runningField.set(u11, true);
+                            for (Object ep : execPhaseField.getType().getEnumConstants())
+                                if (ep.toString().equals("PREPARE_PENDING")) execPhaseField.set(u11, ep);
+                            resultQ.add(java.util.Map.entry(resultPos, "minecraft:stone"));
+                            com.su2mc.persistence.PersistenceIoFault.clear();
+                            // Complete PREPARE (append+force) without fault.
+                            u11UndoTick.invoke(u11);
+                            u11.drainPersistenceForTest(server);
+                            for (int i = 0; i < 8
+                                    && !"WORLD_REMOVE_READY".equals(String.valueOf(execPhaseField.get(u11)))
+                                    && level.getBlockState(resultPos).isOf(net.minecraft.block.Blocks.STONE); i++) {
+                                u11UndoTick.invoke(u11);
+                                u11.drainPersistenceForTest(server);
+                            }
+                            @SuppressWarnings("unchecked")
+                            var openAfterPrepare = (java.util.Collection<String>) openKeysU52.get(u11);
+                            check(!openAfterPrepare.isEmpty(), "U52 PREPARE durable left openUndoPrepareKeys empty");
+                            String expectedKey = resultUndoId + "|" + resultPos.getX() + "," + resultPos.getY()
+                                    + "," + resultPos.getZ();
+                            check(openAfterPrepare.contains(expectedKey),
+                                    "U52 missing PREPARE key after durable: " + openAfterPrepare);
+                            // Fail the next force (RESULT), keep PREPARE index until force-only succeeds.
+                            com.su2mc.persistence.PersistenceIoFault.failNextForces(1);
+                            try {
+                                for (int i = 0; i < 6 && !Boolean.TRUE.equals(forceOnly.get(u11)); i++) {
+                                    try {
+                                        u11UndoTick.invoke(u11);
+                                    } catch (Exception ignored) {
+                                        // Sync path may throw UndoWalException wrapping APPENDED_NOT_DURABLE.
+                                    }
+                                    u11.drainPersistenceForTest(server);
+                                }
+                            } finally {
+                                com.su2mc.persistence.PersistenceIoFault.clear();
+                            }
+                            check(level.getBlockState(resultPos).isAir(),
+                                    "U52 RESULT force-fail path did not remove world block");
+                            check(Boolean.TRUE.equals(forceOnly.get(u11))
+                                            || pendingBytes.get(u11) != null
+                                            || openAfterPrepare.contains(expectedKey),
+                                    "U52 RESULT force-fail did not park force-only; status=" + u11.status());
+                            @SuppressWarnings("unchecked")
+                            var openAfterResultFail = (java.util.Collection<String>) openKeysU52.get(u11);
+                            check(openAfterResultFail.contains(expectedKey),
+                                    "U52 RESULT force-fail cleared open key before force-only success");
+                            blockedField.set(u11, false);
+                            for (int i = 0; i < 24; i++) {
+                                u11UndoTick.invoke(u11);
+                                u11.drainPersistenceForTest(server);
+                                if ("DURABLE".equals(String.valueOf(commitPhaseU52.get(u11))))
+                                    break;
+                                if ("READY_TO_SEND".equals(String.valueOf(execPhaseField.get(u11))))
+                                    break;
+                            }
+                            @SuppressWarnings("unchecked")
+                            var openAfterForceOnly = (java.util.Collection<String>) openKeysU52.get(u11);
+                            check(!openAfterForceOnly.contains(expectedKey),
+                                    "U52 force-only success left PREPARE key in openUndoPrepareKeys");
+                            check("DURABLE".equals(String.valueOf(commitPhaseU52.get(u11)))
+                                            || "READY_TO_SEND".equals(String.valueOf(execPhaseField.get(u11)))
+                                            || "ACKED".equals(String.valueOf(execPhaseField.get(u11))),
+                                    "U52 did not reach COMMIT DURABLE / READY_TO_SEND; phase="
+                                            + execPhaseField.get(u11) + " commit=" + commitPhaseU52.get(u11)
+                                            + " status=" + u11.status());
+                            // Stale force-only callback must not mutate phase (U51 identity gate).
+                            var stalePhase = String.valueOf(execPhaseField.get(u11));
+                            var ctxMethod = com.su2mc.SyncBridge.class.getDeclaredMethod("currentPersistenceContext");
+                            ctxMethod.setAccessible(true);
+                            var ctxU52 = ctxMethod.invoke(u11);
+                            var epochU52 = com.su2mc.SyncBridge.class.getDeclaredField("walAppendEpoch");
+                            epochU52.setAccessible(true);
+                            activePersistU52.set(u11, new com.su2mc.persistence.ActivePersistenceTask(
+                                    4242L, (com.su2mc.persistence.PersistenceContext) ctxU52, epochU52.getLong(u11)));
+                            forceOnly.set(u11, true);
+                            var retryForce = com.su2mc.SyncBridge.class.getDeclaredMethod("retryUndoForceOnly");
+                            retryForce.setAccessible(true);
+                            // Submit under a live handle, then replace with a different task id before callback.
+                            try {
+                                retryForce.invoke(u11);
+                            } catch (Exception ignored) { /* gate may refuse */ }
+                            activePersistU52.set(u11, new com.su2mc.persistence.ActivePersistenceTask(
+                                    9999L, (com.su2mc.persistence.PersistenceContext) ctxU52, epochU52.getLong(u11)));
+                            u11.drainPersistenceForTest(server);
+                            check(stalePhase.equals(String.valueOf(execPhaseField.get(u11)))
+                                            || "READY_TO_SEND".equals(String.valueOf(execPhaseField.get(u11)))
+                                            || "ACKED".equals(String.valueOf(execPhaseField.get(u11))),
+                                    "U52 stale force-only callback mutated undo phase");
+                            activePersistU52.set(u11, null);
+                            forceOnly.set(u11, false);
+                        }
                         // Exit mid-undo: stop releases tickets (held == 0).
                         var u11SchedField = com.su2mc.SyncBridge.class.getDeclaredField("chunkImports"); u11SchedField.setAccessible(true);
                         var u11Sched = (com.su2mc.ChunkImportScheduler) u11SchedField.get(u11);

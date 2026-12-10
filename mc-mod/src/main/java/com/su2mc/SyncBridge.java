@@ -420,9 +420,11 @@ public final class SyncBridge {
 
     /**
      * U08: fill {@link #undoWorkQueue} by chunk (x,z), then top-down Y within each chunk.
+     * U50: rebuild {@link #undoRemainingByChunk} once at enqueue.
      */
     private void enqueueUndoWorkChunkOrdered(Map<BlockPos, String> blocks) {
         undoChunkOrder.clear();
+        undoRemainingByChunk.clear();
         if (blocks == null || blocks.isEmpty()) return;
         Map<ChunkPos, List<Map.Entry<BlockPos, String>>> byChunk = new TreeMap<>(
                 Comparator.comparingInt((ChunkPos c) -> c.x).thenComparingInt(c -> c.z));
@@ -436,19 +438,23 @@ public final class SyncBridge {
                     .comparingInt((Map.Entry<BlockPos, String> e) -> e.getKey().getY()).reversed()
                     .thenComparingInt(e -> e.getKey().getX())
                     .thenComparingInt(e -> e.getKey().getZ()));
-            undoChunkOrder.add(chunkEntry.getKey());
+            ChunkPos chunk = chunkEntry.getKey();
+            undoChunkOrder.add(chunk);
+            undoRemainingByChunk.put(chunk, group.size());
             undoWorkQueue.addAll(group);
         }
     }
 
-    /** U08: rebuild chunk order from open recovery PREPARE rows. */
+    /** U08/U50: rebuild chunk order + remaining counts from open recovery PREPARE rows. */
     private void rebuildUndoChunkOrderFromRecovery() {
         undoChunkOrder.clear();
+        undoRemainingByChunk.clear();
         Set<ChunkPos> seen = new LinkedHashSet<>();
         for (JsonObject prep : undoRecoveryQueue) {
             if (prep == null || !prep.has("pos") || !prep.get("pos").isJsonArray()) continue;
             ChunkPos c = ChunkImportScheduler.chunkOf(pos(prep.getAsJsonArray("pos")));
             if (seen.add(c)) undoChunkOrder.add(c);
+            undoRemainingByChunk.merge(c, 1, Integer::sum);
         }
     }
 
@@ -523,6 +529,8 @@ public final class SyncBridge {
             // U28: retain each RESULT on the transaction queue immediately.
             pendingUndoResultRows.add(buildUndoResultRow(p, expected, removedOwned));
             it.remove();
+            // U50: target completed — drop remaining count for its chunk.
+            decChunkCount(undoRemainingByChunk, ChunkImportScheduler.chunkOf(p));
         }
         if (pendingUndoResultRows.isEmpty()) {
             undoExecPhase = UndoExecPhase.PREPARE_PENDING;
@@ -804,15 +812,8 @@ public final class SyncBridge {
         pendingUndoWalBytes = null;
         advanceDurableFromRange(range);
         noteDurableWalSuccess(byteCount, resultWal, range);
-        // U48: apply open-PREPARE index deltas only after durable success.
-        if (pendingOpenPrepareKeys != null && !pendingOpenPrepareKeys.isEmpty()) {
-            openUndoPrepareKeys.addAll(pendingOpenPrepareKeys);
-            pendingOpenPrepareKeys = null;
-        }
-        if (pendingOpenResultKeys != null && !pendingOpenResultKeys.isEmpty()) {
-            openUndoPrepareKeys.removeAll(pendingOpenResultKeys);
-            pendingOpenResultKeys = null;
-        }
+        // U48/U49: apply open-PREPARE index deltas only after durable success.
+        applyDurableUndoIndexDelta();
         // U31: only the success callback may mark COMMIT DURABLE.
         if (undoExecPhase == UndoExecPhase.COMMIT_PENDING || undoCommitPhase == UndoCommitPhase.APPENDED
                 || (successPhase == UndoExecPhase.COMMIT_PENDING
@@ -839,6 +840,18 @@ public final class SyncBridge {
         submitUndoDurableWal(pendingUndoWalBytes, pendingUndoForceRange, pendingUndoWalResultKind, success, true);
     }
 
+    /** U49: shared open-PREPARE index update for append+force and force-only success. */
+    private void applyDurableUndoIndexDelta() {
+        if (pendingOpenPrepareKeys != null) {
+            openUndoPrepareKeys.addAll(pendingOpenPrepareKeys);
+            pendingOpenPrepareKeys = null;
+        }
+        if (pendingOpenResultKeys != null) {
+            openUndoPrepareKeys.removeAll(pendingOpenResultKeys);
+            pendingOpenResultKeys = null;
+        }
+    }
+
     private void retryUndoForceOnly() throws IOException {
         if (!undoForceOnlyPending || forceInFlight() || undoDiskStructurallyBlocked()) return;
         Path journal = batchWalFile();
@@ -852,6 +865,7 @@ public final class SyncBridge {
             batchWalDirty = false;
             undoForceOnlyPending = false;
             advanceDurableFromRange(pendingUndoForceRange);
+            applyDurableUndoIndexDelta();
             if (undoCommitPhase == UndoCommitPhase.APPENDED)
                 undoCommitPhase = UndoCommitPhase.DURABLE;
             if (success != UndoExecPhase.IDLE)
@@ -862,6 +876,9 @@ public final class SyncBridge {
             clearUndoTempPersistenceBlock();
             return;
         }
+        // U51: same archive disk gate as normal Undo WAL submit.
+        if (archiveWriteBlocked || (stateFile != null && ArchiveDiskGate.blockedByOther(stateFile, persistenceWorker)))
+            throw new IOException("archive disk gate held by previous worker");
         long taskId = nextPersistenceTaskId++;
         ActivePersistenceTask handle = new ActivePersistenceTask(taskId, ctx, walAppendEpoch);
         activePersistence = handle;
@@ -870,10 +887,12 @@ public final class SyncBridge {
                 persistenceWorker.submit(PersistenceTask.force(ctx, journal, "undo-force-only"));
         activePersistenceFuture = submitted;
         submitted.whenCompleteAsync((result, error) -> {
-            if (activePersistence != null && activePersistence.matches(handle))
-                activePersistence = null;
+            // U51: require matching task identity before mutating undo phase (align append+force).
+            boolean matched = activePersistence != null && activePersistence.matches(handle);
+            if (matched) activePersistence = null;
             if (activePersistenceFuture == submitted) activePersistenceFuture = null;
-            if (target == null || target != server || !handle.context().matches(currentPersistenceContext()))
+            if (!matched || target == null || target != server
+                    || !handle.context().matches(currentPersistenceContext()))
                 return;
             if (error != null || result == null || !result.success()) {
                 blockPersistence(PersistenceBlockReason.WAL_FORCE, "撤销 force 重试失败：" + concise(
@@ -887,6 +906,7 @@ public final class SyncBridge {
             batchWalDirty = false;
             undoForceOnlyPending = false;
             advanceDurableFromRange(pendingUndoForceRange);
+            applyDurableUndoIndexDelta();
             if (undoCommitPhase == UndoCommitPhase.APPENDED)
                 undoCommitPhase = UndoCommitPhase.DURABLE;
             if (success != UndoExecPhase.IDLE)
@@ -1094,6 +1114,8 @@ public final class SyncBridge {
                 } else if (!resumeUndoId.equals(undoNotice.get("undo_id").getAsString())) {
                     blockWalRecovery("撤销恢复 undo_id 与 Notice 不一致，已阻断");
                     undoRecoveryQueue.clear();
+                    undoRemainingByChunk.clear();
+                    undoChunkOrder.clear();
                     undoRecoveryActive = false;
                     return;
                 }
@@ -1170,6 +1192,8 @@ public final class SyncBridge {
                 undoStatus = status = e.getMessage();
                 return;
             }
+            // U50: recovery target completed.
+            decChunkCount(undoRemainingByChunk, ChunkImportScheduler.chunkOf(p));
             // U28: transaction-level retention — not a local list lost on early return.
             pendingUndoResultRows.add(buildUndoResultRow(p, expected, removedOwned));
             if (pendingUndoResultRows.size() >= walGroupSize) {
@@ -1216,6 +1240,8 @@ public final class SyncBridge {
      * U24/U25: COMMIT only via {@link #canWriteUndoCommit}; never re-append after APPENDED.
      */
     private boolean advanceUndoPersist() {
+        // U51: structural disk damage must freeze all Undo persist advances (not only undoTick).
+        if (undoDiskStructurallyBlocked()) return false;
         if (undoExecPhase != UndoExecPhase.COMMIT_PENDING && undoExecPhase != UndoExecPhase.READY_TO_SEND
                 && undoPersistPhase != UndoPersistPhase.OWNED_WAL_PENDING
                 && undoPersistPhase != UndoPersistPhase.HISTORY_PENDING
@@ -1355,6 +1381,8 @@ public final class SyncBridge {
     private final List<ChunkPos> batchChunkOrder = new ArrayList<>();
     /** U08: stable spatial chunk order for undo / recovery prefetch window. */
     private final List<ChunkPos> undoChunkOrder = new ArrayList<>();
+    /** U50: remaining undo targets per chunk (work + active + recovery). */
+    private final Map<ChunkPos, Integer> undoRemainingByChunk = new LinkedHashMap<>();
     /** J02: remaining WAITING ops per chunk. */
     private final Map<ChunkPos, Integer> waitingChunkOps = new LinkedHashMap<>();
     /** J02: remaining PREPARED ops per chunk (must retain tickets). */
@@ -1715,19 +1743,10 @@ public final class SyncBridge {
                 || undoExecPhase == UndoExecPhase.RESULT_PENDING;
     }
 
+    /** U50: O(1) remaining-work probe via per-chunk index (no full queue scans). */
     private boolean undoChunkHasRemainingWork(ChunkPos c) {
         if (c == null) return false;
-        for (Map.Entry<BlockPos, String> e : undoWorkQueue) {
-            if (ChunkImportScheduler.chunkOf(e.getKey()).equals(c)) return true;
-        }
-        for (Map.Entry<BlockPos, String> e : undoActiveGroup) {
-            if (ChunkImportScheduler.chunkOf(e.getKey()).equals(c)) return true;
-        }
-        for (JsonObject prep : undoRecoveryQueue) {
-            if (prep == null || !prep.has("pos") || !prep.get("pos").isJsonArray()) continue;
-            if (ChunkImportScheduler.chunkOf(pos(prep.getAsJsonArray("pos"))).equals(c)) return true;
-        }
-        return false;
+        return undoRemainingByChunk.getOrDefault(c, 0) > 0;
     }
 
     private ChunkPos nextUndoChunkFocus() {
@@ -2238,6 +2257,7 @@ public final class SyncBridge {
         undoPersistPhase = UndoPersistPhase.IDLE;
         undoExecPhase = terminal == null ? UndoExecPhase.IDLE : terminal;
         undoChunkOrder.clear();
+        undoRemainingByChunk.clear();
         // U43: idempotent ticket release after world work / ACK.
         releaseImportChunk();
     }
@@ -2319,7 +2339,7 @@ public final class SyncBridge {
         pendingUndoOwnedWal.clear();
         undoOwnedWalBlocked = false;
         undoPersistPhase = UndoPersistPhase.IDLE;
-        owned.clear(); undoBlocks.clear(); undoLogPending.clear(); resetUndoLog=false; undoStamp=null; undoCount=0; anchor=null; anchorLocked=false; undoNotice=null; undoReconcilePending=false; undoNoticePersistedCount=0; undoNoticeDirty=0; undoNoticeFileCleanupPending=false; undoNoticeCleanupUndoId=null; openUndoPrepareKeys.clear(); pendingOpenPrepareKeys=null; pendingOpenResultKeys=null; undoChunkOrder.clear(); undoEpochResync=false; lastConfirmedUndoId=null; pendingBatch=null; pendingRecovered=false; bindAfterRecovery=false; recoveryWalReplayed=false; recoveryFocusChunk=null; pendingResultWal.clear(); clearPayloadContext(); payloadUndoNotice=null; payloadOversized=false; payloadSendTerminal=false; payloadTerminalOwnedCount=-1;
+        owned.clear(); undoBlocks.clear(); undoLogPending.clear(); resetUndoLog=false; undoStamp=null; undoCount=0; anchor=null; anchorLocked=false; undoNotice=null; undoReconcilePending=false; undoNoticePersistedCount=0; undoNoticeDirty=0; undoNoticeFileCleanupPending=false; undoNoticeCleanupUndoId=null; openUndoPrepareKeys.clear(); pendingOpenPrepareKeys=null; pendingOpenResultKeys=null; undoChunkOrder.clear(); undoRemainingByChunk.clear(); undoEpochResync=false; lastConfirmedUndoId=null; pendingBatch=null; pendingRecovered=false; bindAfterRecovery=false; recoveryWalReplayed=false; recoveryFocusChunk=null; pendingResultWal.clear(); clearPayloadContext(); payloadUndoNotice=null; payloadOversized=false; payloadSendTerminal=false; payloadTerminalOwnedCount=-1;
         if (Files.exists(stateFile)) {
             JsonObject saved=JsonParser.parseString(Files.readString(stateFile)).getAsJsonObject();
             if (!saved.get("dimension").getAsString().equals(dimension())) throw new IOException("请回到首次绑定的维度");
@@ -2745,6 +2765,11 @@ public final class SyncBridge {
         undoCommitPhase = UndoCommitPhase.NOT_WRITTEN;
         undoForceSuccessPhase = UndoExecPhase.IDLE;
         pendingUndoForceRange = WalGroupRange.empty();
+        undoChunkOrder.clear();
+        undoRemainingByChunk.clear();
+        openUndoPrepareKeys.clear();
+        pendingOpenPrepareKeys = null;
+        pendingOpenResultKeys = null;
         status = "世界已关闭 · 重新进入后连接";
     }
 

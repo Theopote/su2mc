@@ -397,11 +397,12 @@ final class McPerfBaseline {
         execPhase.setAccessible(true);
         world.getServer().runOnServer(server -> bridge.undoImport(server, playerHolder[0]));
         int[] ticks = {0};
+        // U53: Production Real Tick — wait for natural Worker callbacks; do not drain every tick.
         for (int i = 0; i < Math.max(5_000, count * 4); i++) {
             world.getServer().runOnServer(server -> {
                 try {
+                    bridge.notePerfTick();
                     undoTick.invoke(bridge);
-                    bridge.drainPersistenceForTest(server);
                 } catch (Exception e) { throw new RuntimeException(e); }
             });
             c.waitTick();
@@ -421,20 +422,16 @@ final class McPerfBaseline {
         JsonObject[] snapHolder = {null};
         world.getServer().runOnServer(server -> {
             try {
+                // Optional end-of-run drain so a late Worker callback can finish before assert.
+                bridge.drainPersistenceForTest(server);
                 if ((boolean) undoRunning.get(bridge) || (boolean) undoRequested.get(bridge))
                     throw new AssertionError(scenarioId + " real-tick undo timed out; status=" + bridge.status());
                 com.su2mc.ChunkImportScheduler sched = (com.su2mc.ChunkImportScheduler) field(bridge, "chunkImports");
-                JsonObject snap = annotateUndo(bridge.perfSnapshot(), scenarioId, count, "real_tick");
+                JsonObject snap = annotateUndo(bridge.perfSnapshot(), scenarioId, count, "production_real_tick");
                 snap.addProperty("scene", scenarioId);
                 snap.addProperty("real_tick_count", ticks[0]);
                 snap.addProperty("residual_tickets", sched.heldCount());
-                int cleared = 0;
-                @SuppressWarnings("unchecked")
-                Map<BlockPos, String> owned = (Map<BlockPos, String>) field(bridge, "owned");
-                for (BlockPos p : positions) {
-                    if (!owned.containsKey(p)) cleared++;
-                }
-                snap.addProperty("undo_blocks_cleared", cleared);
+                fillUndoOutcomeMetrics(snap, bridge, server.getOverworld(), positions, java.util.Set.of());
                 snapHolder[0] = snap;
             } catch (Exception e) { throw new RuntimeException(e); }
         });
@@ -447,7 +444,7 @@ final class McPerfBaseline {
         Files.createDirectories(latest.getParent());
         Files.writeString(latest, new GsonBuilder().setPrettyPrinting().create().toJson(report), StandardCharsets.UTF_8);
         if ("1".equals(System.getenv("SU2MC_MC_PERF_WRITE_DOCS"))) {
-            writeDocs(findRepoRoot().resolve("docs").resolve("phase23d2-undo-perf.md"), report);
+            writeUndoDocs(findRepoRoot().resolve("docs").resolve("phase23d2-undo-perf.md"), report);
         }
         return snap;
     }
@@ -461,7 +458,9 @@ final class McPerfBaseline {
         Files.writeString(outDir.resolve("mc-baseline-latest.json"),
                 new GsonBuilder().setPrettyPrinting().create().toJson(report), StandardCharsets.UTF_8);
         if ("1".equals(System.getenv("SU2MC_MC_PERF_WRITE_DOCS"))) {
-            writeDocs(repoRoot.resolve("docs").resolve(docName), report);
+            Path doc = repoRoot.resolve("docs").resolve(docName);
+            if ("phase23d2-undo-perf.md".equals(docName)) writeUndoDocs(doc, report);
+            else writeDocs(doc, report);
             // phase23b-mc-baseline.md is maintained as the old/new comparison narrative; do not clobber.
         }
     }
@@ -668,6 +667,17 @@ final class McPerfBaseline {
             }
         }
 
+        // U53 S-U4: unload target chunks after build and verify cold before undoImport.
+        if (!preload) {
+            Method release = SyncBridge.class.getDeclaredMethod("releaseImportChunk");
+            release.setAccessible(true);
+            release.invoke(bridge);
+            unloadTargetChunks(level, positions);
+            int stillHot = countLoadedTargetChunks(level, positions);
+            if (stillHot != 0)
+                throw new AssertionError(label + " cold scene still has " + stillHot + " loaded target chunks");
+        }
+
         bridge.enablePerfStats();
         bridge.resetPerfStats();
         bridge.perfStats().markWallStart();
@@ -683,6 +693,7 @@ final class McPerfBaseline {
             Field execPhase = SyncBridge.class.getDeclaredField("undoExecPhase");
             execPhase.setAccessible(true);
             for (int i = 0; i < 80_000; i++) {
+                bridge.notePerfTick();
                 undoTick.invoke(bridge);
                 bridge.drainPersistenceForTest(server);
                 boolean running = (boolean) undoRunning.get(bridge) || (boolean) undoRequested.get(bridge);
@@ -693,8 +704,11 @@ final class McPerfBaseline {
                     break;
                 Object future = field(bridge, "importChunkFuture");
                 if (future instanceof java.util.concurrent.CompletableFuture<?> cf && !cf.isDone()) {
-                    Object ticket = field(bridge, "importChunk");
-                    if (ticket instanceof net.minecraft.util.math.ChunkPos chunk) level.getChunk(chunk.x, chunk.z);
+                    // U53: cold scenes must not sync-getChunk to warm the region; only tick the loader.
+                    if (preload) {
+                        Object ticket = field(bridge, "importChunk");
+                        if (ticket instanceof net.minecraft.util.math.ChunkPos chunk) level.getChunk(chunk.x, chunk.z);
+                    }
                     level.getChunkManager().tick(() -> true, true);
                 }
             }
@@ -704,16 +718,15 @@ final class McPerfBaseline {
             if (slowDisk) com.su2mc.persistence.PersistenceIoFault.clear();
         }
 
+        for (BlockPos p : edited) {
+            if (!level.getBlockState(p).isOf(Blocks.DIRT))
+                throw new AssertionError(label + " player edit not preserved at " + p);
+        }
         @SuppressWarnings("unchecked")
         Map<BlockPos, String> owned = (Map<BlockPos, String>) field(bridge, "owned");
         int stillOwned = 0;
-        int preservedEdits = 0;
         for (BlockPos p : positions) {
-            if (edited.contains(p)) {
-                if (level.getBlockState(p).isOf(Blocks.DIRT)) preservedEdits++;
-                else throw new AssertionError(label + " player edit not preserved at " + p);
-                continue;
-            }
+            if (edited.contains(p)) continue;
             if (owned.containsKey(p)) stillOwned++;
             else if (level.isChunkLoaded(p) && !level.getBlockState(p).isAir()
                     && Registries.BLOCK.getId(level.getBlockState(p).getBlock()).toString().equals("minecraft:white_concrete"))
@@ -727,14 +740,75 @@ final class McPerfBaseline {
         snap.addProperty("target_blocks", count);
         snap.addProperty("mode", preload ? "fast_drain" : "fast_drain_cold");
         snap.addProperty("measured", "undo_only");
-        snap.addProperty("remaining_owned", stillOwned);
-        snap.addProperty("preserved_player_edits", preservedEdits);
         snap.addProperty("residual_tickets", sched.heldCount());
-        int cleared = count - stillOwned - edited.size();
-        double wall = snap.has("wall_seconds") ? snap.get("wall_seconds").getAsDouble() : 0;
-        snap.addProperty("undo_blocks_cleared", cleared);
-        snap.addProperty("undo_blocks_per_second", wall > 0 ? Math.round((cleared / wall) * 1000.0) / 1000.0 : 0.0);
+        fillUndoOutcomeMetrics(snap, bridge, level, positions, edited);
         return snap;
+    }
+
+    /** U53: distinct undo outcome counters (not interchangeable). */
+    private static void fillUndoOutcomeMetrics(
+            JsonObject snap,
+            SyncBridge bridge,
+            ServerWorld level,
+            List<BlockPos> positions,
+            java.util.Set<BlockPos> edited
+    ) throws Exception {
+        @SuppressWarnings("unchecked")
+        Map<BlockPos, String> owned = (Map<BlockPos, String>) field(bridge, "owned");
+        int removed = ((Number) field(bridge, "undoRemoved")).intValue();
+        int preserved = ((Number) field(bridge, "undoPreserved")).intValue();
+        int ownedCleared = 0;
+        int remaining = 0;
+        int airCount = 0;
+        for (BlockPos p : positions) {
+            if (edited.contains(p)) continue;
+            boolean stillOwned = owned.containsKey(p);
+            if (!stillOwned) ownedCleared++;
+            else remaining++;
+            if (level.isChunkLoaded(p) && level.getBlockState(p).isAir()) airCount++;
+        }
+        int noticePositions = 0;
+        Object noticeObj = field(bridge, "undoNotice");
+        if (noticeObj instanceof JsonObject notice && notice.has("positions") && notice.get("positions").isJsonArray())
+            noticePositions = notice.getAsJsonArray("positions").size();
+        snap.addProperty("undo_removed", removed);
+        snap.addProperty("undo_preserved", preserved);
+        snap.addProperty("preserved_player_edits", edited.size());
+        snap.addProperty("undo_owned_cleared", ownedCleared);
+        snap.addProperty("undo_remaining", remaining);
+        snap.addProperty("undo_notice_positions", noticePositions);
+        snap.addProperty("undo_blocks_cleared", ownedCleared);
+        snap.addProperty("undo_world_air", airCount);
+        snap.addProperty("remaining_owned", remaining);
+        double wall = snap.has("wall_seconds") ? snap.get("wall_seconds").getAsDouble() : 0;
+        snap.addProperty("undo_blocks_per_second", wall > 0 ? Math.round((ownedCleared / wall) * 1000.0) / 1000.0 : 0.0);
+    }
+
+    /** U53: drop forced tickets and tick so target chunks can unload before cold undo. */
+    private static void unloadTargetChunks(ServerWorld level, List<BlockPos> positions) {
+        java.util.HashSet<Long> seen = new java.util.HashSet<>();
+        for (BlockPos p : positions) {
+            int cx = net.minecraft.util.math.ChunkSectionPos.getSectionCoord(p.getX());
+            int cz = net.minecraft.util.math.ChunkSectionPos.getSectionCoord(p.getZ());
+            long key = (((long) cx) << 32) ^ (cz & 0xffffffffL);
+            if (!seen.add(key)) continue;
+            level.getChunkManager().setChunkForced(new net.minecraft.util.math.ChunkPos(cx, cz), false);
+        }
+        for (int i = 0; i < 80; i++)
+            level.getChunkManager().tick(() -> true, true);
+    }
+
+    private static int countLoadedTargetChunks(ServerWorld level, List<BlockPos> positions) {
+        java.util.HashSet<Long> seen = new java.util.HashSet<>();
+        int loaded = 0;
+        for (BlockPos p : positions) {
+            int cx = net.minecraft.util.math.ChunkSectionPos.getSectionCoord(p.getX());
+            int cz = net.minecraft.util.math.ChunkSectionPos.getSectionCoord(p.getZ());
+            long key = (((long) cx) << 32) ^ (cz & 0xffffffffL);
+            if (!seen.add(key)) continue;
+            if (level.getChunkManager().isChunkLoaded(cx, cz)) loaded++;
+        }
+        return loaded;
     }
 
     private static Object field(SyncBridge bridge, String name) throws Exception {
@@ -984,5 +1058,56 @@ final class McPerfBaseline {
         md.append("task LSN ranges, Checkpoint/Compact/BEGIN without hot-path join. Undo crash window remains **2.3d**.\n");
         Files.createDirectories(report.getParent());
         Files.writeString(report, md.toString(), StandardCharsets.UTF_8);
+    }
+
+    /** U54: Undo-specific markdown table (not the Batch generation layout). */
+    private static void writeUndoDocs(Path report, JsonObject rows) throws Exception {
+        StringBuilder md = new StringBuilder();
+        md.append("# Phase 2.3d.2 — Undo Performance Matrix (U12 / 0.10.21)\n\n");
+        md.append("Defaults: `WAL_GROUP=64`, prefetch=2, maxTickets=3. Production defaults unchanged.\n\n");
+        md.append("Modes: `fast_drain` = tick + Worker drain; `production_real_tick` = one undoTick per client waitTick ");
+        md.append("without per-tick drain; `fast_drain_cold` = unload targets before undo.\n\n");
+        md.append("Measured under `SU2MC_MC_PERF=1` (+ `SU2MC_MC_PERF_LARGE=1` for 100k / Real Tick 10k).\n\n");
+        md.append("| scene | mode | targets | wall_s | removed/s | undo_removed | undo_preserved | owned_cleared | remaining | notice_pos | ");
+        md.append("tick_p95 | tick_p99 | tick_max | notice_bytes | wal_bytes | total_persist | chunk_waits | residual_tickets |\n");
+        md.append("|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|\n");
+        for (var e : rows.entrySet()) {
+            JsonObject r = e.getValue().getAsJsonObject();
+            if (!isUndoPerfRow(e.getKey(), r)) continue;
+            JsonObject undoTick = r.has("undo_tick_ms") ? r.getAsJsonObject("undo_tick_ms") : new JsonObject();
+            md.append("| ").append(e.getKey())
+                    .append(" | ").append(r.has("mode") ? r.get("mode").getAsString() : "")
+                    .append(" | ").append(r.has("target_blocks") ? r.get("target_blocks").getAsInt() : 0)
+                    .append(" | ").append(r.has("wall_seconds") ? r.get("wall_seconds").getAsDouble() : 0)
+                    .append(" | ").append(r.has("undo_blocks_per_second") ? r.get("undo_blocks_per_second").getAsDouble() : 0)
+                    .append(" | ").append(r.has("undo_removed") ? r.get("undo_removed").getAsInt() : 0)
+                    .append(" | ").append(r.has("undo_preserved") ? r.get("undo_preserved").getAsInt() : 0)
+                    .append(" | ").append(r.has("undo_owned_cleared") ? r.get("undo_owned_cleared").getAsInt() : 0)
+                    .append(" | ").append(r.has("undo_remaining") ? r.get("undo_remaining").getAsInt() : 0)
+                    .append(" | ").append(r.has("undo_notice_positions") ? r.get("undo_notice_positions").getAsInt() : 0)
+                    .append(" | ").append(undoTick.has("p95") ? undoTick.get("p95").getAsDouble() : 0)
+                    .append(" | ").append(undoTick.has("p99") ? undoTick.get("p99").getAsDouble() : 0)
+                    .append(" | ").append(undoTick.has("max") ? undoTick.get("max").getAsDouble() : 0)
+                    .append(" | ").append(r.has("undo_notice_bytes") ? r.get("undo_notice_bytes").getAsLong() : 0)
+                    .append(" | ").append(r.has("batch_wal_bytes") ? r.get("batch_wal_bytes").getAsLong() : 0)
+                    .append(" | ").append(r.has("total_persist_bytes") ? r.get("total_persist_bytes").getAsLong() : 0)
+                    .append(" | ").append(r.has("chunk_wait_ticks") ? r.get("chunk_wait_ticks").getAsLong() : 0)
+                    .append(" | ").append(r.has("residual_tickets") ? r.get("residual_tickets").getAsInt() : 0)
+                    .append(" |\n");
+        }
+        md.append("\n`undo_removed` / `undo_preserved` come from SyncBridge counters; `owned_cleared` / `remaining` ");
+        md.append("are ownership outcomes; `notice_pos` is the final Notice position count. These are not interchangeable.\n");
+        Files.createDirectories(report.getParent());
+        Files.writeString(report, md.toString(), StandardCharsets.UTF_8);
+    }
+
+    private static boolean isUndoPerfRow(String key, JsonObject r) {
+        if (key != null && (key.startsWith("S-U") || key.startsWith("SU")))
+            return true;
+        if (r.has("scenario_id")) {
+            String id = r.get("scenario_id").getAsString();
+            if (id.startsWith("S-U") || id.startsWith("SU")) return true;
+        }
+        return r.has("undo_removed") || r.has("undo_owned_cleared");
     }
 }
