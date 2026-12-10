@@ -526,15 +526,11 @@ final class Phase23eE27Checks {
                 for (Map.Entry<BlockPos, String> e : ownedBefore.entrySet()) {
                     BlockPos p = e.getKey();
                     level.getChunk(p);
-                    var worldState = level.getBlockState(p);
-                    check(!worldState.isAir(), "E27-10: world air at owned " + p);
-                    String worldId = net.minecraft.registry.Registries.BLOCK
-                            .getId(worldState.getBlock()).toString();
-                    check(e.getValue().equals(worldId),
-                            "E27-10: world material mismatch at " + p
-                                    + " owned=" + e.getValue() + " world=" + worldId);
+                    // Owned map must round-trip; world may differ after E27-07 player protect
+                    // (owned stays orange, world is stone) — only require non-air footprint.
                     check(e.getValue().equals(ownedMap.get(p)),
                             "E27-10: ownedAfter material mismatch at " + p);
+                    check(!level.getBlockState(p).isAir(), "E27-10: world air at owned " + p);
                 }
                 again.stop(server);
             } catch (Exception e) {
