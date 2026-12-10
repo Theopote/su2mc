@@ -203,6 +203,14 @@ public final class PanelGameTest implements FabricClientGameTest {
                     check(Files.isRegularFile(undoNoticeJournal) && Files.readString(undoNoticeJournal).contains("\"positions\""),
                             "undo notice journal not saved; status="+bridge.status()+" undoStatus="+bridge.undoStatus());
                     check(Files.readString(undoDir.resolve("su2mc-undo.jsonl")).contains("\"owned_removed\":true"),"undo ownership removal was not journaled");
+                    // L06: RESULT carries owned_remove; live undo must not write redundant owned_delta.
+                    Path undoBatchWal = undoDir.resolve("su2mc-batch.jsonl");
+                    check(Files.isRegularFile(undoBatchWal), "L06 undo batch WAL missing");
+                    String undoWalText = Files.readString(undoBatchWal);
+                    check(undoWalText.contains("\"undo_result\"") && undoWalText.contains("\"owned_remove\":true"),
+                            "L06 undo_result missing owned_remove evidence");
+                    check(!undoWalText.contains("\"owned_delta\""),
+                            "L06 live undo still wrote redundant owned_delta");
                     var journal=undoDir.resolve("su2mc-undo-notice.jsonl");
                     Files.writeString(journal,"{\"pos\":[1,2,3]}\n{\"pos\":[1,2,3]}\n");
                     var mergeBridge=new com.su2mc.SyncBridge();
@@ -882,6 +890,28 @@ public final class PanelGameTest implements FabricClientGameTest {
                     var ownedUndo=(java.util.Map<net.minecraft.util.math.BlockPos,String>)ownedReloadAb.get(reloadUndo);
                     check(!ownedUndo.containsKey(undoPos),"undo owned_delta did not win over bak ownership");
                     check(ownedUndo.containsKey(ePos),"post-undo WAL owned_set for E was lost");
+                    // L06: RESULT-only ownership remove (no owned_delta) must also win over bak.
+                    String resultOnlyUndo = "{\"type\":\"undo_begin\",\"undo_id\":\"l06\",\"group_id\":\"g\",\"session_id\":\"mb-session\",\"lsn\":170}\n"
+                            + "{\"type\":\"undo_prepare\",\"undo_id\":\"l06\",\"group_id\":\"g\",\"pos\":["
+                            + undoPos.getX() + "," + undoPos.getY() + "," + undoPos.getZ()
+                            + "],\"expected\":\"minecraft:stone\",\"lsn\":171}\n"
+                            + "{\"type\":\"undo_result\",\"undo_id\":\"l06\",\"group_id\":\"g\",\"pos\":["
+                            + undoPos.getX() + "," + undoPos.getY() + "," + undoPos.getZ()
+                            + "],\"expected\":\"minecraft:stone\",\"state\":\"REMOVED\",\"owned_remove\":true,\"lsn\":172}\n"
+                            + "{\"type\":\"undo_commit\",\"undo_id\":\"l06\",\"lsn\":173}\n";
+                    Files.writeString(worldWal, eWal + resultOnlyUndo);
+                    Files.writeString(worldOwnedBak, bakOwned);
+                    Files.writeString(worldOwned, "{not-json");
+                    Files.writeString(worldState, new com.google.gson.GsonBuilder().disableHtmlEscaping().create().toJson(leanSkew));
+                    com.su2mc.persistence.ArchiveDiskGate.clearAllForTest();
+                    var reloadResultOnly = new com.su2mc.SyncBridge();
+                    prepare.invoke(reloadResultOnly, server, playerId);
+                    @SuppressWarnings("unchecked")
+                    var ownedResultOnly = (java.util.Map<net.minecraft.util.math.BlockPos, String>) ownedReloadAb.get(reloadResultOnly);
+                    check(!ownedResultOnly.containsKey(undoPos),
+                            "L06 undo_result did not win over bak ownership without owned_delta");
+                    check(ownedResultOnly.containsKey(ePos),
+                            "L06 RESULT-only recovery lost post-undo WAL owned_set for E");
                     // Phase 2.3b.2 T08: COMMIT durable then metadata failure must not duplicate COMMIT.
                     Files.writeString(worldOwned,bakOwned);
                     Files.writeString(worldOwnedBak,bakOwned);

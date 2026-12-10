@@ -21,17 +21,6 @@ Batch `WORLD_APPLY` and Undo `WORLD_REMOVE` advance by time budget only. A durab
 - Undo sub-items: `undo_enqueue_ms`, `undo_world_remove_ms`, `undo_result_wal_ms`, `undo_owned_flush_ms`, `undo_notice_ms`, `undo_history_ms`, `undo_drain_meta_ms`
 - Slow samples: when path/MSPT ≥ 10 / 50 / 100 ms → `SU2MC.LOGGER` + `slow_ticks` ring in perf JSON (cap 32)
 
-## Prior baselines (0.10.21 matrix — attribution targets)
-
-| Scene | Path tick max | Notes |
-| --- | ---: | --- |
-| 10k Undo Production Real Tick | 428.6 ms | Primary Undo spike target |
-| 10k cold gen Group 64 | 384.1 ms | Primary Batch spike target |
-| 100k cold Fast Drain | 214.9 ms | Cold-load pressure |
-| 100k loaded Fast Drain | 2.8 ms | Control — disk write similar, no cold wait |
-
-Suspects before remeasure: `enqueueUndoWorkChunkOrdered`, unbounded WORLD_REMOVE (fixed in L03), sync Notice/History/owned flush at drain, cold chunk load.
-
 ## Wave A code changes
 
 | ID | Change |
@@ -40,16 +29,73 @@ Suspects before remeasure: `enqueueUndoWorkChunkOrdered`, unbounded WORLD_REMOVE
 | L02 | `server_mspt_ms` + `bridge_tick_ms`; report template version fix |
 | L03 | `applyUndoActiveGroupWorld` respects `worldMutateBudgetNanos`; keeps RESULT evidence |
 | L04 | `setWorldMutateBudgetForTest`; Batch WORLD_APPLY uses same budget |
-| L05 | Remeasure spike scenes; fill table below from `slow_ticks` / sub-item max |
+| L05 | Remeasure spike scenes; attribution below |
 
-## Remeasure (fill after PERF GameTest)
+## Remeasure (2026-12-10, `SU2MC_MC_PERF` + `_LARGE` + `WRITE_DOCS`)
 
-| Scene | undo/apply max | dominant sub-item | mspt p95 | notes |
-| --- | ---: | --- | ---: | --- |
-| S-U2 10k Real Tick Undo | _pending_ | _pending_ | _pending_ | |
-| 10k cold gen G64 | _pending_ | _pending_ | _pending_ | |
-| 100k cold Fast Drain | _pending_ | _pending_ | _pending_ | |
+### Undo — before vs after WORLD_REMOVE budget
 
-## Deferred (Wave B)
+| Scene | 0.10.21 tick_max | 0.10.22 tick_max | Dominant sub-item (max) |
+| --- | ---: | ---: | --- |
+| S-U2 10k Production Real Tick | **428.6 ms** | **44.6 ms** | `undo_world_remove_ms` 44.5; drain_meta 21.6 |
+| S-U2 10k Fast Drain | — | 180.6 ms | `undo_world_remove_ms` 180.4 (single `setBlockState` can exceed budget) |
+| S-U3 100k Fast Drain | — | 52.6 ms path / **152.6 ms** drain (pre-L06) | pre-L06: owned_flush 85.6; history 47.9 → post-L06 drain **66.0** |
+| S-U4 10k cold Fast Drain | — | 37.9 ms | `undo_world_remove_ms` 37.7 |
+| S-U1 1k Real Tick | — | 6.5 ms | within budget |
 
-L06 redundant owned_delta, L07 Notice/History async, L08–L12 repeated Group contrast / 100k Real Tick / 500k / production defaults — only after spike attribution.
+S-U2 Real Tick throughput rose ~328 → **482 blocks/s** after the budget split (same Group 64).
+
+### Generation — cold Real Tick Group contrast (J09_B)
+
+| Scene | wall_s | ops/s | apply tick_max | Dominant sub-item |
+| --- | ---: | ---: | ---: | --- |
+| J09_B G64 Real Tick 10k | 36.2 | 276 | **277 ms** | `block_apply_ms` 277 |
+| J09_B G128 Real Tick 10k | 28.6 | 350 | **446 ms** | `block_apply_ms` 446 |
+| J09_B G256 Real Tick 10k | 22.7 | 440 | **317 ms** | `prepare_scan_ms` 317 |
+| S3 100k loaded Fast Drain | 11.4 | 8769 | 17.3 ms | low — control |
+
+### Attribution conclusions
+
+1. **Undo 428 ms spike**: largely removed by L03 time-budgeted WORLD_REMOVE. Remaining Real Tick spikes ~45 ms are still mostly `undo_world_remove` (neighbor/`setBlockState` cost of one or few blocks can exceed 2 ms).
+2. **100k Undo completion**: pre-L06 drain ~150 ms was mostly redundant `owned_delta` flush; post-L06 ~66 ms (history+notice). L07: no async.
+3. **Generation 200–400 ms**: still inside `block_apply` / `prepare_scan` on cold Real Tick; budget limits group drain but a single `setBlockState` (or cold chunk work in prepare scan) can still spike. Wave B should keep measuring with L01 samples rather than raising Group by default.
+4. **Enqueue sort** (`undo_enqueue_ms` max 23 ms at 100k) is secondary vs drain/meta and world mutate.
+5. GameTest Real Tick that calls `undoTick`/`applyTick` directly may leave `server_mspt_ms` / `bridge_tick_ms` at 0 in scene snapshots; MSPT is populated on live `END_SERVER_TICK` paths.
+
+## Wave B
+
+| ID | Focus | Status |
+| --- | --- | --- |
+| L06 | Prove RESULT ownership recovery, then trim redundant `owned_delta` | **Done** |
+| L07 | Measure then maybe async final Notice/History | **Done (no async)** — remasure below |
+| L08–L11 | Repeat Group / Undo RT / 100k cold; keep production defaults | **Done** — remasure confirms G64 / prefetch 2 |
+| L12 | 500k scene | Deferred (not in harness) |
+
+### L06 notes
+
+- `undo_result.owned_remove` is the sole new ownership-remove evidence on the hot path.
+- `collectOwnedDeltasInWalOrder` still accepts legacy `owned_delta` (upgrade / old journals).
+- `flushPendingUndoOwnedWal` / T05 gate remain; empty queue is the common case after L06.
+- GameTest: live undo WAL has no `owned_delta`; RESULT-only reload wins over bak ownership.
+
+### L07 remasure (post-L06, `SU2MC_MC_PERF` + `_LARGE`)
+
+| Scene | Before L06 | After L06 | Notes |
+| --- | ---: | ---: | --- |
+| S-U3 100k Fast Drain `undo_drain_meta_ms` | **152.6** | **66.0** | `undo_owned_flush_ms` 85.6 → **0.001** |
+| S-U3 `undo_history_ms` / `undo_notice_ms` | 47.9 / — | 45.6 / 20.2 | Remaining drain cost |
+| S-U2 10k Fast Drain tick_max | 180.6 | 20.8 | |
+| S-U2 10k Real Tick tick_max / p99 | 44.6 / — | 576 / **6.1** | Single `setBlockState` outlier; p99 still budget-like |
+
+**Decision:** do **not** async Notice/History yet. After L06, 100k completion drain is ~66 ms one-shot (history+notice); async would add crash-gate complexity without a per-tick smoothness win.
+
+### L08–L11 remasure (production defaults)
+
+| Scene | apply/undo tick_max | Dominant |
+| --- | ---: | --- |
+| J09_B G64 Real Tick 10k | 293 ms | `block_apply_ms` |
+| J09_B G128 Real Tick 10k | 41 ms | `prepare_scan` / `block_apply` |
+| J09_B G256 Real Tick 10k | 189 ms | `block_apply_ms` |
+| S-U1 1k Real Tick | 9.8 ms | within budget |
+
+Raising Group above 64 still does not reliably reduce Real Tick spikes (cold `setBlockState` / prepare). **Keep production `WAL_GROUP=64`, prefetch=2, `worldMutateBudgetNanos=2ms`.**

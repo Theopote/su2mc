@@ -673,18 +673,10 @@ public final class SyncBridge {
         } else {
             undoPreserved++;
         }
-        if (removedOwned) {
-            if (undoNotice != null) {
-                undoNotice.getAsJsonArray("positions").add(xyz(p));
-                undoNoticeDirty++;
-            }
-            // Redundant with durable undo_result; kept for hot-path readers.
-            JsonObject delta = new JsonObject();
-            delta.addProperty("type", "owned_delta");
-            delta.addProperty("cause", "undo");
-            delta.addProperty("owned_remove", true);
-            delta.add("pos", xyz(p));
-            pendingUndoOwnedWal.add(delta);
+        if (removedOwned && undoNotice != null) {
+            undoNotice.getAsJsonArray("positions").add(xyz(p));
+            undoNoticeDirty++;
+            // L06: durable undo_result.owned_remove is the ownership evidence — no owned_delta enqueue.
         }
         JsonObject removed = new JsonObject();
         removed.add("remove", xyz(p));
@@ -4533,7 +4525,10 @@ public final class SyncBridge {
         return ids.isEmpty() ? null : List.copyOf(ids);
     }
 
-    /** Flush undo owned_delta rows; leave queue intact on failure (T05). */
+    /**
+     * Flush pending undo owned_delta rows; leave queue intact on failure (T05).
+     * L06: hot-path no longer enqueues deltas (RESULT-backed); empty queue is the common case.
+     */
     private boolean flushPendingUndoOwnedWal() {
         if (pendingUndoOwnedWal.isEmpty()) {
             undoOwnedWalBlocked = false;

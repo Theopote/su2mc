@@ -323,7 +323,8 @@ public final class BatchRecovery {
         if (rows == null || rows.isEmpty()) return;
         for (JsonObject row : rows) {
             String type = row.has("type") ? row.get("type").getAsString() : "";
-            // U13: durable undo_result is authoritative for ownership remove (idempotent with owned_delta).
+            // U13/L06: durable undo_result is authoritative for ownership remove
+            // (idempotent with legacy owned_delta; new undos omit owned_delta).
             if ("undo_result".equals(type)) {
                 if (!row.has("pos") || !row.get("pos").isJsonArray()) continue;
                 if (row.has("lsn") && row.get("lsn").getAsLong() <= checkpointLsn) continue;
