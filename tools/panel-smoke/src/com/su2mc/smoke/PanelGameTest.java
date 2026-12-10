@@ -146,13 +146,14 @@ public final class PanelGameTest implements FabricClientGameTest {
                     op.add("pos",xyz); op.addProperty("op","set"); op.addProperty("block","minecraft:white_concrete");
                     check(applyOp(bridge,level,op),"air position was not filled");
                     op.addProperty("block","minecraft:stone");
-                    check(applyOp(bridge,level,op),"owned white concrete was not recolored to stone");
-                    check(level.getBlockState(pos).isOf(net.minecraft.block.Blocks.STONE),"white concrete did not become stone");
+                    // Phase 2.3e E06 (also covered by Phase23eEaChecks): owned recolor + player protect.
+                    check(applyOp(bridge,level,op),"E06: owned white concrete was not recolored to stone");
+                    check(level.getBlockState(pos).isOf(net.minecraft.block.Blocks.STONE),"E06: white concrete did not become stone");
                     op.addProperty("block","minecraft:red_concrete");
-                    check(applyOp(bridge,level,op),"previous SU block was not recolored");
-                    check(level.getBlockState(pos).isOf(net.minecraft.registry.Registries.BLOCK.get(net.minecraft.util.Identifier.of("minecraft:red_concrete"))),"existing stone did not change");
+                    check(applyOp(bridge,level,op),"E06: previous SU block was not recolored");
+                    check(level.getBlockState(pos).isOf(net.minecraft.registry.Registries.BLOCK.get(net.minecraft.util.Identifier.of("minecraft:red_concrete"))),"E06: existing stone did not change");
                     level.setBlockState(pos,net.minecraft.block.Blocks.DIRT.getDefaultState(),3);
-                    check(!applyOp(bridge,level,op),"player block was overwritten");
+                    check(!applyOp(bridge,level,op),"E06: player block was overwritten");
                     level.setBlockState(pos,net.minecraft.block.Blocks.AIR.getDefaultState(),3);
                     check(applyOp(bridge,level,op),"a cleared position could not be filled again");
                     op.addProperty("op","release"); check(applyOp(bridge,level,op),"release did not remove a placed block");
@@ -352,18 +353,19 @@ public final class PanelGameTest implements FabricClientGameTest {
                     undoRequestedAck.set(bridge, false);
                     var busyAck = com.su2mc.SyncBridge.class.getDeclaredField("busy"); busyAck.setAccessible(true);
                     busyAck.set(bridge, false);
+                    // Phase 2.3e E02 (also covered by Phase23eEaChecks): reference lock / persist / reload.
                     bridge.setReferenceCoordinates(server,playerId,Integer.toString(manualAnchor.getX()),Integer.toString(manualAnchor.getY()),Integer.toString(manualAnchor.getZ()));
-                    check(bridge.referenceAnchor().equals(manualAnchor),"manual reference coordinates were not applied; status="+bridge.status());
+                    check(bridge.referenceAnchor().equals(manualAnchor),"E02: manual reference coordinates were not applied; status="+bridge.status());
                     bridge.toggleReferenceLock(server,playerId);
-                    check(bridge.referenceLocked() && bridge.anchorDescription().contains("锁定"),"reference lock was not activated");
-                    check(com.google.gson.JsonParser.parseString(Files.readString(metadata)).getAsJsonObject().get("anchor_locked").getAsBoolean(),"reference lock was not persisted");
+                    check(bridge.referenceLocked() && bridge.anchorDescription().contains("锁定"),"E02: reference lock was not activated");
+                    check(com.google.gson.JsonParser.parseString(Files.readString(metadata)).getAsJsonObject().get("anchor_locked").getAsBoolean(),"E02: reference lock was not persisted");
                     com.su2mc.persistence.ArchiveDiskGate.clearAllForTest();
                     var lockedReload=new com.su2mc.SyncBridge(); prepare.invoke(lockedReload,server,playerId);
-                    check(lockedReload.referenceLocked() && lockedReload.referenceAnchor().equals(manualAnchor),"locked reference did not survive reload");
+                    check(lockedReload.referenceLocked() && lockedReload.referenceAnchor().equals(manualAnchor),"E02: locked reference did not survive reload");
                     lockedReload.setReferenceCoordinates(server,playerId,Integer.toString(pos.getX()),Integer.toString(pos.getY()),Integer.toString(pos.getZ()));
-                    check(lockedReload.referenceAnchor().equals(manualAnchor),"locked reference was changed manually");
+                    check(lockedReload.referenceAnchor().equals(manualAnchor),"E02: locked reference was changed manually");
                     lockedReload.toggleReferenceLock(server,playerId);
-                    check(!lockedReload.referenceLocked(),"reference could not be unlocked");
+                    check(!lockedReload.referenceLocked(),"E02: reference could not be unlocked");
                     var undoLog=metadata.resolveSibling("su2mc-undo.jsonl");
                     check(Files.exists(undoLog),"append-only undo log missing");
                     Files.writeString(undoLog,"{\"remove\":["+staleOwned.getX()+","+staleOwned.getY()+","+staleOwned.getZ()+"],\"owned_removed\":true}\n"
@@ -3359,6 +3361,8 @@ public final class PanelGameTest implements FabricClientGameTest {
                     var player = server.getPlayerManager().getPlayerList().getFirst();
                     perfOrigin[0] = player.getBlockPos().withY(Math.max(player.getBlockPos().getY(), 80));
                     McPerfBaseline.run(server, perfOrigin[0]);
+                    // Phase 2.3e E-A: E01–E08 basic generation + non-destructive incremental sync.
+                    Phase23eEaChecks.run(server, perfOrigin[0].add(1600, 0, 0));
                 } catch (Exception e) {
                     throw new RuntimeException(e);
                 }
@@ -3399,7 +3403,7 @@ public final class PanelGameTest implements FabricClientGameTest {
             world.getServer().runOnServer(server->check(
                     server.getPlayerManager().getPlayerList().getFirst().changeGameMode(net.minecraft.world.GameMode.CREATIVE),
                     "could not restore creative mode"));
-            try { Files.writeString(Path.of("panel-gametest-result.json"),"{\"ok\":true,\"checks\":[\"512-block distant chunk load and placement; compact undo-log reload; undo and air-only placement protection\",\"HUD-only sidebar and free cursor\",\"middle-only camera movement\",\"UI/game keyboard routing and held-key release\",\"slider capture outside sidebar without world attack\",\"escape close and cursor restoration\",\"phase23a mc perf S1 baseline\"]}"); } catch(Exception e) { throw new RuntimeException(e); }
+            try { Files.writeString(Path.of("panel-gametest-result.json"),"{\"ok\":true,\"checks\":[\"512-block distant chunk load and placement; compact undo-log reload; undo and air-only placement protection\",\"HUD-only sidebar and free cursor\",\"middle-only camera movement\",\"UI/game keyboard routing and held-key release\",\"slider capture outside sidebar without world attack\",\"escape close and cursor restoration\",\"phase23a mc perf S1 baseline\",\"phase23e E01-E08 incremental acceptance\"]}"); } catch(Exception e) { throw new RuntimeException(e); }
         } catch(ReflectiveOperationException e) { throw new RuntimeException(e); }
     }
 }

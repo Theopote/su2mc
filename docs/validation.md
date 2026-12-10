@@ -1,3 +1,10 @@
+## 最新状态（2026-12-10 · Phase 2.3e Wave E-A · 0.10.23）
+
+- **2.3d.3 性能架构冻结**（G64 / prefetch 2 / 2 ms / maxTickets 3）；不再主动扩张持久化或诊断架构。
+- **正式进入 Phase 2.3e** — Minecraft 综合验收；本波 E01–E08 基础生成与非破坏性增量同步。
+- 报告：`docs/phase23e-ea-incremental-acceptance.md`。勿与 2.3c.3 WAL E01–E09 混淆。
+- 真机三栋代表性建筑、E-B/E-C/E-D、冷 100k / 500k 延后。
+
 ## 最新状态（2026-12-08 · Phase 2.3d.1 Wave A G01–G06）
 
 - G01：`BEGIN_PENDING` — BEGIN 追加失败保留字节并在 Tick 重试，禁止永久停滞。
