@@ -358,9 +358,14 @@ class PayloadUploads:
             or not self.hashes
         ):
             raise Conflict("Payload upload incomplete", code=PAYLOAD_INCOMPLETE)
-        if kind == "bind" and self.staging_bind_generation != self.engine.bind_generation:
+        # R7-06: undo staging captured under an older bind must not apply after rebind.
+        if (
+            kind in ("bind", "undo")
+            and self.staging_bind_generation is not None
+            and self.staging_bind_generation != self.engine.bind_generation
+        ):
             raise Conflict(
-                "Payload bind upload superseded by a newer binding",
+                "Payload upload superseded by a newer binding",
                 code=PAYLOAD_SUPERSEDED,
             )
         raw = self.path.read_bytes()

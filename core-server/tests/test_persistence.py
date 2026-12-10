@@ -336,6 +336,29 @@ class WalPersistenceTests(unittest.TestCase):
             list(self.store.read_transactions(after_lsn=0))
         self.assertIn("gap", str(ctx.exception).lower())
 
+    def test_dead_wal_type_between_live_does_not_gap(self):
+        """R7-01: skipping legacy dead types must still advance expected_lsn."""
+        from su2mc_core.persistence import record_checksum
+
+        live1 = self.store.append_transaction(_issued("a"))
+        dead = {"lsn": live1["lsn"] + 1, "type": "undo_applied", "undo_id": "legacy"}
+        live2 = {
+            "lsn": live1["lsn"] + 2,
+            "type": "batch_issued",
+            "batch_id": "b",
+            "session_id": "s",
+            "revision": 1,
+            "operations": [],
+        }
+        live2["checksum"] = record_checksum(live2)
+        with self.store.wal_path.open("ab") as stream:
+            stream.write((json.dumps(dead) + "\n").encode("utf-8"))
+            stream.write((json.dumps(live2) + "\n").encode("utf-8"))
+        rows = list(self.store.read_transactions(after_lsn=0))
+        self.assertEqual([r["batch_id"] for r in rows], ["a", "b"])
+        self.store.repair_wal_tail()
+        self.assertFalse(self.store.append_blocked)
+
     def test_duplicate_lsn_conflict_content(self):
         first = self.store.append_transaction(_issued("a"))
         with self.store.wal_path.open("ab") as stream:

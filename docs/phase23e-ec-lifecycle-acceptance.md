@@ -30,7 +30,7 @@ Architecture remains frozen from 2.3d.3:
 | E24 | Exit during undo READY_TO_SEND | EcChecks |
 | EB-R01 | `confirmUndoFromCore` in EbChecks | `Phase23eEbChecks` |
 | EB-R02 | Strict pre/post ACK COMMIT nodes | EbChecks |
-| EB-R03 | Same-revision multi-batch undo (4+4+2 CI; 64+64+32 under PERF) | EbChecks |
+| EB-R03 | Same-revision multi-batch undo (4+4+2 CI fixture) | EbChecks |
 | EB-R04 | Notice coordinate-set assert | EbChecks E14 |
 | EC-R01 | stop() lifecycle fix | SyncBridge |
 | EC-R02 | Gate/worker asserts after stop | Eb/Ec cleanup |

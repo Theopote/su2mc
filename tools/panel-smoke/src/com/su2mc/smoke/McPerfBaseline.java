@@ -654,6 +654,10 @@ final class McPerfBaseline {
         long mutations = bridge.perfStats().worldMutations();
         snap.addProperty("world_mutations", mutations);
         snap.addProperty("mutations_match_target", mutations == count);
+        // R7-10: surface under-placement instead of silently greening the row.
+        if (mutations != count)
+            throw new AssertionError(label + " mutations_match_target failed mutations="
+                    + mutations + " target=" + count);
         if (maxTickets > 0) {
             snap.addProperty("max_tickets", maxTickets);
             snap.addProperty("prefetch", prefetch);

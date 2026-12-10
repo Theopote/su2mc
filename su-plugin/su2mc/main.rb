@@ -417,13 +417,18 @@ module SU2MC
               @core_ready = false
               @minecraft_online = false
             end
-            # E27-R03/R06: structured scene codes — never blanket-clear pending on every 409.
+            # E27-R03/R06 + R7-03: structured scene codes — never blanket-clear pending on every 409.
             scene_busy = code == 'SCENE_BUSY' || detail.start_with?('Scene computing; retry')
+            restart_zero = response.status_code == 409 &&
+                           SceneUploadRecovery.restart_from_zero?(code: code, detail: detail)
             if response.status_code == 409 && code == 'SCENE_WRITE_FAILED'
               handle_scene_write_failed(labeled)
               next
             elsif response.status_code == 409 && code == 'SCENE_STAGING_CORRUPT'
               handle_scene_staging_corrupt(labeled)
+              next
+            elsif restart_zero
+              handle_scene_restart_from_zero(code, labeled)
               next
             elsif response.status_code == 409 && scene_busy
               @dirty = true
@@ -1014,6 +1019,22 @@ module SU2MC
                   'instances' => changed_instances, 'deleted' => deleted }
       @pending = [payload, mesh_hashes, instance_hashes, color_hashes]
       send_pending
+    end
+
+    # R7-03: expired / restarted / out-of-order — keep session+pending; never blanket-clear.
+    def handle_scene_restart_from_zero(code, labeled)
+      decision = SceneUploadRecovery.on_restart_from_zero(code: code)
+      return report("场景需从第零段重传但无待上传数据 (#{labeled})") unless @pending && @pending[0]
+      if decision[:remint]
+        SceneUploadRecovery.remint_request_id!(@pending[0], new_id: SecureRandom.uuid)
+        @upload_id = nil
+        @upload_text = nil
+      end
+      @upload_index = 0
+      @dirty = true
+      @retry_at = Time.now + decision[:retry_seconds]
+      report("场景上传需从第零段重传 (#{labeled})；已保留待同步数据。")
+      UI.start_timer(0.05, false) { send_pending if @pending }
     end
 
     def handle_scene_write_failed(labeled)

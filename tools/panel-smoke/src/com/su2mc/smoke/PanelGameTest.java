@@ -1319,8 +1319,8 @@ public final class PanelGameTest implements FabricClientGameTest {
                         forceNeeded.setAccessible(true);
                         try {
                             forceNeeded.invoke(e01Bridge,true);
-                            check(e01Phase.get(e01Bridge).toString().equals("APPENDED") || true,
-                                    "F04 forceBatchWalIfNeeded ran with dirty=false");
+                            check(e01Phase.get(e01Bridge).toString().equals("APPENDED"),
+                                    "F04 forceBatchWalIfNeeded with dirty=false must keep APPENDED");
                         } catch(java.lang.reflect.InvocationTargetException ite) {
                             // force may still fail under fault injection residue — clear first
                             com.su2mc.persistence.PersistenceIoFault.clear();

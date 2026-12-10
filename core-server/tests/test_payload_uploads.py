@@ -823,6 +823,42 @@ class PayloadUploadTests(unittest.TestCase):
             })
         self.assertEqual(raised.exception.code, "PAYLOAD_SUPERSEDED")
 
+    def test_r7_06_undo_commit_superseded_after_rebind(self):
+        """R7-06: stale undo staging after same-session rebind must SUPERSEDED."""
+        self.engine.bind({
+            "session_id": "s1",
+            "world_id": "w",
+            "dimension": "minecraft:overworld",
+            "anchor": [0, 80, 0],
+            "owned": owned_entries(2),
+        })
+        coords = positions(2)
+        text = json.dumps(coords, separators=(",", ":"))
+        self.payloads.part({
+            "session_id": "s1", "request_id": "u-stale", "kind": "undo",
+            "index": 0, "text": text,
+        })
+        gen_before = self.payloads.staging_bind_generation
+        # Same session rebind bumps bind_generation while keeping check(session) valid.
+        self.engine.bind({
+            "session_id": "s1",
+            "world_id": "w",
+            "dimension": "minecraft:overworld",
+            "anchor": [0, 80, 0],
+            "owned": owned_entries(2),
+        })
+        self.assertNotEqual(gen_before, self.engine.bind_generation)
+        with self.assertRaises(Conflict) as raised:
+            self.payloads.commit_undo({
+                "session_id": "s1",
+                "request_id": "u-stale",
+                "parts": 1,
+                "undo_id": "stale-undo",
+                "epoch": 0,
+            })
+        self.assertEqual(raised.exception.code, "PAYLOAD_SUPERSEDED")
+        self.assertEqual(len(self.engine.acknowledged), 2)
+
     def test_ed00d_payload_too_large_conflict_code(self):
         """ED-00D: cumulative byte / part caps raise Conflict with PAYLOAD_TOO_LARGE."""
         self.payloads.part({

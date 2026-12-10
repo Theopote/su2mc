@@ -511,9 +511,18 @@ final class Phase23eE27Checks {
                         "E27-10: owned map mismatch before=" + ownedBefore.size()
                                 + " after=" + ownedMap.size());
                 ServerWorld level = server.getOverworld();
-                for (BlockPos p : ownedBefore.keySet()) {
+                for (Map.Entry<BlockPos, String> e : ownedBefore.entrySet()) {
+                    BlockPos p = e.getKey();
                     level.getChunk(p);
-                    check(!level.getBlockState(p).isAir(), "E27-10: world air at owned " + p);
+                    var state = level.getBlockState(p);
+                    check(!state.isAir(), "E27-10: world air at owned " + p);
+                    String worldId = net.minecraft.registry.Registries.BLOCK
+                            .getId(state.getBlock()).toString();
+                    check(e.getValue().equals(worldId),
+                            "E27-10: world material mismatch at " + p
+                                    + " owned=" + e.getValue() + " world=" + worldId);
+                    check(e.getValue().equals(ownedMap.get(p)),
+                            "E27-10: ownedAfter material mismatch at " + p);
                 }
                 again.stop(server);
             } catch (Exception e) {

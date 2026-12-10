@@ -83,5 +83,32 @@ module SU2MC
     def reset_cycles
       { corrupt: 0, write_fail: 0 }
     end
+
+    # R7-03: bare restart-from-zero Conflicts — keep session/pending; remint when Core
+    # identity is gone; out-of-order only resets segment index on the same identity.
+    RESTART_FROM_ZERO_CODES = %w[
+      SCENE_UPLOAD_RESTARTED
+      SCENE_UPLOAD_EXPIRED
+      SCENE_SEGMENT_OUT_OF_ORDER
+    ].freeze
+
+    def restart_from_zero?(code:, detail: nil)
+      c = code.to_s
+      return true if RESTART_FROM_ZERO_CODES.include?(c)
+      d = detail.to_s
+      d.include?('Upload restarted; resend from segment zero') ||
+        d.include?('Scene upload expired; resend from segment zero') ||
+        d.include?('Scene segments must arrive in order')
+    end
+
+    def on_restart_from_zero(code:)
+      remint = code.to_s != 'SCENE_SEGMENT_OUT_OF_ORDER'
+      {
+        action: remint ? :remint_from_zero : :reset_index,
+        remint: remint,
+        keep_pending: true,
+        retry_seconds: 2
+      }
+    end
   end
 end

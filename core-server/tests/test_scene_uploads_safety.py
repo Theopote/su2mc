@@ -13,6 +13,7 @@ from unittest.mock import patch
 from su2mc_core.engine import Conflict, Engine, IDENTITY
 from su2mc_core.uploads import (
     SceneUploads, UPLOAD_TTL_SECONDS, SCENE_STAGING_CORRUPT, SCENE_WRITE_FAILED, SCENE_BUSY,
+    SCENE_UPLOAD_RESTARTED, SCENE_SEGMENT_OUT_OF_ORDER, SCENE_UPLOAD_EXPIRED,
 )
 
 
@@ -117,6 +118,33 @@ class SceneUploadsSafetyTests(unittest.TestCase):
         with self.assertRaises(Conflict) as raised:
             self.upload.commit({"session_id": "s", "request_id": "r3", "parts": 1})
         self.assertEqual(raised.exception.code, SCENE_STAGING_CORRUPT)
+
+    def test_r7_03_restart_order_expired_codes(self):
+        """R7-03: restart / out-of-order / expired Conflicts carry machine codes."""
+        text = json.dumps(scene_body("r7-03"))
+        self.upload.part({
+            "session_id": "s", "request_id": "a", "index": 0, "text": text,
+        })
+        with self.assertRaises(Conflict) as restarted:
+            self.upload.part({
+                "session_id": "s", "request_id": "b", "index": 1, "text": text,
+            })
+        self.assertEqual(restarted.exception.code, SCENE_UPLOAD_RESTARTED)
+        self.upload.part({
+            "session_id": "s", "request_id": "c", "index": 0, "text": text[:10],
+        })
+        with self.assertRaises(Conflict) as order:
+            self.upload.part({
+                "session_id": "s", "request_id": "c", "index": 2, "text": text[10:],
+            })
+        self.assertEqual(order.exception.code, SCENE_SEGMENT_OUT_OF_ORDER)
+        self.upload.part({
+            "session_id": "s", "request_id": "d", "index": 0, "text": text,
+        })
+        self.upload.last_activity = time.monotonic() - (UPLOAD_TTL_SECONDS + 10)
+        with self.assertRaises(Conflict) as expired:
+            self.upload.commit({"session_id": "s", "request_id": "d", "parts": 1})
+        self.assertEqual(expired.exception.code, SCENE_UPLOAD_EXPIRED)
 
     def test_ttl_does_not_wipe_while_computing(self):
         text = json.dumps(scene_body("ttl"))

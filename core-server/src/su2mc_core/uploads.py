@@ -21,6 +21,10 @@ UPLOAD_TTL_SECONDS = 300
 SCENE_STAGING_CORRUPT = "SCENE_STAGING_CORRUPT"
 SCENE_WRITE_FAILED = "SCENE_WRITE_FAILED"
 SCENE_BUSY = "SCENE_BUSY"
+# R7-03: machine-readable codes for restart-from-zero Conflicts (no blanket-clear).
+SCENE_UPLOAD_RESTARTED = "SCENE_UPLOAD_RESTARTED"
+SCENE_SEGMENT_OUT_OF_ORDER = "SCENE_SEGMENT_OUT_OF_ORDER"
+SCENE_UPLOAD_EXPIRED = "SCENE_UPLOAD_EXPIRED"
 
 
 def _check_cancel(cancel):
@@ -410,7 +414,11 @@ class SceneUploads:
             if identity!=self.identity:
                 if computing:
                     self._busy_conflict()
-                if index!=0: raise Conflict('Upload restarted; resend from segment zero')
+                if index!=0:
+                    raise Conflict(
+                        'Upload restarted; resend from segment zero',
+                        code=SCENE_UPLOAD_RESTARTED,
+                    )
                 cleanup_abandoned(tempfile.gettempdir())
                 self._reset_receiving(identity)
             self._require_writable()
@@ -441,7 +449,11 @@ class SceneUploads:
                         self._fail_next_append = False
                 self.hashes.append(fingerprint)
                 self.total_bytes+=len(encoded)
-            else: raise Conflict('Scene segments must arrive in order')
+            else:
+                raise Conflict(
+                    'Scene segments must arrive in order',
+                    code=SCENE_SEGMENT_OUT_OF_ORDER,
+                )
             return {'received':index}
 
     def commit(self,data):
@@ -471,7 +483,10 @@ class SceneUploads:
             ):
                 if self._scene_computing():
                     self._busy_conflict()
-                raise Conflict('Scene upload expired; resend from segment zero')
+                raise Conflict(
+                    'Scene upload expired; resend from segment zero',
+                    code=SCENE_UPLOAD_EXPIRED,
+                )
             self._require_writable()
             if identity!=self.identity or not parts_ok:
                 raise Conflict('Scene upload incomplete')

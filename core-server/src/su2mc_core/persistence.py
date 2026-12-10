@@ -301,11 +301,29 @@ class Persistence:
                 continue
             kind = record.get("type")
             # C-10: legacy dead types — skip with warning; do not accept on new appends.
+            # R7-01: still advance expected_lsn / seen_lsn so live–dead–live WAL does not
+            # false-gap and refuse recovery/compact.
             if kind in DEAD_WAL_RECORD_TYPES:
                 logging.warning(
                     "Skipping dead WAL record type %s at lsn %s in %s",
                     kind, lsn, self.wal_path,
                 )
+                if lsn in seen_lsn:
+                    prev = seen_lsn[lsn]
+                    if business_fingerprint(prev) != business_fingerprint(record):
+                        raise PersistenceError(
+                            f"WAL duplicate LSN {lsn} with conflicting content"
+                        )
+                    offset = line_end
+                    continue
+                if expected_lsn is None:
+                    expected_lsn = lsn
+                elif strict and lsn != expected_lsn:
+                    raise PersistenceError(
+                        f"WAL LSN gap: expected {expected_lsn}, got {lsn} at offset {offset}"
+                    )
+                seen_lsn[lsn] = record
+                expected_lsn = lsn + 1
                 offset = line_end
                 continue
             checksum = record.get("checksum")
@@ -436,6 +454,8 @@ class Persistence:
             target.flush()
             os.fsync(target.fileno())
         replace_snapshot_file(backup_temporary, backup)
+        # R7-05: directory fsync so bak rename is durable (matches write_snapshot).
+        _fsync_directory(backup)
         self._cached_bak_lsn = self._cached_primary_lsn
 
     def write_snapshot(self, value: dict, preserve_backup: bool = False) -> dict:

@@ -168,7 +168,6 @@ class Engine:
         self.store = Persistence(self.state_path, repair=False)
         self.checkpoint_lsn = 0
         self.last_applied_lsn = 0
-        self._wal_seen = {}
         self._bootstrap_persistence()
 
     @staticmethod
@@ -379,16 +378,6 @@ class Engine:
         self.store.checkpoint_lsn = self.checkpoint_lsn
         self.store.next_lsn = max(self.store.next_lsn, self.last_applied_lsn + 1)
 
-    def _prune_wal_seen(self):
-        """Drop idempotency keys no longer needed after checkpoint (best-effort)."""
-        floor = self.checkpoint_lsn
-        if floor <= 0 or not self._wal_seen:
-            return
-        # Keys are (type, id); fingerprints don't embed LSN — clear all after compacting boundary.
-        # Safer: clear entirely when checkpoint catches up to last_applied.
-        if self.checkpoint_lsn >= self.last_applied_lsn:
-            self._wal_seen.clear()
-
     def _write_full_snapshot(self, *, compact: bool, preserve_backup: bool = False):
         """Write full snapshot stamped with last_applied_lsn. Optionally compact WAL."""
         if not self.state_path:
@@ -410,7 +399,6 @@ class Engine:
             self.store.checkpoint_lsn = up_to
         self.checkpoint_lsn = up_to
         self.store.checkpoint_lsn = up_to
-        self._prune_wal_seen()
         self._apply_persist_stats(stats)
 
     def persist(self):
@@ -528,7 +516,6 @@ class Engine:
                 )
         self.checkpoint_lsn = 0
         self.last_applied_lsn = 0
-        self._wal_seen.clear()
         self.mesh_geometry_hashes.clear()
         self._material_match_cache.clear()
         self.store = Persistence(self.state_path, repair=False)
@@ -618,7 +605,6 @@ class Engine:
         self.last_applied_lsn = self.checkpoint_lsn
         self.store.checkpoint_lsn = self.checkpoint_lsn
         self.store.next_lsn = max(self.store.next_lsn, self.checkpoint_lsn + 1)
-        self._wal_seen = {}
         self.processed_undo_ids = {}
         self.processed_undo_order = deque()
         for item in value.get("processed_undo_ids", []):
@@ -1043,7 +1029,6 @@ class Engine:
             self.dispatch_order.clear()
             self.color_matches, self.color_count = [], 0
             self.exclude = ()
-            self._wal_seen.clear()
             # D06: checkpoint failure enters recovery-required (no half-applied bind).
             previous_generation = self.bind_generation
             self.bind_generation = previous_generation + 1

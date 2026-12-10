@@ -49,4 +49,13 @@ check(!R.cancel_allows_remint?(500, detail: 'boom'), 'cancel 500 blocks remint')
 check(R.budget_open?(2) && !R.budget_open?(3), 'budget_open')
 check(R.reset_cycles == { corrupt: 0, write_fail: 0 }, 'reset_cycles')
 
+# R7-03: restart-from-zero codes keep pending; remint except out-of-order.
+check(R.restart_from_zero?(code: 'SCENE_UPLOAD_EXPIRED'), 'expired code')
+check(R.restart_from_zero?(code: '', detail: 'Upload restarted; resend from segment zero'),
+      'restarted detail')
+exp = R.on_restart_from_zero(code: 'SCENE_UPLOAD_EXPIRED')
+check(exp[:remint] && exp[:keep_pending] && exp[:action] == :remint_from_zero, 'expired remint')
+ooo = R.on_restart_from_zero(code: 'SCENE_SEGMENT_OUT_OF_ORDER')
+check(!ooo[:remint] && ooo[:action] == :reset_index, 'out-of-order keeps identity')
+
 puts 'ruby_scene_upload_recovery_test: ok'

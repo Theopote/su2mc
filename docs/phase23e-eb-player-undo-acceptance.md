@@ -16,7 +16,7 @@ Architecture remains frozen from 2.3d.3:
 - `canModifyOwnedBlock`: owned id + live BlockState match + no BlockEntity.
 - Undo stamp = `session_id:revision`; new stamp replaces prior undo window.
 - Undo skips player-edited cells (world ≠ expected).
-- Core `revoked` blocks auto refill; `clear_revoked=true` on explicit manual scene allows regen.
+- Core `revoked` blocks do **not** auto refill; only an explicit scene with `clear_revoked=true` may regen those cells.
 - Non-destructive: no orphan `release` (EA-R03 extends E07/E08).
 
 ## Acceptance matrix

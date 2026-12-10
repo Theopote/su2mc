@@ -36,7 +36,7 @@ Baseline: `0095b64`. SketchUp live: **NOT RUN**.
 | ID | Notes |
 | --- | --- |
 | R01 | `staging_file.py` wipe / truncate_to / append (+ prior-size rollback) + `require_writable`; PayloadUploads thin adapters |
-| R02 | Scene corrupt latch blocks commit; TTL skip while `computing` / active cancel for matching staging; post-compute wipe |
+| R02 | Scene corrupt latch blocks commit; TTL skip while `computing` for matching staging; post-compute wipe |
 
 ## E25 / E26 harden
 
