@@ -370,6 +370,131 @@ class PayloadUploadTests(unittest.TestCase):
                 "session_id": 123, "request_id": "r1", "kind": "bind", "index": 0, "text": "[]",
             })
 
+    def test_ec_r06_partial_write_rollback_allows_retry(self):
+        """EC-R06: failed append truncates; hashes unchanged; same index retries."""
+        text = json.dumps(owned_entries(2), separators=(",", ":"))
+        self.payloads._fail_next_append = True
+        with self.assertRaises(Conflict) as raised:
+            self.payloads.part({
+                "session_id": "s1", "request_id": "roll", "kind": "bind", "index": 0, "text": text[:8],
+            })
+        self.assertIn("rolled back", str(raised.exception).lower())
+        self.assertEqual(self.payloads.hashes, [])
+        self.assertEqual(self.payloads.total_bytes, 0)
+        self.assertEqual(self.payloads.path.stat().st_size, 0)
+        self.payloads.part({
+            "session_id": "s1", "request_id": "roll", "kind": "bind", "index": 0, "text": text[:8],
+        })
+        self.assertEqual(len(self.payloads.hashes), 1)
+        self.assertEqual(self.payloads.path.stat().st_size, 8)
+
+    def test_ec_r06_truncate_failure_blocks_staging(self):
+        """EC-R06: rollback failure sets staging_corrupt and blocks further writes."""
+        text = json.dumps(owned_entries(1), separators=(",", ":"))
+        self.payloads.part({
+            "session_id": "s1", "request_id": "corrupt", "kind": "bind", "index": 0, "text": text[:4],
+        })
+        prior_hashes = list(self.payloads.hashes)
+
+        def boom(_prior):
+            raise OSError("injected truncate failure")
+
+        self.payloads._truncate_to = boom  # type: ignore[method-assign]
+        self.payloads._fail_next_append = True
+        with self.assertRaises(Conflict) as raised:
+            self.payloads.part({
+                "session_id": "s1", "request_id": "corrupt", "kind": "bind", "index": 1, "text": text[4:],
+            })
+        self.assertIn("corrupt", str(raised.exception).lower())
+        self.assertTrue(self.payloads.staging_corrupt)
+        self.assertEqual(self.payloads.hashes, prior_hashes)
+        with self.assertRaises(Conflict):
+            self.payloads.part({
+                "session_id": "s1", "request_id": "corrupt", "kind": "bind", "index": 1, "text": text[4:],
+            })
+
+    def test_ec_r07_identity_cancel_bind_and_undo(self):
+        """EC-R07: cancel requires matching identity; foreign cancel rejected."""
+        text = json.dumps(owned_entries(2), separators=(",", ":"))
+        self.payloads.part({
+            "session_id": "s1", "request_id": "c1", "kind": "bind", "index": 0, "text": text[:6],
+        })
+        with self.assertRaises(Conflict):
+            self.payloads.cancel({
+                "session_id": "s2", "request_id": "c1", "kind": "bind",
+            })
+        out = self.payloads.cancel({
+            "session_id": "s1", "request_id": "c1", "kind": "bind",
+        })
+        self.assertTrue(out["cancelled"])
+        self.assertIsNone(self.payloads.identity)
+        # Bind world, then exercise undo cancel without overlapping bind staging.
+        self.engine.bind({
+            "session_id": "s1",
+            "world_id": "w",
+            "dimension": "minecraft:overworld",
+            "anchor": [0, 80, 0],
+            "owned": owned_entries(1),
+        })
+        pos = json.dumps(positions(2), separators=(",", ":"))
+        self.payloads.part({
+            "session_id": "s1", "request_id": "u1", "kind": "undo", "index": 0, "text": pos,
+        })
+        self.payloads.cancel({"session_id": "s1", "request_id": "u1", "kind": "undo"})
+        self.assertIsNone(self.payloads.identity)
+
+    def test_ec_r07_bind_generation_supersedes_stale_staging(self):
+        """EC-R07: newer bind generation may clear superseded bind staging on part(0)."""
+        text = json.dumps(owned_entries(2), separators=(",", ":"))
+        self.payloads.part({
+            "session_id": "old", "request_id": "stale", "kind": "bind", "index": 0, "text": text[:5],
+        })
+        gen_before = self.payloads.staging_bind_generation
+        self.engine.bind({
+            "session_id": "fresh",
+            "world_id": "w",
+            "dimension": "minecraft:overworld",
+            "anchor": [0, 80, 0],
+            "owned": [],
+        })
+        self.assertNotEqual(gen_before, self.engine.bind_generation)
+        self.payloads.part({
+            "session_id": "fresh", "request_id": "new", "kind": "bind", "index": 0, "text": text,
+        })
+        self.assertEqual(self.payloads.identity, ("fresh", "new", "bind"))
+
+    def test_ec_r08_fingerprint_matches_concat_form(self):
+        raw = b'[{"pos":[0,80,0],"block":"minecraft:white_concrete"}]'
+        meta = "abc123"
+        legacy = __import__("hashlib").sha256(raw + b"\0" + meta.encode("ascii")).hexdigest()
+        self.assertEqual(PayloadUploads._payload_fingerprint(raw, meta), legacy)
+
+    def test_ec_r09_commit_receipt_replay_after_clear(self):
+        """Commit receipt survives staging clear (lost HTTP response)."""
+        owned = owned_entries(2)
+        text = json.dumps(owned, separators=(",", ":"))
+        self.payloads.part({
+            "session_id": "s1", "request_id": "recv", "kind": "bind", "index": 0, "text": text,
+        })
+        first = self.payloads.commit_bind({
+            "session_id": "s1",
+            "request_id": "recv",
+            "parts": 1,
+            "world_id": "w",
+            "dimension": "minecraft:overworld",
+            "anchor": [0, 80, 0],
+        })
+        self.assertIsNone(self.payloads.identity)
+        again = self.payloads.commit_bind({
+            "session_id": "s1",
+            "request_id": "recv",
+            "parts": 1,
+            "world_id": "w",
+            "dimension": "minecraft:overworld",
+            "anchor": [0, 80, 0],
+        })
+        self.assertEqual(first, again)
+
 
 if __name__ == "__main__":
     unittest.main()

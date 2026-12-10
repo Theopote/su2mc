@@ -68,6 +68,7 @@ def handler_factory(engine, token):
                         "/v1/scene/commit": uploads.commit,
                         "/v1/scene/cancel": uploads.cancel,
                         "/v1/payload/part": payloads.part,
+                        "/v1/payload/cancel": payloads.cancel,
                         "/v1/bind/commit": payloads.commit_bind,
                         "/v1/undo/commit": payloads.commit_undo,
                         "/v1/bind": engine.bind,

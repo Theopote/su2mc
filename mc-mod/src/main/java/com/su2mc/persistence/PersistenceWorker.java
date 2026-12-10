@@ -141,18 +141,27 @@ public final class PersistenceWorker {
 
     /**
      * Stop accepting work; cancel queued Futures; interrupt running work (D02).
+     * {@code timeoutMs} is a single monotonic budget for graceful wait + forced wait (EC-R04).
      * @return true if terminated within timeout
      */
     public boolean shutdownGracefully(long timeoutMs) {
         if (!shutdown.compareAndSet(false, true)) {
             return executor.isTerminated();
         }
+        long budgetMs = Math.max(1L, timeoutMs);
+        long deadlineNanos = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(budgetMs);
         executor.shutdown();
         try {
-            if (!executor.awaitTermination(Math.max(1L, timeoutMs), TimeUnit.MILLISECONDS)) {
+            long remaining = remainingMs(deadlineNanos);
+            if (!executor.awaitTermination(remaining, TimeUnit.MILLISECONDS)) {
                 List<Runnable> leftover = executor.shutdownNow();
                 failLeftover(leftover, new IOException("PersistenceWorker shutdown cancelled"));
-                executor.awaitTermination(Math.max(1L, timeoutMs), TimeUnit.MILLISECONDS);
+                remaining = remainingMs(deadlineNanos);
+                if (remaining > 0L) {
+                    executor.awaitTermination(remaining, TimeUnit.MILLISECONDS);
+                } else if (!executor.isTerminated()) {
+                    executor.awaitTermination(1L, TimeUnit.MILLISECONDS);
+                }
             }
         } catch (InterruptedException e) {
             List<Runnable> leftover = executor.shutdownNow();
@@ -168,6 +177,11 @@ public final class PersistenceWorker {
         }
         pending.clear();
         return executor.isTerminated();
+    }
+
+    private static long remainingMs(long deadlineNanos) {
+        long left = TimeUnit.NANOSECONDS.toMillis(deadlineNanos - System.nanoTime());
+        return Math.max(1L, left);
     }
 
     private void failLeftover(List<Runnable> leftover, IOException cause) {

@@ -4,6 +4,9 @@ import com.google.gson.JsonArray;
 import com.google.gson.JsonObject;
 import com.su2mc.SyncBridge;
 import com.su2mc.persistence.ArchiveDiskGate;
+import com.su2mc.persistence.PersistenceContext;
+import com.su2mc.persistence.PersistenceIoFault;
+import com.su2mc.persistence.PersistenceTask;
 import com.su2mc.persistence.PersistenceWorker;
 import net.minecraft.block.Blocks;
 import net.minecraft.server.MinecraftServer;
@@ -51,6 +54,7 @@ final class Phase23eEcChecks {
             bridge = newBridge(server, level, origin, dirA, "ec-session-a", "ec-world-a", true);
             e01ThinBind(bridge, server);
             e24ExitDuringRecovery(bridge, server, level, origin, cleanup, dirA, playerId);
+            ecR05WorkerTimeoutReenter(server, level, origin, dirA, dirB);
         } finally {
             try {
                 if (bridge != null) bridge.stop(server);
@@ -401,6 +405,123 @@ final class Phase23eEcChecks {
                 "E24: double worker / blocked gate on re-enter");
         again.stop(server);
         check(ArchiveDiskGate.holderForTest(state) == null, "E24: gate leak after final stop");
+    }
+
+    /**
+     * EC-R05: shutdown deadline + gate hold on timeout + same/other archive reclaim.
+     * Uses PersistenceIoFault slow write so shutdownGracefully's unified budget can expire.
+     */
+    private static void ecR05WorkerTimeoutReenter(
+            MinecraftServer server, ServerWorld level, BlockPos origin, Path dirA, Path dirB)
+            throws Exception {
+        Path stateA = dirA.resolve("su2mc-state.json");
+        Path stateB = dirB.resolve("su2mc-state.json");
+        Path walA = dirA.resolve("su2mc-batch.jsonl");
+        Files.writeString(walA, "{\"type\":\"batch_begin\",\"batch_id\":\"ec-r05\"}\n");
+        PersistenceWorker slow = new PersistenceWorker();
+        check(ArchiveDiskGate.tryAcquire(stateA, slow), "EC-R05: acquire A failed");
+        PersistenceIoFault.clear();
+        PersistenceIoFault.delayNextWrites(1, 2500);
+        PersistenceContext ctx = new PersistenceContext("ec-r05-world", "ec-r05", 1, stateA);
+        var future = slow.submit(PersistenceTask.appendBytes(
+                ctx, walA, "{\"type\":\"prepare\",\"index\":0}\n".getBytes(java.nio.charset.StandardCharsets.UTF_8),
+                "ec-r05-slow"));
+        long t0 = System.nanoTime();
+        boolean stopped = slow.shutdownGracefully(400);
+        long elapsedMs = (System.nanoTime() - t0) / 1_000_000L;
+        check(elapsedMs < 1200, "EC-R05: shutdown exceeded unified budget elapsedMs=" + elapsedMs);
+        // Soft: may or may not have terminated depending on interrupt timing; gate must stay held
+        // while the old holder is not terminated.
+        if (!stopped || !slow.isTerminated()) {
+            check(ArchiveDiskGate.holderForTest(stateA) == slow
+                            || ArchiveDiskGate.blockedByOther(stateA, new PersistenceWorker()),
+                    "EC-R05: gate released while slow worker still alive");
+            PersistenceWorker intruder = new PersistenceWorker();
+            check(!ArchiveDiskGate.tryAcquire(stateA, intruder),
+                    "EC-R05: same-archive acquire while old alive");
+            check(!ArchiveDiskGate.tryReclaimTerminated(stateA, intruder),
+                    "EC-R05: reclaim while old not terminated");
+            intruder.shutdownGracefully(200);
+            // Other archive remains independent.
+            PersistenceWorker other = new PersistenceWorker();
+            check(ArchiveDiskGate.tryAcquire(stateB, other), "EC-R05: other archive blocked");
+            ArchiveDiskGate.release(stateB, other);
+            other.shutdownGracefully(200);
+            long waitDeadline = System.nanoTime() + 5_000_000_000L;
+            while (!slow.isTerminated() && System.nanoTime() < waitDeadline) {
+                try { Thread.sleep(20L); } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                    break;
+                }
+            }
+            check(slow.isTerminated(), "EC-R05: slow worker never terminated");
+            PersistenceWorker reclaim = new PersistenceWorker();
+            check(ArchiveDiskGate.tryReclaimTerminated(stateA, reclaim),
+                    "EC-R05: reclaim after terminate failed");
+            ArchiveDiskGate.release(stateA, reclaim);
+            reclaim.shutdownGracefully(200);
+        } else {
+            // Fast path: interrupt ended work inside budget — gate must be freeable.
+            if (ArchiveDiskGate.holderForTest(stateA) == slow)
+                ArchiveDiskGate.release(stateA, slow);
+            PersistenceWorker reclaim = new PersistenceWorker();
+            check(ArchiveDiskGate.tryAcquire(stateA, reclaim)
+                            || ArchiveDiskGate.tryReclaimTerminated(stateA, reclaim),
+                    "EC-R05: gate not reclaimable after clean timeout stop");
+            ArchiveDiskGate.release(stateA, reclaim);
+            reclaim.shutdownGracefully(200);
+        }
+        try { future.get(1, java.util.concurrent.TimeUnit.SECONDS); }
+        catch (Exception ignored) { /* cancelled / failed is OK */ }
+        PersistenceIoFault.clear();
+
+        // SyncBridge.stop timeout path: archiveWriteBlocked + no replacement worker.
+        SyncBridge bridge = newBridge(server, level, origin, dirA, "ec-r05-session", "ec-r05-world", true);
+        e01ThinBind(bridge, server);
+        Path bridgeState = (Path) field(bridge, "stateFile");
+        PersistenceWorker held = (PersistenceWorker) field(bridge, "persistenceWorker");
+        check(held != null, "EC-R05: bridge missing worker");
+        PersistenceIoFault.delayNextWrites(1, 2500);
+        PersistenceContext ctx2 = new PersistenceContext("ec-r05-world", "ec-r05", 2, bridgeState);
+        held.submit(PersistenceTask.appendBytes(
+                ctx2, walA, "{\"type\":\"prepare\",\"index\":1}\n".getBytes(java.nio.charset.StandardCharsets.UTF_8),
+                "ec-r05-stop"));
+        // stop() uses 2000ms total; shorten via direct shutdown to keep GameTest wall time sane,
+        // then mirror stop() gate-hold semantics when !terminated.
+        Field pw = SyncBridge.class.getDeclaredField("persistenceWorker");
+        pw.setAccessible(true);
+        PersistenceWorker old = (PersistenceWorker) pw.get(bridge);
+        boolean ok = old.shutdownGracefully(300);
+        if (!ok) {
+            Field blocked = SyncBridge.class.getDeclaredField("archiveWriteBlocked");
+            blocked.setAccessible(true);
+            blocked.setBoolean(bridge, true);
+            pw.set(bridge, null);
+            check(ArchiveDiskGate.holderForTest(bridgeState) == old
+                            || ArchiveDiskGate.blockedByOther(bridgeState, new PersistenceWorker()),
+                    "EC-R05: stop timeout released gate early");
+            PersistenceWorker newbie = new PersistenceWorker();
+            check(!ArchiveDiskGate.tryReclaimTerminated(bridgeState, newbie),
+                    "EC-R05: stop-timeout reclaim while old alive");
+            newbie.shutdownGracefully(200);
+            long waitDeadline = System.nanoTime() + 5_000_000_000L;
+            while (!old.isTerminated() && System.nanoTime() < waitDeadline) {
+                try { Thread.sleep(20L); } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                    break;
+                }
+            }
+            check(old.isTerminated(), "EC-R05: stop-timeout worker hung");
+            check(ArchiveDiskGate.tryReclaimTerminated(bridgeState, newbie = new PersistenceWorker()),
+                    "EC-R05: reclaim after stop-timeout terminate");
+            ArchiveDiskGate.release(bridgeState, newbie);
+            newbie.shutdownGracefully(200);
+            blocked.setBoolean(bridge, false);
+        } else {
+            ArchiveDiskGate.release(bridgeState, old);
+        }
+        PersistenceIoFault.clear();
+        bridge.stop(server);
     }
 
     private static void drainBatch(

@@ -1,3 +1,9 @@
+## 最新状态（2026-12-10 · Phase 2.3e Wave E-C Closeout · 0.10.26）
+
+- EC-R03–R09：Prepared recheck 真实 drain、Worker 统一 shutdown 预算、Gate 超时重入、分段上传回滚/取消/代际清理、指纹增量哈希。
+- 报告：`docs/phase23e-ec-closeout-acceptance.md`。P2-02 SyncBridge 拆分仍延后；架构冻结不变。
+- 下一步 Wave E-D。
+
 ## 最新状态（2026-12-10 · Phase 2.3e Wave E-C · 0.10.25）
 
 - E16–E24 生命周期与故障恢复；EC-R01 `stop()` 不再重建 Worker/重占存档门；EB-R01–R03 正式 ACK / COMMIT 终态 / 同 revision 多 Batch 撤销。

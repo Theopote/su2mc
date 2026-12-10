@@ -67,6 +67,8 @@ class PayloadUploads:
         self.total_bytes = 0
         self.last_activity = 0
         self.staging_bind_generation = None
+        # EC-R06: truncate-after-partial-write failed — refuse further append/commit.
+        self.staging_corrupt = False
         self.receipts = OrderedDict()
 
     def close(self):
@@ -77,6 +79,7 @@ class PayloadUploads:
         self.hashes = []
         self.total_bytes = 0
         self.staging_bind_generation = None
+        self.staging_corrupt = False
         self.path.write_bytes(b"")
 
     def _reset(self, identity):
@@ -84,11 +87,44 @@ class PayloadUploads:
         self.identity = identity
         self.hashes = []
         self.total_bytes = 0
+        self.staging_corrupt = False
         self.path.write_bytes(b"")
         if identity[2] == "bind":
             self.staging_bind_generation = self.engine.bind_generation
         else:
             self.staging_bind_generation = None
+
+    def _require_staging_writable(self):
+        if self.staging_corrupt:
+            raise Conflict("Payload staging corrupt; cancel or wait for bind supersession, then resend from segment zero")
+
+    def _truncate_to(self, prior: int) -> None:
+        """Rollback staging file length after a failed append (WalDisk-style)."""
+        with self.path.open("r+b") as stream:
+            stream.truncate(prior)
+            stream.flush()
+            os.fsync(stream.fileno())
+
+    def _append_encoded(self, encoded: bytes) -> None:
+        """Append bytes; on failure truncate to prior size and do not update hashes."""
+        prior = self.path.stat().st_size if self.path.is_file() else 0
+        try:
+            with self.path.open("ab") as stream:
+                stream.write(encoded)
+                stream.flush()
+                # Test-only fault injection (EC-R09) — production never sets this.
+                if getattr(self, "_fail_next_append", False):
+                    self._fail_next_append = False
+                    raise OSError("injected payload append failure")
+        except OSError as exc:
+            try:
+                self._truncate_to(prior)
+            except OSError as truncate_error:
+                self.staging_corrupt = True
+                raise Conflict(
+                    "Payload staging corrupt after failed append rollback; cancel and resend from segment zero"
+                ) from truncate_error
+            raise Conflict(f"Payload segment write failed; staging rolled back: {exc}") from exc
 
     @staticmethod
     def _receipt_key(session_id, request_id, kind):
@@ -140,7 +176,12 @@ class PayloadUploads:
 
     @staticmethod
     def _payload_fingerprint(raw_bytes, meta_fingerprint):
-        return hashlib.sha256(raw_bytes + b"\0" + meta_fingerprint.encode("ascii")).hexdigest()
+        # EC-R08: incremental update avoids concatenating a full raw_bytes copy.
+        digest = hashlib.sha256()
+        digest.update(raw_bytes)
+        digest.update(b"\0")
+        digest.update(meta_fingerprint.encode("ascii"))
+        return digest.hexdigest()
 
     def _replay_receipt(self, key, meta_fingerprint):
         entry = self.receipts.get(key)
@@ -154,6 +195,37 @@ class PayloadUploads:
             if not binding or binding.get("session_id") != key[0]:
                 raise Conflict("Minecraft binding changed; reconnect and synchronize selection")
         return entry["result"]
+
+    def _bind_staging_superseded(self) -> bool:
+        return (
+            self.identity is not None
+            and self.identity[2] == "bind"
+            and self.staging_bind_generation is not None
+            and self.staging_bind_generation != self.engine.bind_generation
+        )
+
+    def cancel(self, data):
+        """EC-R07: identity-constrained cancel — never clobber a foreign in-flight upload."""
+        kind = data.get("kind")
+        if kind not in ("bind", "undo"):
+            raise ValueError("payload kind must be bind or undo")
+        identity = (data["session_id"], data["request_id"], kind)
+        if (
+            not isinstance(identity[0], str)
+            or not isinstance(identity[1], str)
+            or not 1 <= len(identity[1]) <= 80
+        ):
+            raise ValueError("Invalid payload cancel identity")
+        with self.lock:
+            if kind == "undo":
+                with self.engine.lock:
+                    self.engine.check(identity[0])
+            if self.identity is None and not self.staging_corrupt:
+                raise Conflict("No matching payload upload in progress")
+            if self.identity is not None and identity != self.identity:
+                raise Conflict("Payload cancel identity mismatch")
+            self._clear_staging()
+            return {"cancelled": True, "kind": kind}
 
     def part(self, data):
         kind = data.get("kind")
@@ -181,10 +253,14 @@ class PayloadUploads:
             if identity != self.identity:
                 if index != 0:
                     raise Conflict("Payload upload restarted; resend from segment zero")
-                # C-07: do not silently discard another session's in-flight staging.
+                # EC-R07: bind generation discard only — never silent foreign clobber (C-07).
                 if self.identity is not None:
-                    raise Conflict("another upload in progress")
+                    if self._bind_staging_superseded() or self.staging_corrupt:
+                        self._clear_staging()
+                    else:
+                        raise Conflict("another upload in progress")
                 self._reset(identity)
+            self._require_staging_writable()
             self.last_activity = time.monotonic()
             fingerprint = hashlib.sha256(text.encode("utf-8")).hexdigest()
             if index < len(self.hashes):
@@ -196,8 +272,7 @@ class PayloadUploads:
                     raise ValueError(f"Payload upload exceeds {MAX_PAYLOAD_BYTES // 1024 // 1024} MiB")
                 if len(self.hashes) >= MAX_PAYLOAD_PARTS:
                     raise ValueError(f"Payload upload exceeds {MAX_PAYLOAD_PARTS} parts")
-                with self.path.open("ab") as stream:
-                    stream.write(encoded)
+                self._append_encoded(encoded)
                 self.hashes.append(fingerprint)
                 self.total_bytes += len(encoded)
             else:
@@ -205,6 +280,7 @@ class PayloadUploads:
             return {"received": index, "kind": kind}
 
     def _assembled_unlocked(self, data, kind):
+        self._require_staging_writable()
         identity = (data["session_id"], data["request_id"], kind)
         if kind == "undo":
             self.engine.check(identity[0])

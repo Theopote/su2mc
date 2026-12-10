@@ -1020,10 +1020,44 @@ final class McPerfBaseline {
         SyncBridge bridge = newBridge(server, level, far, dir);
         Method accept = SyncBridge.class.getDeclaredMethod("acceptBatch", JsonObject.class);
         accept.setAccessible(true);
+        Method applyTick = SyncBridge.class.getDeclaredMethod("applyTick");
+        applyTick.setAccessible(true);
         accept.invoke(bridge, syntheticBatch("prepared-recheck", List.of(far), "minecraft:white_concrete"));
+        // EC-R03: finish acceptBatch BEGIN WAL via production drain — never stomp batchWalDirty.
+        // Do not applyTick here (would advance prepare/place and blur the PREPARED-wait edge).
+        Field dirty = SyncBridge.class.getDeclaredField("batchWalDirty");
+        dirty.setAccessible(true);
+        Method forceInFlight = SyncBridge.class.getDeclaredMethod("forceInFlight");
+        forceInFlight.setAccessible(true);
+        Field workerField = SyncBridge.class.getDeclaredField("persistenceWorker");
+        workerField.setAccessible(true);
+        Field beginDurable = SyncBridge.class.getDeclaredField("batchBeginDurable");
+        beginDurable.setAccessible(true);
+        Field persistPhase = SyncBridge.class.getDeclaredField("batchPersistPhase");
+        persistPhase.setAccessible(true);
+        long drainDeadline = System.nanoTime() + 5_000_000_000L;
+        while (System.nanoTime() < drainDeadline) {
+            bridge.drainPersistenceForTest(server);
+            boolean dirtyNow = dirty.getBoolean(bridge);
+            boolean force = (boolean) forceInFlight.invoke(bridge);
+            Object worker = workerField.get(bridge);
+            boolean idle = worker == null
+                    || ((com.su2mc.persistence.PersistenceWorker) worker).isShutdown()
+                    || ((com.su2mc.persistence.PersistenceWorker) worker).isIdle();
+            boolean beginOk = beginDurable.getBoolean(bridge);
+            String phase = String.valueOf(persistPhase.get(bridge));
+            if (!dirtyNow && !force && idle && beginOk && !"BEGIN_PENDING".equals(phase)) break;
+        }
+        if (dirty.getBoolean(bridge))
+            throw new AssertionError("EC-R03: batchWalDirty still true after durable drain");
+        if (!beginDurable.getBoolean(bridge))
+            throw new AssertionError("EC-R03: batch_begin not durable after drain");
         Field batchField = SyncBridge.class.getDeclaredField("batch");
         batchField.setAccessible(true);
         JsonObject pending = (JsonObject) batchField.get(bridge);
+        if (pending == null)
+            throw new AssertionError("EC-R03: batch cleared before PREPARED wait setup");
+        // Artificial PREPARED + unloaded wait edge (test-only state construction).
         pending.getAsJsonArray("op_states").set(0, new JsonPrimitive("PREPARED"));
         pending.getAsJsonArray("before_blocks").set(0, new JsonPrimitive("minecraft:air"));
         pending.getAsJsonArray("before_owned").set(0, new JsonPrimitive(false));
@@ -1034,14 +1068,8 @@ final class McPerfBaseline {
         Method rebuild = SyncBridge.class.getDeclaredMethod("rebuildBatchChunkIndex");
         rebuild.setAccessible(true);
         rebuild.invoke(bridge);
-        // Isolate the wait-tick assertion from leftover acceptBatch dirty flush (CI flake).
-        Field dirty = SyncBridge.class.getDeclaredField("batchWalDirty");
-        dirty.setAccessible(true);
-        dirty.setBoolean(bridge, false);
         Path wal = dir.resolve("su2mc-batch.jsonl");
         long walBefore = Files.exists(wal) ? Files.size(wal) : 0;
-        Method applyTick = SyncBridge.class.getDeclaredMethod("applyTick");
-        applyTick.setAccessible(true);
         applyTick.invoke(bridge);
         String state = ((JsonObject) batchField.get(bridge)).getAsJsonArray("op_states").get(0).getAsString();
         if (!"PREPARED".equals(state))
