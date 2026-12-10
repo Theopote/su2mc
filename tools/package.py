@@ -9,7 +9,7 @@ import zipfile
 
 ROOT = Path(__file__).resolve().parents[1]
 OUTPUT = ROOT / "dist"
-VERSION = "0.10.28"
+VERSION = "0.10.29"
 
 
 def main():

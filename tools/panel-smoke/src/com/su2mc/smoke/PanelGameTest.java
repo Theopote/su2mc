@@ -3374,6 +3374,7 @@ public final class PanelGameTest implements FabricClientGameTest {
             world.getServer().runOnServer(server -> {
                 try {
                     Phase23eEcChecks.run(server, perfOrigin[0].add(2400, 0, 0));
+                    Phase23eEdChecks.run(server, perfOrigin[0].add(2800, 0, 0));
                 } catch (Exception e) {
                     throw new RuntimeException(e);
                 }
@@ -3414,7 +3415,7 @@ public final class PanelGameTest implements FabricClientGameTest {
             world.getServer().runOnServer(server->check(
                     server.getPlayerManager().getPlayerList().getFirst().changeGameMode(net.minecraft.world.GameMode.CREATIVE),
                     "could not restore creative mode"));
-            try { Files.writeString(Path.of("panel-gametest-result.json"),"{\"ok\":true,\"checks\":[\"512-block distant chunk load and placement; compact undo-log reload; undo and air-only placement protection\",\"HUD-only sidebar and free cursor\",\"middle-only camera movement\",\"UI/game keyboard routing and held-key release\",\"slider capture outside sidebar without world attack\",\"escape close and cursor restoration\",\"phase23a mc perf S1 baseline\",\"phase23e E01-E08 incremental acceptance\",\"phase23e E09-E15 player protection and undo\",\"phase23e E16-E24 lifecycle and recovery\",\"phase23e E-D entry ED-00\"]}"); } catch(Exception e) { throw new RuntimeException(e); }
+            try { Files.writeString(Path.of("panel-gametest-result.json"),"{\"ok\":true,\"checks\":[\"512-block distant chunk load and placement; compact undo-log reload; undo and air-only placement protection\",\"HUD-only sidebar and free cursor\",\"middle-only camera movement\",\"UI/game keyboard routing and held-key release\",\"slider capture outside sidebar without world attack\",\"escape close and cursor restoration\",\"phase23a mc perf S1 baseline\",\"phase23e E01-E08 incremental acceptance\",\"phase23e E09-E15 player protection and undo\",\"phase23e E16-E24 lifecycle and recovery\",\"phase23e E-D ED-R01-R04 and E25 continuous sync\"]}"); } catch(Exception e) { throw new RuntimeException(e); }
         } catch(ReflectiveOperationException e) { throw new RuntimeException(e); }
     }
 }

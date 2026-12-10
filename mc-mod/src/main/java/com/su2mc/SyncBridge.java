@@ -1655,6 +1655,23 @@ public final class SyncBridge {
 
     private record PayloadCancelIdentity(
             String session, String requestId, String kind, String token, int port, int generation) {}
+
+    /** ED-R01/R02: async StagingCorrupt cancel — never block the server thread. */
+    private enum PayloadCancelPhase { IDLE, CANCEL_PENDING, CANCEL_RETRY_WAIT, CANCEL_FAILED }
+
+    private PayloadCancelPhase payloadCancelPhase = PayloadCancelPhase.IDLE;
+    private int payloadCancelAttempts;
+    private long nextPayloadCancelAt;
+    private long payloadCancelSerial;
+    private long payloadCancelTicket;
+    /** Test-only: delay cancel HTTP on the io thread (ED-R01). */
+    public static volatile long testCancelHttpDelayMs;
+    /** Test-only: force cancel HTTP failure (ED-R02). */
+    public static volatile boolean testCancelHttpForceFail;
+    /** Test-only: last cancel port/token observed by sendCancelHttp (ED-R03). */
+    public static volatile int testLastCancelPort;
+    public static volatile String testLastCancelToken;
+
     /** Terminal: oversized undo/bind must not reserialize every tick. */
     private boolean payloadOversized;
     /** Terminal: permanent protocol/HTTP reject — keep notice, stop auto-send. */
@@ -2264,6 +2281,10 @@ public final class SyncBridge {
         payloadRequestId = null;
         payloadPartIndex = 0;
         payloadCancelIdentity = null;
+        payloadCancelPhase = PayloadCancelPhase.IDLE;
+        payloadCancelAttempts = 0;
+        nextPayloadCancelAt = 0;
+        payloadCancelTicket = 0;
     }
 
     private void capturePayloadCancelIdentity() {
@@ -2294,29 +2315,6 @@ public final class SyncBridge {
         CompletableFuture.runAsync(() -> postCancelHttp(reason, cancelSnap), io);
     }
 
-    /**
-     * ED-00C / P2-01: await cancel success (or staging already gone) before remint.
-     * @return true when Core cleared staging or reported no matching upload
-     */
-    private boolean cancelActivePayloadConfirmed(String reason) {
-        PayloadCancelIdentity snap = payloadCancelIdentity;
-        if (snap == null && payloadRequestId != null && payloadKind != null
-                && session != null && token != null && port >= 1) {
-            snap = new PayloadCancelIdentity(
-                    session, payloadRequestId, payloadKind, token, port, generation);
-        }
-        clearPayloadContext();
-        if (snap == null) return true;
-        PayloadCancelIdentity cancelSnap = snap;
-        try {
-            return CompletableFuture.supplyAsync(
-                    () -> confirmCancelHttp(reason, cancelSnap), io).get(35, TimeUnit.SECONDS);
-        } catch (Exception e) {
-            SU2MC.LOGGER.warn("SU2MC payload cancel confirm ({}) failed: {}", reason, concise(e));
-            return false;
-        }
-    }
-
     private void postCancelHttp(String reason, PayloadCancelIdentity snap) {
         try {
             sendCancelHttp(snap);
@@ -2325,37 +2323,136 @@ public final class SyncBridge {
         }
     }
 
-    private boolean confirmCancelHttp(String reason, PayloadCancelIdentity snap) {
-        Exception last = null;
-        for (int attempt = 0; attempt < 3; attempt++) {
-            try {
-                sendCancelHttp(snap);
-                return true;
-            } catch (Exception e) {
-                last = e;
-                String detail = concise(e);
-                String code = payloadErrorCode(detail);
-                String lower = detail.toLowerCase(Locale.ROOT);
-                if ("PAYLOAD_EXPIRED".equals(code)
-                        || (detail.startsWith("HTTP 409") && (lower.contains("no matching")
-                        || lower.contains("expired")
-                        || lower.contains("segment zero")))) {
-                    return true;
-                }
-                try {
-                    Thread.sleep(200L * (attempt + 1));
-                } catch (InterruptedException ie) {
-                    Thread.currentThread().interrupt();
-                    break;
-                }
-            }
+    /**
+     * ED-R01: begin async StagingCorrupt cancel — server thread must not wait on HTTP.
+     * Keeps upload context; tick gate blocks part sends until success or CANCEL_FAILED.
+     */
+    private void beginAsyncStagingCorruptCancel(String detail) {
+        if (payloadParts == null || payloadCommit == null || payloadKind == null) {
+            status = "分段暂存损坏，已停止: " + detail;
+            reachable = true;
+            clearPayloadContext();
+            return;
         }
-        if (last != null)
-            SU2MC.LOGGER.warn("SU2MC payload cancel confirm ({}) exhausted: {}", reason, concise(last));
-        return false;
+        if (payloadCancelIdentity == null) capturePayloadCancelIdentity();
+        if (payloadCancelIdentity == null) {
+            status = "分段暂存损坏，无法取消（缺少连接快照）: " + detail;
+            reachable = true;
+            payloadCancelPhase = PayloadCancelPhase.CANCEL_FAILED;
+            return;
+        }
+        payloadCancelAttempts = 0;
+        payloadPartIndex = 0;
+        status = "分段暂存损坏，正在异步取消后重传…";
+        reachable = true;
+        schedulePayloadCancelAttempt();
+    }
+
+    private void schedulePayloadCancelAttempt() {
+        PayloadCancelIdentity snap = payloadCancelIdentity;
+        if (snap == null) {
+            payloadCancelPhase = PayloadCancelPhase.CANCEL_FAILED;
+            status = "分段暂存损坏，取消失败：缺少连接快照";
+            return;
+        }
+        payloadCancelPhase = PayloadCancelPhase.CANCEL_PENDING;
+        payloadCancelAttempts++;
+        long ticket = ++payloadCancelSerial;
+        payloadCancelTicket = ticket;
+        int cancelGeneration = generation;
+        MinecraftServer executor = server;
+        PayloadCancelIdentity cancelSnap = snap;
+        CompletableFuture.runAsync(() -> {
+            Exception error = null;
+            try {
+                sendCancelHttp(cancelSnap);
+            } catch (Exception e) {
+                error = e;
+            }
+            Exception fail = error;
+            if (executor == null) return;
+            executor.execute(() -> onPayloadCancelHttpDone(ticket, cancelGeneration, cancelSnap, fail));
+        }, io);
+    }
+
+    private void onPayloadCancelHttpDone(
+            long ticket, int cancelGeneration, PayloadCancelIdentity snap, Exception error) {
+        if (ticket != payloadCancelTicket || cancelGeneration != generation || server == null)
+            return;
+        if (payloadCancelPhase != PayloadCancelPhase.CANCEL_PENDING
+                && payloadCancelPhase != PayloadCancelPhase.CANCEL_RETRY_WAIT)
+            return;
+        if (error == null || isCancelAlreadyGone(error)) {
+            remintPayloadAfterCancelOk();
+            return;
+        }
+        if (payloadCancelAttempts >= 3) {
+            payloadCancelPhase = PayloadCancelPhase.CANCEL_FAILED;
+            status = "分段暂存损坏，取消失败已暂停（请重连或稍后重试）: " + concise(error);
+            reachable = true;
+            nextPoll = 0;
+            return;
+        }
+        payloadCancelPhase = PayloadCancelPhase.CANCEL_RETRY_WAIT;
+        nextPayloadCancelAt = System.currentTimeMillis() + 500L * payloadCancelAttempts;
+        status = "分段暂存损坏，取消失败，稍后重试取消（不重传分段）: " + concise(error);
+        reachable = true;
+    }
+
+    private static boolean isCancelAlreadyGone(Exception error) {
+        String code = null;
+        String detail;
+        if (error instanceof CoreHttpException http) {
+            code = http.code();
+            detail = "HTTP " + http.status() + ": " + http.errorMessage();
+        } else {
+            detail = concise(error);
+            code = payloadErrorCode(detail);
+        }
+        String lower = detail.toLowerCase(Locale.ROOT);
+        return "PAYLOAD_EXPIRED".equals(code)
+                || (detail.startsWith("HTTP 409") && (lower.contains("no matching")
+                || lower.contains("expired")
+                || lower.contains("segment zero")));
+    }
+
+    private void remintPayloadAfterCancelOk() {
+        if (payloadParts == null || payloadCommit == null || payloadKind == null) {
+            clearPayloadContext();
+            return;
+        }
+        payloadRequestId = UUID.randomUUID().toString();
+        payloadPartIndex = 0;
+        payloadCancelPhase = PayloadCancelPhase.IDLE;
+        payloadCancelAttempts = 0;
+        nextPayloadCancelAt = 0;
+        payloadCancelTicket = 0;
+        capturePayloadCancelIdentity();
+        status = "分段暂存损坏，已取消并重新上传…";
+        reachable = true;
+        nextPoll = System.currentTimeMillis() + 500;
+    }
+
+    private void tickPayloadCancelRecovery() {
+        if (payloadCancelPhase == PayloadCancelPhase.CANCEL_RETRY_WAIT
+                && System.currentTimeMillis() >= nextPayloadCancelAt) {
+            schedulePayloadCancelAttempt();
+        }
     }
 
     private void sendCancelHttp(PayloadCancelIdentity snap) throws Exception {
+        testLastCancelPort = snap.port();
+        testLastCancelToken = snap.token();
+        if (testCancelHttpDelayMs > 0L) {
+            try {
+                Thread.sleep(testCancelHttpDelayMs);
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                throw new IOException("cancel delay interrupted", e);
+            }
+        }
+        if (testCancelHttpForceFail)
+            throw new IOException("HTTP 500: {\"error\":\"injected cancel failure\"}");
         JsonObject body = new JsonObject();
         body.addProperty("session_id", snap.session());
         body.addProperty("request_id", snap.requestId());
@@ -3080,6 +3177,8 @@ public final class SyncBridge {
                 status="检测到核心服务切换，确认中…";
                 return false;
             }
+            // ED-R03: cancel with old connection snapshot before publishing new pairing.
+            cancelActivePayload("pairing-redirect");
             pairingFile=file;
             port=nextPort;
             token=nextToken;
@@ -3166,13 +3265,26 @@ public final class SyncBridge {
             undoTick(); keepAlive(); return;
         }
         if (reverseScanning) scanReverseTick();
+        // ED-R01/R02: cancel recovery owns the tick — never send payload parts until IDLE.
+        if (payloadCancelPhase != PayloadCancelPhase.IDLE) {
+            if (!busy && System.currentTimeMillis() >= nextPairingCheck) {
+                nextPairingCheck = System.currentTimeMillis() + 3000;
+                if (pairingRedirected("核心服务已更新，正在自动重新连接…")) {
+                    if (payloadUndoNotice != null) { undoNotice = payloadUndoNotice; payloadUndoNotice = null; }
+                    return;
+                }
+            }
+            if (!busy) tickPayloadCancelRecovery();
+            keepAlive();
+            return;
+        }
         // In-flight segmented bind/undo owns the communication lifecycle until cleared.
         if (payloadParts != null) {
             if (!busy && System.currentTimeMillis() >= nextPairingCheck) {
                 nextPairingCheck = System.currentTimeMillis() + 3000;
                 if (pairingRedirected("核心服务已更新，正在自动重新连接…")) {
+                    // ED-R03: pairingRedirected already cancelled; restore undo notice only.
                     if (payloadUndoNotice != null) { undoNotice = payloadUndoNotice; payloadUndoNotice = null; }
-                    clearPayloadContext();
                     return;
                 }
             }
@@ -6155,8 +6267,8 @@ public final class SyncBridge {
             nextPoll=System.currentTimeMillis()+(error==null?250:2000);
             if(error!=null) {
                 reachable=false;
-                String detail=concise(error);
-                SU2MC.LOGGER.warn("SU2MC request {} failed: {}",path,detail);
+                String detail=httpErrorDetail(error);
+                SU2MC.LOGGER.warn("SU2MC request {} failed: {}",path,concise(error));
                 // Prefer recovery handling before path-specific 409/retry branches.
                 if (handleCoreRecoveryFailure(detail)) return;
                 if (path.equals("/v1/ack-next") && (detail.startsWith("HTTP 409") || detail.startsWith("HTTP 401"))) {
@@ -6181,7 +6293,7 @@ public final class SyncBridge {
                 }
                 if (path.equals("/v1/payload/part") || path.equals("/v1/bind/commit") || path.equals("/v1/undo/commit")) {
                     String lowerPayload = detail.toLowerCase(Locale.ROOT);
-                    String code = payloadErrorCode(detail);
+                    String code = payloadErrorCode(error, detail);
                     if (detail.startsWith("HTTP 413") || "PAYLOAD_TOO_LARGE".equals(code)) {
                         boolean wasBind = "bind".equals(payloadKind);
                         cancelActivePayload("too-large");
@@ -6203,44 +6315,11 @@ public final class SyncBridge {
                         status = "配对失效，正在重新连接…";
                         return;
                     }
-                    // EC-R12 / ED-00C: staging corrupt — confirm cancel, then remint request.
+                    // ED-R01/R02: staging corrupt — async cancel state machine (never block server).
                     if ("PAYLOAD_STAGING_CORRUPT".equals(code)
                             || (detail.startsWith("HTTP 409") && lowerPayload.contains("staging corrupt"))) {
-                        JsonObject keepCommit = payloadCommit;
-                        java.util.List<String> keepParts = payloadParts;
-                        String keepKind = payloadKind;
-                        String keepRid = payloadRequestId;
-                        PayloadCancelIdentity keepSnap = payloadCancelIdentity;
-                        boolean cancelled = cancelActivePayloadConfirmed("staging-corrupt");
-                        if (!cancelled) {
-                            // Restore same identity for cancel retry — do not remint yet.
-                            if (keepCommit != null && keepParts != null && keepKind != null) {
-                                payloadCommit = keepCommit;
-                                payloadParts = keepParts;
-                                payloadKind = keepKind;
-                                payloadRequestId = keepRid;
-                                payloadPartIndex = 0;
-                                payloadCancelIdentity = keepSnap;
-                            }
-                            status = "分段暂存损坏，取消未确认，已暂停自动重传: " + detail;
-                            reachable = true;
-                            nextPoll = System.currentTimeMillis() + 5000;
-                            return;
-                        }
-                        if (keepCommit != null && keepParts != null && keepKind != null) {
-                            payloadCommit = keepCommit;
-                            payloadParts = keepParts;
-                            payloadKind = keepKind;
-                            payloadRequestId = UUID.randomUUID().toString();
-                            payloadPartIndex = 0;
-                            capturePayloadCancelIdentity();
-                            status = "分段暂存损坏，已取消并重新上传…";
-                            reachable = true;
-                            nextPoll = System.currentTimeMillis() + 500;
-                            return;
-                        }
-                        status = "分段暂存损坏，已停止: " + detail;
-                        reachable = true;
+                        if (payloadCancelPhase == PayloadCancelPhase.IDLE)
+                            beginAsyncStagingCorruptCancel(detail);
                         return;
                     }
                     if ("PAYLOAD_UPLOAD_BUSY".equals(code)
@@ -6340,6 +6419,26 @@ public final class SyncBridge {
             }
         }));
     }
+    /**
+     * ED-R04: structured Core HTTP failure — protocol fields stay complete; logs may truncate.
+     */
+    static final class CoreHttpException extends IOException {
+        private final int status;
+        private final String code;
+        private final String errorMessage;
+
+        CoreHttpException(int status, String code, String errorMessage) {
+            super("HTTP " + status + ": " + (errorMessage == null ? "" : errorMessage));
+            this.status = status;
+            this.code = code;
+            this.errorMessage = errorMessage == null ? "" : errorMessage;
+        }
+
+        int status() { return status; }
+        String code() { return code; }
+        String errorMessage() { return errorMessage; }
+    }
+
     /** One-shot retry on keep-alive drops (ClosedChannel / Connection reset) before surfacing failure. */
     private JsonObject sendHttp(URI uri, String requestToken, JsonObject body, int timeoutSec, boolean allowRetry) throws Exception {
         try {
@@ -6351,8 +6450,21 @@ public final class SyncBridge {
             if(body!=null) b.header("Content-Type","application/json").POST(HttpRequest.BodyPublishers.ofString(body.toString()));
             else b.GET();
             HttpResponse<String> response = http.send(b.build(), HttpResponse.BodyHandlers.ofString());
-            if(response.statusCode()!=200)
-                throw new IOException("HTTP "+response.statusCode()+": "+response.body().substring(0,Math.min(response.body().length(),180)));
+            if(response.statusCode()!=200) {
+                String raw = response.body() == null ? "" : response.body();
+                String code = null;
+                String message = raw;
+                try {
+                    JsonObject parsed = JsonParser.parseString(raw).getAsJsonObject();
+                    if (parsed.has("code") && parsed.get("code").isJsonPrimitive())
+                        code = parsed.get("code").getAsString();
+                    if (parsed.has("error") && parsed.get("error").isJsonPrimitive())
+                        message = parsed.get("error").getAsString();
+                } catch (Exception ignored) {
+                    /* non-JSON bodies keep raw text */
+                }
+                throw new CoreHttpException(response.statusCode(), code, message);
+            }
             return JsonParser.parseString(response.body()).getAsJsonObject();
         } catch(Exception e) {
             if(allowRetry && isTransientTransport(e)) return sendHttp(uri, requestToken, body, timeoutSec, false);
@@ -6378,7 +6490,30 @@ public final class SyncBridge {
 
     private static String concise(Throwable e) {
         while(e.getCause()!=null) e=e.getCause();
+        if (e instanceof CoreHttpException http) {
+            String msg = "HTTP " + http.status() + ": " + http.errorMessage();
+            if (http.code() != null) msg += " [" + http.code() + "]";
+            return msg.substring(0, Math.min(msg.length(), 160));
+        }
         String s=e.getMessage(); return s==null?e.getClass().getSimpleName():s.substring(0,Math.min(s.length(),160));
+    }
+
+    /** Prefer structured code from {@link CoreHttpException}; fall back to truncated detail parse. */
+    static String payloadErrorCode(Throwable error, String detail) {
+        for (Throwable t = error; t != null; t = t.getCause()) {
+            if (t instanceof CoreHttpException http && http.code() != null && !http.code().isBlank())
+                return http.code();
+        }
+        return payloadErrorCode(detail);
+    }
+
+    static String httpErrorDetail(Throwable error) {
+        for (Throwable t = error; t != null; t = t.getCause()) {
+            if (t instanceof CoreHttpException http)
+                return "HTTP " + http.status() + ": " + http.errorMessage()
+                        + (http.code() != null ? " {\"code\":\"" + http.code() + "\"}" : "");
+        }
+        return concise(error);
     }
 
     private static Path findPairingFile() {

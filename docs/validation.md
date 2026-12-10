@@ -1,3 +1,11 @@
+## 最新状态（2026-12-10 · Phase 2.3e Wave E-D · 0.10.29）
+
+- ED-R01–R04：StagingCorrupt 异步取消状态机（禁 Server `Future.get`）、配对切换旧连接 Cancel、`CoreHttpException` 结构化错误。
+- E25：连续增量同步 GameTest（`Phase23eEdChecks`）；SketchUp 真机未跑。
+- 本机核验：Core **227 OK (skip 1)**；`runPanelGameTest` **BUILD SUCCESSFUL**；结果 JSON 含 `phase23e E-D ED-R01-R04 and E25 continuous sync`。
+- 报告：`docs/phase23e-ed25-acceptance.md`。下一步 E26 大型分段传输。
+- 架构冻结不变。
+
 ## 最新状态（2026-12-10 · Phase 2.3e Wave E-D Entry · 0.10.28）
 
 - ED-00：Bind/Undo supersede 分判、SUPERSEDED 重连恢复、Cancel 连接快照 + StagingCorrupt 确认取消、容量超限 `PAYLOAD_TOO_LARGE` 贯通。
