@@ -518,13 +518,22 @@ final class McPerfBaseline {
                 snap.addProperty("undo_commit_phase", commit);
                 snap.addProperty("undo_commit_durable_seen", sawCommitDurable[0]);
                 fillUndoOutcomeMetrics(snap, bridge, server.getOverworld(), positions, java.util.Set.of());
-                if (snap.has("world_mutations") && snap.get("world_mutations").getAsLong() > 0
-                        && snap.has("undo_notice_positions")
-                        && snap.get("undo_notice_positions").getAsInt() <= 0)
-                    throw new AssertionError(scenarioId + " mutations>0 but notice positions empty");
+                // E15: notice positions must equal successful removals (not merely >0).
+                if (snap.has("world_mutations") && snap.get("world_mutations").getAsLong() > 0) {
+                    if (!snap.has("undo_notice_positions")
+                            || snap.get("undo_notice_positions").getAsInt()
+                            != snap.get("world_mutations").getAsInt())
+                        throw new AssertionError(scenarioId + " notice positions="
+                                + (snap.has("undo_notice_positions")
+                                ? snap.get("undo_notice_positions").getAsInt() : -1)
+                                + " != world_mutations="
+                                + snap.get("world_mutations").getAsLong());
+                }
                 if (snap.has("undo_remaining") && snap.get("undo_remaining").getAsInt() != 0)
                     throw new AssertionError(scenarioId + " remaining targets="
                             + snap.get("undo_remaining").getAsInt());
+                if (sched.heldCount() != 0)
+                    throw new AssertionError(scenarioId + " E15 residual tickets=" + sched.heldCount());
                 snapHolder[0] = snap;
             } catch (Exception e) { throw new RuntimeException(e); }
         });
@@ -859,6 +868,16 @@ final class McPerfBaseline {
         snap.addProperty("measured", "undo_only");
         snap.addProperty("residual_tickets", sched.heldCount());
         fillUndoOutcomeMetrics(snap, bridge, level, positions, edited);
+        // E15: Fast Drain — notice == successful removals; remaining 0; residual tickets 0.
+        if (sched.heldCount() != 0)
+            throw new AssertionError(label + " E15 residual tickets=" + sched.heldCount());
+        if (snap.get("undo_remaining").getAsInt() != 0)
+            throw new AssertionError(label + " E15 remaining=" + snap.get("undo_remaining").getAsInt());
+        long mutations = snap.get("world_mutations").getAsLong();
+        int noticePos = snap.get("undo_notice_positions").getAsInt();
+        if (mutations > 0 && noticePos != mutations)
+            throw new AssertionError(label + " E15 notice positions=" + noticePos
+                    + " != world_mutations=" + mutations);
         return snap;
     }
 

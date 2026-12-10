@@ -3363,6 +3363,8 @@ public final class PanelGameTest implements FabricClientGameTest {
                     McPerfBaseline.run(server, perfOrigin[0]);
                     // Phase 2.3e E-A: E01–E08 basic generation + non-destructive incremental sync.
                     Phase23eEaChecks.run(server, perfOrigin[0].add(1600, 0, 0));
+                    // Phase 2.3e E-B: E09–E15 player protection + multi-revision undo.
+                    Phase23eEbChecks.run(server, perfOrigin[0].add(2000, 0, 0));
                 } catch (Exception e) {
                     throw new RuntimeException(e);
                 }
@@ -3403,7 +3405,7 @@ public final class PanelGameTest implements FabricClientGameTest {
             world.getServer().runOnServer(server->check(
                     server.getPlayerManager().getPlayerList().getFirst().changeGameMode(net.minecraft.world.GameMode.CREATIVE),
                     "could not restore creative mode"));
-            try { Files.writeString(Path.of("panel-gametest-result.json"),"{\"ok\":true,\"checks\":[\"512-block distant chunk load and placement; compact undo-log reload; undo and air-only placement protection\",\"HUD-only sidebar and free cursor\",\"middle-only camera movement\",\"UI/game keyboard routing and held-key release\",\"slider capture outside sidebar without world attack\",\"escape close and cursor restoration\",\"phase23a mc perf S1 baseline\",\"phase23e E01-E08 incremental acceptance\"]}"); } catch(Exception e) { throw new RuntimeException(e); }
+            try { Files.writeString(Path.of("panel-gametest-result.json"),"{\"ok\":true,\"checks\":[\"512-block distant chunk load and placement; compact undo-log reload; undo and air-only placement protection\",\"HUD-only sidebar and free cursor\",\"middle-only camera movement\",\"UI/game keyboard routing and held-key release\",\"slider capture outside sidebar without world attack\",\"escape close and cursor restoration\",\"phase23a mc perf S1 baseline\",\"phase23e E01-E08 incremental acceptance\",\"phase23e E09-E15 player protection and undo\"]}"); } catch(Exception e) { throw new RuntimeException(e); }
         } catch(ReflectiveOperationException e) { throw new RuntimeException(e); }
     }
 }

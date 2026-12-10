@@ -14,13 +14,15 @@ import java.lang.reflect.Method;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.UUID;
 
 /**
- * Phase 2.3e Wave E-A (E01–E08) Minecraft acceptance gates.
- * Synthetic SyncBridge scenes — not SketchUp→Core→MC full network (E27).
+ * Phase 2.3e Wave E-A (E01–E08) Minecraft acceptance gates + EA-R01/R02/R05 harden.
+ * Synthetic SyncBridge scenes — not SketchUp→Core→MC full network (E27 / E-C).
  * IDs are 2.3e acceptance, not 2.3c.3 WAL E01–E09.
  */
 final class Phase23eEaChecks {
@@ -31,20 +33,30 @@ final class Phase23eEaChecks {
         UUID playerId = server.getPlayerManager().getPlayerList().getFirst().getUuid();
         Path dir = Files.createTempDirectory("su2mc-23e-ea-");
         SyncBridge bridge = newBridge(server, level, origin, dir);
-
-        e01BindIdentity(bridge, server, playerId);
-        e02ReferenceLock(bridge, server, playerId, origin.add(8, 0, 0));
-        List<BlockPos> first = cells(origin.add(32, 0, 0), 16);
-        e03FirstGeneration(bridge, server, first);
-        e04NoChangeIdle(bridge, server);
-        List<BlockPos> added = cells(origin.add(32, 0, 16), 8);
-        e05LocalAdd(bridge, server, first, added);
-        e06MaterialAndPlayerProtect(bridge, server, level, first.get(0));
-        List<BlockPos> shrinkFoot = cells(origin.add(80, 0, 0), 8);
-        e07ShrinkRetainsWorld(bridge, server, level, shrinkFoot);
-        List<BlockPos> moveOld = cells(origin.add(120, 0, 0), 4);
-        List<BlockPos> moveNew = cells(origin.add(120, 0, 16), 4);
-        e08MoveRetainsOldAndPlacesNew(bridge, server, level, moveOld, moveNew);
+        Set<BlockPos> cleanup = new HashSet<>();
+        try {
+            e01BindIdentity(bridge, server, playerId);
+            e02ReferenceLock(bridge, server, playerId, origin.add(8, 0, 0));
+            List<BlockPos> first = cells(origin.add(32, 0, 0), 16);
+            cleanup.addAll(first);
+            e03FirstGeneration(bridge, server, first);
+            e04NoChangeIdle(bridge, server);
+            List<BlockPos> added = cells(origin.add(32, 0, 16), 8);
+            cleanup.addAll(added);
+            e05LocalAdd(bridge, server, first, added);
+            e06MaterialAndPlayerProtect(bridge, server, level, first.get(0));
+            List<BlockPos> shrinkFoot = cells(origin.add(80, 0, 0), 8);
+            cleanup.addAll(shrinkFoot);
+            e07ShrinkRetainsWorld(bridge, server, level, shrinkFoot);
+            List<BlockPos> moveOld = cells(origin.add(120, 0, 0), 4);
+            List<BlockPos> moveNew = cells(origin.add(120, 0, 16), 4);
+            cleanup.addAll(moveOld);
+            cleanup.addAll(moveNew);
+            e08MoveRetainsOldAndPlacesNew(bridge, server, level, moveOld, moveNew);
+        } finally {
+            // EA-R05: tickets / temp blocks; stop() reclaim caveat deferred to E-C formal connect.
+            bestEffortCleanup(bridge, server, level, dir, cleanup);
+        }
     }
 
     /** E01: after bind success, world / session / dimension identity is coherent. */
@@ -110,7 +122,7 @@ final class Phase23eEaChecks {
     private static void e03FirstGeneration(
             SyncBridge bridge, MinecraftServer server, List<BlockPos> positions) throws Exception {
         preload(server.getOverworld(), positions);
-        drainBatch(bridge, server, positions, "minecraft:white_concrete", "ea-e03");
+        drainBatch(bridge, server, positions, "minecraft:white_concrete", "ea-e03", 1);
         @SuppressWarnings("unchecked")
         Map<BlockPos, String> owned = (Map<BlockPos, String>) field(bridge, "owned");
         int placed = 0;
@@ -140,7 +152,7 @@ final class Phase23eEaChecks {
                 "E04: idle ticks mutated world; mutations=" + bridge.perfStats().worldMutations());
     }
 
-    /** E05: adding cells only mutates the new footprint. */
+    /** E05: adding cells only mutates the new footprint. EA-R01: revision ≥ 2. */
     private static void e05LocalAdd(
             SyncBridge bridge, MinecraftServer server, List<BlockPos> oldCells, List<BlockPos> newCells)
             throws Exception {
@@ -152,7 +164,7 @@ final class Phase23eEaChecks {
         bridge.resetPerfStats();
         bridge.perfStats().markWallStart();
         preload(level, newCells);
-        drainBatch(bridge, server, newCells, "minecraft:white_concrete", "ea-e05");
+        drainBatch(bridge, server, newCells, "minecraft:white_concrete", "ea-e05", 2);
         long mut = bridge.perfStats().worldMutations();
         check(mut == newCells.size(),
                 "E05: expected mutations=" + newCells.size() + " got=" + mut);
@@ -164,13 +176,13 @@ final class Phase23eEaChecks {
                     "E05: new cell not placed at " + p);
     }
 
-    /** E06: owned recolor works; player dirt is not overwritten. */
+    /** E06: owned recolor works; player dirt is not overwritten. EA-R01: revision ≥ 2. */
     private static void e06MaterialAndPlayerProtect(
             SyncBridge bridge, MinecraftServer server, ServerWorld level, BlockPos ownedPos)
             throws Exception {
         check(level.getBlockState(ownedPos).isOf(Blocks.WHITE_CONCRETE),
                 "E06: need owned white concrete seed");
-        drainBatch(bridge, server, List.of(ownedPos), "minecraft:orange_concrete", "ea-e06-recolor");
+        drainBatch(bridge, server, List.of(ownedPos), "minecraft:orange_concrete", "ea-e06-recolor", 3);
         check(level.getBlockState(ownedPos).isOf(Blocks.ORANGE_CONCRETE),
                 "E06: owned recolor failed");
         BlockPos playerPos = ownedPos.add(0, 1, 0);
@@ -195,7 +207,7 @@ final class Phase23eEaChecks {
             SyncBridge bridge, MinecraftServer server, ServerWorld level, List<BlockPos> foot)
             throws Exception {
         preload(level, foot);
-        drainBatch(bridge, server, foot, "minecraft:white_concrete", "ea-e07-build");
+        drainBatch(bridge, server, foot, "minecraft:white_concrete", "ea-e07-build", 2);
         // Simulate Core non-destructive shrink: do not send release; optionally re-apply subset.
         List<BlockPos> keep = foot.subList(0, Math.max(1, foot.size() / 2));
         // No batch for vacated cells — world must still hold all original blocks.
@@ -203,20 +215,20 @@ final class Phase23eEaChecks {
             check(level.getBlockState(p).isOf(Blocks.WHITE_CONCRETE),
                     "E07: shrink cleared world at " + p + " (must retain without release)");
         // Re-sync remaining desired cells with same material — still retain vacated.
-        drainBatch(bridge, server, keep, "minecraft:white_concrete", "ea-e07-keep");
+        drainBatch(bridge, server, keep, "minecraft:white_concrete", "ea-e07-keep", 3);
         for (BlockPos p : foot)
             check(level.getBlockState(p).isOf(Blocks.WHITE_CONCRETE),
                     "E07: vacated footprint lost after keep-only re-sync at " + p);
     }
 
-    /** E08: place at new footprint without releasing old; both remain. */
+    /** E08: place at new footprint without releasing old; both remain. EA-R01: revision ≥ 2. */
     private static void e08MoveRetainsOldAndPlacesNew(
             SyncBridge bridge, MinecraftServer server, ServerWorld level,
             List<BlockPos> oldFoot, List<BlockPos> newFoot) throws Exception {
         preload(level, oldFoot);
-        drainBatch(bridge, server, oldFoot, "minecraft:white_concrete", "ea-e08-old");
+        drainBatch(bridge, server, oldFoot, "minecraft:white_concrete", "ea-e08-old", 2);
         preload(level, newFoot);
-        drainBatch(bridge, server, newFoot, "minecraft:white_concrete", "ea-e08-new");
+        drainBatch(bridge, server, newFoot, "minecraft:white_concrete", "ea-e08-new", 3);
         for (BlockPos p : oldFoot)
             check(level.getBlockState(p).isOf(Blocks.WHITE_CONCRETE),
                     "E08: old footprint missing at " + p);
@@ -225,9 +237,13 @@ final class Phase23eEaChecks {
                     "E08: new footprint missing at " + p);
     }
 
+    /**
+     * Full PREPARE/APPLY drain. EA-R02: inspect ACK session_id / batch_id / results length
+     * and map ok vs skip/conflict against live world before clearing.
+     */
     private static void drainBatch(
             SyncBridge bridge, MinecraftServer server, List<BlockPos> positions,
-            String block, String batchId) throws Exception {
+            String block, String batchId, int revision) throws Exception {
         Method accept = SyncBridge.class.getDeclaredMethod("acceptBatch", JsonObject.class);
         accept.setAccessible(true);
         Method applyTick = SyncBridge.class.getDeclaredMethod("applyTick");
@@ -236,7 +252,7 @@ final class Phase23eEaChecks {
         ack.setAccessible(true);
         Field batchField = SyncBridge.class.getDeclaredField("batch");
         batchField.setAccessible(true);
-        if (!(boolean) accept.invoke(bridge, syntheticBatch(batchId, positions, block)))
+        if (!(boolean) accept.invoke(bridge, syntheticBatch(batchId, positions, block, revision)))
             throw new AssertionError("acceptBatch failed for " + batchId);
         ServerWorld level = server.getOverworld();
         for (int i = 0; i < 8_000; i++) {
@@ -245,9 +261,11 @@ final class Phase23eEaChecks {
             bridge.drainPersistenceForTest(server);
             level.getChunkManager().tick(() -> true, true);
         }
-        if (ack.get(bridge) == null)
+        JsonObject ackObj = (JsonObject) ack.get(bridge);
+        if (ackObj == null)
             throw new AssertionError("timed out waiting for ack: " + batchId
                     + " status=" + bridge.status());
+        inspectAck(ackObj, bridge, level, positions, block, batchId);
         ack.set(bridge, null);
         batchField.set(bridge, null);
         Field results = SyncBridge.class.getDeclaredField("results");
@@ -255,12 +273,50 @@ final class Phase23eEaChecks {
         results.set(bridge, null);
     }
 
-    private static JsonObject syntheticBatch(String id, List<BlockPos> positions, String block) {
+    /** EA-R02 ACK contract. */
+    private static void inspectAck(
+            JsonObject ackObj, SyncBridge bridge, ServerWorld level,
+            List<BlockPos> positions, String expectedBlock, String batchId) throws Exception {
+        String session = String.valueOf(field(bridge, "session"));
+        check(session.equals(ackObj.get("session_id").getAsString()),
+                "EA-R02: ack session_id mismatch for " + batchId);
+        check(batchId.equals(ackObj.get("batch_id").getAsString()),
+                "EA-R02: ack batch_id mismatch for " + batchId);
+        check(ackObj.has("results") && ackObj.get("results").isJsonArray(),
+                "EA-R02: ack missing results for " + batchId);
+        JsonArray results = ackObj.getAsJsonArray("results");
+        check(results.size() == positions.size(),
+                "EA-R02: results.length=" + results.size() + " ops=" + positions.size()
+                        + " batch=" + batchId);
+        for (int i = 0; i < positions.size(); i++) {
+            String result = results.get(i).getAsString();
+            BlockPos p = positions.get(i);
+            boolean matches = level.getBlockState(p).equals(stateOf(expectedBlock));
+            if ("ok".equals(result))
+                check(matches, "EA-R02: ok result but world mismatch at " + p + " batch=" + batchId);
+            else if ("skipped".equals(result) || "conflict".equals(result)) {
+                // skip/conflict: world may retain prior block; must not crash.
+                check(result != null && !result.isBlank(),
+                        "EA-R02: blank skip/conflict at " + p);
+            } else {
+                throw new AssertionError("EA-R02: unexpected result=" + result + " at " + p);
+            }
+        }
+    }
+
+    private static net.minecraft.block.BlockState stateOf(String id) {
+        return net.minecraft.registry.Registries.BLOCK.get(
+                net.minecraft.util.Identifier.of(id)).getDefaultState();
+    }
+
+    /** EA-R01: revision-aware synthetic batch. */
+    private static JsonObject syntheticBatch(
+            String id, List<BlockPos> positions, String block, int revision) {
         JsonObject batch = new JsonObject();
         batch.addProperty("type", "batch");
         batch.addProperty("session_id", "ea-session-1");
         batch.addProperty("batch_id", id);
-        batch.addProperty("revision", 1);
+        batch.addProperty("revision", revision);
         JsonArray ops = new JsonArray();
         for (BlockPos p : positions) ops.add(setOp(p, block));
         batch.add("operations", ops);
@@ -314,6 +370,41 @@ final class Phase23eEaChecks {
         cp.setAccessible(true);
         cp.set(bridge, new com.su2mc.OwnedCheckpoint(state));
         return bridge;
+    }
+
+    private static void bestEffortCleanup(
+            SyncBridge bridge, MinecraftServer server, ServerWorld level,
+            Path dir, Set<BlockPos> cleanup) {
+        try {
+            com.su2mc.ChunkImportScheduler sched =
+                    (com.su2mc.ChunkImportScheduler) field(bridge, "chunkImports");
+            sched.releaseAll();
+            check(sched.heldCount() == 0, "EA-R05: heldCount != 0 after releaseAll");
+        } catch (Exception ignored) {
+            // best-effort
+        }
+        for (BlockPos p : cleanup) {
+            try {
+                if (level.isChunkLoaded(p))
+                    level.setBlockState(p, Blocks.AIR.getDefaultState(), 3);
+            } catch (Exception ignored) {
+            }
+        }
+        try {
+            // stop() may leave archive gate held if worker timeout — formal reclaim is E-C.
+            bridge.stop(server);
+        } catch (Exception ignored) {
+        }
+        try {
+            if (Files.isDirectory(dir)) {
+                try (var walk = Files.walk(dir)) {
+                    walk.sorted(java.util.Comparator.reverseOrder()).forEach(path -> {
+                        try { Files.deleteIfExists(path); } catch (Exception ignored) {}
+                    });
+                }
+            }
+        } catch (Exception ignored) {
+        }
     }
 
     private static Object field(SyncBridge bridge, String name) throws Exception {

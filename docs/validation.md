@@ -1,3 +1,9 @@
+## 最新状态（2026-12-10 · Phase 2.3e Wave E-B · 0.10.24）
+
+- E09–E15 玩家保护与撤销综合验收；EA-R01–R05 回补 revision/ACK/缩叠移动/迟到 ACK/清理。
+- 报告：`docs/phase23e-eb-player-undo-acceptance.md`。生产契约不改（`canModifyOwnedBlock`、undo stamp、`revoked`）。
+- E-C 正式连接 / E-D 真机性能仍延后。
+
 ## 最新状态（2026-12-10 · Phase 2.3e Wave E-A · 0.10.23）
 
 - **2.3d.3 性能架构冻结**（G64 / prefetch 2 / 2 ms / maxTickets 3）；不再主动扩张持久化或诊断架构。
