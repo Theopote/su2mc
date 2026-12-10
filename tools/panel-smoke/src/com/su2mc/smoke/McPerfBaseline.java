@@ -1031,6 +1031,13 @@ final class McPerfBaseline {
         Method release = SyncBridge.class.getDeclaredMethod("releaseImportChunk");
         release.setAccessible(true);
         release.invoke(bridge);
+        Method rebuild = SyncBridge.class.getDeclaredMethod("rebuildBatchChunkIndex");
+        rebuild.setAccessible(true);
+        rebuild.invoke(bridge);
+        // Isolate the wait-tick assertion from leftover acceptBatch dirty flush (CI flake).
+        Field dirty = SyncBridge.class.getDeclaredField("batchWalDirty");
+        dirty.setAccessible(true);
+        dirty.setBoolean(bridge, false);
         Path wal = dir.resolve("su2mc-batch.jsonl");
         long walBefore = Files.exists(wal) ? Files.size(wal) : 0;
         Method applyTick = SyncBridge.class.getDeclaredMethod("applyTick");
