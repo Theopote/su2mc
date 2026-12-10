@@ -1,7 +1,9 @@
 package com.su2mc;
 
+import com.google.gson.JsonArray;
 import com.google.gson.JsonObject;
 
+import java.util.ArrayDeque;
 import java.util.LinkedHashMap;
 import java.util.Map;
 
@@ -12,14 +14,24 @@ import java.util.Map;
  */
 public final class McPerfStats {
     private static final int SAMPLE_CAP = 1024;
+    private static final int SLOW_SAMPLE_CAP = 32;
 
     public static final String APPLY_TICK = "apply_tick_ms";
+    public static final String BRIDGE_TICK = "bridge_tick_ms";
+    public static final String SERVER_MSPT = "server_mspt_ms";
     public static final String PREPARE_SCAN = "prepare_scan_ms";
     public static final String PREPARE_WAL = "prepare_wal_ms";
     public static final String BLOCK_APPLY = "block_apply_ms";
     public static final String RESULT_WAL = "result_wal_ms";
     public static final String UNDO_LOG = "undo_log_ms";
     public static final String UNDO_TICK = "undo_tick_ms";
+    public static final String UNDO_ENQUEUE = "undo_enqueue_ms";
+    public static final String UNDO_WORLD_REMOVE = "undo_world_remove_ms";
+    public static final String UNDO_RESULT_WAL = "undo_result_wal_ms";
+    public static final String UNDO_OWNED_FLUSH = "undo_owned_flush_ms";
+    public static final String UNDO_NOTICE = "undo_notice_ms";
+    public static final String UNDO_HISTORY = "undo_history_ms";
+    public static final String UNDO_DRAIN_META = "undo_drain_meta_ms";
     public static final String OWNED_SORT = "owned_sort_ms";
     /** JSON object construction for owned entries (not full state string encode). */
     public static final String OWNED_JSON_BUILD = "owned_json_build_ms";
@@ -36,6 +48,7 @@ public final class McPerfStats {
     private boolean enabled = "1".equals(System.getenv("SU2MC_MC_PERF"))
             || "1".equals(System.getenv("SU2MC_MC_PERF_LARGE"));
     private final Map<String, Metric> metrics = new LinkedHashMap<>();
+    private final ArrayDeque<JsonObject> slowSamples = new ArrayDeque<>();
     private long stateWriteBytes;
     private long stateWriteCalls;
     private long ownedCheckpointBytes;
@@ -67,6 +80,8 @@ public final class McPerfStats {
     /** J07: last SyncBridge.tick seq that counted a wait (not wall-clock 45ms). */
     private long lastChunkWaitTickSeq = -1;
     private long blocksApplied;
+    private long worldMutations;
+    private long recoveredAir;
     private long wallStartNanos;
     private long ackReadyNanos;
 
@@ -76,6 +91,7 @@ public final class McPerfStats {
 
     public void reset() {
         metrics.clear();
+        slowSamples.clear();
         stateWriteBytes = 0;
         stateWriteCalls = 0;
         ownedCheckpointBytes = 0;
@@ -106,6 +122,8 @@ public final class McPerfStats {
         chunkActiveTicketsMax = 0;
         lastChunkWaitTickSeq = -1;
         blocksApplied = 0;
+        worldMutations = 0;
+        recoveredAir = 0;
         wallStartNanos = 0;
         ackReadyNanos = 0;
     }
@@ -118,6 +136,25 @@ public final class McPerfStats {
     public void recordNanos(String name, long nanos) {
         if (!enabled || nanos < 0) return;
         metrics.computeIfAbsent(name, k -> new Metric()).add(nanos / 1_000_000.0);
+    }
+
+    /**
+     * L01: when a path tick exceeds 10/50/100 ms, keep a compact diagnostic sample
+     * (dev log + bounded ring for JSON export). Not shown on the user panel.
+     */
+    public void noteSlowTick(String path, double ms, String detail) {
+        if (!enabled || ms < 10.0) return;
+        String tier = ms >= 100.0 ? "100ms+" : (ms >= 50.0 ? "50ms+" : "10ms+");
+        JsonObject sample = new JsonObject();
+        sample.addProperty("path", path == null ? "?" : path);
+        sample.addProperty("ms", round3(ms));
+        sample.addProperty("tier", tier);
+        if (detail != null && !detail.isEmpty()) sample.addProperty("detail", detail);
+        sample.addProperty("wall_nanos", System.nanoTime());
+        while (slowSamples.size() >= SLOW_SAMPLE_CAP) slowSamples.removeFirst();
+        slowSamples.addLast(sample);
+        SU2MC.LOGGER.info("SU2MC slow tick {}: {} ms ({}) {}", path, round3(ms), tier,
+                detail == null ? "" : detail);
     }
 
     public void addStateWrite(long bytes) {
@@ -236,6 +273,18 @@ public final class McPerfStats {
         blocksApplied += count;
     }
 
+    /** L03 harness: successful setBlockState mutations (not ownership-only recoveries). */
+    public void addWorldMutation(int count) {
+        if (!enabled || count <= 0) return;
+        worldMutations += count;
+    }
+
+    /** Already-air ownership recoveries (crash/resume path). */
+    public void addRecoveredAir(int count) {
+        if (!enabled || count <= 0) return;
+        recoveredAir += count;
+    }
+
     public void markAckReady() {
         if (!enabled) return;
         ackReadyNanos = System.nanoTime();
@@ -251,6 +300,8 @@ public final class McPerfStats {
     public long fullOwnedSnapshots() { return fullOwnedSnapshots; }
     public long chunkWaitTicks() { return chunkWaitTicks; }
     public long blocksApplied() { return blocksApplied; }
+    public long worldMutations() { return worldMutations; }
+    public long recoveredAir() { return recoveredAir; }
 
     public JsonObject snapshot() {
         JsonObject out = new JsonObject();
@@ -289,9 +340,14 @@ public final class McPerfStats {
         out.addProperty("chunk_prefetch_hits", chunkPrefetchHits);
         out.addProperty("chunk_active_tickets_max", chunkActiveTicketsMax);
         out.addProperty("blocks_applied", blocksApplied);
+        out.addProperty("world_mutations", worldMutations);
+        out.addProperty("recovered_air", recoveredAir);
         double wallSec = wallStartNanos > 0 ? (System.nanoTime() - wallStartNanos) / 1_000_000_000.0 : 0.0;
         out.addProperty("wall_seconds", round3(wallSec));
         out.addProperty("blocks_per_second", wallSec > 0 ? round3(blocksApplied / wallSec) : 0.0);
+        JsonArray slow = new JsonArray();
+        for (JsonObject sample : slowSamples) slow.add(sample);
+        out.add("slow_ticks", slow);
         return out;
     }
 

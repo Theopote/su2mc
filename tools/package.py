@@ -9,7 +9,7 @@ import zipfile
 
 ROOT = Path(__file__).resolve().parents[1]
 OUTPUT = ROOT / "dist"
-VERSION = "0.10.21"
+VERSION = "0.10.22"
 
 
 def main():
@@ -59,3 +59,4 @@ def main():
 
 if __name__ == "__main__":
     main()
+

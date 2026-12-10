@@ -193,12 +193,12 @@ public final class SyncBridge {
         long undoTickStarted = System.nanoTime();
         // U42: structural fault freezes Undo execution/retries.
         if (undoDiskStructurallyBlocked()) {
-            perf.recordNanos(McPerfStats.UNDO_TICK, System.nanoTime() - undoTickStarted);
+            finishUndoTick(undoTickStarted);
             return;
         }
         // U32: never retry/submit while a disk task is already in flight.
         if (forceInFlight()) {
-            perf.recordNanos(McPerfStats.UNDO_TICK, System.nanoTime() - undoTickStarted);
+            finishUndoTick(undoTickStarted);
             return;
         }
         // U23: force-only retry restores business phase — never dead-end on !undoRunning.
@@ -208,7 +208,7 @@ public final class SyncBridge {
             } catch (IOException e) {
                 blockPersistence(PersistenceBlockReason.WAL_FORCE, "撤销 force 重试失败：" + concise(e));
                 undoStatus = status = "撤销 force 重试失败：" + concise(e);
-                perf.recordNanos(McPerfStats.UNDO_TICK, System.nanoTime() - undoTickStarted);
+                finishUndoTick(undoTickStarted);
                 return;
             }
         }
@@ -218,16 +218,16 @@ public final class SyncBridge {
                 retryUndoWalAppend();
             } catch (UndoWalException e) {
                 handleUndoWalFailure(e, undoExecPhase.name());
-                perf.recordNanos(McPerfStats.UNDO_TICK, System.nanoTime() - undoTickStarted);
+                finishUndoTick(undoTickStarted);
                 return;
             } catch (IOException e) {
                 blockPersistence(PersistenceBlockReason.UNDO_LOG, "撤销 WAL 重试失败：" + concise(e));
-                perf.recordNanos(McPerfStats.UNDO_TICK, System.nanoTime() - undoTickStarted);
+                finishUndoTick(undoTickStarted);
                 return;
             }
         }
         if (undoForceOnlyPending || forceInFlight() || pendingUndoWalBytes != null) {
-            perf.recordNanos(McPerfStats.UNDO_TICK, System.nanoTime() - undoTickStarted);
+            finishUndoTick(undoTickStarted);
             return;
         }
         if (!pendingUndoResultRows.isEmpty()
@@ -239,42 +239,44 @@ public final class SyncBridge {
                 // U33: business cleanup only in onUndoWalDurable — never treat submit return as durable.
             } catch (UndoWalException e) {
                 handleUndoWalFailure(e, "RESULT");
-                perf.recordNanos(McPerfStats.UNDO_TICK, System.nanoTime() - undoTickStarted);
+                finishUndoTick(undoTickStarted);
                 return;
             } catch (IOException e) {
                 blockPersistence(PersistenceBlockReason.UNDO_LOG, "撤销 RESULT 重试失败：" + concise(e));
-                perf.recordNanos(McPerfStats.UNDO_TICK, System.nanoTime() - undoTickStarted);
+                finishUndoTick(undoTickStarted);
                 return;
             }
             if (undoDiskBusy() || forceInFlight()) {
-                perf.recordNanos(McPerfStats.UNDO_TICK, System.nanoTime() - undoTickStarted);
+                finishUndoTick(undoTickStarted);
                 return;
             }
         }
         if (undoRecoveryActive || !undoRecoveryQueue.isEmpty()) {
             undoRecoveryTick();
-            perf.recordNanos(McPerfStats.UNDO_TICK, System.nanoTime() - undoTickStarted);
+            finishUndoTick(undoTickStarted);
             return;
         }
         if (undoRequested) {
             if (busy) {
-                perf.recordNanos(McPerfStats.UNDO_TICK, System.nanoTime() - undoTickStarted);
+                finishUndoTick(undoTickStarted);
                 return;
             }
             undoRequested = false;
             if (undoNotice != null && undoExecPhase != UndoExecPhase.IDLE) {
                 undoStatus = status = "请等待上一份撤销确认后再继续";
-                perf.recordNanos(McPerfStats.UNDO_TICK, System.nanoTime() - undoTickStarted);
+                finishUndoTick(undoTickStarted);
                 return;
             }
             if (batch != null || ack != null || pendingCount > 0) {
                 undoStatus = status = "有新的生成任务，请完成后再撤销";
-                perf.recordNanos(McPerfStats.UNDO_TICK, System.nanoTime() - undoTickStarted);
+                finishUndoTick(undoTickStarted);
                 return;
             }
             undoWorkQueue.clear();
             // U08: chunk-ordered queue (spatial chunks, top-down Y within chunk).
+            long enqueueStarted = System.nanoTime();
             enqueueUndoWorkChunkOrdered(undoBlocks);
+            perf.recordNanos(McPerfStats.UNDO_ENQUEUE, System.nanoTime() - enqueueStarted);
             undoIterator = null; undoCurrent = null; undoRunning = true; undoRemoved = undoPreserved = 0;
             undoGroupId = UUID.randomUUID().toString();
             undoCommitPhase = UndoCommitPhase.NOT_WRITTEN;
@@ -298,18 +300,18 @@ public final class SyncBridge {
                 // Sync path advances via onUndoWalDurable; async waits for Worker callback.
             } catch (UndoWalException e) {
                 handleUndoWalFailure(e, "BEGIN");
-                perf.recordNanos(McPerfStats.UNDO_TICK, System.nanoTime() - undoTickStarted);
+                finishUndoTick(undoTickStarted);
                 return;
             } catch (IOException e) {
                 // U38: keep transaction; retry BEGIN next tick.
                 undoExecPhase = UndoExecPhase.BEGIN_PENDING;
                 blockPersistence(PersistenceBlockReason.UNDO_LOG, "撤销 BEGIN 落盘失败：" + concise(e));
                 undoStatus = status = "撤销 BEGIN 落盘失败：" + concise(e);
-                perf.recordNanos(McPerfStats.UNDO_TICK, System.nanoTime() - undoTickStarted);
+                finishUndoTick(undoTickStarted);
                 return;
             }
             if (undoDiskBusy() || forceInFlight() || undoExecPhase == UndoExecPhase.BEGIN_PENDING) {
-                perf.recordNanos(McPerfStats.UNDO_TICK, System.nanoTime() - undoTickStarted);
+                finishUndoTick(undoTickStarted);
                 return;
             }
         }
@@ -320,7 +322,7 @@ public final class SyncBridge {
         if (undoExecPhase == UndoExecPhase.WORLD_REMOVE_READY)
             applyUndoActiveGroupWorld();
         if (undoDiskBusy() || forceInFlight()) {
-            perf.recordNanos(McPerfStats.UNDO_TICK, System.nanoTime() - undoTickStarted);
+            finishUndoTick(undoTickStarted);
             return;
         }
         if (undoExecPhase == UndoExecPhase.RESULT_PENDING && !pendingUndoResultRows.isEmpty()
@@ -330,20 +332,20 @@ public final class SyncBridge {
                 // U33: cleanup only in onUndoWalDurable.
             } catch (UndoWalException e) {
                 handleUndoWalFailure(e, "RESULT");
-                perf.recordNanos(McPerfStats.UNDO_TICK, System.nanoTime() - undoTickStarted);
+                finishUndoTick(undoTickStarted);
                 return;
             } catch (IOException e) {
                 blockPersistence(PersistenceBlockReason.UNDO_LOG, "撤销 RESULT 落盘失败：" + concise(e));
-                perf.recordNanos(McPerfStats.UNDO_TICK, System.nanoTime() - undoTickStarted);
+                finishUndoTick(undoTickStarted);
                 return;
             }
             if (undoDiskBusy() || forceInFlight()) {
-                perf.recordNanos(McPerfStats.UNDO_TICK, System.nanoTime() - undoTickStarted);
+                finishUndoTick(undoTickStarted);
                 return;
             }
         }
         if (undoExecPhase == UndoExecPhase.PREPARE_PENDING && undoRunning) {
-            long deadline = System.nanoTime() + 2_000_000L;
+            long deadline = System.nanoTime() + worldMutateBudgetNanos;
             int processed = 0;
             while (!undoWorkQueue.isEmpty() && processed < 256 && System.nanoTime() < deadline
                     && undoExecPhase == UndoExecPhase.PREPARE_PENDING) {
@@ -391,7 +393,7 @@ public final class SyncBridge {
                 enterUndoDrainAfterResults();
             }
             if (undoDiskBusy() || forceInFlight()) {
-                perf.recordNanos(McPerfStats.UNDO_TICK, System.nanoTime() - undoTickStarted);
+                finishUndoTick(undoTickStarted);
                 return;
             }
         }
@@ -415,7 +417,14 @@ public final class SyncBridge {
                 undoStatus = status = "撤销所有权尚未落盘，已暂停：" + concise(e);
             }
         }
-        perf.recordNanos(McPerfStats.UNDO_TICK, System.nanoTime() - undoTickStarted);
+        finishUndoTick(undoTickStarted);
+    }
+
+    /** L01: record undo_tick_ms and emit slow-tick sample when over 10/50/100 ms. */
+    private void finishUndoTick(long undoTickStarted) {
+        long elapsed = System.nanoTime() - undoTickStarted;
+        perf.recordNanos(McPerfStats.UNDO_TICK, elapsed);
+        perf.noteSlowTick("undo_tick", elapsed / 1_000_000.0, String.valueOf(undoExecPhase));
     }
 
     /**
@@ -459,6 +468,7 @@ public final class SyncBridge {
     }
 
     private void enterUndoDrainAfterResults() {
+        long drainStarted = System.nanoTime();
         undoRunning = false;
         undoActiveGroup.clear();
         undoExecPhase = UndoExecPhase.COMMIT_PENDING;
@@ -468,8 +478,10 @@ public final class SyncBridge {
         if (undoPersistPhase == UndoPersistPhase.IDLE)
             undoPersistPhase = UndoPersistPhase.OWNED_WAL_PENDING;
         try {
+            long ownedStarted = System.nanoTime();
             if (!flushPendingUndoOwnedWal())
                 throw new IOException(status != null ? status : "undo owned_delta flush failed");
+            perf.recordNanos(McPerfStats.UNDO_OWNED_FLUSH, System.nanoTime() - ownedStarted);
             flushUndoLog();
             // U09: single Notice persist at drain from in-memory positions (RESULT-backed).
             if (undoNotice != null && undoNotice.has("positions")
@@ -482,10 +494,12 @@ public final class SyncBridge {
         } catch (IOException e) {
             blockPersistence(PersistenceBlockReason.UNDO_LOG, "撤销 Drain 落盘失败：" + concise(e));
             undoStatus = status = "撤销 Drain 落盘失败：" + concise(e);
+            perf.recordNanos(McPerfStats.UNDO_DRAIN_META, System.nanoTime() - drainStarted);
             return;
         }
         // Complete NOTICE(+COMMIT) / checkpoint in the same tick when possible.
         advanceUndoPersist();
+        perf.recordNanos(McPerfStats.UNDO_DRAIN_META, System.nanoTime() - drainStarted);
     }
 
     private void applyUndoActiveGroupWorld() {
@@ -493,18 +507,27 @@ public final class SyncBridge {
             undoExecPhase = UndoExecPhase.PREPARE_PENDING;
             return;
         }
+        long removeStarted = System.nanoTime();
         // U35: require loaded chunks before mutate (Batch PREPARED recheck style — no sync load).
         for (Map.Entry<BlockPos, String> entry : undoActiveGroup) {
             BlockPos p = entry.getKey();
             if (!hasLoadedChunk(p)) {
                 ensureImportChunk(p);
                 undoExecPhase = UndoExecPhase.WORLD_REMOVE_READY;
+                perf.recordNanos(McPerfStats.UNDO_WORLD_REMOVE, System.nanoTime() - removeStarted);
                 return;
             }
         }
+        // L03/L04: per-tick mutation budget (independent of walGroupSize); keep cursor on timeout.
+        long deadline = System.nanoTime() + worldMutateBudgetNanos;
+        boolean budgetExhausted = false;
         // U36: execution cursor — remove each successful target; keep remainder on mid-group failure.
         java.util.Iterator<Map.Entry<BlockPos, String>> it = undoActiveGroup.iterator();
         while (it.hasNext()) {
+            if (System.nanoTime() >= deadline) {
+                budgetExhausted = true;
+                break;
+            }
             Map.Entry<BlockPos, String> entry = it.next();
             BlockPos p = entry.getKey();
             String expected = entry.getValue();
@@ -524,6 +547,7 @@ public final class SyncBridge {
                         blockPersistence(PersistenceBlockReason.UNDO_LOG, "撤销 RESULT 落盘失败：" + concise(ioe));
                     }
                 }
+                perf.recordNanos(McPerfStats.UNDO_WORLD_REMOVE, System.nanoTime() - removeStarted);
                 return;
             }
             // U28: retain each RESULT on the transaction queue immediately.
@@ -531,6 +555,24 @@ public final class SyncBridge {
             it.remove();
             // U50: target completed — drop remaining count for its chunk.
             decChunkCount(undoRemainingByChunk, ChunkImportScheduler.chunkOf(p));
+        }
+        perf.recordNanos(McPerfStats.UNDO_WORLD_REMOVE, System.nanoTime() - removeStarted);
+        if (budgetExhausted && !undoActiveGroup.isEmpty()) {
+            // Keep WORLD_REMOVE_READY; flush any completed RESULT rows this tick.
+            if (!pendingUndoResultRows.isEmpty()) {
+                undoExecPhase = UndoExecPhase.RESULT_PENDING;
+                try {
+                    durableUndoWalAppend(pendingUndoResultRows, true, UndoExecPhase.WORLD_REMOVE_READY);
+                } catch (UndoWalException e) {
+                    handleUndoWalFailure(e, "RESULT");
+                } catch (IOException e) {
+                    blockPersistence(PersistenceBlockReason.UNDO_LOG, "撤销 RESULT 落盘失败：" + concise(e));
+                    undoStatus = status = "撤销 RESULT 落盘失败：" + concise(e);
+                }
+            } else {
+                undoExecPhase = UndoExecPhase.WORLD_REMOVE_READY;
+            }
+            return;
         }
         if (pendingUndoResultRows.isEmpty()) {
             undoExecPhase = UndoExecPhase.PREPARE_PENDING;
@@ -621,10 +663,12 @@ public final class SyncBridge {
             owned.remove(p);
             undoRemoved++;
             perf.addBlocksApplied(1);
+            perf.addWorldMutation(1);
             removedOwned = true;
         } else if (expected != null && expected.equals(owned.get(p)) && level.getBlockState(p).isAir()) {
             owned.remove(p);
             undoRemoved++;
+            perf.addRecoveredAir(1);
             removedOwned = true;
         } else {
             undoPreserved++;
@@ -828,8 +872,13 @@ public final class SyncBridge {
             completeUndoResultBusinessAfterDurable(successPhase);
         }
         clearUndoTempPersistenceBlock();
-        if (resultWal) perf.recordNanos(McPerfStats.RESULT_WAL, System.nanoTime() - startedNanos);
-        else perf.recordNanos(McPerfStats.PREPARE_WAL, System.nanoTime() - startedNanos);
+        long walElapsed = System.nanoTime() - startedNanos;
+        if (resultWal) {
+            perf.recordNanos(McPerfStats.RESULT_WAL, walElapsed);
+            perf.recordNanos(McPerfStats.UNDO_RESULT_WAL, walElapsed);
+        } else {
+            perf.recordNanos(McPerfStats.PREPARE_WAL, walElapsed);
+        }
     }
 
     private void retryUndoWalAppend() throws IOException {
@@ -1164,7 +1213,7 @@ public final class SyncBridge {
         // U34: at most one RESULT persistence task while recovering.
         if (forceInFlight() || undoDiskBusy()) return;
         undoRecoveryActive = true;
-        long deadline = System.nanoTime() + 2_000_000L;
+        long deadline = System.nanoTime() + worldMutateBudgetNanos;
         int processed = 0;
         while (!undoRecoveryQueue.isEmpty() && processed < 256 && System.nanoTime() < deadline) {
             JsonObject prep = undoRecoveryQueue.peek();
@@ -2859,7 +2908,19 @@ public final class SyncBridge {
 
     public void tick(MinecraftServer target) {
         if (target != server) return;
+        long bridgeTickStarted = System.nanoTime();
         bridgeTickSeq++;
+        try {
+            tickBody(target);
+        } finally {
+            long elapsed = System.nanoTime() - bridgeTickStarted;
+            perf.recordNanos(McPerfStats.BRIDGE_TICK, elapsed);
+            perf.noteSlowTick("bridge_tick", elapsed / 1_000_000.0,
+                    undoExecPhase != UndoExecPhase.IDLE ? "undo=" + undoExecPhase : null);
+        }
+    }
+
+    private void tickBody(MinecraftServer target) {
         if(referencePlayer!=null) {
             ServerPlayerEntity player=target.getPlayerManager().getPlayer(referencePlayer);
             if(player!=null && !player.isInCreativeMode()) {
@@ -3261,6 +3322,9 @@ public final class SyncBridge {
     private static final int WAL_GROUP_DEFAULT = 64;
     /** Mutable for E12 Group-size benchmarks; production stays at {@link #WAL_GROUP_DEFAULT}. */
     private static volatile int walGroupSize = WAL_GROUP_DEFAULT;
+    /** L04: per-tick world mutation budget (ns); independent of {@link #walGroupSize}. */
+    private static final long WORLD_MUTATE_BUDGET_DEFAULT_NS = 2_000_000L;
+    private static volatile long worldMutateBudgetNanos = WORLD_MUTATE_BUDGET_DEFAULT_NS;
 
     /** GameTest / McPerf only — restores to 64 when {@code size <= 0}. */
     public static void setWalGroupForTest(int size) {
@@ -3269,6 +3333,15 @@ public final class SyncBridge {
 
     public static int walGroupForTest() {
         return walGroupSize;
+    }
+
+    /** GameTest / McPerf only — restores to 2 ms when {@code nanos <= 0}. */
+    public static void setWorldMutateBudgetForTest(long nanos) {
+        worldMutateBudgetNanos = nanos <= 0L ? WORLD_MUTATE_BUDGET_DEFAULT_NS : nanos;
+    }
+
+    public static long worldMutateBudgetForTest() {
+        return worldMutateBudgetNanos;
     }
 
     /**
@@ -3658,7 +3731,7 @@ public final class SyncBridge {
                     BatchPersistPhase.RESULT_PENDING, BatchPersistPhase.IDLE,
                     null,
                     outcome -> handleWalGroupFailure(outcome, () -> pendingResultWal.addAll(0, snapshot)));
-            perf.recordNanos(McPerfStats.APPLY_TICK, System.nanoTime() - tickStarted);
+            finishApplyTick(tickStarted);
             return;
         }
         // D08: after async PREPARE, re-validate world before mutate.
@@ -3670,8 +3743,8 @@ public final class SyncBridge {
             // Metadata already done — ack is set in commit success path.
             batchPersistPhase = BatchPersistPhase.IDLE;
         }
-        // One deadline covers prepare + WAL + apply + result WAL for this group.
-        long deadline = System.nanoTime() + 2_000_000L;
+        // One deadline covers prepare + WAL + apply + result WAL for this group (L04 mutate budget).
+        long deadline = System.nanoTime() + worldMutateBudgetNanos;
         List<Integer> prepared = new ArrayList<>();
         List<JsonObject> prepareRows = new ArrayList<>();
         List<JsonObject> earlyResultRows = new ArrayList<>();
@@ -3749,7 +3822,7 @@ public final class SyncBridge {
                         rebuildBatchChunkIndex();
                         windowSyncedFocus = null;
                     }));
-            perf.recordNanos(McPerfStats.APPLY_TICK, System.nanoTime() - tickStarted);
+            finishApplyTick(tickStarted);
             return;
         }
         // Already-PREPARED ops with no new WAL this tick — apply immediately with recheck.
@@ -3765,7 +3838,7 @@ public final class SyncBridge {
         catch (IOException e) {
             if (batchWalDirty) scheduleForceBatchWalAsync();
             blockPersistence(PersistenceBlockReason.UNDO_LOG, "撤销日志保存失败，已暂停：" + concise(e));
-            perf.recordNanos(McPerfStats.APPLY_TICK, System.nanoTime() - tickStarted);
+            finishApplyTick(tickStarted);
             return;
         }
         tryCompleteBatchCommit(tickStarted);
@@ -3774,7 +3847,7 @@ public final class SyncBridge {
             // Soft durability between groups — Worker + D11 drain, not sync force on hot path.
             scheduleForceBatchWalAsync();
         }
-        perf.recordNanos(McPerfStats.APPLY_TICK, System.nanoTime() - tickStarted);
+        finishApplyTick(tickStarted);
     }
 
     /**
@@ -3792,7 +3865,7 @@ public final class SyncBridge {
         JsonArray beforeBlocks = batch.getAsJsonArray("before_blocks");
         JsonArray beforeOwned = batch.getAsJsonArray("before_owned");
         JsonArray beforeAir = batch.getAsJsonArray("before_air");
-        long deadline = System.nanoTime() + 2_000_000L;
+        long deadline = System.nanoTime() + worldMutateBudgetNanos;
         List<JsonObject> resultRows = new ArrayList<>();
         List<Integer> stillWaiting = new ArrayList<>();
         int appliedThisTick = 0;
@@ -3882,12 +3955,12 @@ public final class SyncBridge {
                         pendingResultWal.addAll(snap);
                         pendingApplyResultRows = null;
                     }));
-            perf.recordNanos(McPerfStats.APPLY_TICK, System.nanoTime() - tickStarted);
+            finishApplyTick(tickStarted);
             return;
         }
         if (!preparedGroup.isEmpty()) {
             batchPersistPhase = BatchPersistPhase.WORLD_APPLY_READY;
-            perf.recordNanos(McPerfStats.APPLY_TICK, System.nanoTime() - tickStarted);
+            finishApplyTick(tickStarted);
             return;
         }
         batchPersistPhase = BatchPersistPhase.IDLE;
@@ -3896,11 +3969,19 @@ public final class SyncBridge {
         catch (IOException e) {
             if (batchWalDirty) scheduleForceBatchWalAsync();
             blockPersistence(PersistenceBlockReason.UNDO_LOG, "撤销日志保存失败，已暂停：" + concise(e));
-            perf.recordNanos(McPerfStats.APPLY_TICK, System.nanoTime() - tickStarted);
+            finishApplyTick(tickStarted);
             return;
         }
         tryCompleteBatchCommit(tickStarted);
-        perf.recordNanos(McPerfStats.APPLY_TICK, System.nanoTime() - tickStarted);
+        finishApplyTick(tickStarted);
+    }
+
+    /** L01: record apply_tick_ms and emit slow-tick sample when over 10/50/100 ms. */
+    private void finishApplyTick(long tickStarted) {
+        long elapsed = System.nanoTime() - tickStarted;
+        perf.recordNanos(McPerfStats.APPLY_TICK, elapsed);
+        perf.noteSlowTick("apply_tick", elapsed / 1_000_000.0,
+                batchPersistPhase != null ? String.valueOf(batchPersistPhase) : null);
     }
 
     /** D09/D10: durable COMMIT via Worker; ACK only after {@link BatchPersistPhase#ACK_READY}. */
@@ -4876,7 +4957,9 @@ public final class SyncBridge {
         perf.addUndoLogBytes(text.length());
         undoLogPending.clear(); resetUndoLog=false;
         perf.addUndoForceCall();
-        perf.recordNanos(McPerfStats.UNDO_LOG, System.nanoTime() - started);
+        long elapsed = System.nanoTime() - started;
+        perf.recordNanos(McPerfStats.UNDO_LOG, elapsed);
+        perf.recordNanos(McPerfStats.UNDO_HISTORY, elapsed);
     }
 
     private Path undoNoticeFile() {
@@ -5597,6 +5680,7 @@ public final class SyncBridge {
 
     private void persistUndoNoticeDelta() throws IOException {
         if (undoNotice == null) return;
+        long started = System.nanoTime();
         // U45: refuse writing a new notice while unsafe cleanup for a different id is pending.
         if (undoNoticeFileCleanupPending && undoNoticeCleanupUndoId != null
                 && undoNotice.has("undo_id")
@@ -5629,6 +5713,7 @@ public final class SyncBridge {
         catch (IOException ignored) { perf.addUndoNoticeBytes(undoNotice.toString().length()); }
         undoNoticePersistedCount = positions.size();
         undoNoticeDirty = 0;
+        perf.recordNanos(McPerfStats.UNDO_NOTICE, System.nanoTime() - started);
     }
 
     private void writeState(JsonObject pending) throws IOException {

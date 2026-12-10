@@ -2367,28 +2367,31 @@ public final class PanelGameTest implements FabricClientGameTest {
                                             + execPhaseField.get(u11) + " commit=" + commitPhaseU52.get(u11)
                                             + " status=" + u11.status());
                             // Stale force-only callback must not mutate phase (U51 identity gate).
+                            // Submit a real force-only task first, then swap activePersistence identity before drain.
                             var stalePhase = String.valueOf(execPhaseField.get(u11));
                             var ctxMethod = com.su2mc.SyncBridge.class.getDeclaredMethod("currentPersistenceContext");
                             ctxMethod.setAccessible(true);
                             var ctxU52 = ctxMethod.invoke(u11);
                             var epochU52 = com.su2mc.SyncBridge.class.getDeclaredField("walAppendEpoch");
                             epochU52.setAccessible(true);
-                            activePersistU52.set(u11, new com.su2mc.persistence.ActivePersistenceTask(
-                                    4242L, (com.su2mc.persistence.PersistenceContext) ctxU52, epochU52.getLong(u11)));
+                            activePersistU52.set(u11, null);
+                            activeFutureU52.set(u11, null);
                             forceOnly.set(u11, true);
                             var retryForce = com.su2mc.SyncBridge.class.getDeclaredMethod("retryUndoForceOnly");
                             retryForce.setAccessible(true);
-                            // Submit under a live handle, then replace with a different task id before callback.
                             try {
                                 retryForce.invoke(u11);
-                            } catch (Exception ignored) { /* gate may refuse */ }
+                            } catch (Exception ignored) { /* sync force path may complete immediately */ }
+                            Object submittedHandle = activePersistU52.get(u11);
+                            check(submittedHandle != null || !Boolean.TRUE.equals(forceOnly.get(u11)),
+                                    "U52 stale-callback setup did not submit force-only task");
+                            // Replace identity so the in-flight callback fails matches().
                             activePersistU52.set(u11, new com.su2mc.persistence.ActivePersistenceTask(
                                     9999L, (com.su2mc.persistence.PersistenceContext) ctxU52, epochU52.getLong(u11)));
                             u11.drainPersistenceForTest(server);
-                            check(stalePhase.equals(String.valueOf(execPhaseField.get(u11)))
-                                            || "READY_TO_SEND".equals(String.valueOf(execPhaseField.get(u11)))
-                                            || "ACKED".equals(String.valueOf(execPhaseField.get(u11))),
-                                    "U52 stale force-only callback mutated undo phase");
+                            check(stalePhase.equals(String.valueOf(execPhaseField.get(u11))),
+                                    "U52 stale force-only callback mutated undo phase from " + stalePhase
+                                            + " to " + execPhaseField.get(u11));
                             activePersistU52.set(u11, null);
                             forceOnly.set(u11, false);
                         }

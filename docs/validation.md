@@ -6,7 +6,7 @@
 - G04：独立维护 ACK — COMMIT 已耐久后检查点失败仍可 ACK。
 - G05：未获存档门时 `prepareWorld` 不加载 owned/WAL。
 - G06：Owned 排序/JSON 与 WAL 压缩解析在 Worker 内完成。
-- 报告：`docs/phase23d1-persistence-finale.md`（Wave A，**0.10.12**）；`docs/phase23d1-wave-b-chunk-scheduling.md`（Wave B，**0.10.15**）；`docs/phase23d2-undo-crash-safety.md` / `docs/phase23d2-undo-perf.md`（Undo closeout，**0.10.21**）。
+- 报告：`docs/phase23d1-persistence-finale.md`（Wave A，**0.10.12**）；`docs/phase23d1-wave-b-chunk-scheduling.md`（Wave B，**0.10.15**）；`docs/phase23d2-undo-crash-safety.md` / `docs/phase23d2-undo-perf.md`（Undo closeout，**0.10.22**）。
 
 ## 最新状态（2026-12-08 · Phase 2.3c 收尾 F01–F10）
 
@@ -324,3 +324,4 @@ Fabric build 和 runPanelGameTest 通过（临时单人世界，生产 SyncBridg
 运行 `tools/package.py` 生成 `dist/su2mc-0.2.0.jar`、`dist/su2mc-0.2.0.rbz`、`dist/su2mc-core-0.2.0.zip`，附使用说明与 SHA-256 校验和。打包前检查 JAR 版本、工具与客户端类、物品模型资源及 SketchUp 扩展版本。
 
 RBZ 结构为顶层 `su2mc.rb` 和 `su2mc/` 目录；未自动安装到 SketchUp。JAR 未复制进用户日常游戏实例。开发客户端使用项目 `mc-mod/run/` 目录。
+

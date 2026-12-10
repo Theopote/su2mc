@@ -17,6 +17,9 @@ public class SU2MC implements ModInitializer {
 	public static final Logger LOGGER = LoggerFactory.getLogger(MOD_ID);
 	public static final SyncBridge BRIDGE = new SyncBridge();
 
+	/** L02: wall-clock start of the current server tick (MSPT). */
+	private static long serverTickStartedNanos;
+
 	@Override
 	public void onInitialize() {
 		// This code runs as soon as Minecraft is in a mod-load-ready state.
@@ -24,7 +27,16 @@ public class SU2MC implements ModInitializer {
 		// Proceed with mild caution.
 
 		SyncTool.initialize();
-		ServerTickEvents.END_SERVER_TICK.register(BRIDGE::tick);
+		ServerTickEvents.START_SERVER_TICK.register(server -> serverTickStartedNanos = System.nanoTime());
+		ServerTickEvents.END_SERVER_TICK.register(server -> {
+			long started = serverTickStartedNanos;
+			BRIDGE.tick(server);
+			if (started > 0L) {
+				long elapsed = System.nanoTime() - started;
+				BRIDGE.perfStats().recordNanos(McPerfStats.SERVER_MSPT, elapsed);
+				BRIDGE.perfStats().noteSlowTick("server_mspt", elapsed / 1_000_000.0, null);
+			}
+		});
 		ServerLifecycleEvents.SERVER_STOPPING.register(BRIDGE::stop);
 		LOGGER.info("SU2MC local bridge ready");
 	}

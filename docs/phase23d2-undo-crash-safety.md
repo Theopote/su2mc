@@ -1,6 +1,6 @@
-# Phase 2.3d.2 — Undo Crash Safety + Performance Closeout (0.10.21)
+# Phase 2.3d.2 — Undo Crash Safety + Performance Closeout (0.10.21 → 0.10.22)
 
-Version **0.10.21**. Builds on UndoExecPhase + Worker async (`0.10.18`–`0.10.19` / U23–U41) with local reliability (U42–U48), chunk-ordered undo + prefetch (U08), Notice-from-RESULT (U09), U12 perf matrix, and closeout fixes U49–U54.
+Version **0.10.21** closed Phase 2.3d.2. **0.10.22** starts Phase 2.3d.3 (throughput) without changing Undo crash contracts. Builds on UndoExecPhase + Worker async (`0.10.18`–`0.10.19` / U23–U41) with local reliability (U42–U48), chunk-ordered undo + prefetch (U08), Notice-from-RESULT (U09), U12 perf matrix, and closeout fixes U49–U54.
 
 Defaults stay prefetch=2, maxTickets=3, `WAL_GROUP=64`.
 
@@ -92,4 +92,4 @@ UNDO_BEGIN → UNDO_PREPARE (+force) → WORLD_REMOVE (recheck) → UNDO_RESULT 
 
 - Core unittest green
 - `runPanelGameTest` green (U42–U54 / U08 / U09 gates)
-- Package JAR/RBZ **0.10.21**
+- Package JAR/RBZ **0.10.21** (2.3d.2 closeout); **0.10.22** continues in `docs/phase23d3-large-model-throughput.md`

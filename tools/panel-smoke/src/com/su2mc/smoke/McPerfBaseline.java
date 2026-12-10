@@ -771,17 +771,25 @@ final class McPerfBaseline {
         Object noticeObj = field(bridge, "undoNotice");
         if (noticeObj instanceof JsonObject notice && notice.has("positions") && notice.get("positions").isJsonArray())
             noticePositions = notice.getAsJsonArray("positions").size();
+        long worldMutations = bridge.perfStats().worldMutations();
+        long recoveredAir = bridge.perfStats().recoveredAir();
         snap.addProperty("undo_removed", removed);
         snap.addProperty("undo_preserved", preserved);
         snap.addProperty("preserved_player_edits", edited.size());
+        snap.addProperty("player_preserved", edited.size());
         snap.addProperty("undo_owned_cleared", ownedCleared);
         snap.addProperty("undo_remaining", remaining);
+        snap.addProperty("remaining_targets", remaining);
         snap.addProperty("undo_notice_positions", noticePositions);
         snap.addProperty("undo_blocks_cleared", ownedCleared);
         snap.addProperty("undo_world_air", airCount);
+        snap.addProperty("world_mutations", worldMutations);
+        snap.addProperty("recovered_air", recoveredAir);
         snap.addProperty("remaining_owned", remaining);
         double wall = snap.has("wall_seconds") ? snap.get("wall_seconds").getAsDouble() : 0;
-        snap.addProperty("undo_blocks_per_second", wall > 0 ? Math.round((ownedCleared / wall) * 1000.0) / 1000.0 : 0.0);
+        // Throughput from real setBlockState mutations when available; else owned_cleared.
+        double rateBase = worldMutations > 0 ? worldMutations : ownedCleared;
+        snap.addProperty("undo_blocks_per_second", wall > 0 ? Math.round((rateBase / wall) * 1000.0) / 1000.0 : 0.0);
     }
 
     /** U53: drop forced tickets and tick so target chunks can unload before cold undo. */
@@ -1054,8 +1062,8 @@ final class McPerfBaseline {
         md.append("Fast Drain ≠ in-game 20 TPS generation speed or full server MSPT. ");
         md.append("`RT_*` rows (when present) are Real Tick samples under `SU2MC_MC_PERF=1`.\n\n");
         md.append("## Decision\n\n");
-        md.append("Phase **2.3c wrap-up** / **0.10.11**: FORCE_RETRY_PENDING, gate terminated-only, reconnect disk handoff, ");
-        md.append("task LSN ranges, Checkpoint/Compact/BEGIN without hot-path join. Undo crash window remains **2.3d**.\n");
+        md.append("Phase **2.3d.3** / **0.10.22**: large-model throughput — slow-tick diagnostics, server MSPT, ");
+        md.append("WAL group vs world-mutation budget separation. Production defaults remain Group 64 / prefetch 2.\n");
         Files.createDirectories(report.getParent());
         Files.writeString(report, md.toString(), StandardCharsets.UTF_8);
     }
@@ -1063,31 +1071,35 @@ final class McPerfBaseline {
     /** U54: Undo-specific markdown table (not the Batch generation layout). */
     private static void writeUndoDocs(Path report, JsonObject rows) throws Exception {
         StringBuilder md = new StringBuilder();
-        md.append("# Phase 2.3d.2 — Undo Performance Matrix (U12 / 0.10.21)\n\n");
-        md.append("Defaults: `WAL_GROUP=64`, prefetch=2, maxTickets=3. Production defaults unchanged.\n\n");
+        md.append("# Phase 2.3d.2 — Undo Performance Matrix (U12 / 0.10.22)\n\n");
+        md.append("Defaults: `WAL_GROUP=64`, prefetch=2, maxTickets=3, mutate budget 2 ms. Production defaults unchanged.\n\n");
         md.append("Modes: `fast_drain` = tick + Worker drain; `production_real_tick` = one undoTick per client waitTick ");
         md.append("without per-tick drain; `fast_drain_cold` = unload targets before undo.\n\n");
         md.append("Measured under `SU2MC_MC_PERF=1` (+ `SU2MC_MC_PERF_LARGE=1` for 100k / Real Tick 10k).\n\n");
-        md.append("| scene | mode | targets | wall_s | removed/s | undo_removed | undo_preserved | owned_cleared | remaining | notice_pos | ");
-        md.append("tick_p95 | tick_p99 | tick_max | notice_bytes | wal_bytes | total_persist | chunk_waits | residual_tickets |\n");
-        md.append("|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|\n");
+        md.append("| scene | mode | targets | wall_s | mut/s | world_mutations | recovered_air | owned_cleared | remaining | notice_pos | ");
+        md.append("tick_p95 | tick_p99 | tick_max | mspt_p95 | bridge_p95 | notice_bytes | wal_bytes | total_persist | chunk_waits | residual_tickets |\n");
+        md.append("|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|\n");
         for (var e : rows.entrySet()) {
             JsonObject r = e.getValue().getAsJsonObject();
             if (!isUndoPerfRow(e.getKey(), r)) continue;
             JsonObject undoTick = r.has("undo_tick_ms") ? r.getAsJsonObject("undo_tick_ms") : new JsonObject();
+            JsonObject mspt = r.has("server_mspt_ms") ? r.getAsJsonObject("server_mspt_ms") : new JsonObject();
+            JsonObject bridge = r.has("bridge_tick_ms") ? r.getAsJsonObject("bridge_tick_ms") : new JsonObject();
             md.append("| ").append(e.getKey())
                     .append(" | ").append(r.has("mode") ? r.get("mode").getAsString() : "")
                     .append(" | ").append(r.has("target_blocks") ? r.get("target_blocks").getAsInt() : 0)
                     .append(" | ").append(r.has("wall_seconds") ? r.get("wall_seconds").getAsDouble() : 0)
                     .append(" | ").append(r.has("undo_blocks_per_second") ? r.get("undo_blocks_per_second").getAsDouble() : 0)
-                    .append(" | ").append(r.has("undo_removed") ? r.get("undo_removed").getAsInt() : 0)
-                    .append(" | ").append(r.has("undo_preserved") ? r.get("undo_preserved").getAsInt() : 0)
+                    .append(" | ").append(r.has("world_mutations") ? r.get("world_mutations").getAsLong() : 0)
+                    .append(" | ").append(r.has("recovered_air") ? r.get("recovered_air").getAsLong() : 0)
                     .append(" | ").append(r.has("undo_owned_cleared") ? r.get("undo_owned_cleared").getAsInt() : 0)
                     .append(" | ").append(r.has("undo_remaining") ? r.get("undo_remaining").getAsInt() : 0)
                     .append(" | ").append(r.has("undo_notice_positions") ? r.get("undo_notice_positions").getAsInt() : 0)
                     .append(" | ").append(undoTick.has("p95") ? undoTick.get("p95").getAsDouble() : 0)
                     .append(" | ").append(undoTick.has("p99") ? undoTick.get("p99").getAsDouble() : 0)
                     .append(" | ").append(undoTick.has("max") ? undoTick.get("max").getAsDouble() : 0)
+                    .append(" | ").append(mspt.has("p95") ? mspt.get("p95").getAsDouble() : 0)
+                    .append(" | ").append(bridge.has("p95") ? bridge.get("p95").getAsDouble() : 0)
                     .append(" | ").append(r.has("undo_notice_bytes") ? r.get("undo_notice_bytes").getAsLong() : 0)
                     .append(" | ").append(r.has("batch_wal_bytes") ? r.get("batch_wal_bytes").getAsLong() : 0)
                     .append(" | ").append(r.has("total_persist_bytes") ? r.get("total_persist_bytes").getAsLong() : 0)
@@ -1095,8 +1107,8 @@ final class McPerfBaseline {
                     .append(" | ").append(r.has("residual_tickets") ? r.get("residual_tickets").getAsInt() : 0)
                     .append(" |\n");
         }
-        md.append("\n`undo_removed` / `undo_preserved` come from SyncBridge counters; `owned_cleared` / `remaining` ");
-        md.append("are ownership outcomes; `notice_pos` is the final Notice position count. These are not interchangeable.\n");
+        md.append("\n`world_mutations` = successful setBlockState; `recovered_air` = already-air ownership recoveries; ");
+        md.append("`owned_cleared` / `remaining` are ownership outcomes. Throughput uses world_mutations when > 0.\n");
         Files.createDirectories(report.getParent());
         Files.writeString(report, md.toString(), StandardCharsets.UTF_8);
     }
