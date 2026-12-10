@@ -26,6 +26,12 @@ public final class McPerfStats {
     public static final String BRIDGE_TICK = "bridge_tick_ms";
     public static final String SERVER_MSPT = "server_mspt_ms";
     public static final String PREPARE_SCAN = "prepare_scan_ms";
+    /** L28: ensureImportChunk / load waits inside prepare scan. */
+    public static final String PREPARE_CHUNK = "prepare_chunk_ms";
+    /** L28: getBlockState / owned / before_* inside prepare scan. */
+    public static final String PREPARE_WORLD_READ = "prepare_world_read_ms";
+    /** L28: prepareRow / early result construction. */
+    public static final String PREPARE_ROW_BUILD = "prepare_row_build_ms";
     public static final String PREPARE_WAL = "prepare_wal_ms";
     public static final String BLOCK_APPLY = "block_apply_ms";
     /** L14: import window sync inside apply/undo mutate. */
@@ -64,7 +70,8 @@ public final class McPerfStats {
     public static final String ACK_RTT = "ack_rtt_ms";
 
     private boolean enabled = "1".equals(System.getenv("SU2MC_MC_PERF"))
-            || "1".equals(System.getenv("SU2MC_MC_PERF_LARGE"));
+            || "1".equals(System.getenv("SU2MC_MC_PERF_LARGE"))
+            || "1".equals(System.getenv("SU2MC_MC_PERF_XLARGE"));
     private final Map<String, Metric> metrics = new LinkedHashMap<>();
     private final ArrayDeque<JsonObject> slowSamples = new ArrayDeque<>();
     private final List<JsonObject> slowTop = new ArrayList<>();
@@ -107,6 +114,19 @@ public final class McPerfStats {
     private double blockSetMaxMs;
     private long gcMarkMillis = -1L;
     private long perfTickSeq;
+    private long simTickSeq;
+    private String tickKind = "server";
+    /** L27: accumulators for the current path / server tick (reset via beginTickLocal). */
+    private double tickBlockSetSumMs;
+    private double tickBlockSetMaxMs;
+    private double tickChunkWindowMs;
+    private double tickChunkRequestMs;
+    private double tickWorldReadMs;
+    private double tickResultBuildMs;
+    private long tickMutations;
+    private int tickFocusCx = Integer.MIN_VALUE;
+    private int tickFocusCz = Integer.MIN_VALUE;
+    private long tickMutationsBaseline;
 
     public void enable() { enabled = true; }
     public void disable() { enabled = false; }
@@ -154,6 +174,9 @@ public final class McPerfStats {
         blockSetMaxMs = 0;
         gcMarkMillis = -1L;
         perfTickSeq = 0;
+        simTickSeq = 0;
+        tickKind = "server";
+        clearTickLocal();
     }
 
     public void markWallStart() {
@@ -161,32 +184,96 @@ public final class McPerfStats {
         wallStartNanos = System.nanoTime();
     }
 
-    /** L16: snapshot GC collection time before a timed path. */
+    /** L25: snapshot GC collection time (call at START_SERVER_TICK / path start). */
     public void markGcBaseline() {
         if (!enabled) return;
         gcMarkMillis = totalGcMillis();
     }
 
+    /** L26: align to shared server tick id from START_SERVER_TICK (does not invent a new id). */
+    public void alignServerTick(long serverTickSeq) {
+        if (!enabled) return;
+        perfTickSeq = serverTickSeq;
+        tickKind = "server";
+        beginTickLocal();
+        markGcBaseline();
+    }
+
+    /** L26: Fast Drain simulated tick — separate from real server tick ids. */
+    public long nextSimTickSeq() {
+        if (!enabled) return simTickSeq;
+        simTickSeq++;
+        perfTickSeq = simTickSeq;
+        tickKind = "sim";
+        beginTickLocal();
+        return simTickSeq;
+    }
+
     public long nextPerfTickSeq() {
-        return ++perfTickSeq;
+        return nextSimTickSeq();
     }
 
     public long perfTickSeq() {
         return perfTickSeq;
     }
 
-    public void recordNanos(String name, long nanos) {
-        if (!enabled || nanos < 0) return;
-        metrics.computeIfAbsent(name, k -> new Metric()).add(nanos / 1_000_000.0);
+    /** L27: reset per-tick sub-timer buckets. */
+    public void beginTickLocal() {
+        if (!enabled) return;
+        tickBlockSetSumMs = 0;
+        tickBlockSetMaxMs = 0;
+        tickChunkWindowMs = 0;
+        tickChunkRequestMs = 0;
+        tickWorldReadMs = 0;
+        tickResultBuildMs = 0;
+        tickMutations = 0;
+        tickFocusCx = Integer.MIN_VALUE;
+        tickFocusCz = Integer.MIN_VALUE;
+        tickMutationsBaseline = worldMutations;
     }
 
-    /** L14: record one setBlockState wall sample into sum + scene max. */
+    private void clearTickLocal() {
+        tickBlockSetSumMs = 0;
+        tickBlockSetMaxMs = 0;
+        tickChunkWindowMs = 0;
+        tickChunkRequestMs = 0;
+        tickWorldReadMs = 0;
+        tickResultBuildMs = 0;
+        tickMutations = 0;
+        tickFocusCx = Integer.MIN_VALUE;
+        tickFocusCz = Integer.MIN_VALUE;
+        tickMutationsBaseline = 0;
+    }
+
+    public void recordNanos(String name, long nanos) {
+        if (!enabled || nanos < 0) return;
+        double ms = nanos / 1_000_000.0;
+        metrics.computeIfAbsent(name, k -> new Metric()).add(ms);
+        if (CHUNK_WINDOW.equals(name)) tickChunkWindowMs += ms;
+        else if (CHUNK_REQUEST.equals(name) || PREPARE_CHUNK.equals(name)) tickChunkRequestMs += ms;
+        else if (WORLD_READ.equals(name) || PREPARE_WORLD_READ.equals(name)) tickWorldReadMs += ms;
+        else if (RESULT_BUILD.equals(name) || PREPARE_ROW_BUILD.equals(name)) tickResultBuildMs += ms;
+    }
+
+    /** L14/L27: record one setBlockState wall sample into scene + tick-local max/sum. */
     public void recordBlockSet(long nanos) {
+        recordBlockSet(nanos, Integer.MIN_VALUE, Integer.MIN_VALUE);
+    }
+
+    public void recordBlockSet(long nanos, int chunkX, int chunkZ) {
         if (!enabled || nanos < 0) return;
         double ms = nanos / 1_000_000.0;
         metrics.computeIfAbsent(BLOCK_SET, k -> new Metric()).add(ms);
         if (ms > blockSetMaxMs) blockSetMaxMs = ms;
         metrics.computeIfAbsent(BLOCK_SET_MAX, k -> new Metric()).noteExtreme(ms);
+        tickBlockSetSumMs += ms;
+        if (ms > tickBlockSetMaxMs) {
+            tickBlockSetMaxMs = ms;
+            if (chunkX != Integer.MIN_VALUE) {
+                tickFocusCx = chunkX;
+                tickFocusCz = chunkZ;
+            }
+        }
     }
 
     /**
@@ -197,7 +284,7 @@ public final class McPerfStats {
         noteSlowTick(path, ms, detail, null);
     }
 
-    /** L15/L16/L17: slow sample with optional context + GC delta; FIFO 32 + top 10. */
+    /** L15/L16/L17/L25/L27: slow sample with tick-local sub-timers + GC collection delta. */
     public void noteSlowTick(String path, double ms, String detail, JsonObject context) {
         if (!enabled || ms < 10.0) return;
         String tier = ms >= 100.0 ? "100ms+" : (ms >= 50.0 ? "50ms+" : "10ms+");
@@ -209,8 +296,23 @@ public final class McPerfStats {
         if (detail != null && !detail.isEmpty()) sample.addProperty("detail", detail);
         sample.addProperty("wall_nanos", System.nanoTime());
         sample.addProperty("tick", perfTickSeq);
-        double gcDelta = gcPauseDeltaMs();
-        if (gcDelta >= 0) sample.addProperty("gc_pause_delta_ms", round3(gcDelta));
+        sample.addProperty("tick_kind", tickKind);
+        double gcDelta = gcCollectionDeltaMs();
+        if (gcDelta >= 0) sample.addProperty("gc_collection_delta_ms", round3(gcDelta));
+        sample.addProperty("block_set_sum_ms", round3(tickBlockSetSumMs));
+        sample.addProperty("block_set_max_ms", round3(tickBlockSetMaxMs));
+        sample.addProperty("chunk_window_ms", round3(tickChunkWindowMs));
+        sample.addProperty("chunk_request_ms", round3(tickChunkRequestMs));
+        sample.addProperty("world_read_ms", round3(tickWorldReadMs));
+        sample.addProperty("result_build_ms", round3(tickResultBuildMs));
+        long mutDelta = Math.max(tickMutations, worldMutations - tickMutationsBaseline);
+        sample.addProperty("mutations", mutDelta);
+        if (tickFocusCx != Integer.MIN_VALUE) {
+            JsonArray chunk = new JsonArray();
+            chunk.add(tickFocusCx);
+            chunk.add(tickFocusCz);
+            sample.add("chunk", chunk);
+        }
         if (context != null) {
             for (var e : context.entrySet()) {
                 if (!sample.has(e.getKey())) sample.add(e.getKey(), e.getValue());
@@ -343,6 +445,7 @@ public final class McPerfStats {
     public void addWorldMutation(int count) {
         if (!enabled || count <= 0) return;
         worldMutations += count;
+        tickMutations += count;
     }
 
     /** Already-air ownership recoveries (crash/resume path). */
@@ -443,7 +546,8 @@ public final class McPerfStats {
         while (slowTop.size() > SLOW_TOP_CAP) slowTop.remove(slowTop.size() - 1);
     }
 
-    private double gcPauseDeltaMs() {
+    /** L25: JVM GC collection-time delta since markGcBaseline (not exact STW pause). */
+    private double gcCollectionDeltaMs() {
         if (gcMarkMillis < 0) return -1;
         long now = totalGcMillis();
         if (now < gcMarkMillis) return 0;

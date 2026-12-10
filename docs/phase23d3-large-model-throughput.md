@@ -107,14 +107,14 @@ Raising Group above 64 still does not reliably reduce Real Tick spikes (cold `se
 | L13 | Full MSPT into perf probe bridges | **Done** — `SyncBridge.setPerfProbe` + `END_SERVER_TICK` dual record |
 | L14 | Split `block_set` / chunk / world_read / result_build | **Done** |
 | L15 | Slow-tick Batch/Chunk/Tick context | **Done** |
-| L16 | GC pause delta on slow samples | **Done** |
+| L16 | GC collection-time delta on slow samples | **Done** → renamed `gc_collection_delta_ms` in closeout |
 | L17 | FIFO 32 + `slow_ticks_top` (10) | **Done** |
 | L18 | Generate-path `worldMutations` | **Done** |
 | L19 | N/A for missing MSPT/bridge; separate ops/mut/ownership rates | **Done** |
 | L20 | Undo unique-chunk load checks + budget at entry | **Done** |
-| L21 | Block-type mutate cost scene (`L21_*`) | **Done** (allowlist full blocks) |
-| L22 | Triple-run G64 cold Real Tick (median + max) | **Done** (PERF 1k; LARGE uses 10k) |
-| L23 | 100k Real Tick gen+undo | Harness via `SU2MC_MC_PERF_XLARGE=1` |
+| L21 | Block-type mutate cost scene (`L21_*`) | **Done** (allowlist full blocks; post-preload wall) |
+| L22 | Triple-run G64 cold Real Tick (median + max) | **Done** (PERF 1k; LARGE uses 10k; L30 raw `_r1…_r3`) |
+| L23 | 100k Real Tick gen+undo | Harness via `SU2MC_MC_PERF_XLARGE=1` (L32: XLARGE alone enters Real Tick path) |
 | L24 | 500k stress | **Deferred** |
 
 ### Wave C remasure notes (PERF, 2026-12-10)
@@ -123,3 +123,71 @@ Raising Group above 64 still does not reliably reduce Real Tick spikes (cold `se
 - `block_set_max_ms` observed up to ~20 ms on Undo Fast Drain — supports soft-budget spikes without claiming every 500 ms+ outlier is a single `setBlockState`.
 - Attribute large spikes as **world mutate / prepare-scan phase** until a sample’s `block_set_max_ms` ≈ path max.
 - Production defaults unchanged: Group **64**, prefetch **2**, mutate budget **2 ms**, maxTickets **3**.
+
+## Performance closeout (L25–L34, 0.10.22)
+
+| ID | Focus | Status |
+| --- | --- | --- |
+| L25 | GC baseline at `START_SERVER_TICK`; field `gc_collection_delta_ms` | **Done** |
+| L26 | Shared `serverTickSeq`; Fast Drain uses `sim` tick ids | **Done** |
+| L27 | Per-tick sub-timers on slow samples | **Done** |
+| L28 | `prepare_chunk_ms` / `prepare_world_read_ms` / `prepare_row_build_ms` under `prepare_scan_ms` | **Done** (do not sum nested metrics) |
+| L29 | Build `slowTickContext` only when perf on and ≥10 ms | **Done** |
+| L30 | Persist `J09_B_group_64_r1…r3` + `J09_B_group_64_summary` | **Done** |
+| L31 | L21 wall after preload; `mutations_match_target`; material table below | **Done** |
+| L32 | `PERF \|\| LARGE \|\| XLARGE` Real Tick gate; stronger undo completion asserts | **Done** |
+| L33 | MSPT / spike attribution from remasure | **Done** (table below) |
+| L34 | Report fields (`gc_collection_delta_ms`, MSPT N/A, no owned_cleared fallback) | **Done** |
+
+### L30 — G64 cold Real Tick repeats (PERF 1k, 2026-12-10)
+
+| Key | wall_s | mutations_per_s | mspt p95 | apply tick_max |
+| --- | ---: | ---: | ---: | ---: |
+| `J09_B_group_64_r1` | 2.674 | 374.0 | 2.50 | 9.8 |
+| `J09_B_group_64_r2` | 2.650 | 377.5 | 2.76 | **55.9** |
+| `J09_B_group_64_r3` | 3.884 | 257.5 | 3.31 | 16.4 |
+| **summary (median / worst)** | **2.674** | **374.0** | **2.76 / 3.31** | **16.4 / 55.9** |
+
+Production defaults unchanged after repeats: Group **64**, prefetch **2**, maxTickets **3**, mutate budget **2 ms**.
+
+### L31 — Material mutate cost (post-preload Fast Drain, 64 blocks/class)
+
+| Class | block | wall_s | mutations_per_s | block_set p95 | block_set max | match target |
+| --- | --- | ---: | ---: | ---: | ---: | --- |
+| solid | white_concrete | 0.070 | 914 | 0.015 | 12.8 | yes |
+| glass | glass | 0.091 | 704 | 0.073 | 25.5 | yes |
+| wool | white_wool | 0.060 | 1072 | 0.054 | 21.3 | yes |
+| terracotta | white_terracotta | 0.047 | 1370 | 0.036 | 10.5 | yes |
+| glazed | white_glazed_terracotta | 0.088 | 725 | 0.015 | 31.0 | yes |
+
+Stairs/fence are outside the safe-block allowlist; full blocks above stand in for distinct update profiles. **No production `setBlockState` flag changes.**
+
+### L33 — Spike attribution (≥50 ms samples, PERF remasure)
+
+Slow samples now carry per-tick `block_set_*`, `chunk_*`, `world_read_ms`, `result_build_ms`, `mutations`, `tick_kind`, and `gc_collection_delta_ms` (JVM collection-time delta since tick start — **not** exact STW pause).
+
+| Dominant bucket (≥50 ms) | Count (this remasure) | Notes |
+| --- | ---: | --- |
+| `block_set` | 18 | Path ms ≈ `block_set_sum_ms`; often one slow `setBlockState` (`block_set_max_ms` ≈ path) |
+| `world_read` / prepare | 3 | Cold prepare path with near-zero `block_set_*` (chunk still loading / read wait) |
+| `gc_collection_delta` | 0 | Not the driver on this run |
+| other | 0 | — |
+
+Example Real Tick G64 r2: `block_apply` 55 ms with `block_set_sum_ms` 55.4 / `block_set_max_ms` 55.2 / `tick_kind=server` / `gc_collection_delta_ms=0`. Do **not** sum nested prepare/chunk timers into a total.
+
+### L32 — 100k Real Tick (`SU2MC_MC_PERF_XLARGE=1`)
+
+Harness: Real Tick path opens when any of `PERF` / `LARGE` / `XLARGE` is set; XLARGE runs `L23_100k_RT_gen` + `L23_100k_RT_undo` with COMMIT-durable (observed in-flight) / remaining-0 / notice / residual-ticket asserts. Chunks are **preloaded** for wall-clock feasibility (cold 100k RT aborted the GameTest session mid-run on this agent).
+
+| Scene | wall_s | mutations_per_s | world_mutations | real ticks | mspt p95 | completion |
+| --- | ---: | ---: | ---: | ---: | ---: | --- |
+| `L23_100k_RT_gen` | 427.1 | 234.1 | 100000 | 8505 | 2.01 | ACK path complete |
+| `L23_100k_RT_undo` | 517.6 | 193.2 | 100000 | 6645 | 2.31 | READY_TO_SEND, COMMIT durable seen, remaining 0, notice 100k, tickets 0 |
+
+### Closeout verification
+
+- Core unittest: 194 OK (1 skipped)
+- `runPanelGameTest` (no PERF): green
+- `SU2MC_MC_PERF=1`: L21 table + `J09_B_group_64_r1…r3` + summary + non-empty Real Tick `server_mspt_ms`; slow samples include per-tick sub-timers and `gc_collection_delta_ms`
+- `SU2MC_MC_PERF_XLARGE=1`: L23 100k gen+undo rows above (~17 min GameTest)
+- Production defaults: Group **64** / prefetch **2** / mutate **2 ms** / maxTickets **3** — no `setBlockState` flag / ChunkSection bypass changes

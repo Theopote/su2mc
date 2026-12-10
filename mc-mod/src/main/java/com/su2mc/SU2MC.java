@@ -19,6 +19,8 @@ public class SU2MC implements ModInitializer {
 
 	/** L02: wall-clock start of the current server tick (MSPT). */
 	private static long serverTickStartedNanos;
+	/** L26: monotonic real server tick id (advanced once per START_SERVER_TICK). */
+	private static long serverTickSeq;
 
 	@Override
 	public void onInitialize() {
@@ -27,7 +29,15 @@ public class SU2MC implements ModInitializer {
 		// Proceed with mild caution.
 
 		SyncTool.initialize();
-		ServerTickEvents.START_SERVER_TICK.register(server -> serverTickStartedNanos = System.nanoTime());
+		ServerTickEvents.START_SERVER_TICK.register(server -> {
+			serverTickStartedNanos = System.nanoTime();
+			serverTickSeq++;
+			// L25/L26: GC baseline + shared tick id at START (before world work).
+			alignTickStart(BRIDGE, serverTickSeq);
+			SyncBridge probe = SyncBridge.perfProbe();
+			if (probe != null && probe != BRIDGE)
+				alignTickStart(probe, serverTickSeq);
+		});
 		ServerTickEvents.END_SERVER_TICK.register(server -> {
 			long started = serverTickStartedNanos;
 			BRIDGE.tick(server);
@@ -48,10 +58,19 @@ public class SU2MC implements ModInitializer {
 		return Identifier.of(MOD_ID, path);
 	}
 
+	public static long serverTickSeq() {
+		return serverTickSeq;
+	}
+
+	private static void alignTickStart(SyncBridge bridge, long seq) {
+		McPerfStats stats = bridge.perfStats();
+		if (!stats.enabled()) return;
+		stats.alignServerTick(seq);
+	}
+
+	/** L25: MSPT only — GC baseline already taken at START_SERVER_TICK. */
 	private static void recordServerMspt(SyncBridge bridge, long elapsedNanos) {
 		McPerfStats stats = bridge.perfStats();
-		stats.markGcBaseline();
-		stats.nextPerfTickSeq();
 		stats.recordNanos(McPerfStats.SERVER_MSPT, elapsedNanos);
 		stats.noteSlowTick("server_mspt", elapsedNanos / 1_000_000.0, null);
 	}

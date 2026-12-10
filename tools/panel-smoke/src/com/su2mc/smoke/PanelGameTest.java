@@ -3364,18 +3364,25 @@ public final class PanelGameTest implements FabricClientGameTest {
                 }
             });
             // Real Tick sample must pace via waitTick on the GameTest thread.
-            if ("1".equals(System.getenv("SU2MC_MC_PERF")) || "1".equals(System.getenv("SU2MC_MC_PERF_LARGE"))) {
+            // L32: PERF || LARGE || XLARGE each enter this path (XLARGE alone used to be nested under PERF).
+            boolean perf = "1".equals(System.getenv("SU2MC_MC_PERF"));
+            boolean large = "1".equals(System.getenv("SU2MC_MC_PERF_LARGE"));
+            boolean xlarge = "1".equals(System.getenv("SU2MC_MC_PERF_XLARGE"));
+            if (perf || large || xlarge) {
                 try {
-                    McPerfBaseline.runRealTickSample(c, world, perfOrigin[0].withY(perfOrigin[0].getY() + 14), 1000);
-                    McPerfBaseline.runRealTickGroupContrast(c, world, perfOrigin[0].withY(perfOrigin[0].getY() + 20));
-                    McPerfBaseline.runRealTickUndo(c, world, perfOrigin[0].add(2400, 32, 0), 1000, "S-U1");
-                    if ("1".equals(System.getenv("SU2MC_MC_PERF_LARGE"))) {
+                    if (perf || large) {
+                        McPerfBaseline.runRealTickSample(c, world, perfOrigin[0].withY(perfOrigin[0].getY() + 14), 1000);
+                        McPerfBaseline.runRealTickGroupContrast(c, world, perfOrigin[0].withY(perfOrigin[0].getY() + 20));
+                        McPerfBaseline.runRealTickUndo(c, world, perfOrigin[0].add(2400, 32, 0), 1000, "S-U1");
+                    }
+                    if (large) {
                         McPerfBaseline.runRealTickUndo(c, world, perfOrigin[0].add(2800, 34, 0), 10_000, "S-U2");
                     }
-                    // L23: 100k Real Tick generate + undo (MSPT probe). Opt-in — multi-hour wall time.
-                    if ("1".equals(System.getenv("SU2MC_MC_PERF_XLARGE"))) {
+                    // L32: 100k Real Tick generate + undo under MSPT probe.
+                    // Preload chunks so wall clock stays feasible; cold 100k RT aborted the GameTest session mid-run.
+                    if (xlarge) {
                         McPerfBaseline.runRealTickSample(c, world, perfOrigin[0].add(3600, 40, 0), 100_000,
-                                "L23_100k_RT_gen", false, 3, 2);
+                                "L23_100k_RT_gen", true, 3, 2);
                         McPerfBaseline.runRealTickUndo(c, world, perfOrigin[0].add(4200, 42, 0), 100_000, "L23_100k_RT_undo");
                     }
                 } catch (Exception e) {

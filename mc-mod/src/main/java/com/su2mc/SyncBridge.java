@@ -457,13 +457,15 @@ public final class SyncBridge {
         finishUndoTick(undoTickStarted);
     }
 
-    /** L01: record undo_tick_ms and emit slow-tick sample when over 10/50/100 ms. */
+    /** L01/L29: record undo_tick_ms; build context only when enabled and ≥10 ms. */
     private void finishUndoTick(long undoTickStarted) {
         long elapsed = System.nanoTime() - undoTickStarted;
         perf.recordNanos(McPerfStats.UNDO_TICK, elapsed);
+        double ms = elapsed / 1_000_000.0;
+        if (!perf.enabled() || ms < 10.0) return;
         BlockPos focus = undoActiveGroup.isEmpty() ? null : undoActiveGroup.get(0).getKey();
         if (focus == null && !undoWorkQueue.isEmpty()) focus = undoWorkQueue.peek().getKey();
-        perf.noteSlowTick("undo_tick", elapsed / 1_000_000.0, String.valueOf(undoExecPhase),
+        perf.noteSlowTick("undo_tick", ms, String.valueOf(undoExecPhase),
                 slowTickContext(String.valueOf(undoExecPhase), focus, -1, -1));
     }
 
@@ -550,7 +552,7 @@ public final class SyncBridge {
         // L20: budget starts at function entry (covers chunk checks + mutate).
         long removeStarted = System.nanoTime();
         long deadline = System.nanoTime() + worldMutateBudgetNanos;
-        perf.markGcBaseline();
+        perf.beginTickLocal();
         // L20: one load-check per distinct chunk per tick (not per block).
         LinkedHashSet<ChunkPos> checkedChunks = new LinkedHashSet<>();
         int chunkRequests = 0;
@@ -726,7 +728,8 @@ public final class SyncBridge {
             long setStarted = System.nanoTime();
             if (!level.setBlockState(p, Blocks.AIR.getDefaultState(), 3))
                 throw new IllegalStateException("方块移除失败，请重试撤销");
-            perf.recordBlockSet(System.nanoTime() - setStarted);
+            ChunkPos setChunk = ChunkImportScheduler.chunkOf(p);
+            perf.recordBlockSet(System.nanoTime() - setStarted, setChunk.x, setChunk.z);
             owned.remove(p);
             undoRemoved++;
             perf.addBlocksApplied(1);
@@ -2964,10 +2967,19 @@ public final class SyncBridge {
         }
     }
 
-    /** K04: GameTest / McPerf Fast Drain & Real Tick — advance wait-tick stamp without full tick(). */
+    /**
+     * K04/L26: GameTest wait-tick stamp for chunk-wait accounting.
+     * Real Tick numbering/GC baseline come from START_SERVER_TICK — do not invent a second seq.
+     * Fast Drain callers that need a sim tick should call {@link #noteSimPerfTick()}.
+     */
     public void notePerfTick() {
         bridgeTickSeq++;
-        perf.nextPerfTickSeq();
+    }
+
+    /** L26: Fast Drain simulated path tick (separate from real server tick ids). */
+    public void noteSimPerfTick() {
+        bridgeTickSeq++;
+        perf.nextSimTickSeq();
         perf.markGcBaseline();
     }
 
@@ -2980,9 +2992,12 @@ public final class SyncBridge {
         } finally {
             long elapsed = System.nanoTime() - bridgeTickStarted;
             perf.recordNanos(McPerfStats.BRIDGE_TICK, elapsed);
-            perf.noteSlowTick("bridge_tick", elapsed / 1_000_000.0,
-                    undoExecPhase != UndoExecPhase.IDLE ? "undo=" + undoExecPhase : null,
-                    slowTickContext(String.valueOf(undoExecPhase), null, -1, -1));
+            double ms = elapsed / 1_000_000.0;
+            if (perf.enabled() && ms >= 10.0) {
+                perf.noteSlowTick("bridge_tick", ms,
+                        undoExecPhase != UndoExecPhase.IDLE ? "undo=" + undoExecPhase : null,
+                        slowTickContext(String.valueOf(undoExecPhase), null, -1, -1));
+            }
         }
     }
 
@@ -3816,6 +3831,7 @@ public final class SyncBridge {
         List<JsonObject> earlyResultRows = new ArrayList<>();
         int grouped = 0;
         long scanStarted = System.nanoTime();
+        perf.beginTickLocal();
         // Scan by op_states — never rely on a single cursor that can skip WAITING after WAL failure.
         for (int i = 0; i < operations.size() && grouped < walGroupSize && System.nanoTime() < deadline; i++) {
             String stateName = states.get(i).getAsString();
@@ -3827,16 +3843,20 @@ public final class SyncBridge {
             JsonObject operation = operations.get(i).getAsJsonObject();
             BlockPos workPos = pos(operation.getAsJsonArray("pos"));
             if (!level.isInBuildLimit(workPos) || !level.getWorldBorder().contains(workPos)) {
+                long buildStarted = System.nanoTime();
                 setOpState(i, OP_SKIPPED);
                 setResult(i, "conflict");
                 earlyResultRows.add(resultRow(i, OP_SKIPPED, "conflict"));
+                perf.recordNanos(McPerfStats.PREPARE_ROW_BUILD, System.nanoTime() - buildStarted);
                 grouped++;
                 continue;
             }
             if (OP_PREPARED.equals(stateName)) {
                 // PREPARED is durable intent, not a permanent chunk-loaded guarantee.
                 if (!hasLoadedChunk(workPos)) {
+                    long chunkStarted = System.nanoTime();
                     ensureImportChunk(workPos);
+                    perf.recordNanos(McPerfStats.PREPARE_CHUNK, System.nanoTime() - chunkStarted);
                     break;
                 }
                 prepared.add(i);
@@ -3844,7 +3864,11 @@ public final class SyncBridge {
                 continue;
             }
             // J02: window sync is chunk-change driven inside ensureImportChunk / maybeSyncImportWindow.
-            if (!ensureImportChunk(workPos)) break;
+            long chunkStarted = System.nanoTime();
+            boolean loaded = ensureImportChunk(workPos);
+            perf.recordNanos(McPerfStats.PREPARE_CHUNK, System.nanoTime() - chunkStarted);
+            if (!loaded) break;
+            long readStarted = System.nanoTime();
             BlockState actual = level.getBlockState(workPos);
             boolean ownedHere = owned.containsKey(workPos);
             boolean air = actual.isAir();
@@ -3852,8 +3876,11 @@ public final class SyncBridge {
             beforeBlocks.set(i, new JsonPrimitive(beforeId));
             beforeOwned.set(i, new JsonPrimitive(ownedHere));
             beforeAir.set(i, new JsonPrimitive(air));
+            perf.recordNanos(McPerfStats.PREPARE_WORLD_READ, System.nanoTime() - readStarted);
+            long buildStarted = System.nanoTime();
             setOpState(i, OP_PREPARED);
             prepareRows.add(prepareRow(i, beforeId, ownedHere, air));
+            perf.recordNanos(McPerfStats.PREPARE_ROW_BUILD, System.nanoTime() - buildStarted);
             prepared.add(i);
             grouped++;
         }
@@ -3936,7 +3963,7 @@ public final class SyncBridge {
         List<Integer> stillWaiting = new ArrayList<>();
         int appliedThisTick = 0;
         long applyStarted = System.nanoTime();
-        perf.markGcBaseline();
+        perf.beginTickLocal();
         long mutationsBefore = perf.worldMutations();
         int chunkRequests = 0;
         BlockPos focusPos = null;
@@ -4063,10 +4090,12 @@ public final class SyncBridge {
         finishApplyTick(tickStarted);
     }
 
-    /** L01: record apply_tick_ms and emit slow-tick sample when over 10/50/100 ms. */
+    /** L01/L29: record apply_tick_ms; build context only when enabled and ≥10 ms. */
     private void finishApplyTick(long tickStarted) {
         long elapsed = System.nanoTime() - tickStarted;
         perf.recordNanos(McPerfStats.APPLY_TICK, elapsed);
+        double ms = elapsed / 1_000_000.0;
+        if (!perf.enabled() || ms < 10.0) return;
         BlockPos focus = null;
         if (!preparedGroup.isEmpty() && batch != null && batch.has("operations")) {
             int idx = preparedGroup.get(0);
@@ -4074,7 +4103,7 @@ public final class SyncBridge {
             if (idx >= 0 && idx < ops.size())
                 focus = pos(ops.get(idx).getAsJsonObject().getAsJsonArray("pos"));
         }
-        perf.noteSlowTick("apply_tick", elapsed / 1_000_000.0,
+        perf.noteSlowTick("apply_tick", ms,
                 batchPersistPhase != null ? String.valueOf(batchPersistPhase) : null,
                 slowTickContext(batchPersistPhase != null ? String.valueOf(batchPersistPhase) : null,
                         focus, -1, -1));
@@ -4866,7 +4895,8 @@ public final class SyncBridge {
         if (needsSet) {
             long setStarted = System.nanoTime();
             if (!level.setBlockState(p, target, 3)) return false;
-            perf.recordBlockSet(System.nanoTime() - setStarted);
+            ChunkPos setChunk = ChunkImportScheduler.chunkOf(p);
+            perf.recordBlockSet(System.nanoTime() - setStarted, setChunk.x, setChunk.z);
             // L18: count only real world mutations (not same-material / ownership-only).
             perf.addWorldMutation(1);
         }

@@ -333,13 +333,16 @@ final class McPerfBaseline {
         int[] groups = {64, 128, 256};
         int y = origin.getY();
         int span = Math.max(64, (int) Math.ceil(Math.sqrt(count)) + 16);
-        // L22: three controlled repeats for production G64; contrast groups once (cost control).
+        // L22/L30: G64 ×3 full raw rows + summary; G128/G256 once.
+        Path latest = findRepoRoot().resolve(".su2mc").resolve("mc-baseline-latest.json");
+        JsonObject report = Files.isRegularFile(latest)
+                ? com.google.gson.JsonParser.parseString(Files.readString(latest)).getAsJsonObject()
+                : new JsonObject();
         for (int group : groups) {
             int repeats = group == 64 ? 3 : 1;
             SyncBridge.setWalGroupForTest(group);
             try {
-                double[] applyMax = new double[repeats];
-                JsonObject last = null;
+                List<JsonObject> runs = new ArrayList<>();
                 for (int rep = 0; rep < repeats; rep++) {
                     BlockPos cell = origin.add((group - 64) * span + rep * (span + 32), 0, 128 + rep * 8);
                     JsonObject snap = runRealTickSample(c, world, cell.withY(y), count, null, false, 3, 2);
@@ -349,31 +352,64 @@ final class McPerfBaseline {
                     snap.addProperty("cold", true);
                     snap.addProperty("scene", "J09_RT_g" + group);
                     snap.addProperty("repeat", rep + 1);
-                    applyMax[rep] = snap.has("apply_tick_ms") && snap.getAsJsonObject("apply_tick_ms").has("max")
-                            ? snap.getAsJsonObject("apply_tick_ms").get("max").getAsDouble() : 0;
-                    last = snap;
+                    runs.add(snap);
+                    if (group == 64)
+                        report.add("J09_B_group_64_r" + (rep + 1), snap);
+                    else
+                        report.add("J09_B_group_" + group, snap);
                 }
-                java.util.Arrays.sort(applyMax);
-                if (last != null) {
-                    last.addProperty("apply_tick_max_median", applyMax[repeats / 2]);
-                    last.addProperty("apply_tick_max_of_repeats", applyMax[repeats - 1]);
-                    last.addProperty("repeats", repeats);
-                    Path latest = findRepoRoot().resolve(".su2mc").resolve("mc-baseline-latest.json");
-                    JsonObject report = Files.isRegularFile(latest)
-                            ? com.google.gson.JsonParser.parseString(Files.readString(latest)).getAsJsonObject()
-                            : new JsonObject();
-                    report.add("J09_B_group_" + group, last);
-                    Files.writeString(latest, new GsonBuilder().setPrettyPrinting().create().toJson(report),
-                            StandardCharsets.UTF_8);
-                    if ("1".equals(System.getenv("SU2MC_MC_PERF_WRITE_DOCS"))) {
-                        writeDocs(findRepoRoot().resolve("docs").resolve("phase23d1-wave-b-perf-notes.md"), report);
-                    }
+                if (group == 64 && !runs.isEmpty()) {
+                    report.add("J09_B_group_64_summary", summarizeRepeats(runs));
+                    // Keep last full snap under legacy key for older readers.
+                    report.add("J09_B_group_64", runs.get(runs.size() - 1));
                 }
             } finally {
                 SyncBridge.setWalGroupForTest(0);
             }
             y += 4;
         }
+        Files.createDirectories(latest.getParent());
+        Files.writeString(latest, new GsonBuilder().setPrettyPrinting().create().toJson(report),
+                StandardCharsets.UTF_8);
+        if ("1".equals(System.getenv("SU2MC_MC_PERF_WRITE_DOCS"))) {
+            writeDocs(findRepoRoot().resolve("docs").resolve("phase23d1-wave-b-perf-notes.md"), report);
+        }
+    }
+
+    /** L30: median wall / mut/s / mspt p95 and max apply_tick across repeats. */
+    private static JsonObject summarizeRepeats(List<JsonObject> runs) {
+        JsonObject summary = new JsonObject();
+        summary.addProperty("repeats", runs.size());
+        double[] walls = new double[runs.size()];
+        double[] muts = new double[runs.size()];
+        double[] msptP95 = new double[runs.size()];
+        double[] applyMax = new double[runs.size()];
+        for (int i = 0; i < runs.size(); i++) {
+            JsonObject r = runs.get(i);
+            walls[i] = r.has("wall_seconds") ? r.get("wall_seconds").getAsDouble() : 0;
+            muts[i] = r.has("mutations_per_s") ? r.get("mutations_per_s").getAsDouble()
+                    : (r.has("blocks_per_real_second") ? r.get("blocks_per_real_second").getAsDouble() : 0);
+            msptP95[i] = metricNumber(r, "server_mspt_ms", "p95");
+            applyMax[i] = metricNumber(r, "apply_tick_ms", "max");
+        }
+        java.util.Arrays.sort(walls);
+        java.util.Arrays.sort(muts);
+        java.util.Arrays.sort(msptP95);
+        java.util.Arrays.sort(applyMax);
+        int mid = runs.size() / 2;
+        summary.addProperty("wall_seconds_median", walls[mid]);
+        summary.addProperty("mutations_per_s_median", muts[mid]);
+        summary.addProperty("mspt_p95_median", msptP95[mid]);
+        summary.addProperty("mspt_p95_worst", msptP95[runs.size() - 1]);
+        summary.addProperty("apply_tick_max_median", applyMax[mid]);
+        summary.addProperty("apply_tick_max_of_repeats", applyMax[runs.size() - 1]);
+        return summary;
+    }
+
+    private static double metricNumber(JsonObject row, String key, String field) {
+        if (row == null || !row.has(key) || !row.get(key).isJsonObject()) return 0;
+        JsonObject m = row.getAsJsonObject(key);
+        return m.has(field) ? m.get(field).getAsDouble() : 0;
     }
 
     /**
@@ -422,14 +458,20 @@ final class McPerfBaseline {
         undoRequested.setAccessible(true);
         Field execPhase = SyncBridge.class.getDeclaredField("undoExecPhase");
         execPhase.setAccessible(true);
+        Field commitPhase = SyncBridge.class.getDeclaredField("undoCommitPhase");
+        commitPhase.setAccessible(true);
         world.getServer().runOnServer(server -> bridge.undoImport(server, playerHolder[0]));
         int[] ticks = {0};
+        boolean[] sawCommitDurable = {false};
         // U53: Production Real Tick — wait for natural Worker callbacks; do not drain every tick.
         for (int i = 0; i < Math.max(5_000, count * 4); i++) {
             world.getServer().runOnServer(server -> {
                 try {
                     bridge.notePerfTick();
                     undoTick.invoke(bridge);
+                    // L32: COMMIT is reset to NOT_WRITTEN after ACK — observe DURABLE while in flight.
+                    if ("DURABLE".equals(String.valueOf(commitPhase.get(bridge))))
+                        sawCommitDurable[0] = true;
                 } catch (Exception e) { throw new RuntimeException(e); }
             });
             c.waitTick();
@@ -453,12 +495,36 @@ final class McPerfBaseline {
                 bridge.drainPersistenceForTest(server);
                 if ((boolean) undoRunning.get(bridge) || (boolean) undoRequested.get(bridge))
                     throw new AssertionError(scenarioId + " real-tick undo timed out; status=" + bridge.status());
+                // L32: stronger completion — phase past world work, tickets cleared, targets drained.
+                String phase = String.valueOf(execPhase.get(bridge));
+                if ("PREPARE_PENDING".equals(phase) || "WORLD_REMOVE_READY".equals(phase)
+                        || "RESULT_PENDING".equals(phase) || "BEGIN_PENDING".equals(phase)
+                        || "COMMIT_PENDING".equals(phase))
+                    throw new AssertionError(scenarioId + " undo left mid-phase=" + phase
+                            + " status=" + bridge.status());
+                String commit = String.valueOf(commitPhase.get(bridge));
+                if ("READY_TO_SEND".equals(phase) && !"DURABLE".equals(commit))
+                    throw new AssertionError(scenarioId + " READY_TO_SEND without DURABLE commit=" + commit);
+                if (("ACKED".equals(phase) || "IDLE".equals(phase)) && !sawCommitDurable[0] && count > 0)
+                    throw new AssertionError(scenarioId + " never observed COMMIT DURABLE before " + phase);
                 com.su2mc.ChunkImportScheduler sched = (com.su2mc.ChunkImportScheduler) field(bridge, "chunkImports");
+                if (sched.heldCount() != 0)
+                    throw new AssertionError(scenarioId + " residual tickets=" + sched.heldCount());
                 JsonObject snap = annotateUndo(bridge.perfSnapshot(), scenarioId, count, "production_real_tick");
                 snap.addProperty("scene", scenarioId);
                 snap.addProperty("real_tick_count", ticks[0]);
                 snap.addProperty("residual_tickets", sched.heldCount());
+                snap.addProperty("undo_exec_phase", phase);
+                snap.addProperty("undo_commit_phase", commit);
+                snap.addProperty("undo_commit_durable_seen", sawCommitDurable[0]);
                 fillUndoOutcomeMetrics(snap, bridge, server.getOverworld(), positions, java.util.Set.of());
+                if (snap.has("world_mutations") && snap.get("world_mutations").getAsLong() > 0
+                        && snap.has("undo_notice_positions")
+                        && snap.get("undo_notice_positions").getAsInt() <= 0)
+                    throw new AssertionError(scenarioId + " mutations>0 but notice positions empty");
+                if (snap.has("undo_remaining") && snap.get("undo_remaining").getAsInt() != 0)
+                    throw new AssertionError(scenarioId + " remaining targets="
+                            + snap.get("undo_remaining").getAsInt());
                 snapHolder[0] = snap;
             } catch (Exception e) { throw new RuntimeException(e); }
         });
@@ -550,10 +616,11 @@ final class McPerfBaseline {
         }
         bridge.enablePerfStats();
         bridge.resetPerfStats();
-        bridge.perfStats().markWallStart();
 
         List<BlockPos> positions = chunkMajor ? gridChunkMajor(origin, count) : grid(origin, count);
         if (preload) preloadChunks(level, positions);
+        // L31: wall clock starts after preload so material cost is not mixed with chunk load variance.
+        bridge.perfStats().markWallStart();
         int batchSize = 512;
         int batchId = 0;
         Method accept = SyncBridge.class.getDeclaredMethod("acceptBatch", JsonObject.class);
@@ -575,6 +642,9 @@ final class McPerfBaseline {
         snap.addProperty("preloaded", preload);
         snap.addProperty("chunk_major", chunkMajor);
         snap.addProperty("mode", "fast_drain");
+        long mutations = bridge.perfStats().worldMutations();
+        snap.addProperty("world_mutations", mutations);
+        snap.addProperty("mutations_match_target", mutations == count);
         if (maxTickets > 0) {
             snap.addProperty("max_tickets", maxTickets);
             snap.addProperty("prefetch", prefetch);
@@ -740,7 +810,7 @@ final class McPerfBaseline {
             Field execPhase = SyncBridge.class.getDeclaredField("undoExecPhase");
             execPhase.setAccessible(true);
             for (int i = 0; i < 80_000; i++) {
-                bridge.notePerfTick();
+                bridge.noteSimPerfTick();
                 undoTick.invoke(bridge);
                 bridge.drainPersistenceForTest(server);
                 boolean running = (boolean) undoRunning.get(bridge) || (boolean) undoRequested.get(bridge);
@@ -1084,7 +1154,7 @@ final class McPerfBaseline {
             Object batchObj = batchField.get(bridge);
             if (batchObj == null)
                 throw new AssertionError("batch cleared without ack; status=" + bridge.status());
-            bridge.notePerfTick(); // K04
+            bridge.noteSimPerfTick(); // L26: Fast Drain sim tick (not real server tick id)
             applyTick.invoke(bridge);
             // D11: pump Worker callbacks queued via server.execute so async PREPARE/RESULT/COMMIT can finish.
             bridge.drainPersistenceForTest(server);
