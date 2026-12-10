@@ -5,6 +5,7 @@ import tempfile
 import threading
 import time
 import unittest
+import urllib.error
 import urllib.request
 from http.server import ThreadingHTTPServer
 from pathlib import Path
@@ -494,6 +495,256 @@ class PayloadUploadTests(unittest.TestCase):
             "anchor": [0, 80, 0],
         })
         self.assertEqual(first, again)
+
+    def test_ec_r11_undo_staging_superseded_on_rebind(self):
+        """EC-R11: undo staging clears when bind generation / session advances."""
+        self.engine.bind({
+            "session_id": "s1",
+            "world_id": "w",
+            "dimension": "minecraft:overworld",
+            "anchor": [0, 80, 0],
+            "owned": owned_entries(1),
+        })
+        pos = json.dumps(positions(2), separators=(",", ":"))
+        self.payloads.part({
+            "session_id": "s1", "request_id": "u-old", "kind": "undo", "index": 0, "text": pos[:4],
+        })
+        gen_before = self.payloads.staging_bind_generation
+        self.engine.bind({
+            "session_id": "s2",
+            "world_id": "w",
+            "dimension": "minecraft:overworld",
+            "anchor": [0, 80, 0],
+            "owned": owned_entries(1),
+        })
+        self.assertNotEqual(gen_before, self.engine.bind_generation)
+        # Foreign part(0) after supersession may clear and accept new identity.
+        self.payloads.part({
+            "session_id": "s2", "request_id": "u-new", "kind": "undo", "index": 0, "text": pos,
+        })
+        self.assertEqual(self.payloads.identity, ("s2", "u-new", "undo"))
+
+    def test_ec_r12_error_codes_on_conflicts(self):
+        """EC-R12: Conflict.code is machine-readable for MC recovery."""
+        text = json.dumps(owned_entries(2), separators=(",", ":"))
+        self.payloads.part({
+            "session_id": "s1", "request_id": "busy", "kind": "bind", "index": 0, "text": text[:5],
+        })
+        with self.assertRaises(Conflict) as busy:
+            self.payloads.part({
+                "session_id": "s2", "request_id": "other", "kind": "bind", "index": 0, "text": text,
+            })
+        self.assertEqual(busy.exception.code, "PAYLOAD_UPLOAD_BUSY")
+        self.payloads.staging_corrupt = True
+        with self.assertRaises(Conflict) as corrupt:
+            self.payloads.part({
+                "session_id": "s1", "request_id": "busy", "kind": "bind", "index": 1, "text": text[5:],
+            })
+        self.assertEqual(corrupt.exception.code, "PAYLOAD_STAGING_CORRUPT")
+
+    def test_ec_r14_clear_file_first_keeps_identity_on_wipe_fail(self):
+        """EC-R14: wipe failure keeps corrupt + identity for cancel; no silent memory clear."""
+        text = json.dumps(owned_entries(1), separators=(",", ":"))
+        self.payloads.part({
+            "session_id": "s1", "request_id": "wipe", "kind": "bind", "index": 0, "text": text,
+        })
+        identity = self.payloads.identity
+
+        def boom():
+            raise OSError("injected wipe failure")
+
+        self.payloads._wipe_payload_file = boom  # type: ignore[method-assign]
+        with self.assertRaises(Conflict) as raised:
+            self.payloads._clear_staging()
+        self.assertEqual(raised.exception.code, "PAYLOAD_STAGING_CORRUPT")
+        self.assertTrue(self.payloads.staging_corrupt)
+        self.assertEqual(self.payloads.identity, identity)
+
+    def test_ec_r14_commit_success_clear_fail_receipt_replay(self):
+        """EC-R14: bind succeeds + clear fails → receipt replay does not re-bind."""
+        text = json.dumps(owned_entries(2), separators=(",", ":"))
+        self.payloads.part({
+            "session_id": "s1", "request_id": "clr", "kind": "bind", "index": 0, "text": text,
+        })
+        wipe_calls = {"n": 0}
+        real_wipe = self.payloads._wipe_payload_file
+
+        def flaky_wipe():
+            wipe_calls["n"] += 1
+            if wipe_calls["n"] == 1:
+                raise OSError("injected clear fail after bind")
+            real_wipe()
+
+        self.payloads._wipe_payload_file = flaky_wipe  # type: ignore[method-assign]
+        first = self.payloads.commit_bind({
+            "session_id": "s1",
+            "request_id": "clr",
+            "parts": 1,
+            "world_id": "w",
+            "dimension": "minecraft:overworld",
+            "anchor": [0, 80, 0],
+        })
+        self.assertEqual(self.engine.binding["session_id"], "s1")
+        self.assertTrue(self.payloads.staging_corrupt)
+        owned_before = dict(self.engine.acknowledged)
+        again = self.payloads.commit_bind({
+            "session_id": "s1",
+            "request_id": "clr",
+            "parts": 1,
+            "world_id": "w",
+            "dimension": "minecraft:overworld",
+            "anchor": [0, 80, 0],
+        })
+        self.assertEqual(first, again)
+        self.assertEqual(self.engine.acknowledged, owned_before)
+
+    def test_ec_r15_mid_append_partial_bytes_rollback(self):
+        """EC-R15: mid-write fault truncates partial bytes; same index retries."""
+        text = json.dumps(owned_entries(2), separators=(",", ":"))
+        self.payloads._fail_mid_append_after = 3
+        with self.assertRaises(Conflict) as raised:
+            self.payloads.part({
+                "session_id": "s1", "request_id": "mid", "kind": "bind", "index": 0, "text": text,
+            })
+        self.assertEqual(raised.exception.code, "PAYLOAD_WRITE_FAILED")
+        self.assertEqual(self.payloads.path.stat().st_size, 0)
+        self.assertEqual(self.payloads.hashes, [])
+        self.payloads.part({
+            "session_id": "s1", "request_id": "mid", "kind": "bind", "index": 0, "text": text,
+        })
+        self.assertEqual(self.payloads.path.stat().st_size, len(text.encode("utf-8")))
+
+    def test_ec_r15_corrupt_staging_rejects_commit(self):
+        """EC-R15: staging_corrupt blocks commit until cancel."""
+        text = json.dumps(owned_entries(1), separators=(",", ":"))
+        self.payloads.part({
+            "session_id": "s1", "request_id": "bad", "kind": "bind", "index": 0, "text": text,
+        })
+        self.payloads.staging_corrupt = True
+        with self.assertRaises(Conflict) as raised:
+            self.payloads.commit_bind({
+                "session_id": "s1",
+                "request_id": "bad",
+                "parts": 1,
+                "world_id": "w",
+                "dimension": "minecraft:overworld",
+                "anchor": [0, 80, 0],
+            })
+        self.assertEqual(raised.exception.code, "PAYLOAD_STAGING_CORRUPT")
+        out = self.payloads.cancel({
+            "session_id": "s1", "request_id": "bad", "kind": "bind",
+        })
+        self.assertTrue(out["cancelled"])
+        self.payloads.part({
+            "session_id": "s1", "request_id": "bad2", "kind": "bind", "index": 0, "text": text,
+        })
+        status = self.payloads.commit_bind({
+            "session_id": "s1",
+            "request_id": "bad2",
+            "parts": 1,
+            "world_id": "w",
+            "dimension": "minecraft:overworld",
+            "anchor": [0, 80, 0],
+        })
+        self.assertIn("pending", status)
+
+    def test_ec_r15_http_payload_cancel_path(self):
+        """EC-R15: real HTTP /v1/payload/cancel clears matching staging."""
+        engine = Engine(state_path=Path(self.tmpdir.name) / "http-cancel-state.json")
+        server = ThreadingHTTPServer(("127.0.0.1", 0), handler_factory(engine, "tok"))
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        host, port = "127.0.0.1", server.server_port
+        url = f"http://{host}:{port}"
+
+        def call(path, data):
+            req = urllib.request.Request(
+                url + path,
+                data=json.dumps(data).encode(),
+                headers={"Authorization": "Bearer tok", "Content-Type": "application/json"},
+            )
+            with urllib.request.urlopen(req) as response:
+                return json.load(response)
+
+        def call_conflict(path, data):
+            req = urllib.request.Request(
+                url + path,
+                data=json.dumps(data).encode(),
+                headers={"Authorization": "Bearer tok", "Content-Type": "application/json"},
+            )
+            try:
+                urllib.request.urlopen(req)
+                self.fail("expected HTTPError")
+            except urllib.error.HTTPError as exc:
+                body = json.loads(exc.read().decode("utf-8"))
+                self.assertEqual(exc.code, 409)
+                return body
+
+        try:
+            text = json.dumps(owned_entries(2), separators=(",", ":"))
+            call("/v1/payload/part", {
+                "session_id": "http-c", "request_id": "c1", "kind": "bind",
+                "index": 0, "text": text[:6],
+            })
+            foreign = call_conflict("/v1/payload/cancel", {
+                "session_id": "other", "request_id": "c1", "kind": "bind",
+            })
+            self.assertEqual(foreign.get("code"), "PAYLOAD_IDENTITY_CONFLICT")
+            cancelled = call("/v1/payload/cancel", {
+                "session_id": "http-c", "request_id": "c1", "kind": "bind",
+            })
+            self.assertTrue(cancelled["cancelled"])
+            # After cancel, new part(0) can start fresh.
+            call("/v1/payload/part", {
+                "session_id": "http-c", "request_id": "c2", "kind": "bind",
+                "index": 0, "text": text,
+            })
+            status = call("/v1/bind/commit", {
+                "session_id": "http-c",
+                "request_id": "c2",
+                "parts": 1,
+                "world_id": "w",
+                "dimension": "minecraft:overworld",
+                "anchor": [0, 80, 0],
+            })
+            self.assertIn("pending", status)
+        finally:
+            server.shutdown()
+            server.server_close()
+            thread.join(timeout=5)
+            server.RequestHandlerClass.uploads.close()
+            server.RequestHandlerClass.payloads.close()
+
+    def test_ec_r15_old_session_interrupt_new_segmented_bind(self):
+        """EC-R15: cancel old bind staging, then large-ish new-session segmented bind."""
+        text_old = json.dumps(owned_entries(2), separators=(",", ":"))
+        self.payloads.part({
+            "session_id": "old", "request_id": "abort", "kind": "bind",
+            "index": 0, "text": text_old[:8],
+        })
+        self.payloads.cancel({
+            "session_id": "old", "request_id": "abort", "kind": "bind",
+        })
+        owned = owned_entries(50)
+        text = json.dumps(owned, separators=(",", ":"))
+        mid = len(text) // 2
+        self.payloads.part({
+            "session_id": "new", "request_id": "big", "kind": "bind", "index": 0, "text": text[:mid],
+        })
+        self.payloads.part({
+            "session_id": "new", "request_id": "big", "kind": "bind", "index": 1, "text": text[mid:],
+        })
+        status = self.payloads.commit_bind({
+            "session_id": "new",
+            "request_id": "big",
+            "parts": 2,
+            "world_id": "w",
+            "dimension": "minecraft:overworld",
+            "anchor": [0, 80, 0],
+        })
+        self.assertEqual(self.engine.binding["session_id"], "new")
+        self.assertEqual(len(self.engine.acknowledged), 50)
+        self.assertIn("pending", status)
 
 
 if __name__ == "__main__":

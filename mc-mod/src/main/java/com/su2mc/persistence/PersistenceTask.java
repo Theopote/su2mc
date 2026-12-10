@@ -20,7 +20,9 @@ public final class PersistenceTask {
         /** G06: sort+JSON encode owned entries then write primary+bak. */
         OWNED_CHECKPOINT_ENCODE,
         /** G06: read/parse/filter/rewrite batch WAL through compactLsn on the Worker. */
-        COMPACT_WAL
+        COMPACT_WAL,
+        /** EC-R13 test-only: uninterruptible hold until PersistenceIoFault.releaseHold(). */
+        TEST_HOLD
     }
 
     private final Kind kind;
@@ -128,6 +130,13 @@ public final class PersistenceTask {
         return new PersistenceTask(
                 Kind.COMPACT_WAL, context, journal, null, failToken,
                 0, compactLsn, ownedCheckpointLsn, null, protectUndoIds);
+    }
+
+    /** EC-R13: block the worker until {@link PersistenceIoFault#releaseHold()}. */
+    public static PersistenceTask testHold(PersistenceContext context) {
+        return new PersistenceTask(
+                Kind.TEST_HOLD, context, context.stateFile(), null, "test-hold",
+                0, 0, 0, null, null);
     }
 
     public Kind kind() { return kind; }

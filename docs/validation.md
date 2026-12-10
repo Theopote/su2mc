@@ -1,3 +1,9 @@
+## 最新状态（2026-12-10 · Phase 2.3e Wave E-C Final · 0.10.27）
+
+- EC-R10–R15：MC `cancelActivePayload`、bind/undo 陈旧 staging 统一 supersede、机器可读 Conflict.code + StagingCorrupt 取消后重传、确定性 Worker hold + 真实 `stop()`、staging 文件优先清理、PREPARED drain 全量退出断言 / mid-write 故障注入。
+- 报告：`docs/phase23e-ec-final-acceptance.md`。P2-02 SyncBridge 拆分仍延后；架构冻结不变。
+- 下一步 Wave E-D。
+
 ## 最新状态（2026-12-10 · Phase 2.3e Wave E-C Closeout · 0.10.26）
 
 - EC-R03–R09：Prepared recheck 真实 drain、Worker 统一 shutdown 预算、Gate 超时重入、分段上传回滚/取消/代际清理、指纹增量哈希。

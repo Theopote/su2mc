@@ -152,15 +152,13 @@ public final class PersistenceWorker {
         long deadlineNanos = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(budgetMs);
         executor.shutdown();
         try {
-            long remaining = remainingMs(deadlineNanos);
+            long remaining = Math.max(1L, remainingMs(deadlineNanos));
             if (!executor.awaitTermination(remaining, TimeUnit.MILLISECONDS)) {
                 List<Runnable> leftover = executor.shutdownNow();
                 failLeftover(leftover, new IOException("PersistenceWorker shutdown cancelled"));
                 remaining = remainingMs(deadlineNanos);
                 if (remaining > 0L) {
                     executor.awaitTermination(remaining, TimeUnit.MILLISECONDS);
-                } else if (!executor.isTerminated()) {
-                    executor.awaitTermination(1L, TimeUnit.MILLISECONDS);
                 }
             }
         } catch (InterruptedException e) {
@@ -179,9 +177,10 @@ public final class PersistenceWorker {
         return executor.isTerminated();
     }
 
+    /** Milliseconds left until deadline; 0 when past (EC-R15 — do not clamp to 1). */
     private static long remainingMs(long deadlineNanos) {
         long left = TimeUnit.NANOSECONDS.toMillis(deadlineNanos - System.nanoTime());
-        return Math.max(1L, left);
+        return Math.max(0L, left);
     }
 
     private void failLeftover(List<Runnable> leftover, IOException cause) {
@@ -221,6 +220,10 @@ public final class PersistenceWorker {
                         task.ownedEntries() == null ? List.of() : task.ownedEntries());
                 new com.su2mc.OwnedCheckpoint(task.target()).saveBytes(bytes);
                 yield true;
+            }
+            case TEST_HOLD -> {
+                PersistenceIoFault.runUninterruptibleHold();
+                yield false;
             }
             case COMPACT_WAL -> {
                 PersistenceIoFault.maybeFailWrite(task.failToken());

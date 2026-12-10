@@ -30,6 +30,19 @@ PAYLOAD_TTL_SECONDS = 300
 # C-15: keep enough receipts for segmented bind/undo retries under packet loss.
 MAX_COMMIT_RECEIPTS = 32
 
+# EC-R12: machine-readable Conflict.code values for Minecraft recovery.
+PAYLOAD_EXPIRED = "PAYLOAD_EXPIRED"
+PAYLOAD_INCOMPLETE = "PAYLOAD_INCOMPLETE"
+PAYLOAD_WRITE_FAILED = "PAYLOAD_WRITE_FAILED"
+PAYLOAD_STAGING_CORRUPT = "PAYLOAD_STAGING_CORRUPT"
+PAYLOAD_UPLOAD_BUSY = "PAYLOAD_UPLOAD_BUSY"
+PAYLOAD_IDENTITY_CONFLICT = "PAYLOAD_IDENTITY_CONFLICT"
+PAYLOAD_TOO_LARGE = "PAYLOAD_TOO_LARGE"
+PAYLOAD_SEGMENT_CHANGED = "PAYLOAD_SEGMENT_CHANGED"
+PAYLOAD_COMMIT_CHANGED = "PAYLOAD_COMMIT_CHANGED"
+PAYLOAD_BINDING_CHANGED = "PAYLOAD_BINDING_CHANGED"
+PAYLOAD_SUPERSEDED = "PAYLOAD_SUPERSEDED"
+
 
 def cleanup_abandoned_payloads(root):
     for directory in Path(root).glob("su2mc-payload-*"):
@@ -74,29 +87,48 @@ class PayloadUploads:
     def close(self):
         self._cleanup()
 
+    def _wipe_payload_file(self) -> None:
+        self.path.write_bytes(b"")
+
     def _clear_staging(self):
+        """EC-R14: wipe file first; on failure keep corrupt and retain identity for cancel."""
+        try:
+            self._wipe_payload_file()
+        except OSError:
+            self.staging_corrupt = True
+            raise Conflict(
+                "Payload staging file clear failed; cancel required before retry",
+                code=PAYLOAD_STAGING_CORRUPT,
+            )
         self.identity = None
         self.hashes = []
         self.total_bytes = 0
         self.staging_bind_generation = None
         self.staging_corrupt = False
-        self.path.write_bytes(b"")
 
     def _reset(self, identity):
         cleanup_abandoned_payloads(tempfile.gettempdir())
+        try:
+            self._wipe_payload_file()
+        except OSError:
+            self.staging_corrupt = True
+            raise Conflict(
+                "Payload staging file reset failed; cancel required before retry",
+                code=PAYLOAD_STAGING_CORRUPT,
+            )
         self.identity = identity
         self.hashes = []
         self.total_bytes = 0
         self.staging_corrupt = False
-        self.path.write_bytes(b"")
-        if identity[2] == "bind":
-            self.staging_bind_generation = self.engine.bind_generation
-        else:
-            self.staging_bind_generation = None
+        # Capture bind generation for both bind and undo (EC-R11).
+        self.staging_bind_generation = self.engine.bind_generation
 
     def _require_staging_writable(self):
         if self.staging_corrupt:
-            raise Conflict("Payload staging corrupt; cancel or wait for bind supersession, then resend from segment zero")
+            raise Conflict(
+                "Payload staging corrupt; cancel then resend from segment zero",
+                code=PAYLOAD_STAGING_CORRUPT,
+            )
 
     def _truncate_to(self, prior: int) -> None:
         """Rollback staging file length after a failed append (WalDisk-style)."""
@@ -109,10 +141,16 @@ class PayloadUploads:
         """Append bytes; on failure truncate to prior size and do not update hashes."""
         prior = self.path.stat().st_size if self.path.is_file() else 0
         try:
+            # EC-R15: optional mid-write fault (partial bytes then raise).
+            partial = getattr(self, "_fail_mid_append_after", None)
             with self.path.open("ab") as stream:
+                if isinstance(partial, int) and 0 < partial < len(encoded):
+                    stream.write(encoded[:partial])
+                    stream.flush()
+                    self._fail_mid_append_after = None
+                    raise OSError("injected mid-append failure")
                 stream.write(encoded)
                 stream.flush()
-                # Test-only fault injection (EC-R09) — production never sets this.
                 if getattr(self, "_fail_next_append", False):
                     self._fail_next_append = False
                     raise OSError("injected payload append failure")
@@ -122,9 +160,13 @@ class PayloadUploads:
             except OSError as truncate_error:
                 self.staging_corrupt = True
                 raise Conflict(
-                    "Payload staging corrupt after failed append rollback; cancel and resend from segment zero"
+                    "Payload staging corrupt after failed append rollback; cancel then resend from segment zero",
+                    code=PAYLOAD_STAGING_CORRUPT,
                 ) from truncate_error
-            raise Conflict(f"Payload segment write failed; staging rolled back: {exc}") from exc
+            raise Conflict(
+                f"Payload segment write failed; staging rolled back: {exc}",
+                code=PAYLOAD_WRITE_FAILED,
+            ) from exc
 
     @staticmethod
     def _receipt_key(session_id, request_id, kind):
@@ -176,7 +218,6 @@ class PayloadUploads:
 
     @staticmethod
     def _payload_fingerprint(raw_bytes, meta_fingerprint):
-        # EC-R08: incremental update avoids concatenating a full raw_bytes copy.
         digest = hashlib.sha256()
         digest.update(raw_bytes)
         digest.update(b"\0")
@@ -186,26 +227,38 @@ class PayloadUploads:
     def _replay_receipt(self, key, meta_fingerprint):
         entry = self.receipts.get(key)
         if entry is None:
-            # No staging and no receipt — client must restart from segment zero.
-            raise Conflict("Payload upload expired; resend from segment zero")
+            raise Conflict(
+                "Payload upload expired; resend from segment zero",
+                code=PAYLOAD_EXPIRED,
+            )
         if entry.get("meta_fingerprint") != meta_fingerprint:
-            raise Conflict("Payload commit changed for the same request_id")
+            raise Conflict(
+                "Payload commit changed for the same request_id",
+                code=PAYLOAD_COMMIT_CHANGED,
+            )
         if key[2] == "bind":
             binding = self.engine.binding
             if not binding or binding.get("session_id") != key[0]:
-                raise Conflict("Minecraft binding changed; reconnect and synchronize selection")
+                raise Conflict(
+                    "Minecraft binding changed; reconnect and synchronize selection",
+                    code=PAYLOAD_BINDING_CHANGED,
+                )
         return entry["result"]
 
-    def _bind_staging_superseded(self) -> bool:
-        return (
-            self.identity is not None
-            and self.identity[2] == "bind"
-            and self.staging_bind_generation is not None
-            and self.staging_bind_generation != self.engine.bind_generation
-        )
+    def _staging_superseded(self) -> bool:
+        """EC-R11: bind generation advance or binding session change abandons old staging."""
+        if self.identity is None:
+            return False
+        if self.staging_bind_generation is not None and self.staging_bind_generation != self.engine.bind_generation:
+            return True
+        binding = self.engine.binding
+        staging_session = self.identity[0]
+        if binding is None:
+            return self.identity[2] == "undo"
+        return binding.get("session_id") != staging_session
 
     def cancel(self, data):
-        """EC-R07: identity-constrained cancel — never clobber a foreign in-flight upload."""
+        """Identity-constrained cancel — never clobber a foreign in-flight upload."""
         kind = data.get("kind")
         if kind not in ("bind", "undo"):
             raise ValueError("payload kind must be bind or undo")
@@ -217,13 +270,12 @@ class PayloadUploads:
         ):
             raise ValueError("Invalid payload cancel identity")
         with self.lock:
-            if kind == "undo":
-                with self.engine.lock:
-                    self.engine.check(identity[0])
+            # Allow cancel of matching identity without live binding check so MC can
+            # abandon after reconnect/world-exit even when bind session already moved.
             if self.identity is None and not self.staging_corrupt:
-                raise Conflict("No matching payload upload in progress")
+                raise Conflict("No matching payload upload in progress", code=PAYLOAD_EXPIRED)
             if self.identity is not None and identity != self.identity:
-                raise Conflict("Payload cancel identity mismatch")
+                raise Conflict("Payload cancel identity mismatch", code=PAYLOAD_IDENTITY_CONFLICT)
             self._clear_staging()
             return {"cancelled": True, "kind": kind}
 
@@ -244,7 +296,6 @@ class PayloadUploads:
         ):
             raise ValueError("Invalid payload segment")
         with self.lock:
-            # C-14: undo binding check under payloads.lock; engine.lock nests inside.
             if kind == "undo":
                 with self.engine.lock:
                     self.engine.check(identity[0])
@@ -252,20 +303,22 @@ class PayloadUploads:
                 self._clear_staging()
             if identity != self.identity:
                 if index != 0:
-                    raise Conflict("Payload upload restarted; resend from segment zero")
-                # EC-R07: bind generation discard only — never silent foreign clobber (C-07).
+                    raise Conflict(
+                        "Payload upload restarted; resend from segment zero",
+                        code=PAYLOAD_EXPIRED,
+                    )
                 if self.identity is not None:
-                    if self._bind_staging_superseded() or self.staging_corrupt:
+                    if self._staging_superseded() or self.staging_corrupt:
                         self._clear_staging()
                     else:
-                        raise Conflict("another upload in progress")
+                        raise Conflict("another upload in progress", code=PAYLOAD_UPLOAD_BUSY)
                 self._reset(identity)
             self._require_staging_writable()
             self.last_activity = time.monotonic()
             fingerprint = hashlib.sha256(text.encode("utf-8")).hexdigest()
             if index < len(self.hashes):
                 if fingerprint != self.hashes[index]:
-                    raise Conflict("Payload segment changed")
+                    raise Conflict("Payload segment changed", code=PAYLOAD_SEGMENT_CHANGED)
             elif index == len(self.hashes):
                 encoded = text.encode("utf-8")
                 if self.total_bytes + len(encoded) > MAX_PAYLOAD_BYTES:
@@ -276,7 +329,10 @@ class PayloadUploads:
                 self.hashes.append(fingerprint)
                 self.total_bytes += len(encoded)
             else:
-                raise Conflict("Payload segments must arrive in order")
+                raise Conflict(
+                    "Payload segments must arrive in order",
+                    code=PAYLOAD_INCOMPLETE,
+                )
             return {"received": index, "kind": kind}
 
     def _assembled_unlocked(self, data, kind):
@@ -285,16 +341,22 @@ class PayloadUploads:
         if kind == "undo":
             self.engine.check(identity[0])
         if self.identity is not None and time.monotonic() - self.last_activity > PAYLOAD_TTL_SECONDS:
-            raise Conflict("Payload upload expired; resend from segment zero")
+            raise Conflict(
+                "Payload upload expired; resend from segment zero",
+                code=PAYLOAD_EXPIRED,
+            )
         if (
             identity != self.identity
             or type(data.get("parts")) is not int
             or data["parts"] != len(self.hashes)
             or not self.hashes
         ):
-            raise Conflict("Payload upload incomplete")
+            raise Conflict("Payload upload incomplete", code=PAYLOAD_INCOMPLETE)
         if kind == "bind" and self.staging_bind_generation != self.engine.bind_generation:
-            raise Conflict("Payload bind upload superseded by a newer binding")
+            raise Conflict(
+                "Payload bind upload superseded by a newer binding",
+                code=PAYLOAD_SUPERSEDED,
+            )
         raw = self.path.read_bytes()
         try:
             parsed = json.loads(raw.decode("utf-8"))
@@ -309,6 +371,15 @@ class PayloadUploads:
             try:
                 owned, raw = self._assembled_unlocked(data, "bind")
             except Conflict as exc:
+                # EC-R14: clear-after-commit failure leaves staging_corrupt; replay receipt.
+                if key in self.receipts and getattr(exc, "code", None) in (
+                    PAYLOAD_INCOMPLETE,
+                    PAYLOAD_EXPIRED,
+                    PAYLOAD_STAGING_CORRUPT,
+                ):
+                    return self._replay_receipt(key, meta_fp)
+                if getattr(exc, "code", None) in (PAYLOAD_INCOMPLETE, PAYLOAD_EXPIRED):
+                    return self._replay_receipt(key, meta_fp)
                 message = str(exc).lower()
                 if "incomplete" in message or "expired" in message:
                     return self._replay_receipt(key, meta_fp)
@@ -319,11 +390,21 @@ class PayloadUploads:
             entry = self.receipts.get(key)
             if entry is not None:
                 if entry["fingerprint"] != fingerprint or entry["meta_fingerprint"] != meta_fp:
-                    raise Conflict("Payload commit changed for the same request_id")
+                    raise Conflict(
+                        "Payload commit changed for the same request_id",
+                        code=PAYLOAD_COMMIT_CHANGED,
+                    )
                 binding = self.engine.binding
                 if not binding or binding.get("session_id") != key[0]:
-                    raise Conflict("Minecraft binding changed; reconnect and synchronize selection")
-                self._clear_staging()
+                    raise Conflict(
+                        "Minecraft binding changed; reconnect and synchronize selection",
+                        code=PAYLOAD_BINDING_CHANGED,
+                    )
+                try:
+                    self._clear_staging()
+                except Conflict:
+                    # Receipt already remembered — clear failure must not undo success.
+                    pass
                 return entry["result"]
             expected = self.staging_bind_generation
             bind_data = {
@@ -333,10 +414,12 @@ class PayloadUploads:
                 "anchor": data["anchor"],
                 "owned": owned,
             }
-            # Engine lock nests under payloads.lock; generation check + bind are atomic.
             result = self.engine.bind(bind_data, expected_generation=expected)
             self._remember_receipt(key, fingerprint, meta_fp, result)
-            self._clear_staging()
+            try:
+                self._clear_staging()
+            except Conflict:
+                pass
             return result
 
     def commit_undo(self, data):
@@ -346,6 +429,14 @@ class PayloadUploads:
             try:
                 positions, raw = self._assembled_unlocked(data, "undo")
             except Conflict as exc:
+                if key in self.receipts and getattr(exc, "code", None) in (
+                    PAYLOAD_INCOMPLETE,
+                    PAYLOAD_EXPIRED,
+                    PAYLOAD_STAGING_CORRUPT,
+                ):
+                    return self._replay_receipt(key, meta_fp)
+                if getattr(exc, "code", None) in (PAYLOAD_INCOMPLETE, PAYLOAD_EXPIRED):
+                    return self._replay_receipt(key, meta_fp)
                 message = str(exc).lower()
                 if "incomplete" in message or "expired" in message:
                     return self._replay_receipt(key, meta_fp)
@@ -356,8 +447,14 @@ class PayloadUploads:
             entry = self.receipts.get(key)
             if entry is not None:
                 if entry["fingerprint"] != fingerprint or entry["meta_fingerprint"] != meta_fp:
-                    raise Conflict("Payload commit changed for the same request_id")
-                self._clear_staging()
+                    raise Conflict(
+                        "Payload commit changed for the same request_id",
+                        code=PAYLOAD_COMMIT_CHANGED,
+                    )
+                try:
+                    self._clear_staging()
+                except Conflict:
+                    pass
                 return entry["result"]
             undo_data = {
                 "session_id": data["session_id"],
@@ -369,5 +466,8 @@ class PayloadUploads:
             }
             result = self.engine.undo(undo_data)
             self._remember_receipt(key, fingerprint, meta_fp, result)
-            self._clear_staging()
+            try:
+                self._clear_staging()
+            except Conflict:
+                pass
             return result

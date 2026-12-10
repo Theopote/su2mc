@@ -2074,6 +2074,8 @@ public final class SyncBridge {
             port = pairing.get("port").getAsInt();
             if (port < 1 || port > 65535 || token.length() < 16) throw new IOException("配对配置无效");
             SU2MC.LOGGER.info("Connecting SU2MC core using {} on 127.0.0.1:{}",pairingFile,port);
+            // Cancel Core staging under the previous session before rotating identity.
+            cancelActivePayload("reconnect");
             session = UUID.randomUUID().toString();
             generation++;
             invalidateActivePersistence();
@@ -2236,7 +2238,7 @@ public final class SyncBridge {
             undoNotice = payloadUndoNotice;
             payloadUndoNotice = null;
         }
-        clearPayloadContext();
+        cancelActivePayload("terminate");
         payloadSendTerminal = true;
         undoReconcilePending = true;
         status = "分段上传被永久拒绝，已保留撤销记录: " + detail;
@@ -2252,6 +2254,48 @@ public final class SyncBridge {
         payloadPartIndex = 0;
     }
 
+    /**
+     * EC-R10: abandon in-flight segmented upload — notify Core with the identity
+     * captured before local clear. Success-path clears must call {@link #clearPayloadContext}
+     * only (no cancel). Late cancel HTTP callbacks must not mutate bridge state.
+     */
+    private void cancelActivePayload(String reason) {
+        String sid = session;
+        String rid = payloadRequestId;
+        String kind = payloadKind;
+        clearPayloadContext();
+        if (sid == null || rid == null || kind == null || token == null || port < 1) return;
+        JsonObject body = new JsonObject();
+        body.addProperty("session_id", sid);
+        body.addProperty("request_id", rid);
+        body.addProperty("kind", kind);
+        String requestToken = token;
+        int requestPort = port;
+        CompletableFuture.runAsync(() -> {
+            try {
+                sendHttp(URI.create("http://127.0.0.1:" + requestPort + "/v1/payload/cancel"),
+                        requestToken, body, 10, true);
+            } catch (Exception e) {
+                SU2MC.LOGGER.warn("SU2MC payload cancel ({}) failed: {}", reason, concise(e));
+            }
+        }, io);
+    }
+
+    /** Parse optional Conflict {@code code} from {@code HTTP NNN: {...}} detail bodies. */
+    static String payloadErrorCode(String detail) {
+        if (detail == null) return null;
+        int brace = detail.indexOf('{');
+        if (brace < 0) return null;
+        try {
+            JsonObject body = JsonParser.parseString(detail.substring(brace)).getAsJsonObject();
+            if (body.has("code") && body.get("code").isJsonPrimitive())
+                return body.get("code").getAsString();
+        } catch (Exception ignored) {
+            /* legacy message-only bodies */
+        }
+        return null;
+    }
+
     /** Machine-readable or legacy message match for Core recovery_error 409s. */
     public static boolean isCoreRecoveryFailure(String detail) {
         if (detail == null) return false;
@@ -2265,7 +2309,7 @@ public final class SyncBridge {
         ack = null;
         batch = null;
         ackFailures = 0;
-        clearPayloadContext();
+        cancelActivePayload("core-recovery");
         payloadUndoNotice = null;
         status = "Core 恢复失败，请通过面板重新绑定并同步选择: " + detail;
         return true;
@@ -2276,7 +2320,7 @@ public final class SyncBridge {
             undoNotice = payloadUndoNotice;
             payloadUndoNotice = null;
         }
-        clearPayloadContext();
+        cancelActivePayload("session-mismatch");
         connected = false;
         automaticConnect = true;
         nextConnect = 0;
@@ -2854,7 +2898,7 @@ public final class SyncBridge {
         creativeParked=false; parkedWantedConnect=false;
         pairingChangeVotes=0; pendingPairingPort=0; pendingPairingToken=null;
         // Keep walRecoveryBlocked / error / quarantine path in lean state — restore on next prepareWorld (T06).
-        clearPayloadContext(); payloadUndoNotice=null; payloadOversized=false; payloadSendTerminal=false; payloadTerminalOwnedCount=-1;
+        cancelActivePayload("world-exit"); payloadUndoNotice=null; payloadOversized=false; payloadSendTerminal=false; payloadTerminalOwnedCount=-1;
         pendingResultWal.clear();
         pendingUndoOwnedWal.clear();
         undoOwnedWalBlocked = false;
@@ -2899,7 +2943,7 @@ public final class SyncBridge {
             automaticConnect=false;
             bindCleanupPending=false;
             if(payloadUndoNotice!=null) { undoNotice=payloadUndoNotice; payloadUndoNotice=null; }
-            clearPayloadContext();
+            cancelActivePayload("creative-park");
             pairingChangeVotes=0; pendingPairingPort=0; pendingPairingToken=null;
             status="SU2MC 已暂停：切回创造模式后自动继续（不影响其他模组）";
         }
@@ -6043,9 +6087,10 @@ public final class SyncBridge {
                 }
                 if (path.equals("/v1/payload/part") || path.equals("/v1/bind/commit") || path.equals("/v1/undo/commit")) {
                     String lowerPayload = detail.toLowerCase(Locale.ROOT);
-                    if (detail.startsWith("HTTP 413")) {
+                    String code = payloadErrorCode(detail);
+                    if (detail.startsWith("HTTP 413") || "PAYLOAD_TOO_LARGE".equals(code)) {
                         boolean wasBind = "bind".equals(payloadKind);
-                        clearPayloadContext();
+                        cancelActivePayload("too-large");
                         payloadUndoNotice = null;
                         payloadOversized = true;
                         payloadSendTerminal = true;
@@ -6057,30 +6102,81 @@ public final class SyncBridge {
                         return;
                     }
                     if (detail.startsWith("HTTP 401")) {
-                        clearPayloadContext();
+                        cancelActivePayload("unauthorized");
                         connected = false;
                         automaticConnect = true;
                         nextConnect = 0;
                         status = "配对失效，正在重新连接…";
                         return;
                     }
+                    // EC-R12: staging corrupt — cancel old identity, mint new request, restart at 0.
+                    if ("PAYLOAD_STAGING_CORRUPT".equals(code)
+                            || (detail.startsWith("HTTP 409") && lowerPayload.contains("staging corrupt"))) {
+                        JsonObject keepCommit = payloadCommit;
+                        java.util.List<String> keepParts = payloadParts;
+                        String keepKind = payloadKind;
+                        cancelActivePayload("staging-corrupt");
+                        if (keepCommit != null && keepParts != null && keepKind != null) {
+                            payloadCommit = keepCommit;
+                            payloadParts = keepParts;
+                            payloadKind = keepKind;
+                            payloadRequestId = UUID.randomUUID().toString();
+                            payloadPartIndex = 0;
+                            status = "分段暂存损坏，已取消并重新上传…";
+                            reachable = true;
+                            nextPoll = System.currentTimeMillis() + 500;
+                            return;
+                        }
+                        status = "分段暂存损坏，已停止: " + detail;
+                        reachable = true;
+                        return;
+                    }
+                    if ("PAYLOAD_UPLOAD_BUSY".equals(code)
+                            || (detail.startsWith("HTTP 409") && lowerPayload.contains("another upload"))) {
+                        status = "另一上传进行中，稍后重试: " + detail;
+                        reachable = true;
+                        nextPoll = System.currentTimeMillis() + 3000;
+                        return;
+                    }
+                    if ("PAYLOAD_IDENTITY_CONFLICT".equals(code)) {
+                        cancelActivePayload("identity-conflict");
+                        connected = false;
+                        automaticConnect = true;
+                        nextConnect = 0;
+                        status = "分段身份冲突，正在重新连接: " + detail;
+                        return;
+                    }
                     if (detail.startsWith("HTTP 409") && (lowerPayload.contains("binding changed")
-                            || lowerPayload.contains("reconnect and synchronize"))) {
+                            || lowerPayload.contains("reconnect and synchronize")
+                            || "PAYLOAD_BINDING_CHANGED".equals(code))) {
                         payloadSessionMismatch(detail);
                         return;
                     }
-                    if (detail.startsWith("HTTP 409") && (lowerPayload.contains("segment zero")
+                    if ("PAYLOAD_EXPIRED".equals(code) || "PAYLOAD_INCOMPLETE".equals(code)
+                            || "PAYLOAD_SUPERSEDED".equals(code)
+                            || (detail.startsWith("HTTP 409") && (lowerPayload.contains("segment zero")
                             || lowerPayload.contains("expired")
-                            || lowerPayload.contains("incomplete"))) {
-                        // Core staging gone — restart from part 0 with the same request_id/parts.
+                            || lowerPayload.contains("incomplete")
+                            || lowerPayload.contains("superseded")))) {
+                        // Staging gone / superseded — restart from part 0; same request_id for receipts.
                         payloadPartIndex = 0;
                         status = "分段暂存已过期，正在从头重传…";
                         reachable = true;
                         nextPoll = System.currentTimeMillis() + 2000;
                         return;
                     }
+                    if ("PAYLOAD_WRITE_FAILED".equals(code)
+                            || (detail.startsWith("HTTP 409") && lowerPayload.contains("rolled back"))) {
+                        // Retry current segment index without resetting to zero.
+                        status = "分段写入失败已回滚，将重试当前段: " + detail;
+                        reachable = true;
+                        nextPoll = System.currentTimeMillis() + 1000;
+                        return;
+                    }
                     if (detail.startsWith("HTTP 409") && (lowerPayload.contains("segment changed")
-                            || lowerPayload.contains("commit changed"))) {
+                            || lowerPayload.contains("commit changed")
+                            || "PAYLOAD_SEGMENT_CHANGED".equals(code)
+                            || "PAYLOAD_COMMIT_CHANGED".equals(code))) {
                         terminatePayloadSend(detail);
                         return;
                     }
@@ -6089,7 +6185,7 @@ public final class SyncBridge {
                         return;
                     }
                     if (path.equals("/v1/bind/commit") && detail.startsWith("HTTP 409")) {
-                        clearPayloadContext();
+                        cancelActivePayload("bind-commit-reject");
                         connected = false;
                         automaticConnect = true;
                         nextConnect = 0;

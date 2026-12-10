@@ -1036,22 +1036,38 @@ final class McPerfBaseline {
         Field persistPhase = SyncBridge.class.getDeclaredField("batchPersistPhase");
         persistPhase.setAccessible(true);
         long drainDeadline = System.nanoTime() + 5_000_000_000L;
+        boolean force = true;
+        boolean idle = false;
+        boolean beginOk = false;
+        String phase = "";
         while (System.nanoTime() < drainDeadline) {
             bridge.drainPersistenceForTest(server);
             boolean dirtyNow = dirty.getBoolean(bridge);
-            boolean force = (boolean) forceInFlight.invoke(bridge);
+            force = (boolean) forceInFlight.invoke(bridge);
             Object worker = workerField.get(bridge);
-            boolean idle = worker == null
+            idle = worker == null
                     || ((com.su2mc.persistence.PersistenceWorker) worker).isShutdown()
                     || ((com.su2mc.persistence.PersistenceWorker) worker).isIdle();
-            boolean beginOk = beginDurable.getBoolean(bridge);
-            String phase = String.valueOf(persistPhase.get(bridge));
+            beginOk = beginDurable.getBoolean(bridge);
+            phase = String.valueOf(persistPhase.get(bridge));
             if (!dirtyNow && !force && idle && beginOk && !"BEGIN_PENDING".equals(phase)) break;
         }
+        // EC-R15: re-assert every exit condition after the wait loop (not only dirty/begin).
         if (dirty.getBoolean(bridge))
-            throw new AssertionError("EC-R03: batchWalDirty still true after durable drain");
-        if (!beginDurable.getBoolean(bridge))
-            throw new AssertionError("EC-R03: batch_begin not durable after drain");
+            throw new AssertionError("EC-R03/R15: batchWalDirty still true after durable drain");
+        if (force || (boolean) forceInFlight.invoke(bridge))
+            throw new AssertionError("EC-R03/R15: force still in flight after drain");
+        Object workerAfter = workerField.get(bridge);
+        boolean idleAfter = workerAfter == null
+                || ((com.su2mc.persistence.PersistenceWorker) workerAfter).isShutdown()
+                || ((com.su2mc.persistence.PersistenceWorker) workerAfter).isIdle();
+        if (!idleAfter)
+            throw new AssertionError("EC-R03/R15: persistence worker not idle after drain");
+        if (!beginDurable.getBoolean(bridge) || !beginOk)
+            throw new AssertionError("EC-R03/R15: batch_begin not durable after drain");
+        String phaseAfter = String.valueOf(persistPhase.get(bridge));
+        if ("BEGIN_PENDING".equals(phaseAfter) || "BEGIN_PENDING".equals(phase))
+            throw new AssertionError("EC-R03/R15: persist phase still BEGIN_PENDING after drain");
         Field batchField = SyncBridge.class.getDeclaredField("batch");
         batchField.setAccessible(true);
         JsonObject pending = (JsonObject) batchField.get(bridge);
