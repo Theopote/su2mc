@@ -1,6 +1,6 @@
 # Phase 2.3e E28 — SketchUp human checklist (NOT RUN)
 
-Ship: **0.10.32**. This document is a human live checklist only. **Do not mark rows passed** for this release — every row is **NOT RUN**.
+Ship: **0.10.33**. This document is a human live checklist only. **Do not mark rows passed** for this release — every row is **NOT RUN**.
 
 Ruby unit tests and plugin smoke do **not** satisfy E28.
 
@@ -15,6 +15,10 @@ Ruby unit tests and plugin smoke do **not** satisfy E28.
 | 缩小与删除：删除部分模型，检查非破坏性保留 | NOT RUN |
 | 连续修改：Minecraft 正在施工时继续修改模型 | NOT RUN |
 | 长间隔同步：首次同步完成后超过五分钟，再提交变化 | NOT RUN |
+| 长空闲后续同步：idle 后继续同步，不丢 pending | NOT RUN |
+| 上传失败恢复：SCENE_STAGING_CORRUPT / WRITE_FAILED 后自动或「立即同步」恢复 | NOT RUN |
+| 快速连续编辑：短间隔多次改模型并触发同步 | NOT RUN |
+| 大型本地更新：大 footprint 本地改动后一次同步 | NOT RUN |
 | 连续多次提交 Revision | NOT RUN |
 | 嵌套组件与重复实例 | NOT RUN |
 | Core 计算期间继续编辑 | NOT RUN |

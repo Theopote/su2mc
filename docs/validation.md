@@ -1,3 +1,14 @@
+## 最新状态（2026-12-10 · Phase 2.3e E27 Final & E29 · 0.10.33）
+
+- E27-R06：SketchUp CORRUPT cancel+remint / WRITE_FAILED 同身份重试；预算 3；立即同步重置计数。
+- E27-R07：COMPLETE commit 校验 `parts`；计算中同身份返回 status（非 expired）。
+- E27-R08：E27-05/06/08/09/10 断言收紧；`SU2MC_PAIRING_HOME` 配对隔离。
+- E29：性能基线文档（本船测量行 **NOT RUN**；对照历史 Real Tick **234.1** mutations/s）。
+- E28：长空闲续同步 / 上传失败恢复 / 快速编辑 / 大型本地更新 — 全部 **NOT RUN**。
+- 本机核验：Core **256 OK (skip 3)**；Ruby recovery **ok**；`runPanelGameTest` **BUILD SUCCESSFUL**（含 `phase23e E27 real Core HTTP` / `production tick closeout`）；package **0.10.33** JAR/RBZ/core zip。
+- 报告：`docs/phase23e-e27-final-e29-acceptance.md`；`docs/phase23e-e29-performance-baseline.md`。
+- 架构冻结不变。
+
 ## 最新状态（2026-12-10 · Phase 2.3e E27 Closeout · 0.10.32）
 
 - E27-R01/R02：Scene TTL 不再把 `started` 当计算中；wipe 先于内存；COMPLETE commit 回执。

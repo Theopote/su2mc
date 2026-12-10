@@ -448,15 +448,33 @@ class SceneUploads:
         identity=(data['session_id'],data['request_id'])
         with self.lock, self.engine.lock:
             self.engine.check(identity[0])
-            # E27-R02: COMPLETE same-identity commit is a receipt replay — ignore staging/TTL.
+            parts = data.get('parts')
+            parts_ok = type(parts) is int and parts == len(self.hashes) and bool(self.hashes)
+            # E27-R02/R07: COMPLETE receipt replay — still validate commit metadata.
             if self._scene_complete_for(identity) and self.started and self.identity == identity:
+                if not parts_ok:
+                    raise Conflict('Scene upload incomplete')
                 return self.engine.status()
-            self._require_writable()
-            if self.identity is not None and time.monotonic()-self.last_activity > UPLOAD_TTL_SECONDS:
+            job = self.engine.scene_job
+            same_computing = bool(
+                job
+                and job.get("state") == "computing"
+                and job.get("session_id") == identity[0]
+                and job.get("request_id") == identity[1]
+            )
+            # E27-R07: mid-compute same-identity commit returns current status (not expired).
+            if same_computing and parts_ok:
+                return self.engine.status()
+            if (
+                self.identity is not None
+                and time.monotonic() - self.last_activity > UPLOAD_TTL_SECONDS
+            ):
+                if self._scene_computing():
+                    self._busy_conflict()
                 raise Conflict('Scene upload expired; resend from segment zero')
-            if identity!=self.identity or type(data['parts']) is not int or data['parts']!=len(self.hashes) or not self.hashes:
+            self._require_writable()
+            if identity!=self.identity or not parts_ok:
                 raise Conflict('Scene upload incomplete')
-            job=self.engine.scene_job
             if not self.started or (
                 job and job.get('state')=='failed'
                 and job.get('session_id')==identity[0]

@@ -6570,6 +6570,14 @@ public final class SyncBridge {
     }
 
     private static Path findPairingFile() {
+        // GameTest / CI: isolate from the developer's real ~/.su2mc/connection.json.
+        String override = System.getenv("SU2MC_PAIRING_HOME");
+        if (override == null || override.isBlank())
+            override = System.getProperty("su2mc.pairing.home");
+        if (override != null && !override.isBlank()) {
+            Path isolated = Path.of(override, ".su2mc", "connection.json");
+            return Files.isRegularFile(isolated) ? isolated : null;
+        }
         LinkedHashSet<String> homes=new LinkedHashSet<>();
         homes.add(System.getenv("USERPROFILE"));
         homes.add(System.getProperty("user.home"));
@@ -6588,6 +6596,11 @@ public final class SyncBridge {
     }
 
     private static String pairingPathHint() {
+        String override = System.getenv("SU2MC_PAIRING_HOME");
+        if (override == null || override.isBlank())
+            override = System.getProperty("su2mc.pairing.home");
+        if (override != null && !override.isBlank())
+            return Path.of(override, ".su2mc", "connection.json").toString();
         String home=System.getenv("USERPROFILE");
         if(home==null || home.isBlank()) home=System.getProperty("user.home");
         return Path.of(home,".su2mc","connection.json").toString();

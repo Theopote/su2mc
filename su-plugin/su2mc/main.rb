@@ -8,11 +8,12 @@ require_relative 'service'
 require_relative 'reverse'
 require_relative 'incremental'
 require_relative 'sync_job'
+require_relative 'scene_upload_recovery'
 
 module SU2MC
   METERS = 0.0254
   IDENTITY = Geom::Transformation.new
-  VERSION = '0.10.32'
+  VERSION = '0.10.33'
 
   class Changes < Sketchup::ModelObserver
     def onTransactionCommit(_model); SU2MC.changed; end
@@ -55,6 +56,8 @@ module SU2MC
       @status = '点击启动并连接，再用游戏中的同步工具右键设置参考点。'
       @auto = false
       @dirty = false
+      @scene_corrupt_cycles = 0
+      @scene_write_fail_cycles = 0
       @generation = 0
       @mesh_cache = {}
       @material_epoch = 0
@@ -216,6 +219,10 @@ module SU2MC
         return report('请先选择至少一个组或组件。') unless model.selection.any? { |entity| entity.is_a?(Sketchup::Group) || entity.is_a?(Sketchup::ComponentInstance) }
       end
       return unless confirm_update(kind == :selection ? '同步所选组 / 组件' : '更新当前同步范围到 Minecraft')
+      # E27-R06: 立即同步重新开放上传恢复预算。
+      reset = SceneUploadRecovery.reset_cycles
+      @scene_corrupt_cycles = reset[:corrupt]
+      @scene_write_fail_cycles = reset[:write_fail]
       show_panel
       set_progress('正在提取模型')
       begin_sync_job(kind == :selection ? :manual_selection : :manual_full)
@@ -410,17 +417,14 @@ module SU2MC
               @core_ready = false
               @minecraft_online = false
             end
-            # E27-R03: structured scene codes — never blanket-clear pending on every 409.
+            # E27-R03/R06: structured scene codes — never blanket-clear pending on every 409.
             scene_busy = code == 'SCENE_BUSY' || detail.start_with?('Scene computing; retry')
             if response.status_code == 409 && code == 'SCENE_WRITE_FAILED'
-              @dirty = true
-              @retry_at = Time.now + 2
-              # Keep @session / @pending / @upload_index for same-segment retry.
+              handle_scene_write_failed(labeled)
+              next
             elsif response.status_code == 409 && code == 'SCENE_STAGING_CORRUPT'
-              @upload_index = 0
-              @dirty = true
-              @retry_at = Time.now + 2
-              # Keep @session and @pending; resend from segment zero.
+              handle_scene_staging_corrupt(labeled)
+              next
             elsif response.status_code == 409 && scene_busy
               @dirty = true
               @retry_at = Time.now + 2
@@ -438,9 +442,7 @@ module SU2MC
               report('检测到旧核心服务，正在切换到新版…')
               UI.start_timer(0.1, false) { start_service }
             else
-              scene_retry = response.status_code == 409 && (
-                scene_busy || code == 'SCENE_WRITE_FAILED' || code == 'SCENE_STAGING_CORRUPT'
-              )
+              scene_retry = response.status_code == 409 && scene_busy
               @dirty = true
               @retry_at = Time.now + (scene_retry ? 2 : 5)
               fatal = [400, 413].include?(response.status_code)
@@ -1012,6 +1014,74 @@ module SU2MC
                   'instances' => changed_instances, 'deleted' => deleted }
       @pending = [payload, mesh_hashes, instance_hashes, color_hashes]
       send_pending
+    end
+
+    def handle_scene_write_failed(labeled)
+      decision = SceneUploadRecovery.on_write_failed(cycles: @scene_write_fail_cycles)
+      @scene_write_fail_cycles = decision[:cycles]
+      @dirty = true
+      @retry_at = Time.now + decision[:retry_seconds]
+      # Keep @session / @pending / @upload_index for same-segment retry.
+      if decision[:pause_auto]
+        @auto = false
+        report("场景写入失败已达恢复上限 (#{labeled})。数据已保留；点击立即同步可重新开放预算。")
+      else
+        report("场景写入失败 (#{labeled})；保留分段并稍后重试（#{@scene_write_fail_cycles}/#{SceneUploadRecovery::MAX_CYCLES}）。")
+      end
+    end
+
+    def handle_scene_staging_corrupt(labeled)
+      decision = SceneUploadRecovery.on_staging_corrupt(cycles: @scene_corrupt_cycles)
+      @scene_corrupt_cycles = decision[:cycles]
+      @dirty = true
+      @retry_at = Time.now + decision[:retry_seconds]
+      if decision[:action] == :pause || !decision[:cancel]
+        @auto = false if decision[:pause_auto]
+        report("场景暂存损坏恢复已暂停 (#{labeled})。数据已保留；点击立即同步可重新开放预算。")
+        return
+      end
+      recover_corrupt_staging(labeled, decision)
+    end
+
+    # E27-R06: cancel corrupt staging, remint request_id, restart from segment zero.
+    def recover_corrupt_staging(labeled, decision)
+      return report("场景暂存损坏但无待上传数据 (#{labeled})") unless @pending && @pending[0]
+      old_id = @upload_id || @pending[0]['request_id']
+      session = @session || @pending[0]['session_id']
+      body = SceneUploadRecovery.cancel_body(session_id: session, request_id: old_id)
+      report("场景暂存损坏；正在取消旧暂存并换新请求身份…")
+      request('/v1/scene/cancel', body, failure: proc { |error|
+        # Cancel Conflict / gone still allows remint — staging may already be cleared.
+        detail = error.to_s
+        if SceneUploadRecovery.cancel_allows_remint?(409, detail: detail) ||
+           detail.include?('No matching') || detail.include?('404')
+          finish_corrupt_remint(labeled, decision)
+        else
+          @dirty = true
+          @retry_at = Time.now + 5
+          @auto = false if decision[:pause_auto]
+          report("取消损坏暂存失败: #{error}。点击立即同步重试。")
+        end
+      }) do |_data|
+        finish_corrupt_remint(labeled, decision)
+      end
+    end
+
+    def finish_corrupt_remint(labeled, decision)
+      return unless @pending && @pending[0]
+      SceneUploadRecovery.remint_request_id!(@pending[0], new_id: SecureRandom.uuid)
+      @upload_id = nil
+      @upload_text = nil
+      @upload_index = 0
+      @dirty = true
+      @retry_at = Time.now + decision[:retry_seconds]
+      if decision[:pause_auto]
+        @auto = false
+        report("场景暂存已换新身份，但恢复预算已用尽 (#{labeled})。点击立即同步继续。")
+      else
+        report("场景暂存已清理并换新请求；从第零段重传（#{@scene_corrupt_cycles}/#{SceneUploadRecovery::MAX_CYCLES}）。")
+        UI.start_timer(0.05, false) { send_pending if @pending }
+      end
     end
 
     def send_pending

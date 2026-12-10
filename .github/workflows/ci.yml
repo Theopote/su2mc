@@ -26,6 +26,8 @@ jobs:
         run: ruby tools/ruby_incremental_test.rb
       - name: Test Ruby sync job intent isolation
         run: ruby tools/ruby_sync_job_test.rb
+      - name: Test Ruby scene upload recovery
+        run: ruby tools/ruby_scene_upload_recovery_test.rb
 
   package:
     runs-on: windows-latest

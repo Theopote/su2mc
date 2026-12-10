@@ -21,8 +21,10 @@ import java.nio.file.Path;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.Map;
+import java.util.Objects;
 import java.util.Set;
 import java.util.UUID;
+import net.minecraft.block.BlockState;
 
 /**
  * E27: real Core HTTP ↔ SyncBridge production tick/request/ack-next (cross Real Tick).
@@ -34,14 +36,15 @@ final class Phase23eE27Checks {
     static void run(ClientGameTestContext c, TestSingleplayerContext world, BlockPos origin)
             throws Exception {
         Path repo = CoreHttpHarness.findRepoRoot();
-        Path homePairing = homePairingPath();
-        byte[] pairingBackup = Files.isRegularFile(homePairing)
-                ? Files.readAllBytes(homePairing) : null;
+        Path pairingHome = Files.createTempDirectory("su2mc-e27-pairing-");
+        String previousEnv = System.getenv("SU2MC_PAIRING_HOME");
+        System.setProperty("su2mc.pairing.home", pairingHome.toString());
+        Path pairingFile = pairingHome.resolve(".su2mc").resolve("connection.json");
         Set<BlockPos> cleanup = new HashSet<>();
         SyncBridge[] bridgeH = new SyncBridge[1];
         Path[] dirH = new Path[1];
         try (CoreHttpHarness core = CoreHttpHarness.start(repo)) {
-            installHomePairing(homePairing, core.port(), core.token());
+            installPairing(pairingFile, core.port(), core.token());
             UUID[] playerH = new UUID[1];
             world.getServer().runOnServer(server -> {
                 try {
@@ -86,7 +89,7 @@ final class Phase23eE27Checks {
             e27_06OverlapRevision(c, world, core, bridge, session, cleanup);
             e27_07PlayerProtect(c, world, core, bridge, session);
             e27_08Undo(c, world, core, bridge, session, playerH[0]);
-            e27_09CoreRestart(c, world, core, bridge, session, origin, homePairing, cleanup);
+            e27_09CoreRestart(c, world, core, bridge, session, origin, pairingFile, cleanup);
             e27_10ExitReenter(world, bridge, origin, playerH[0], cleanup);
         } finally {
             try {
@@ -97,15 +100,18 @@ final class Phase23eE27Checks {
                     ServerWorld level = server.getOverworld();
                     for (BlockPos p : cleanup) {
                         try {
-                            if (level.isChunkLoaded(p))
-                                level.setBlockState(p, Blocks.AIR.getDefaultState(), 3);
+                            level.getChunk(p);
+                            level.setBlockState(p, Blocks.AIR.getDefaultState(), 3);
                         } catch (Exception ignored) {}
                     }
                     ArchiveDiskGate.clearAllForTest();
                 });
             } catch (Exception ignored) {}
             deleteDir(dirH[0]);
-            restoreHomePairing(homePairing, pairingBackup);
+            deleteDir(pairingHome);
+            System.clearProperty("su2mc.pairing.home");
+            if (previousEnv != null)
+                System.setProperty("su2mc.pairing.home", previousEnv);
         }
     }
 
@@ -165,6 +171,14 @@ final class Phase23eE27Checks {
         Map<BlockPos, String> before = ownedSnapshot(world, bridge);
         check(before.size() >= 2, "E27-05: need multi-cell footprint before shrink");
         cleanup.addAll(before.keySet());
+        Map<BlockPos, BlockState> priorStates = new HashMap<>();
+        world.getServer().runOnServer(server -> {
+            ServerWorld level = server.getOverworld();
+            for (BlockPos p : before.keySet()) {
+                level.getChunk(p);
+                priorStates.put(p, level.getBlockState(p));
+            }
+        });
         int rev = core.getJson("/v1/status").get("revision").getAsInt();
         // Shrink to single cube at x=0. Core does not enqueue release (non-destructive).
         core.postScene(session, "e27-05", "minecraft:orange_concrete", 0, rev, true);
@@ -174,53 +188,89 @@ final class Phase23eE27Checks {
         Map<String, String> desired = decodePositions(snap.get("desired"));
         check(desired.size() < before.size(),
                 "E27-05: desired did not shrink size=" + desired.size() + " before=" + before.size());
-        int[] retained = {0};
+        Set<BlockPos> exited = new HashSet<>();
+        for (BlockPos p : before.keySet()) {
+            String key = p.getX() + "," + p.getY() + "," + p.getZ();
+            if (!desired.containsKey(key)) exited.add(p);
+        }
+        check(!exited.isEmpty(), "E27-05: no cells exited desired");
         world.getServer().runOnServer(server -> {
             ServerWorld level = server.getOverworld();
-            for (BlockPos p : before.keySet()) {
-                level.getChunk(p); // Real Tick may have unloaded far E27 chunks
-                if (!level.getBlockState(p).isAir())
-                    retained[0]++;
+            for (BlockPos p : exited) {
+                level.getChunk(p);
+                BlockState now = level.getBlockState(p);
+                BlockState prior = priorStates.get(p);
+                check(prior != null && Objects.equals(now, prior),
+                        "E27-05: exited desired wiped/changed at " + p + " prior=" + prior + " now=" + now);
             }
         });
-        check(retained[0] >= 1, "E27-05: expected retained footprint retained=" + retained[0]);
     }
 
     private static void e27_06OverlapRevision(
             ClientGameTestContext c, TestSingleplayerContext world, CoreHttpHarness core,
             SyncBridge bridge, String session, Set<BlockPos> cleanup) throws Exception {
-        int rev = core.getJson("/v1/status").get("revision").getAsInt();
-        core.postScene(session, "e27-06a", "minecraft:white_concrete", 4, rev, false);
-        world.getServer().runOnServer(server -> {
-            try {
-                Field nextPoll = SyncBridge.class.getDeclaredField("nextPoll");
-                nextPoll.setAccessible(true);
-                nextPoll.setLong(bridge, 0L);
-                Method tickBody = SyncBridge.class.getDeclaredMethod(
-                        "tickBody", MinecraftServer.class);
-                tickBody.setAccessible(true);
-                tickBody.invoke(bridge, server);
-            } catch (Exception e) {
-                throw new RuntimeException(e);
-            }
-        });
-        c.waitTick();
-        rev = core.getJson("/v1/status").get("revision").getAsInt();
-        core.postScene(session, "e27-06b", "minecraft:blue_concrete", 4, rev, false);
-        drainProduction(c, world, bridge, core, 45_000L);
-        Map<BlockPos, String> owned = ownedSnapshot(world, bridge);
-        cleanup.addAll(owned.keySet());
-        boolean anyBlue = owned.containsValue("minecraft:blue_concrete");
-        check(anyBlue, "E27-06: no blue in owned after latest");
-        for (Map.Entry<BlockPos, String> e : owned.entrySet()) {
-            if ("minecraft:blue_concrete".equals(e.getValue())) {
-                BlockPos pos = e.getKey();
-                world.getServer().runOnServer(server ->
-                        check(server.getOverworld().getBlockState(pos).isOf(Blocks.BLUE_CONCRETE),
-                                "E27-06: world not blue at " + pos));
+        int revA = core.getJson("/v1/status").get("revision").getAsInt();
+        core.postScene(session, "e27-06a", "minecraft:white_concrete", 4, revA, false);
+        long deadline = System.currentTimeMillis() + 15_000L;
+        boolean overlapped = false;
+        while (System.currentTimeMillis() < deadline) {
+            world.getServer().runOnServer(server -> {
+                try {
+                    Field nextPoll = SyncBridge.class.getDeclaredField("nextPoll");
+                    nextPoll.setAccessible(true);
+                    nextPoll.setLong(bridge, 0L);
+                    Method tickBody = SyncBridge.class.getDeclaredMethod(
+                            "tickBody", MinecraftServer.class);
+                    tickBody.setAccessible(true);
+                    tickBody.invoke(bridge, server);
+                } catch (Exception e) {
+                    throw new RuntimeException(e);
+                }
+            });
+            c.waitTick();
+            JsonObject status = core.getJson("/v1/status");
+            int inflight = status.has("inflight") ? status.get("inflight").getAsInt() : 0;
+            Boolean hasBatch = world.getServer().computeOnServer(s -> {
+                try {
+                    return field(bridge, "batch") != null;
+                } catch (Exception e) {
+                    throw new RuntimeException(e);
+                }
+            });
+            if (inflight > 0 || Boolean.TRUE.equals(hasBatch)) {
+                overlapped = true;
+                break;
             }
         }
-        assertCoreHasBlock(core, "minecraft:blue_concrete", "E27-06");
+        check(overlapped, "E27-06: never observed inflight/batch for scene A before B");
+        int revB = core.getJson("/v1/status").get("revision").getAsInt();
+        core.postScene(session, "e27-06b", "minecraft:blue_concrete", 4, revB, false);
+        drainProduction(c, world, bridge, core, 45_000L);
+        Path stateFile = core.dataDir().resolve("core-state.json");
+        JsonObject snap = JsonParser.parseString(Files.readString(stateFile)).getAsJsonObject();
+        Map<String, String> desired = decodePositions(snap.get("desired"));
+        check(!desired.isEmpty(), "E27-06: desired empty after B");
+        for (Map.Entry<String, String> e : desired.entrySet()) {
+            check("minecraft:blue_concrete".equals(e.getValue()),
+                    "E27-06: desired " + e.getKey() + "=" + e.getValue());
+            String[] xyz = e.getKey().split(",");
+            BlockPos pos = new BlockPos(
+                    Integer.parseInt(xyz[0]), Integer.parseInt(xyz[1]), Integer.parseInt(xyz[2]));
+            cleanup.add(pos);
+            world.getServer().runOnServer(server -> {
+                server.getOverworld().getChunk(pos);
+                check(server.getOverworld().getBlockState(pos).isOf(Blocks.BLUE_CONCRETE),
+                        "E27-06: world not blue at " + pos);
+            });
+        }
+        Map<BlockPos, String> owned = ownedSnapshot(world, bridge);
+        cleanup.addAll(owned.keySet());
+        for (Map.Entry<BlockPos, String> e : owned.entrySet()) {
+            String key = e.getKey().getX() + "," + e.getKey().getY() + "," + e.getKey().getZ();
+            if (desired.containsKey(key))
+                check("minecraft:blue_concrete".equals(e.getValue()),
+                        "E27-06: owned " + key + "=" + e.getValue());
+        }
     }
 
     private static void e27_07PlayerProtect(
@@ -246,9 +296,6 @@ final class Phase23eE27Checks {
         world.getServer().runOnServer(server -> {
             try {
                 Phase23eEbChecks.confirmUndoFromCore(bridge, "E27-08-prior");
-                Field busy = SyncBridge.class.getDeclaredField("busy");
-                busy.setAccessible(true);
-                busy.set(bridge, false);
                 unpause(bridge);
             } catch (Exception e) {
                 throw new RuntimeException(e);
@@ -272,9 +319,6 @@ final class Phase23eE27Checks {
         while (System.currentTimeMillis() < deadline) {
             world.getServer().runOnServer(server -> {
                 try {
-                    Field busy = SyncBridge.class.getDeclaredField("busy");
-                    busy.setAccessible(true);
-                    busy.set(bridge, false);
                     Method undoTick = SyncBridge.class.getDeclaredMethod("undoTick");
                     undoTick.setAccessible(true);
                     undoTick.invoke(bridge);
@@ -284,8 +328,12 @@ final class Phase23eE27Checks {
                     Field nextPoll = SyncBridge.class.getDeclaredField("nextPoll");
                     nextPoll.setAccessible(true);
                     nextPoll.setLong(bridge, 0L);
-                    tickBody.invoke(bridge, server);
+                    if (!(boolean) field(bridge, "busy"))
+                        tickBody.invoke(bridge, server);
                     bridge.drainPersistenceForTest(server);
+                    Object ticket = field(bridge, "importChunk");
+                    if (ticket instanceof net.minecraft.util.math.ChunkPos chunk)
+                        server.getOverworld().getChunk(chunk.x, chunk.z);
                 } catch (Exception e) {
                     throw new RuntimeException(e);
                 }
@@ -301,8 +349,7 @@ final class Phase23eE27Checks {
                     requested.setAccessible(true);
                     String phase = String.valueOf(exec.get(bridge));
                     boolean busyUndo = (boolean) running.get(bridge) || (boolean) requested.get(bridge);
-                    return !busyUndo && ("READY_TO_SEND".equals(phase) || "ACKED".equals(phase)
-                            || "IDLE".equals(phase));
+                    return !busyUndo && ("READY_TO_SEND".equals(phase) || "ACKED".equals(phase));
                 } catch (Exception e) {
                     throw new RuntimeException(e);
                 }
@@ -314,27 +361,50 @@ final class Phase23eE27Checks {
                 Field commit = SyncBridge.class.getDeclaredField("undoCommitPhase");
                 commit.setAccessible(true);
                 String cp = String.valueOf(commit.get(bridge));
-                check("DURABLE".equals(cp) || "IDLE".equals(cp),
-                        "E27-08: undoCommitPhase=" + cp);
+                check("DURABLE".equals(cp), "E27-08: undoCommitPhase=" + cp);
+                Object noticeObj = field(bridge, "undoNotice");
+                check(noticeObj instanceof JsonObject, "E27-08: undoNotice missing at READY_TO_SEND");
+                JsonObject notice = (JsonObject) noticeObj;
+                check(notice.has("positions"), "E27-08: undoNotice.positions missing");
+                Set<BlockPos> targets = new HashSet<>();
+                for (JsonElement el : notice.getAsJsonArray("positions")) {
+                    JsonArray a = el.getAsJsonArray();
+                    targets.add(new BlockPos(a.get(0).getAsInt(), a.get(1).getAsInt(), a.get(2).getAsInt()));
+                }
+                check(!targets.isEmpty(), "E27-08: undoNotice positions empty");
                 ServerWorld level = server.getOverworld();
-                for (Map.Entry<BlockPos, Boolean> e : stonePrior.entrySet()) {
-                    if (Boolean.TRUE.equals(e.getValue()))
-                        check(level.getBlockState(e.getKey()).isOf(Blocks.STONE),
-                                "E27-08: stone not retained at " + e.getKey());
+                // Only undo-notice targets must clear; non-destructive leftovers stay put.
+                for (BlockPos p : targets) {
+                    level.getChunk(p);
+                    Boolean wasStone = stonePrior.get(p);
+                    if (Boolean.TRUE.equals(wasStone))
+                        check(level.getBlockState(p).isOf(Blocks.STONE),
+                                "E27-08: stone not retained at " + p);
+                    else
+                        check(level.getBlockState(p).isAir(),
+                                "E27-08: non-stone undo target not cleared at " + p);
                 }
             } catch (Exception e) {
                 throw new RuntimeException(e);
             }
         });
-        drainProduction(c, world, bridge, core, 20_000L);
+        drainProduction(c, world, bridge, core, 30_000L);
+        world.getServer().runOnServer(server -> {
+            try {
+                check(field(bridge, "undoNotice") == null, "E27-08: undoNotice still present");
+                Phase23eEbChecks.confirmUndoFromCore(bridge, "E27-08");
+            } catch (Exception e) {
+                throw new RuntimeException(e);
+            }
+        });
     }
 
     private static void e27_09CoreRestart(
             ClientGameTestContext c, TestSingleplayerContext world, CoreHttpHarness core,
-            SyncBridge bridge, String session, BlockPos origin, Path homePairing,
+            SyncBridge bridge, String session, BlockPos origin, Path pairingFile,
             Set<BlockPos> cleanup) throws Exception {
         core.restart();
-        installHomePairing(homePairing, core.port(), core.token());
+        installPairing(pairingFile, core.port(), core.token());
         world.getServer().runOnServer(server -> {
             try {
                 Field nextPairing = SyncBridge.class.getDeclaredField("nextPairingCheck");
@@ -351,7 +421,7 @@ final class Phase23eE27Checks {
                 throw new RuntimeException(e);
             }
         });
-        long deadline = System.currentTimeMillis() + 45_000L;
+        long deadline = System.currentTimeMillis() + 60_000L;
         while (System.currentTimeMillis() < deadline) {
             world.getServer().runOnServer(server -> {
                 try {
@@ -387,9 +457,20 @@ final class Phase23eE27Checks {
                 throw new RuntimeException(e);
             }
         })), "E27-09: not connected after Core restart status=" + bridge.status());
-        core.bind(session, origin.getX(), origin.getY(), origin.getZ());
-        int rev = core.getJson("/v1/status").get("revision").getAsInt();
-        core.postScene(session, "e27-09", "minecraft:cyan_concrete", 6, rev, false);
+        // Production reconnect must bind — no harness core.bind().
+        String liveSession = world.getServer().computeOnServer(s -> {
+            try {
+                return (String) field(bridge, "session");
+            } catch (Exception e) {
+                throw new RuntimeException(e);
+            }
+        });
+        check(liveSession != null && !liveSession.isBlank(), "E27-09: session missing after reconnect");
+        JsonObject status = core.getJson("/v1/status");
+        check(status.has("binding") && !status.get("binding").isJsonNull(),
+                "E27-09: Core binding missing after production reconnect");
+        int rev = status.get("revision").getAsInt();
+        core.postScene(liveSession, "e27-09", "minecraft:cyan_concrete", 6, rev, false);
         drainProduction(c, world, bridge, core, 30_000L);
         Map<BlockPos, String> owned = ownedSnapshot(world, bridge);
         cleanup.addAll(owned.keySet());
@@ -405,24 +486,35 @@ final class Phase23eE27Checks {
         check(!ownedBefore.isEmpty(), "E27-10: owned empty before exit");
         world.getServer().runOnServer(server -> {
             try {
+                Path state = (Path) field(bridge, "stateFile");
+                int port = (int) field(bridge, "port");
+                String token = (String) field(bridge, "token");
                 Method forceCp = SyncBridge.class.getDeclaredMethod(
                         "maybeOwnedCheckpoint", boolean.class);
                 forceCp.setAccessible(true);
                 forceCp.invoke(bridge, true);
                 bridge.stop(server);
                 ArchiveDiskGate.clearAllForTest();
-                SyncBridge again = new SyncBridge();
-                Method prepare = SyncBridge.class.getDeclaredMethod(
-                        "prepareWorld", MinecraftServer.class, UUID.class);
-                prepare.setAccessible(true);
-                prepare.invoke(again, server, playerId);
+                // Reload the same temp-dir archive (not world-save prepareWorld — that picks up
+                // unrelated PanelGameTest leftovers and is not this bridge's identity).
+                SyncBridge again = newBridge(
+                        server, server.getOverworld(), origin, state.getParent(),
+                        "e27-reenter", port, token);
+                com.su2mc.OwnedCheckpoint.Loaded loaded =
+                        ((com.su2mc.OwnedCheckpoint) field(again, "ownedCheckpoint")).load();
                 @SuppressWarnings("unchecked")
-                Map<BlockPos, String> ownedAfter = (Map<BlockPos, String>) field(again, "owned");
-                for (BlockPos p : ownedBefore.keySet())
-                    check(ownedAfter.containsKey(p)
-                                    || server.getOverworld().getBlockState(p).isOf(Blocks.STONE)
-                                    || !server.getOverworld().getBlockState(p).isAir(),
-                            "E27-10: footprint lost at " + p);
+                Map<BlockPos, String> ownedMap = (Map<BlockPos, String>) field(again, "owned");
+                ownedMap.clear();
+                if (loaded.source() != null)
+                    ownedMap.putAll(loaded.owned());
+                check(ownedBefore.equals(ownedMap),
+                        "E27-10: owned map mismatch before=" + ownedBefore.size()
+                                + " after=" + ownedMap.size());
+                ServerWorld level = server.getOverworld();
+                for (BlockPos p : ownedBefore.keySet()) {
+                    level.getChunk(p);
+                    check(!level.getBlockState(p).isAir(), "E27-10: world air at owned " + p);
+                }
                 again.stop(server);
             } catch (Exception e) {
                 throw new RuntimeException(e);
@@ -669,21 +761,10 @@ final class Phase23eE27Checks {
         persistenceBlocked.set(bridge, false);
     }
 
-    private static Path homePairingPath() {
-        return Path.of(System.getProperty("user.home"), ".su2mc", "connection.json");
-    }
-
-    private static void installHomePairing(Path pairing, int port, String token) throws Exception {
+    private static void installPairing(Path pairing, int port, String token) throws Exception {
         Files.createDirectories(pairing.getParent());
         Files.writeString(pairing, "{\"port\":" + port + ",\"token\":\"" + token + "\"}\n",
                 StandardCharsets.UTF_8);
-    }
-
-    private static void restoreHomePairing(Path pairing, byte[] backup) {
-        try {
-            if (backup == null) Files.deleteIfExists(pairing);
-            else Files.write(pairing, backup);
-        } catch (Exception ignored) {}
     }
 
     private static void deleteDir(Path dir) {

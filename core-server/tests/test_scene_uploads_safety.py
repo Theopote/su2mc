@@ -234,6 +234,47 @@ class SceneUploadsSafetyTests(unittest.TestCase):
         self._wait_job("complete")
         self.assertEqual(self.engine.scene_job["request_id"], "after-fail")
 
+    def test_complete_replay_rejects_parts_mismatch(self):
+        text = json.dumps(scene_body("parts-bad"))
+        self.upload.part({"session_id": "s", "request_id": "parts-bad", "index": 0, "text": text})
+        self.upload.commit({"session_id": "s", "request_id": "parts-bad", "parts": 1})
+        self._wait_job("complete")
+        deadline = time.monotonic() + 2
+        while self.upload.path.stat().st_size > 0 and time.monotonic() < deadline:
+            time.sleep(0.01)
+        with self.assertRaises(Conflict):
+            self.upload.commit({"session_id": "s", "request_id": "parts-bad", "parts": 99})
+        with self.assertRaises(Conflict):
+            self.upload.commit({"session_id": "s", "request_id": "parts-bad", "parts": "1"})
+        ok = self.upload.commit({"session_id": "s", "request_id": "parts-bad", "parts": 1})
+        self.assertEqual(ok["revision"], self.engine.revision)
+
+    def test_commit_during_compute_after_ttl_returns_status(self):
+        """E27-R07: same-identity commit while computing returns job status, not expired."""
+        text = json.dumps(scene_body("ttl-busy"))
+        self.upload.part({"session_id": "s", "request_id": "ttl-busy", "index": 0, "text": text})
+        hold = threading.Event()
+
+        def slow_scene(*args, **kwargs):
+            hold.wait(timeout=5)
+            return None
+
+        with patch.object(self.engine, "scene", side_effect=slow_scene):
+            self.upload.commit({"session_id": "s", "request_id": "ttl-busy", "parts": 1})
+            deadline = time.monotonic() + 2
+            while not self._scene_computing() and time.monotonic() < deadline:
+                time.sleep(0.01)
+            self.assertTrue(self._scene_computing())
+            self.upload.last_activity = time.monotonic() - (UPLOAD_TTL_SECONDS + 10)
+            status = self.upload.commit({"session_id": "s", "request_id": "ttl-busy", "parts": 1})
+            self.assertEqual(status["scene_job"]["state"], "computing")
+            hold.set()
+            self._wait_job("complete")
+
+    def _scene_computing(self):
+        job = self.engine.scene_job
+        return bool(job and job.get("state") == "computing")
+
 
 if __name__ == "__main__":
     unittest.main()
