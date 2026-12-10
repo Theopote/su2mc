@@ -37,7 +37,13 @@ final class Phase23eE27Checks {
             throws Exception {
         Path repo = CoreHttpHarness.findRepoRoot();
         Path pairingHome = Files.createTempDirectory("su2mc-e27-pairing-");
-        String previousEnv = System.getenv("SU2MC_PAIRING_HOME");
+        // Prefer system property isolation; env SU2MC_PAIRING_HOME wins in SyncBridge if set.
+        String previousProperty = System.getProperty("su2mc.pairing.home");
+        String envPairingHome = System.getenv("SU2MC_PAIRING_HOME");
+        if (envPairingHome != null && !envPairingHome.isBlank()) {
+            throw new IllegalStateException(
+                    "E27 requires SU2MC_PAIRING_HOME unset so su2mc.pairing.home temp isolation applies");
+        }
         System.setProperty("su2mc.pairing.home", pairingHome.toString());
         Path pairingFile = pairingHome.resolve(".su2mc").resolve("connection.json");
         Set<BlockPos> cleanup = new HashSet<>();
@@ -109,9 +115,11 @@ final class Phase23eE27Checks {
             } catch (Exception ignored) {}
             deleteDir(dirH[0]);
             deleteDir(pairingHome);
-            System.clearProperty("su2mc.pairing.home");
-            if (previousEnv != null)
-                System.setProperty("su2mc.pairing.home", previousEnv);
+            // Restore prior system property only — never copy env into the property.
+            if (previousProperty != null)
+                System.setProperty("su2mc.pairing.home", previousProperty);
+            else
+                System.clearProperty("su2mc.pairing.home");
         }
     }
 
@@ -478,6 +486,11 @@ final class Phase23eE27Checks {
                 "E27-09: new scene after restart did not place cyan");
     }
 
+    /**
+     * E27-10 test level: OwnedCheckpoint force-save + manual reload on the same temp archive.
+     * Proves checkpoint read/write fidelity, not the full production prepareWorld() re-enter path
+     * (covered by E25-10 / E30 lifecycle).
+     */
     private static void e27_10ExitReenter(
             TestSingleplayerContext world, SyncBridge bridge, BlockPos origin, UUID playerId,
             Set<BlockPos> cleanup) throws Exception {
@@ -495,8 +508,7 @@ final class Phase23eE27Checks {
                 forceCp.invoke(bridge, true);
                 bridge.stop(server);
                 ArchiveDiskGate.clearAllForTest();
-                // Reload the same temp-dir archive (not world-save prepareWorld — that picks up
-                // unrelated PanelGameTest leftovers and is not this bridge's identity).
+                // Checkpoint-level restore only (not world-save prepareWorld).
                 SyncBridge again = newBridge(
                         server, server.getOverworld(), origin, state.getParent(),
                         "e27-reenter", port, token);
@@ -514,10 +526,10 @@ final class Phase23eE27Checks {
                 for (Map.Entry<BlockPos, String> e : ownedBefore.entrySet()) {
                     BlockPos p = e.getKey();
                     level.getChunk(p);
-                    var state = level.getBlockState(p);
-                    check(!state.isAir(), "E27-10: world air at owned " + p);
+                    var worldState = level.getBlockState(p);
+                    check(!worldState.isAir(), "E27-10: world air at owned " + p);
                     String worldId = net.minecraft.registry.Registries.BLOCK
-                            .getId(state.getBlock()).toString();
+                            .getId(worldState.getBlock()).toString();
                     check(e.getValue().equals(worldId),
                             "E27-10: world material mismatch at " + p
                                     + " owned=" + e.getValue() + " world=" + worldId);
