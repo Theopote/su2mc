@@ -746,6 +746,95 @@ class PayloadUploadTests(unittest.TestCase):
         self.assertEqual(len(self.engine.acknowledged), 50)
         self.assertIn("pending", status)
 
+    def test_ed00a_bind_staging_not_superseded_by_session_mismatch(self):
+        """ED-00A: in-flight bind session B stays valid while engine still bound to A."""
+        self.engine.bind({
+            "session_id": "session-a",
+            "world_id": "w",
+            "dimension": "minecraft:overworld",
+            "anchor": [0, 80, 0],
+            "owned": owned_entries(1),
+        })
+        text = json.dumps(owned_entries(2), separators=(",", ":"))
+        self.payloads.part({
+            "session_id": "session-b", "request_id": "bind-b", "kind": "bind",
+            "index": 0, "text": text[:6],
+        })
+        self.assertFalse(self.payloads._staging_superseded())
+        with self.assertRaises(Conflict) as busy:
+            self.payloads.part({
+                "session_id": "session-c", "request_id": "intruder", "kind": "bind",
+                "index": 0, "text": text,
+            })
+        self.assertEqual(busy.exception.code, "PAYLOAD_UPLOAD_BUSY")
+        self.assertEqual(self.payloads.identity, ("session-b", "bind-b", "bind"))
+
+    def test_ed00a_bind_generation_bump_clears_stale_bind_staging(self):
+        """ED-00A: real bind_generation advance may clear prior bind staging on part(0)."""
+        self.engine.bind({
+            "session_id": "session-a",
+            "world_id": "w",
+            "dimension": "minecraft:overworld",
+            "anchor": [0, 80, 0],
+            "owned": [],
+        })
+        text = json.dumps(owned_entries(2), separators=(",", ":"))
+        self.payloads.part({
+            "session_id": "session-b", "request_id": "stale", "kind": "bind",
+            "index": 0, "text": text[:5],
+        })
+        gen = self.payloads.staging_bind_generation
+        self.engine.bind({
+            "session_id": "session-c",
+            "world_id": "w",
+            "dimension": "minecraft:overworld",
+            "anchor": [0, 80, 0],
+            "owned": owned_entries(1),
+        })
+        self.assertNotEqual(gen, self.engine.bind_generation)
+        self.assertTrue(self.payloads._staging_superseded())
+        self.payloads.part({
+            "session_id": "session-c", "request_id": "fresh", "kind": "bind",
+            "index": 0, "text": text,
+        })
+        self.assertEqual(self.payloads.identity, ("session-c", "fresh", "bind"))
+
+    def test_ed00b_commit_superseded_after_generation_bump(self):
+        """ED-00B: commit after foreign bind returns PAYLOAD_SUPERSEDED (not incomplete)."""
+        text = json.dumps(owned_entries(2), separators=(",", ":"))
+        self.payloads.part({
+            "session_id": "old", "request_id": "stale", "kind": "bind", "index": 0, "text": text,
+        })
+        self.engine.bind({
+            "session_id": "newer",
+            "world_id": "w",
+            "dimension": "minecraft:overworld",
+            "anchor": [0, 80, 0],
+            "owned": owned_entries(1),
+        })
+        with self.assertRaises(Conflict) as raised:
+            self.payloads.commit_bind({
+                "session_id": "old",
+                "request_id": "stale",
+                "parts": 1,
+                "world_id": "w",
+                "dimension": "minecraft:overworld",
+                "anchor": [0, 80, 0],
+            })
+        self.assertEqual(raised.exception.code, "PAYLOAD_SUPERSEDED")
+
+    def test_ed00d_payload_too_large_conflict_code(self):
+        """ED-00D: cumulative byte / part caps raise Conflict with PAYLOAD_TOO_LARGE."""
+        self.payloads.part({
+            "session_id": "s1", "request_id": "big", "kind": "bind", "index": 0, "text": "x",
+        })
+        huge = "y" * (64 * 1024 * 1024)
+        with self.assertRaises(Conflict) as raised:
+            self.payloads.part({
+                "session_id": "s1", "request_id": "big", "kind": "bind", "index": 1, "text": huge,
+            })
+        self.assertEqual(raised.exception.code, "PAYLOAD_TOO_LARGE")
+
 
 if __name__ == "__main__":
     unittest.main()

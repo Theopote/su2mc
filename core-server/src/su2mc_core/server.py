@@ -60,7 +60,11 @@ def handler_factory(engine, token):
                         raise ValueError("Chunked requests are not supported")
                     size = int(self.headers.get("Content-Length", "0"))
                     if not 0 < size <= MAX_BODY:
-                        self.reply(413, {"error": "Request exceeds 8 MiB or is empty"})
+                        # ED-00D: same terminal code MC already stops on for payload capacity.
+                        self.reply(413, {
+                            "error": "Request exceeds 8 MiB or is empty",
+                            "code": "PAYLOAD_TOO_LARGE",
+                        })
                         return
                     data = json.loads(self.rfile.read(size))
                     routes = {

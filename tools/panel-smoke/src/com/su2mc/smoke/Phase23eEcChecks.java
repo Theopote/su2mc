@@ -55,6 +55,9 @@ final class Phase23eEcChecks {
             e01ThinBind(bridge, server);
             e24ExitDuringRecovery(bridge, server, level, origin, cleanup, dirA, playerId);
             ecR05WorkerTimeoutReenter(server, level, origin, dirA, dirB);
+            bridge = newBridge(server, level, origin, dirA, "ed00-session", "ed00-world", true);
+            e01ThinBind(bridge, server);
+            ed00bPayloadSupersededClearsUpload(bridge);
         } finally {
             try {
                 if (bridge != null) bridge.stop(server);
@@ -405,6 +408,39 @@ final class Phase23eEcChecks {
                 "E24: double worker / blocked gate on re-enter");
         again.stop(server);
         check(ArchiveDiskGate.holderForTest(state) == null, "E24: gate leak after final stop");
+    }
+
+    /**
+     * ED-00B: SUPERSEDED recovery clears upload context and arms reconnect —
+     * must not leave the same request_id scheduled for part-0 retry.
+     */
+    private static void ed00bPayloadSupersededClearsUpload(SyncBridge bridge) throws Exception {
+        Field parts = SyncBridge.class.getDeclaredField("payloadParts");
+        parts.setAccessible(true);
+        Field rid = SyncBridge.class.getDeclaredField("payloadRequestId");
+        rid.setAccessible(true);
+        Field kind = SyncBridge.class.getDeclaredField("payloadKind");
+        kind.setAccessible(true);
+        Field commit = SyncBridge.class.getDeclaredField("payloadCommit");
+        commit.setAccessible(true);
+        Field connected = SyncBridge.class.getDeclaredField("connected");
+        connected.setAccessible(true);
+        Field automatic = SyncBridge.class.getDeclaredField("automaticConnect");
+        automatic.setAccessible(true);
+        String oldRid = "ed00b-req";
+        parts.set(bridge, java.util.List.of("[]"));
+        rid.set(bridge, oldRid);
+        kind.set(bridge, "bind");
+        commit.set(bridge, new JsonObject());
+        connected.setBoolean(bridge, true);
+        Method recover = SyncBridge.class.getDeclaredMethod("recoverPayloadSuperseded", String.class);
+        recover.setAccessible(true);
+        recover.invoke(bridge, "HTTP 409: {\"error\":\"superseded\",\"code\":\"PAYLOAD_SUPERSEDED\"}");
+        check(rid.get(bridge) == null, "ED-00B: payloadRequestId retained after SUPERSEDED");
+        check(parts.get(bridge) == null, "ED-00B: payloadParts retained after SUPERSEDED");
+        check(kind.get(bridge) == null, "ED-00B: payloadKind retained after SUPERSEDED");
+        check(!(boolean) connected.get(bridge), "ED-00B: still connected after SUPERSEDED");
+        check((boolean) automatic.get(bridge), "ED-00B: automaticConnect false after SUPERSEDED");
     }
 
     /**

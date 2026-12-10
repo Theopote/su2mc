@@ -246,16 +246,24 @@ class PayloadUploads:
         return entry["result"]
 
     def _staging_superseded(self) -> bool:
-        """EC-R11: bind generation advance or binding session change abandons old staging."""
+        """ED-00A: generation bump supersedes both kinds; session mismatch only for undo.
+
+        Bind staging may intentionally use a session that is not yet the engine binding
+        (segmented rebind). Undo staging must match the currently bound session.
+        """
         if self.identity is None:
             return False
-        if self.staging_bind_generation is not None and self.staging_bind_generation != self.engine.bind_generation:
+        generation_changed = (
+            self.staging_bind_generation is not None
+            and self.staging_bind_generation != self.engine.bind_generation
+        )
+        if generation_changed:
             return True
+        session_id, _, kind = self.identity
+        if kind == "bind":
+            return False
         binding = self.engine.binding
-        staging_session = self.identity[0]
-        if binding is None:
-            return self.identity[2] == "undo"
-        return binding.get("session_id") != staging_session
+        return binding is None or binding.get("session_id") != session_id
 
     def cancel(self, data):
         """Identity-constrained cancel — never clobber a foreign in-flight upload."""
@@ -322,9 +330,15 @@ class PayloadUploads:
             elif index == len(self.hashes):
                 encoded = text.encode("utf-8")
                 if self.total_bytes + len(encoded) > MAX_PAYLOAD_BYTES:
-                    raise ValueError(f"Payload upload exceeds {MAX_PAYLOAD_BYTES // 1024 // 1024} MiB")
+                    raise Conflict(
+                        f"Payload upload exceeds {MAX_PAYLOAD_BYTES // 1024 // 1024} MiB",
+                        code=PAYLOAD_TOO_LARGE,
+                    )
                 if len(self.hashes) >= MAX_PAYLOAD_PARTS:
-                    raise ValueError(f"Payload upload exceeds {MAX_PAYLOAD_PARTS} parts")
+                    raise Conflict(
+                        f"Payload upload exceeds {MAX_PAYLOAD_PARTS} parts",
+                        code=PAYLOAD_TOO_LARGE,
+                    )
                 self._append_encoded(encoded)
                 self.hashes.append(fingerprint)
                 self.total_bytes += len(encoded)

@@ -1,3 +1,9 @@
+## 最新状态（2026-12-10 · Phase 2.3e Wave E-D Entry · 0.10.28）
+
+- ED-00：Bind/Undo supersede 分判、SUPERSEDED 重连恢复、Cancel 连接快照 + StagingCorrupt 确认取消、容量超限 `PAYLOAD_TOO_LARGE` 贯通。
+- 报告：`docs/phase23e-ed-entry-acceptance.md`。E-C 底层专项结束；E25–E30 为后续综合验收 backlog。
+- 架构冻结不变。
+
 ## 最新状态（2026-12-10 · Phase 2.3e Wave E-C Final · 0.10.27）
 
 - EC-R10–R15：MC `cancelActivePayload`、bind/undo 陈旧 staging 统一 supersede、机器可读 Conflict.code + StagingCorrupt 取消后重传、确定性 Worker hold + 真实 `stop()`、staging 文件优先清理、PREPARED drain 全量退出断言 / mid-write 故障注入。

@@ -1647,6 +1647,14 @@ public final class SyncBridge {
     private String payloadRequestId, payloadKind;
     private JsonObject payloadCommit;
     private JsonObject payloadUndoNotice; // original notice while segmented undo is in flight
+    /**
+     * ED-00C: immutable connection identity for cancel — captured when upload starts,
+     * never uses post-reconnect token/port.
+     */
+    private PayloadCancelIdentity payloadCancelIdentity;
+
+    private record PayloadCancelIdentity(
+            String session, String requestId, String kind, String token, int port, int generation) {}
     /** Terminal: oversized undo/bind must not reserialize every tick. */
     private boolean payloadOversized;
     /** Terminal: permanent protocol/HTTP reject — keep notice, stop auto-send. */
@@ -2070,12 +2078,14 @@ public final class SyncBridge {
             pairingFile=findPairingFile();
             if (pairingFile==null) throw new IOException("未找到配对文件，请在 SketchUp 点击启动并连接；预期路径："+pairingPathHint());
             JsonObject pairing = JsonParser.parseString(Files.readString(pairingFile)).getAsJsonObject();
-            token = pairing.get("token").getAsString();
-            port = pairing.get("port").getAsInt();
-            if (port < 1 || port > 65535 || token.length() < 16) throw new IOException("配对配置无效");
-            SU2MC.LOGGER.info("Connecting SU2MC core using {} on 127.0.0.1:{}",pairingFile,port);
-            // Cancel Core staging under the previous session before rotating identity.
+            String newToken = pairing.get("token").getAsString();
+            int newPort = pairing.get("port").getAsInt();
+            if (newPort < 1 || newPort > 65535 || newToken.length() < 16) throw new IOException("配对配置无效");
+            // ED-00C: cancel with OLD connection snapshot before publishing new pairing.
             cancelActivePayload("reconnect");
+            token = newToken;
+            port = newPort;
+            SU2MC.LOGGER.info("Connecting SU2MC core using {} on 127.0.0.1:{}",pairingFile,port);
             session = UUID.randomUUID().toString();
             generation++;
             invalidateActivePersistence();
@@ -2228,6 +2238,7 @@ public final class SyncBridge {
         payloadParts = splitPayloadText(assembledJson);
         payloadPartIndex = 0;
         payloadCommit = commitMeta;
+        capturePayloadCancelIdentity();
         status = kind.equals("bind") ? "正在分段上传所有权…" : "正在分段提交撤销…";
         sendNextPayloadPart();
     }
@@ -2252,33 +2263,105 @@ public final class SyncBridge {
         payloadKind = null;
         payloadRequestId = null;
         payloadPartIndex = 0;
+        payloadCancelIdentity = null;
+    }
+
+    private void capturePayloadCancelIdentity() {
+        if (session == null || payloadRequestId == null || payloadKind == null
+                || token == null || port < 1) {
+            payloadCancelIdentity = null;
+            return;
+        }
+        payloadCancelIdentity = new PayloadCancelIdentity(
+                session, payloadRequestId, payloadKind, token, port, generation);
     }
 
     /**
-     * EC-R10: abandon in-flight segmented upload — notify Core with the identity
-     * captured before local clear. Success-path clears must call {@link #clearPayloadContext}
+     * EC-R10 / ED-00C: abandon in-flight segmented upload using the immutable
+     * connection snapshot. Success-path clears must call {@link #clearPayloadContext}
      * only (no cancel). Late cancel HTTP callbacks must not mutate bridge state.
      */
     private void cancelActivePayload(String reason) {
-        String sid = session;
-        String rid = payloadRequestId;
-        String kind = payloadKind;
+        PayloadCancelIdentity snap = payloadCancelIdentity;
+        if (snap == null && payloadRequestId != null && payloadKind != null
+                && session != null && token != null && port >= 1) {
+            snap = new PayloadCancelIdentity(
+                    session, payloadRequestId, payloadKind, token, port, generation);
+        }
         clearPayloadContext();
-        if (sid == null || rid == null || kind == null || token == null || port < 1) return;
-        JsonObject body = new JsonObject();
-        body.addProperty("session_id", sid);
-        body.addProperty("request_id", rid);
-        body.addProperty("kind", kind);
-        String requestToken = token;
-        int requestPort = port;
-        CompletableFuture.runAsync(() -> {
+        if (snap == null) return;
+        PayloadCancelIdentity cancelSnap = snap;
+        CompletableFuture.runAsync(() -> postCancelHttp(reason, cancelSnap), io);
+    }
+
+    /**
+     * ED-00C / P2-01: await cancel success (or staging already gone) before remint.
+     * @return true when Core cleared staging or reported no matching upload
+     */
+    private boolean cancelActivePayloadConfirmed(String reason) {
+        PayloadCancelIdentity snap = payloadCancelIdentity;
+        if (snap == null && payloadRequestId != null && payloadKind != null
+                && session != null && token != null && port >= 1) {
+            snap = new PayloadCancelIdentity(
+                    session, payloadRequestId, payloadKind, token, port, generation);
+        }
+        clearPayloadContext();
+        if (snap == null) return true;
+        PayloadCancelIdentity cancelSnap = snap;
+        try {
+            return CompletableFuture.supplyAsync(
+                    () -> confirmCancelHttp(reason, cancelSnap), io).get(35, TimeUnit.SECONDS);
+        } catch (Exception e) {
+            SU2MC.LOGGER.warn("SU2MC payload cancel confirm ({}) failed: {}", reason, concise(e));
+            return false;
+        }
+    }
+
+    private void postCancelHttp(String reason, PayloadCancelIdentity snap) {
+        try {
+            sendCancelHttp(snap);
+        } catch (Exception e) {
+            SU2MC.LOGGER.warn("SU2MC payload cancel ({}) failed: {}", reason, concise(e));
+        }
+    }
+
+    private boolean confirmCancelHttp(String reason, PayloadCancelIdentity snap) {
+        Exception last = null;
+        for (int attempt = 0; attempt < 3; attempt++) {
             try {
-                sendHttp(URI.create("http://127.0.0.1:" + requestPort + "/v1/payload/cancel"),
-                        requestToken, body, 10, true);
+                sendCancelHttp(snap);
+                return true;
             } catch (Exception e) {
-                SU2MC.LOGGER.warn("SU2MC payload cancel ({}) failed: {}", reason, concise(e));
+                last = e;
+                String detail = concise(e);
+                String code = payloadErrorCode(detail);
+                String lower = detail.toLowerCase(Locale.ROOT);
+                if ("PAYLOAD_EXPIRED".equals(code)
+                        || (detail.startsWith("HTTP 409") && (lower.contains("no matching")
+                        || lower.contains("expired")
+                        || lower.contains("segment zero")))) {
+                    return true;
+                }
+                try {
+                    Thread.sleep(200L * (attempt + 1));
+                } catch (InterruptedException ie) {
+                    Thread.currentThread().interrupt();
+                    break;
+                }
             }
-        }, io);
+        }
+        if (last != null)
+            SU2MC.LOGGER.warn("SU2MC payload cancel confirm ({}) exhausted: {}", reason, concise(last));
+        return false;
+    }
+
+    private void sendCancelHttp(PayloadCancelIdentity snap) throws Exception {
+        JsonObject body = new JsonObject();
+        body.addProperty("session_id", snap.session());
+        body.addProperty("request_id", snap.requestId());
+        body.addProperty("kind", snap.kind());
+        sendHttp(URI.create("http://127.0.0.1:" + snap.port() + "/v1/payload/cancel"),
+                snap.token(), body, 10, true);
     }
 
     /** Parse optional Conflict {@code code} from {@code HTTP NNN: {...}} detail bodies. */
@@ -2328,6 +2411,17 @@ public final class SyncBridge {
         reachable = true;
         nextPoll = 0;
         SU2MC.LOGGER.warn("SU2MC payload session mismatch: {}", detail);
+    }
+
+    /** ED-00B: abandon upload; next reconnect mints a new request_id (no same-identity loop). */
+    private void recoverPayloadSuperseded(String detail) {
+        cancelActivePayload("superseded");
+        connected = false;
+        automaticConnect = true;
+        nextConnect = 0;
+        status = "分段上传已被新绑定取代，正在重新连接并重建上传: " + detail;
+        reachable = true;
+        SU2MC.LOGGER.warn("SU2MC payload superseded: {}", detail);
     }
 
     private void sendNextPayloadPart() {
@@ -6109,19 +6203,37 @@ public final class SyncBridge {
                         status = "配对失效，正在重新连接…";
                         return;
                     }
-                    // EC-R12: staging corrupt — cancel old identity, mint new request, restart at 0.
+                    // EC-R12 / ED-00C: staging corrupt — confirm cancel, then remint request.
                     if ("PAYLOAD_STAGING_CORRUPT".equals(code)
                             || (detail.startsWith("HTTP 409") && lowerPayload.contains("staging corrupt"))) {
                         JsonObject keepCommit = payloadCommit;
                         java.util.List<String> keepParts = payloadParts;
                         String keepKind = payloadKind;
-                        cancelActivePayload("staging-corrupt");
+                        String keepRid = payloadRequestId;
+                        PayloadCancelIdentity keepSnap = payloadCancelIdentity;
+                        boolean cancelled = cancelActivePayloadConfirmed("staging-corrupt");
+                        if (!cancelled) {
+                            // Restore same identity for cancel retry — do not remint yet.
+                            if (keepCommit != null && keepParts != null && keepKind != null) {
+                                payloadCommit = keepCommit;
+                                payloadParts = keepParts;
+                                payloadKind = keepKind;
+                                payloadRequestId = keepRid;
+                                payloadPartIndex = 0;
+                                payloadCancelIdentity = keepSnap;
+                            }
+                            status = "分段暂存损坏，取消未确认，已暂停自动重传: " + detail;
+                            reachable = true;
+                            nextPoll = System.currentTimeMillis() + 5000;
+                            return;
+                        }
                         if (keepCommit != null && keepParts != null && keepKind != null) {
                             payloadCommit = keepCommit;
                             payloadParts = keepParts;
                             payloadKind = keepKind;
                             payloadRequestId = UUID.randomUUID().toString();
                             payloadPartIndex = 0;
+                            capturePayloadCancelIdentity();
                             status = "分段暂存损坏，已取消并重新上传…";
                             reachable = true;
                             nextPoll = System.currentTimeMillis() + 500;
@@ -6152,13 +6264,17 @@ public final class SyncBridge {
                         payloadSessionMismatch(detail);
                         return;
                     }
+                    // ED-00B: SUPERSEDED is session/generation death — reconnect with new identity.
+                    if ("PAYLOAD_SUPERSEDED".equals(code)
+                            || (detail.startsWith("HTTP 409") && lowerPayload.contains("superseded"))) {
+                        recoverPayloadSuperseded(detail);
+                        return;
+                    }
                     if ("PAYLOAD_EXPIRED".equals(code) || "PAYLOAD_INCOMPLETE".equals(code)
-                            || "PAYLOAD_SUPERSEDED".equals(code)
                             || (detail.startsWith("HTTP 409") && (lowerPayload.contains("segment zero")
                             || lowerPayload.contains("expired")
-                            || lowerPayload.contains("incomplete")
-                            || lowerPayload.contains("superseded")))) {
-                        // Staging gone / superseded — restart from part 0; same request_id for receipts.
+                            || lowerPayload.contains("incomplete")))) {
+                        // Staging gone — restart from part 0; same request_id for receipts.
                         payloadPartIndex = 0;
                         status = "分段暂存已过期，正在从头重传…";
                         reachable = true;
