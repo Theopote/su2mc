@@ -11,7 +11,9 @@ from pathlib import Path
 from unittest.mock import patch
 
 from su2mc_core.engine import Conflict, Engine, IDENTITY
-from su2mc_core.uploads import SceneUploads, UPLOAD_TTL_SECONDS, SCENE_STAGING_CORRUPT, SCENE_WRITE_FAILED
+from su2mc_core.uploads import (
+    SceneUploads, UPLOAD_TTL_SECONDS, SCENE_STAGING_CORRUPT, SCENE_WRITE_FAILED, SCENE_BUSY,
+)
 
 
 def cube():
@@ -142,7 +144,7 @@ class SceneUploadsSafetyTests(unittest.TestCase):
                     "index": 0,
                     "text": text,
                 })
-            self.assertIn("computing", str(raised.exception).lower())
+            self.assertEqual(raised.exception.code, SCENE_BUSY)
             self.assertEqual(self.upload.path.stat().st_size, size_before)
             release.set()
             deadline = time.monotonic() + 5
@@ -150,6 +152,87 @@ class SceneUploadsSafetyTests(unittest.TestCase):
                 if time.monotonic() > deadline:
                     self.fail("compute did not finish")
                 time.sleep(0.01)
+
+    def _wait_job(self, want="complete"):
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline:
+            job = self.engine.scene_job
+            if job and job.get("state") == want:
+                return
+            time.sleep(0.01)
+        self.fail(f"scene_job did not reach {want}: {self.engine.scene_job}")
+
+    def test_ttl_after_complete_allows_new_identity(self):
+        text_a = json.dumps(scene_body("a"))
+        self.upload.part({"session_id": "s", "request_id": "a", "index": 0, "text": text_a})
+        self.upload.commit({"session_id": "s", "request_id": "a", "parts": 1})
+        self._wait_job("complete")
+        self.assertTrue(self.upload.started)
+        rev_after_a = self.engine.revision
+        self.upload.last_activity = time.monotonic() - (UPLOAD_TTL_SECONDS + 10)
+        text_b = json.dumps({**scene_body("b"), "base_revision": rev_after_a})
+        self.upload.part({"session_id": "s", "request_id": "b", "index": 0, "text": text_b})
+        self.upload.commit({"session_id": "s", "request_id": "b", "parts": 1})
+        self._wait_job("complete")
+        self.assertGreater(self.engine.revision, rev_after_a)
+        self.assertGreaterEqual(len(self.engine.desired), 1)
+
+    def test_ttl_wipe_fail_retains_identity(self):
+        text = json.dumps(scene_body("wipe"))
+        self.upload.part({"session_id": "s", "request_id": "wipe", "index": 0, "text": text})
+        identity = self.upload.identity
+        hashes = list(self.upload.hashes)
+
+        def boom():
+            raise Conflict(
+                "Scene staging file clear failed; cancel required before retry",
+                code=SCENE_STAGING_CORRUPT,
+            )
+
+        self.upload._wipe_receiving = boom  # type: ignore[method-assign]
+        self.upload.last_activity = time.monotonic() - (UPLOAD_TTL_SECONDS + 10)
+        with self.assertRaises(Conflict) as raised:
+            self.upload.part({
+                "session_id": "s", "request_id": "other", "index": 0, "text": text,
+            })
+        self.assertEqual(raised.exception.code, SCENE_STAGING_CORRUPT)
+        self.assertEqual(self.upload.identity, identity)
+        self.assertEqual(self.upload.hashes, hashes)
+
+    def test_commit_replay_after_complete_wiped_file(self):
+        text = json.dumps(scene_body("replay"))
+        self.upload.part({"session_id": "s", "request_id": "replay", "index": 0, "text": text})
+        self.upload.commit({"session_id": "s", "request_id": "replay", "parts": 1})
+        self._wait_job("complete")
+        # Wipe runs after scene_job flips to complete — wait for empty staging.
+        deadline = time.monotonic() + 2
+        while self.upload.path.stat().st_size > 0 and time.monotonic() < deadline:
+            time.sleep(0.01)
+        self.assertEqual(self.upload.path.stat().st_size, 0)
+        rev = self.engine.revision
+        self.upload.staging_corrupt = True
+        self.upload._staging.corrupt = True
+        again = self.upload.commit({"session_id": "s", "request_id": "replay", "parts": 1})
+        self.assertEqual(again["revision"], rev)
+        self.assertEqual(self.engine.scene_job["state"], "complete")
+
+    def test_failed_compute_then_ttl_new_upload(self):
+        text = json.dumps(scene_body("fail"))
+        self.upload.part({"session_id": "s", "request_id": "fail", "index": 0, "text": text})
+
+        def boom(*args, **kwargs):
+            raise ValueError("injected voxelize failure")
+
+        with patch.object(self.engine, "scene", side_effect=boom):
+            self.upload.commit({"session_id": "s", "request_id": "fail", "parts": 1})
+            self._wait_job("failed")
+        self.assertTrue(self.upload.started)
+        self.upload.last_activity = time.monotonic() - (UPLOAD_TTL_SECONDS + 10)
+        text_b = json.dumps(scene_body("after-fail"))
+        self.upload.part({"session_id": "s", "request_id": "after-fail", "index": 0, "text": text_b})
+        self.upload.commit({"session_id": "s", "request_id": "after-fail", "parts": 1})
+        self._wait_job("complete")
+        self.assertEqual(self.engine.scene_job["request_id"], "after-fail")
 
 
 if __name__ == "__main__":

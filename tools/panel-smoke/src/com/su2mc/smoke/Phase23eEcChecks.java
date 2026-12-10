@@ -142,11 +142,18 @@ final class Phase23eEcChecks {
             busy.set(bridge, false);
             undoTick.invoke(bridge);
             bridge.drainPersistenceForTest(server);
-            Object future = field(bridge, "importChunkFuture");
-            if (future instanceof java.util.concurrent.CompletableFuture<?> cf && !cf.isDone()) {
-                Object ticket = field(bridge, "importChunk");
-                if (ticket instanceof net.minecraft.util.math.ChunkPos chunk)
-                    level.getChunk(chunk.x, chunk.z);
+            Object ticket = field(bridge, "importChunk");
+            if (ticket instanceof net.minecraft.util.math.ChunkPos chunk) {
+                // Force-load even when the ticket future already completed — Fast Drain
+                // can leave isChunkLoaded false after ticket churn.
+                level.getChunk(chunk.x, chunk.z);
+            }
+            @SuppressWarnings("unchecked")
+            List<Map.Entry<BlockPos, String>> active =
+                    (List<Map.Entry<BlockPos, String>>) field(bridge, "undoActiveGroup");
+            if (active != null) {
+                for (Map.Entry<BlockPos, String> e : active)
+                    level.getChunk(e.getKey());
             }
             boolean running = (boolean) undoRunning.get(bridge) || (boolean) undoRequested.get(bridge);
             String phase = String.valueOf(execPhase.get(bridge));

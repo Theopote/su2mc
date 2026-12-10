@@ -1,3 +1,13 @@
+## 最新状态（2026-12-10 · Phase 2.3e E27 Closeout · 0.10.32）
+
+- E27-R01/R02：Scene TTL 不再把 `started` 当计算中；wipe 先于内存；COMPLETE commit 回执。
+- E27-R03：SketchUp `body['code']`（`SCENE_WRITE_FAILED` / `CORRUPT` / `BUSY`）。
+- E27-R04/R05：E27 跨 Real Tick + 生产 `tickBody`（禁止 acceptBatch 驱动）；断言收紧。
+- E28 清单扩充，全部 **NOT RUN**。报告：`docs/phase23e-e27-closeout-acceptance.md`。
+- 标签：Component / Real HTTP / **Production Tick** / SketchUp NOT RUN / Stress opt-in。
+- 本机核验：Core **254 OK (skip 3)**；`runPanelGameTest` **BUILD SUCCESSFUL**；结果 JSON 含 `phase23e E27 real Core HTTP` / `phase23e E27 production tick closeout`。
+- 架构冻结不变。
+
 ## 最新状态（2026-12-10 · Phase 2.3e Wave E-D / E27 · 0.10.31）
 
 - ED-R06：自动 remint 预算耗尽后 Connect **手动**恢复（重置 `payloadRecoveryCycles`，保留 upload / undoNotice）。

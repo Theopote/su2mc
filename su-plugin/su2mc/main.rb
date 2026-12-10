@@ -12,7 +12,7 @@ require_relative 'sync_job'
 module SU2MC
   METERS = 0.0254
   IDENTITY = Geom::Transformation.new
-  VERSION = '0.10.31'
+  VERSION = '0.10.32'
 
   class Changes < Sketchup::ModelObserver
     def onTransactionCommit(_model); SU2MC.changed; end
@@ -399,30 +399,53 @@ module SU2MC
           if response.status_code == 200
             callback.call(body)
           else
+            code = body['code'].to_s
+            detail = body['error'].to_s
+            labeled = code.empty? ? detail : "#{detail} (#{code})"
             if failure
-              failure.call("HTTP #{response.status_code}: #{body['error']}")
+              failure.call("HTTP #{response.status_code}: #{labeled}")
               next
             end
             if [401, 403, 500].include?(response.status_code)
               @core_ready = false
               @minecraft_online = false
             end
-            if response.status_code == 409 && !body['error'].to_s.start_with?('Scene computing; retry')
-              @session = nil; @pending = nil
+            # E27-R03: structured scene codes — never blanket-clear pending on every 409.
+            scene_busy = code == 'SCENE_BUSY' || detail.start_with?('Scene computing; retry')
+            if response.status_code == 409 && code == 'SCENE_WRITE_FAILED'
+              @dirty = true
+              @retry_at = Time.now + 2
+              # Keep @session / @pending / @upload_index for same-segment retry.
+            elsif response.status_code == 409 && code == 'SCENE_STAGING_CORRUPT'
+              @upload_index = 0
+              @dirty = true
+              @retry_at = Time.now + 2
+              # Keep @session and @pending; resend from segment zero.
+            elsif response.status_code == 409 && scene_busy
+              @dirty = true
+              @retry_at = Time.now + 2
+            elsif response.status_code == 409
+              @session = nil
+              @pending = nil
             elsif [400, 413].include?(response.status_code)
-              @pending = nil; @dirty = true
+              @pending = nil
+              @dirty = true
             end
-            if response.status_code == 403 && body['error'].to_s.include?('Browser requests')
+            if response.status_code == 403 && detail.include?('Browser requests')
               @session = nil; @pending = nil; @core_ready = false
               @dirty = true
               @retry_at = Time.now + 5
               report('检测到旧核心服务，正在切换到新版…')
               UI.start_timer(0.1, false) { start_service }
             else
-              @dirty = true; @retry_at = Time.now + 5
+              scene_retry = response.status_code == 409 && (
+                scene_busy || code == 'SCENE_WRITE_FAILED' || code == 'SCENE_STAGING_CORRUPT'
+              )
+              @dirty = true
+              @retry_at = Time.now + (scene_retry ? 2 : 5)
               fatal = [400, 413].include?(response.status_code)
               @auto = false if fatal
-              report("服务拒绝: #{body['error'] || response.status_code}。#{fatal ? '请修正模型或设置后重新开启自动同步。' : '自动同步保留，稍后重试。'}")
+              report("服务拒绝: #{labeled.empty? ? response.status_code : labeled}。#{fatal ? '请修正模型或设置后重新开启自动同步。' : '自动同步保留，稍后重试。'}")
             end
           end
         rescue StandardError => e
@@ -431,6 +454,7 @@ module SU2MC
             failure.call(e.message)
             next
           end
+          # Timeout / transport: keep valid request identity (@pending).
           @dirty = true; @retry_at = Time.now + 5
           report("连接中断: #{e.message}。点击立即同步可重试同一请求。")
         ensure
