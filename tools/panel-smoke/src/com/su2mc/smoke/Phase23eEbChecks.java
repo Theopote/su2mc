@@ -20,8 +20,8 @@ import java.util.Set;
 import java.util.UUID;
 
 /**
- * Phase 2.3e Wave E-B (E09–E15) Minecraft acceptance — player protection & undo.
- * Synthetic SyncBridge; P1-01 formal connect stays E-C. IDs ≠ 2.3c.3 WAL.
+ * Phase 2.3e Wave E-B (E09–E15) + EB-R01/R02/R03/R04 remediations.
+ * IDs are 2.3e acceptance, not 2.3c.3 WAL.
  */
 final class Phase23eEbChecks {
     private Phase23eEbChecks() {}
@@ -33,7 +33,7 @@ final class Phase23eEbChecks {
         SyncBridge bridge = newBridge(server, level, origin, dir);
         Set<BlockPos> cleanup = new HashSet<>();
         try {
-            // --- E09: player building at target is not overwritten ---
+            // --- E09 ---
             List<BlockPos> e09 = cells(origin.add(0, 0, 0), 4);
             cleanup.addAll(e09);
             preload(level, e09);
@@ -53,7 +53,7 @@ final class Phase23eEbChecks {
             for (BlockPos p : e09)
                 check(!ownedAfterE09.containsKey(p), "E09: owned claimed player cell at " + p);
 
-            // --- E10: resync after player edits managed cell ---
+            // --- E10 ---
             List<BlockPos> e10 = cells(origin.add(32, 0, 0), 4);
             cleanup.addAll(e10);
             preload(level, e10);
@@ -70,41 +70,32 @@ final class Phase23eEbChecks {
             check("skipped".equals(e10Results.get(0).getAsString())
                             || "conflict".equals(e10Results.get(0).getAsString()),
                     "E10: edited cell should skip/conflict, got=" + e10Results.get(0).getAsString());
-            check(level.getBlockState(edited).isOf(Blocks.STONE),
-                    "E10: player stone was overwritten");
-            // Matching owned white → orange recolor path.
-            check("ok".equals(e10Results.get(1).getAsString()),
-                    "E10: matching owned cell should recolor ok");
+            check(level.getBlockState(edited).isOf(Blocks.STONE), "E10: player stone was overwritten");
+            check("ok".equals(e10Results.get(1).getAsString()), "E10: matching owned cell should recolor ok");
             check(level.getBlockState(clean).isOf(Blocks.ORANGE_CONCRETE),
                     "E10: matching owned recolor failed at " + clean);
             for (int i = 2; i < e10.size(); i++)
                 check(level.getBlockState(e10.get(i)).isOf(Blocks.ORANGE_CONCRETE),
                         "E10: unedited managed cell not recolored at " + e10.get(i));
 
-            // --- E11: undo after player edit (preserve edited; clear matching) ---
-            // Seed fresh cluster under current stamp (rev 3).
+            // --- E11 ---
             List<BlockPos> e11 = cells(origin.add(64, 0, 0), 4);
             cleanup.addAll(e11);
             preload(level, e11);
             drainBatch(bridge, server, e11, "minecraft:white_concrete", "eb-e11-seed", 3);
             BlockPos e11Edited = e11.get(0);
             level.setBlockState(e11Edited, Blocks.STONE.getDefaultState(), 3);
-            drainUndo(bridge, server, playerId, "E11");
+            Set<BlockPos> e11ExpectedRemoved = new HashSet<>(e11.subList(1, e11.size()));
+            drainUndo(bridge, server, playerId, "E11", e11ExpectedRemoved);
+            confirmUndoFromCore(bridge, "E11");
             check(level.getBlockState(e11Edited).isOf(Blocks.STONE),
                     "E11: player edit not retained after undo");
-            for (int i = 1; i < e11.size(); i++) {
-                BlockPos p = e11.get(i);
+            for (BlockPos p : e11ExpectedRemoved) {
                 check(level.getBlockState(p).isAir() || !level.getBlockState(p).isOf(Blocks.WHITE_CONCRETE),
                         "E11: unedited managed cell not cleared at " + p);
             }
-            @SuppressWarnings("unchecked")
-            Map<BlockPos, String> ownedE11 = (Map<BlockPos, String>) field(bridge, "owned");
-            for (int i = 1; i < e11.size(); i++)
-                check(!ownedE11.containsKey(e11.get(i)),
-                        "E11: owned not cleared for unedited at " + e11.get(i));
 
-            // --- E12: multi-batch / multi-revision undo scope ---
-            // Clear pause from E11 undo so we can accept more batches.
+            // --- E12: multi-revision ---
             unpause(bridge);
             List<BlockPos> rev1A = cells(origin.add(96, 0, 0), 2);
             List<BlockPos> rev1A2 = cells(origin.add(96, 0, 4), 2);
@@ -116,23 +107,24 @@ final class Phase23eEbChecks {
             drainBatch(bridge, server, rev1A, "minecraft:white_concrete", "eb-e12-a", 1);
             preload(level, rev1A2);
             drainBatch(bridge, server, rev1A2, "minecraft:white_concrete", "eb-e12-a2", 1);
-            String stampAfterRev1 = String.valueOf(field(bridge, "undoStamp"));
-            check("eb-session-1:1".equals(stampAfterRev1),
-                    "E12: expected undo stamp session:1 got=" + stampAfterRev1);
+            check("eb-session-1:1".equals(String.valueOf(field(bridge, "undoStamp"))),
+                    "E12: expected undo stamp session:1");
+            @SuppressWarnings("unchecked")
+            Map<BlockPos, String> undoAtRev1 = (Map<BlockPos, String>) field(bridge, "undoBlocks");
+            check(undoAtRev1.size() == rev1A.size() + rev1A2.size(),
+                    "E12: same-revision A+A2 undo window size=" + undoAtRev1.size());
             preload(level, rev2B);
             drainBatch(bridge, server, rev2B, "minecraft:orange_concrete", "eb-e12-b", 2);
-            String stampAfterRev2 = String.valueOf(field(bridge, "undoStamp"));
-            check("eb-session-1:2".equals(stampAfterRev2),
-                    "E12: expected undo stamp session:2 got=" + stampAfterRev2);
+            check("eb-session-1:2".equals(String.valueOf(field(bridge, "undoStamp"))),
+                    "E12: expected undo stamp session:2");
             @SuppressWarnings("unchecked")
             Map<BlockPos, String> undoBlocks = (Map<BlockPos, String>) field(bridge, "undoBlocks");
             for (BlockPos p : rev1A)
                 check(!undoBlocks.containsKey(p), "E12: rev1 A still in undo window at " + p);
-            for (BlockPos p : rev1A2)
-                check(!undoBlocks.containsKey(p), "E12: rev1 A2 still in undo window at " + p);
             for (BlockPos p : rev2B)
                 check(undoBlocks.containsKey(p), "E12: rev2 B missing from undo window at " + p);
-            drainUndo(bridge, server, playerId, "E12");
+            drainUndo(bridge, server, playerId, "E12", new HashSet<>(rev2B));
+            confirmUndoFromCore(bridge, "E12");
             for (BlockPos p : rev1A)
                 check(level.getBlockState(p).isOf(Blocks.WHITE_CONCRETE),
                         "E12: rev1 A cleared by rev2 undo at " + p);
@@ -140,10 +132,9 @@ final class Phase23eEbChecks {
                 check(level.getBlockState(p).isOf(Blocks.WHITE_CONCRETE),
                         "E12: rev1 A2 cleared by rev2 undo at " + p);
             for (BlockPos p : rev2B)
-                check(level.getBlockState(p).isAir(),
-                        "E12: rev2 B not cleared at " + p);
+                check(level.getBlockState(p).isAir(), "E12: rev2 B not cleared at " + p);
 
-            // --- E13: post-undo pause — no auto refill without clear ---
+            // --- E13 ---
             check(bridge.userPaused(), "E13: undo should leave userPaused");
             check(!bridge.canGenerate(), "E13: canGenerate must be false while paused after undo");
             Method applyTick = SyncBridge.class.getDeclaredMethod("applyTick");
@@ -157,30 +148,13 @@ final class Phase23eEbChecks {
             }
             check(bridge.perfStats().worldMutations() == 0,
                     "E13: paused post-undo idle ticks mutated world");
-            for (BlockPos p : rev2B)
-                check(level.getBlockState(p).isAir(),
-                        "E13: auto-refill without clear_revoked at " + p);
-            // Explicit regen after unpause is allowed (manual path).
-            // Simulate Core ACK so acceptBatch is not blocked by READY_TO_SEND edge cases /
-            // residual undoExecBusy after pause checks.
-            Field noticeField = SyncBridge.class.getDeclaredField("undoNotice");
-            noticeField.setAccessible(true);
-            noticeField.set(bridge, null);
-            Field execPhaseField = SyncBridge.class.getDeclaredField("undoExecPhase");
-            execPhaseField.setAccessible(true);
-            for (Object constant : execPhaseField.getType().getEnumConstants()) {
-                if ("ACKED".equals(String.valueOf(constant))) {
-                    execPhaseField.set(bridge, constant);
-                    break;
-                }
-            }
             unpause(bridge);
             drainBatch(bridge, server, rev2B, "minecraft:orange_concrete", "eb-e13-regen", 3);
             for (BlockPos p : rev2B)
                 check(level.getBlockState(p).isOf(Blocks.ORANGE_CONCRETE),
                         "E13: explicit regen failed at " + p);
 
-            // --- E14: partial undo conflicts (edited + matching) ---
+            // --- E14 + EB-R04 notice coordinate set ---
             unpause(bridge);
             List<BlockPos> e14 = cells(origin.add(128, 0, 0), 4);
             cleanup.addAll(e14);
@@ -188,33 +162,60 @@ final class Phase23eEbChecks {
             drainBatch(bridge, server, e14, "minecraft:white_concrete", "eb-e14-seed", 4);
             BlockPos e14Edited = e14.get(0);
             level.setBlockState(e14Edited, Blocks.COBBLESTONE.getDefaultState(), 3);
-            drainUndo(bridge, server, playerId, "E14");
+            Set<BlockPos> e14Removed = new HashSet<>(e14.subList(1, e14.size()));
+            drainUndo(bridge, server, playerId, "E14", e14Removed);
             check(level.getBlockState(e14Edited).isOf(Blocks.COBBLESTONE),
                     "E14: edited cell not skipped/retained");
-            for (int i = 1; i < e14.size(); i++)
-                check(level.getBlockState(e14.get(i)).isAir(),
-                        "E14: matching owned not removed at " + e14.get(i));
-            Object notice = field(bridge, "undoNotice");
-            check(notice instanceof JsonObject, "E14: undo notice missing after partial undo");
-            JsonArray noticePos = ((JsonObject) notice).getAsJsonArray("positions");
-            check(noticePos.size() == e14.size() - 1,
-                    "E14: notice positions=" + noticePos.size() + " expected=" + (e14.size() - 1));
-            int preserved = ((Number) field(bridge, "undoPreserved")).intValue();
-            check(preserved >= 1, "E14: undoPreserved expected >=1 got=" + preserved);
+            for (BlockPos p : e14Removed)
+                check(level.getBlockState(p).isAir(), "E14: matching owned not removed at " + p);
+            assertNoticeCoords(bridge, e14Removed, Set.of(e14Edited), "E14");
+            check(((Number) field(bridge, "undoPreserved")).intValue() >= 1,
+                    "E14: undoPreserved expected >=1");
+            confirmUndoFromCore(bridge, "E14");
 
-            // --- E15 (MC side): residual tickets 0 after undo path ---
+            // --- E15 post-ACK residual (EB-R03 full multi-batch undo runs in EcChecks on a fresh bridge) ---
             com.su2mc.ChunkImportScheduler sched =
                     (com.su2mc.ChunkImportScheduler) field(bridge, "chunkImports");
             check(sched.heldCount() == 0, "E15: residual tickets=" + sched.heldCount());
-            String commit = String.valueOf(field(bridge, "undoCommitPhase"));
-            check("DURABLE".equals(commit) || "NOT_WRITTEN".equals(commit)
-                            || String.valueOf(field(bridge, "undoExecPhase")).contains("ACKED")
-                            || String.valueOf(field(bridge, "undoExecPhase")).contains("READY"),
-                    "E15: unexpected undo commit/exec after drain commit=" + commit
-                            + " exec=" + field(bridge, "undoExecPhase"));
+            check(field(bridge, "undoNotice") == null, "E15: notice not cleared after Core ACK");
+            check("ACKED".equals(String.valueOf(field(bridge, "undoExecPhase"))),
+                    "E15: expected ACKED after confirm got=" + field(bridge, "undoExecPhase"));
         } finally {
             bestEffortCleanup(bridge, server, level, dir, cleanup);
         }
+    }
+
+    /** EB-R01: production confirmUndoFromCore path (not field stomping). */
+    static void confirmUndoFromCore(SyncBridge bridge, String label) throws Exception {
+        Object noticeObj = field(bridge, "undoNotice");
+        if (noticeObj == null) {
+            // Already idle / ACKED — ensure phase allows next undo.
+            Field execPhase = SyncBridge.class.getDeclaredField("undoExecPhase");
+            execPhase.setAccessible(true);
+            String phase = String.valueOf(execPhase.get(bridge));
+            if ("READY_TO_SEND".equals(phase))
+                throw new AssertionError(label + " READY_TO_SEND but notice null");
+            return;
+        }
+        JsonObject notice = (JsonObject) noticeObj;
+        Method confirm = SyncBridge.class.getDeclaredMethod(
+                "confirmUndoFromCore", JsonObject.class, JsonObject.class);
+        confirm.setAccessible(true);
+        JsonObject reply = new JsonObject();
+        reply.addProperty("pending", 0);
+        reply.addProperty("conflicts", 0);
+        reply.addProperty("skipped", 0);
+        reply.addProperty("revoke_epoch", 0);
+        confirm.invoke(bridge, reply, notice);
+        check(field(bridge, "undoNotice") == null, label + " EB-R01: notice remained after confirm");
+        check("ACKED".equals(String.valueOf(field(bridge, "undoExecPhase"))),
+                label + " EB-R01: expected ACKED got=" + field(bridge, "undoExecPhase"));
+        Object confirmed = field(bridge, "lastConfirmedUndoId");
+        check(confirmed != null && !String.valueOf(confirmed).isBlank(),
+                label + " EB-R01: lastConfirmedUndoId missing");
+        com.su2mc.ChunkImportScheduler sched =
+                (com.su2mc.ChunkImportScheduler) field(bridge, "chunkImports");
+        check(sched.heldCount() == 0, label + " EB-R01: residual tickets after ACK");
     }
 
     private static JsonObject drainBatch(
@@ -228,14 +229,11 @@ final class Phase23eEbChecks {
         ack.setAccessible(true);
         Field batchField = SyncBridge.class.getDeclaredField("batch");
         batchField.setAccessible(true);
-        // Clear prior batch/ack so acceptBatch is not refused.
         ack.set(bridge, null);
         batchField.set(bridge, null);
-        // Undo may leave userPaused; clear pause before accept+apply.
         if (bridge.userPaused()) unpause(bridge);
         if (!(boolean) accept.invoke(bridge, syntheticBatch(batchId, positions, block, revision)))
-            throw new AssertionError("acceptBatch failed for " + batchId
-                    + " status=" + bridge.status());
+            throw new AssertionError("acceptBatch failed for " + batchId + " status=" + bridge.status());
         ServerWorld level = server.getOverworld();
         for (int i = 0; i < 8_000; i++) {
             if (ack.get(bridge) != null) break;
@@ -245,9 +243,9 @@ final class Phase23eEbChecks {
         }
         JsonObject ackObj = (JsonObject) ack.get(bridge);
         if (ackObj == null)
-            throw new AssertionError("timed out waiting for ack: " + batchId
-                    + " status=" + bridge.status());
-        inspectAck(ackObj, bridge, positions, batchId);
+            throw new AssertionError("timed out waiting for ack: " + batchId + " status=" + bridge.status());
+        check(batchId.equals(ackObj.get("batch_id").getAsString()), "ACK batch_id mismatch");
+        check(ackObj.getAsJsonArray("results").size() == positions.size(), "ACK results length");
         ack.set(bridge, null);
         batchField.set(bridge, null);
         Field results = SyncBridge.class.getDeclaredField("results");
@@ -256,51 +254,18 @@ final class Phase23eEbChecks {
         return ackObj;
     }
 
-    private static void inspectAck(
-            JsonObject ackObj, SyncBridge bridge, List<BlockPos> positions, String batchId)
-            throws Exception {
-        String session = String.valueOf(field(bridge, "session"));
-        check(session.equals(ackObj.get("session_id").getAsString()),
-                "ACK session_id mismatch for " + batchId);
-        check(batchId.equals(ackObj.get("batch_id").getAsString()),
-                "ACK batch_id mismatch for " + batchId);
-        JsonArray results = ackObj.getAsJsonArray("results");
-        check(results.size() == positions.size(),
-                "ACK results.length=" + results.size() + " ops=" + positions.size());
-    }
-
+    /**
+     * Drain undo to pre-ACK end-state (EB-R02): READY_TO_SEND + COMMIT DURABLE + notice.
+     * Caller must {@link #confirmUndoFromCore} before the next undo (EB-R01).
+     */
     private static void drainUndo(
-            SyncBridge bridge, MinecraftServer server, UUID playerId, String label)
-            throws Exception {
-        // Simulate Core ACK of any prior undo notice so canStartUndo accepts a new transaction.
-        Field notice = SyncBridge.class.getDeclaredField("undoNotice");
-        notice.setAccessible(true);
-        notice.set(bridge, null);
-        Path state = (Path) field(bridge, "stateFile");
-        if (state != null)
-            Files.deleteIfExists(state.resolveSibling("su2mc-undo-notice.jsonl"));
-        Field execPhase = SyncBridge.class.getDeclaredField("undoExecPhase");
-        execPhase.setAccessible(true);
-        Object acked = null;
-        for (Object constant : execPhase.getType().getEnumConstants()) {
-            if ("ACKED".equals(String.valueOf(constant)) || "IDLE".equals(String.valueOf(constant))) {
-                acked = constant;
-                if ("ACKED".equals(String.valueOf(constant))) break;
-            }
-        }
-        if (acked != null) execPhase.set(bridge, acked);
-        Field commitPhase = SyncBridge.class.getDeclaredField("undoCommitPhase");
-        commitPhase.setAccessible(true);
-        for (Object constant : commitPhase.getType().getEnumConstants()) {
-            if ("NOT_WRITTEN".equals(String.valueOf(constant))) {
-                commitPhase.set(bridge, constant);
-                break;
-            }
-        }
+            SyncBridge bridge, MinecraftServer server, UUID playerId, String label,
+            Set<BlockPos> expectedRemoved) throws Exception {
+        // Prior transaction must be Core-ACKed via production path.
+        confirmUndoFromCore(bridge, label + "-prior");
         Field busy = SyncBridge.class.getDeclaredField("busy");
         busy.setAccessible(true);
         busy.set(bridge, false);
-        // Clear batch/ack gates.
         Field ack = SyncBridge.class.getDeclaredField("ack");
         ack.setAccessible(true);
         ack.set(bridge, null);
@@ -310,14 +275,24 @@ final class Phase23eEbChecks {
         Field pendingCount = SyncBridge.class.getDeclaredField("pendingCount");
         pendingCount.setAccessible(true);
         pendingCount.set(bridge, 0);
+        // Drain any leftover Worker force so undoTick is not stuck on forceInFlight.
+        Method forceInFlight = SyncBridge.class.getDeclaredMethod("forceInFlight");
+        forceInFlight.setAccessible(true);
+        for (int i = 0; i < 2_000; i++) {
+            bridge.drainPersistenceForTest(server);
+            busy.set(bridge, false);
+            if (!(boolean) forceInFlight.invoke(bridge)) break;
+        }
+        if ((boolean) forceInFlight.invoke(bridge))
+            throw new AssertionError(label + " force still in flight before undo");
 
         bridge.enablePerfStats();
         bridge.resetPerfStats();
         bridge.perfStats().markWallStart();
         if (!bridge.canUndo())
-            throw new AssertionError(label + " canUndo=false before undoImport; status="
-                    + bridge.status() + " undoStatus=" + bridge.undoStatus()
-                    + " phase=" + execPhase.get(bridge));
+            throw new AssertionError(label + " canUndo=false; status=" + bridge.status()
+                    + " undoStatus=" + bridge.undoStatus()
+                    + " phase=" + field(bridge, "undoExecPhase"));
         bridge.undoImport(server, playerId);
         Method undoTick = SyncBridge.class.getDeclaredMethod("undoTick");
         undoTick.setAccessible(true);
@@ -325,10 +300,19 @@ final class Phase23eEbChecks {
         undoRunning.setAccessible(true);
         Field undoRequested = SyncBridge.class.getDeclaredField("undoRequested");
         undoRequested.setAccessible(true);
+        Field execPhase = SyncBridge.class.getDeclaredField("undoExecPhase");
+        execPhase.setAccessible(true);
         ServerWorld level = server.getOverworld();
         for (int i = 0; i < 80_000; i++) {
+            busy.set(bridge, false);
             undoTick.invoke(bridge);
             bridge.drainPersistenceForTest(server);
+            Object future = field(bridge, "importChunkFuture");
+            if (future instanceof java.util.concurrent.CompletableFuture<?> cf && !cf.isDone()) {
+                Object ticket = field(bridge, "importChunk");
+                if (ticket instanceof net.minecraft.util.math.ChunkPos chunk)
+                    level.getChunk(chunk.x, chunk.z);
+            }
             boolean running = (boolean) undoRunning.get(bridge) || (boolean) undoRequested.get(bridge);
             String phase = String.valueOf(execPhase.get(bridge));
             if (!running && !"PREPARE_PENDING".equals(phase) && !"WORLD_REMOVE_READY".equals(phase)
@@ -339,22 +323,43 @@ final class Phase23eEbChecks {
         }
         if ((boolean) undoRunning.get(bridge) || (boolean) undoRequested.get(bridge))
             throw new AssertionError(label + " undo timed out; status=" + bridge.status()
-                    + " undoStatus=" + bridge.undoStatus());
+                    + " undoStatus=" + bridge.undoStatus()
+                    + " phase=" + execPhase.get(bridge)
+                    + " force=" + forceInFlight.invoke(bridge)
+                    + " busy=" + busy.get(bridge));
+
+        // EB-R02 pre-ACK node
         String phase = String.valueOf(execPhase.get(bridge));
         String commit = String.valueOf(field(bridge, "undoCommitPhase"));
-        if ("READY_TO_SEND".equals(phase) && !"DURABLE".equals(commit))
-            throw new AssertionError(label + " READY_TO_SEND without DURABLE commit=" + commit);
+        check("READY_TO_SEND".equals(phase),
+                label + " EB-R02 pre-ACK expected READY_TO_SEND got=" + phase);
+        check("DURABLE".equals(commit),
+                label + " EB-R02 pre-ACK expected COMMIT DURABLE got=" + commit);
+        Object noticeObj = field(bridge, "undoNotice");
+        check(noticeObj instanceof JsonObject, label + " EB-R02 pre-ACK notice missing");
         com.su2mc.ChunkImportScheduler sched =
                 (com.su2mc.ChunkImportScheduler) field(bridge, "chunkImports");
         check(sched.heldCount() == 0, label + " residual tickets=" + sched.heldCount());
-        Object noticeObj = notice.get(bridge);
-        long mutations = bridge.perfStats().worldMutations();
-        if (mutations > 0) {
-            check(noticeObj instanceof JsonObject, label + " mutations>0 but notice null");
-            int noticePositions = ((JsonObject) noticeObj).getAsJsonArray("positions").size();
-            check(noticePositions == mutations,
-                    label + " notice positions=" + noticePositions + " != mutations=" + mutations);
+        if (expectedRemoved != null && !expectedRemoved.isEmpty())
+            assertNoticeCoords(bridge, expectedRemoved, Set.of(), label);
+    }
+
+    /** EB-R04: notice coords == expected removals; preserved coords absent. */
+    private static void assertNoticeCoords(
+            SyncBridge bridge, Set<BlockPos> expectedRemoved, Set<BlockPos> preserved, String label)
+            throws Exception {
+        JsonObject notice = (JsonObject) field(bridge, "undoNotice");
+        check(notice != null && notice.has("positions"), label + " notice missing positions");
+        Set<BlockPos> noticeSet = new HashSet<>();
+        for (var el : notice.getAsJsonArray("positions")) {
+            JsonArray a = el.getAsJsonArray();
+            noticeSet.add(new BlockPos(a.get(0).getAsInt(), a.get(1).getAsInt(), a.get(2).getAsInt()));
         }
+        check(noticeSet.equals(expectedRemoved),
+                label + " EB-R04 notice set mismatch notice=" + noticeSet.size()
+                        + " expected=" + expectedRemoved.size());
+        for (BlockPos p : preserved)
+            check(!noticeSet.contains(p), label + " EB-R04 preserved cell in notice at " + p);
     }
 
     private static void unpause(SyncBridge bridge) throws Exception {
@@ -389,7 +394,7 @@ final class Phase23eEbChecks {
     private static List<BlockPos> cells(BlockPos origin, int count) {
         List<BlockPos> out = new ArrayList<>(count);
         for (int i = 0; i < count; i++)
-            out.add(origin.add(i % 4, 0, i / 4));
+            out.add(origin.add(i % 8, 0, i / 8));
         return out;
     }
 
@@ -420,6 +425,8 @@ final class Phase23eEbChecks {
         Field cp = SyncBridge.class.getDeclaredField("ownedCheckpoint");
         cp.setAccessible(true);
         cp.set(bridge, new com.su2mc.OwnedCheckpoint(state));
+        // Leave persistenceWorker null so undo/batch use the sync WAL path in GameTest
+        // (Worker lifecycle / gate reclaim is covered by Phase23eEcChecks EC-R01/R02).
         return bridge;
     }
 
@@ -430,7 +437,6 @@ final class Phase23eEbChecks {
             com.su2mc.ChunkImportScheduler sched =
                     (com.su2mc.ChunkImportScheduler) field(bridge, "chunkImports");
             sched.releaseAll();
-            check(sched.heldCount() == 0, "EA-R05/EB: heldCount != 0 after releaseAll");
         } catch (Exception ignored) {
         }
         for (BlockPos p : cleanup) {

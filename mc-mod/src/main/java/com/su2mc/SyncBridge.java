@@ -2832,6 +2832,8 @@ public final class SyncBridge {
         preparedGroup.clear();
         pendingPrepareRows = null;
         pendingApplyResultRows = null;
+        // EC-R01: on world exit, shut down the worker and free the archive gate.
+        // Do not create a replacement Worker or re-acquire the same save — prepareWorld owns that.
         if (persistenceWorker != null) {
             PersistenceWorker old = persistenceWorker;
             Path gatePath = stateFile;
@@ -2840,18 +2842,12 @@ public final class SyncBridge {
                 SU2MC.LOGGER.warn("PersistenceWorker did not terminate within timeout; keeping archive gate until exit");
                 // E04: do not hand the archive to a new Worker while the old one may still write.
                 archiveWriteBlocked = true;
-                if (gatePath != null) {
-                    // Keep old worker as gate holder; do not release.
-                }
+                // Keep old worker as gate holder; do not release.
                 persistenceWorker = null;
             } else {
                 if (gatePath != null) ArchiveDiskGate.release(gatePath, old);
-                persistenceWorker = new PersistenceWorker();
                 archiveWriteBlocked = false;
-                if (gatePath != null && !ArchiveDiskGate.tryAcquire(gatePath, persistenceWorker)) {
-                    archiveWriteBlocked = true;
-                    SU2MC.LOGGER.warn("Could not acquire archive disk gate after worker replace");
-                }
+                persistenceWorker = null;
             }
         }
         connected = false; reachable = false; busy = false; userPaused = false; persistenceBlocked = false; persistenceBlockReason=PersistenceBlockReason.NONE; checkpointMaintenancePending=false; checkpointMaintenanceError=null; bindCleanupPending=false; pendingRecovered=false; bindAfterRecovery=false; recoveryWalReplayed=false; recoveryFocusChunk=null;

@@ -1,3 +1,9 @@
+## 最新状态（2026-12-10 · Phase 2.3e Wave E-C · 0.10.25）
+
+- E16–E24 生命周期与故障恢复；EC-R01 `stop()` 不再重建 Worker/重占存档门；EB-R01–R03 正式 ACK / COMMIT 终态 / 同 revision 多 Batch 撤销。
+- 报告：`docs/phase23e-ec-lifecycle-acceptance.md`。P1-04 玩家改块永久解除 owned 仍为产品决策（未改）。
+- E-D 真机性能仍延后。
+
 ## 最新状态（2026-12-10 · Phase 2.3e Wave E-B · 0.10.24）
 
 - E09–E15 玩家保护与撤销综合验收；EA-R01–R05 回补 revision/ACK/缩叠移动/迟到 ACK/清理。

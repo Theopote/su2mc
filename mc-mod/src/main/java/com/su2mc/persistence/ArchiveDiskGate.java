@@ -73,6 +73,13 @@ public final class ArchiveDiskGate {
         return !holder.isTerminated();
     }
 
+    /** Test helper — current holder for the archive containing {@code stateFile}, or null. */
+    public static PersistenceWorker holderForTest(Path stateFile) {
+        if (stateFile == null) return null;
+        AtomicReference<PersistenceWorker> slot = HOLDERS.get(key(stateFile));
+        return slot == null ? null : slot.get();
+    }
+
     /** Test helper — clear all gates. */
     public static void clearAllForTest() {
         HOLDERS.clear();
