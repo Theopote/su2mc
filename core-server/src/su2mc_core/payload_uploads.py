@@ -185,6 +185,9 @@ class PayloadUploads:
                 "session_id": data["session_id"],
                 "request_id": data["request_id"],
                 "parts": data["parts"],
+                # R8-05: height bounds change bind semantics; include for replay mismatch.
+                "build_min_y": data.get("build_min_y"),
+                "build_max_y": data.get("build_max_y"),
             },
             separators=(",", ":"),
             ensure_ascii=False,

@@ -58,6 +58,8 @@ module SU2MC
       @dirty = false
       @scene_corrupt_cycles = 0
       @scene_write_fail_cycles = 0
+      @scene_restart_cycles = 0
+      @request_epoch = 0
       @generation = 0
       @mesh_cache = {}
       @material_epoch = 0
@@ -292,6 +294,8 @@ module SU2MC
       return report('已继续当前同步。') unless UI.messagebox(message, MB_YESNO) == IDYES
 
       @sync_abort = true
+      # R8-08: invalidate in-flight HTTP callbacks/timeouts so they cannot re-dirty after cancel.
+      @request_epoch = @request_epoch.to_i + 1
       if @export_timer
         UI.stop_timer(@export_timer) rescue nil
         @export_timer = nil
@@ -532,6 +536,7 @@ module SU2MC
       end
       @busy = true
       @request = req
+      epoch = @request_epoch.to_i
       finished = false
       timeout_timer = nil
       timeout = path == '/v1/scene' ? 60 : (path == '/v1/status' ? 4 : 10)
@@ -539,6 +544,7 @@ module SU2MC
         unless finished
           finished = true
           req.cancel
+          next if epoch != @request_epoch.to_i
           @busy = false; @core_ready = false; @minecraft_online = false
           @dirty = true; @retry_at = Time.now + 5
           if failure
@@ -554,6 +560,8 @@ module SU2MC
         next if finished
         finished = true
         UI.stop_timer(timeout_timer) if timeout_timer
+        # R8-08: cancelled/replaced generation — ignore late callback entirely.
+        next if epoch != @request_epoch.to_i
         @busy = false
         begin
           raise '核心服务尚未响应' unless response && response.status_code >= 100
@@ -622,7 +630,7 @@ module SU2MC
           @dirty = true; @retry_at = Time.now + 5
           report("连接中断: #{e.message}。点击立即同步可重试同一请求。")
         ensure
-          refresh
+          refresh if epoch == @request_epoch.to_i
         end
       end
     rescue StandardError => e
@@ -832,7 +840,8 @@ module SU2MC
             end
           elsif data['computing']
             enter_sync_stage('compute')
-            note_sync_progress("compute:#{job && job['request_id']}")
+            # R8-09: Core has no mid-compute counters; a live status poll is progress.
+            note_sync_progress
             set_progress('正在后台计算体素')
           elsif data['ready']
             total = data['target_blocks'].to_i
@@ -1257,12 +1266,24 @@ module SU2MC
       reset = SceneUploadRecovery.reset_cycles
       @scene_corrupt_cycles = reset[:corrupt]
       @scene_write_fail_cycles = reset[:write_fail]
+      @scene_restart_cycles = reset[:restart]
     end
 
-    # R7-03: expired / restarted / out-of-order — keep session+pending; never blanket-clear.
+    # R7-03 / R8-04 / R8-07: expired / restarted / incomplete / out-of-order —
+    # keep session+pending; budgeted remint; never blanket-clear.
     def handle_scene_restart_from_zero(code, labeled)
-      decision = SceneUploadRecovery.on_restart_from_zero(code: code)
+      decision = SceneUploadRecovery.on_restart_from_zero(
+        code: code, cycles: @scene_restart_cycles
+      )
+      @scene_restart_cycles = decision[:cycles]
       return report("场景需从第零段重传但无待上传数据 (#{labeled})") unless @pending && @pending[0]
+      if decision[:action] == :pause
+        @auto = false if decision[:pause_auto]
+        @dirty = true
+        @retry_at = Time.now + decision[:retry_seconds]
+        report("场景从零重传已达恢复上限 (#{labeled})。数据已保留；点击立即同步可重新开放预算。")
+        return
+      end
       if decision[:remint]
         SceneUploadRecovery.remint_request_id!(@pending[0], new_id: SecureRandom.uuid)
         @upload_id = nil
@@ -1271,9 +1292,15 @@ module SU2MC
       @upload_index = 0
       @dirty = true
       @retry_at = Time.now + decision[:retry_seconds]
-      report("场景上传需从第零段重传 (#{labeled})；已保留待同步数据。")
-      # Network recovery of the authorized upload — independent of @auto.
-      UI.start_timer(0.05, false) { send_pending if @pending }
+      if decision[:pause_auto]
+        @auto = false
+        report("场景上传需从第零段重传 (#{labeled})；已保留待同步数据（#{@scene_restart_cycles}/#{SceneUploadRecovery::MAX_CYCLES}）。自动同步已暂停。")
+      else
+        report("场景上传需从第零段重传 (#{labeled})；已保留待同步数据（#{@scene_restart_cycles}/#{SceneUploadRecovery::MAX_CYCLES}）。")
+      end
+      # R8-07: honor @retry_at like write_failed (do not bypass with a 0.05s firehose).
+      delay = decision[:retry_seconds]
+      UI.start_timer(delay, false) { send_pending if @pending && Time.now >= (@retry_at || Time.at(0)) }
     end
 
     def handle_scene_write_failed(labeled)

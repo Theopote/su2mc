@@ -25,6 +25,7 @@ SCENE_BUSY = "SCENE_BUSY"
 SCENE_UPLOAD_RESTARTED = "SCENE_UPLOAD_RESTARTED"
 SCENE_SEGMENT_OUT_OF_ORDER = "SCENE_SEGMENT_OUT_OF_ORDER"
 SCENE_UPLOAD_EXPIRED = "SCENE_UPLOAD_EXPIRED"
+SCENE_UPLOAD_INCOMPLETE = "SCENE_UPLOAD_INCOMPLETE"
 
 
 def _check_cancel(cancel):
@@ -465,7 +466,7 @@ class SceneUploads:
             # E27-R02/R07: COMPLETE receipt replay — still validate commit metadata.
             if self._scene_complete_for(identity) and self.started and self.identity == identity:
                 if not parts_ok:
-                    raise Conflict('Scene upload incomplete')
+                    raise Conflict('Scene upload incomplete', code=SCENE_UPLOAD_INCOMPLETE)
                 return self.engine.status()
             job = self.engine.scene_job
             same_computing = bool(
@@ -492,7 +493,7 @@ class SceneUploads:
                 )
             self._require_writable()
             if identity!=self.identity or not parts_ok:
-                raise Conflict('Scene upload incomplete')
+                raise Conflict('Scene upload incomplete', code=SCENE_UPLOAD_INCOMPLETE)
             if not self.started or (
                 job and job.get('state')=='failed'
                 and job.get('session_id')==identity[0]
@@ -532,6 +533,12 @@ class SceneUploads:
                 and job.get('session_id') == identity[0]
                 and job.get('request_id') == identity[1]
             )
+            # R8-06: completed same-identity cancel must keep commit-replay anchors.
+            if same_job and job.get('state') == 'complete':
+                return self.engine.status()
+            # R8-06: another identity is computing — do not report false success.
+            if self._scene_computing() and not same_job:
+                self._busy_conflict()
             if (
                 same_job
                 and job.get('state') == 'computing'

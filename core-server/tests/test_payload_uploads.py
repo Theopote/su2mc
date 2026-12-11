@@ -234,6 +234,27 @@ class PayloadUploadTests(unittest.TestCase):
         with self.assertRaises(Conflict):
             self.payloads.commit_bind({**commit, "anchor": [1, 80, 0]})
 
+    def test_r8_05_bind_receipt_rejects_height_change_same_request(self):
+        """R8-05: same request_id with different build height must not replay old receipt."""
+        text = json.dumps(owned_entries(1), separators=(",", ":"))
+        self.payloads.part({
+            "session_id": "s1", "request_id": "hgt", "kind": "bind", "index": 0, "text": text,
+        })
+        commit = {
+            "session_id": "s1",
+            "request_id": "hgt",
+            "parts": 1,
+            "world_id": "w",
+            "dimension": "minecraft:overworld",
+            "anchor": [0, 80, 0],
+            "build_min_y": -64,
+            "build_max_y": 319,
+        }
+        self.payloads.commit_bind(commit)
+        with self.assertRaises(Conflict) as raised:
+            self.payloads.commit_bind({**commit, "build_max_y": 50})
+        self.assertEqual(raised.exception.code, "PAYLOAD_COMMIT_CHANGED")
+
     def test_direct_bind_invalidates_stale_segmented_commit(self):
         text_a = json.dumps(owned_entries(2), separators=(",", ":"))
         gen_before = self.engine.bind_generation

@@ -101,6 +101,8 @@ class Engine:
         self.build_min_y = None
         self.build_max_y = None
         self.clipped_out_of_world = 0
+        # R8-02: (orphan, matched, owned) cache; None means dirty.
+        self._ownership_stats = None
         self.color_matches = []
         self.color_count = 0
         self.exclude = ()
@@ -613,6 +615,7 @@ class Engine:
             pos: str(unit) for pos, unit in self.desired_units.items() if pos in self.desired
         }
         self.acknowledged = self._decode_positions(value.get("acknowledged", []))
+        self._invalidate_ownership_stats()
         self.conflicts = self._decode_positions(value.get("conflicts", []))
         self.blocked = {position(item) for item in value.get("blocked", [])}
         self.revoked = {position(item) for item in value.get("revoked", [])}
@@ -886,6 +889,7 @@ class Engine:
                 self.conflicts[p] = "Location unavailable or block placement failed"
                 self.blocked.add(p)
         self.last_ack = (txn["batch_id"], fingerprint)
+        self._invalidate_ownership_stats()
         if stale:
             self.retired.pop(txn["batch_id"], None)
             self.retired_acks[txn["batch_id"]] = fingerprint
@@ -976,9 +980,32 @@ class Engine:
             return None, None
         return min_y, max_y
 
+    def _invalidate_ownership_stats(self):
+        self._ownership_stats = None
+
+    def _ownership_stats_tuple(self):
+        """Return (orphan_blocks, matched_blocks, owned_total), recomputing when dirty."""
+        stats = self._ownership_stats
+        if stats is None:
+            owned = len(self.acknowledged)
+            orphan = sum(1 for p in self.acknowledged if p not in self.desired)
+            stats = (orphan, owned - orphan, owned)
+            self._ownership_stats = stats
+        return stats
+
     def _apply_build_height_from_bind(self, data):
-        lo, hi = self._coerce_build_height(data.get("build_min_y"), data.get("build_max_y"))
+        raw_lo, raw_hi = data.get("build_min_y"), data.get("build_max_y")
+        lo, hi = self._coerce_build_height(raw_lo, raw_hi)
         if lo is None:
+            # R8-03/R8-15: invalid/incomplete height must not silently look like "accepted".
+            if raw_lo is not None or raw_hi is not None:
+                logging.warning(
+                    "Ignoring invalid build height bind fields min=%r max=%r; keeping min=%r max=%r",
+                    raw_lo,
+                    raw_hi,
+                    self.build_min_y,
+                    self.build_max_y,
+                )
             return
         self.build_min_y = lo
         self.build_max_y = hi
@@ -1029,12 +1056,14 @@ class Engine:
             if self.binding and self.binding["session_id"] == session:
                 if (world, dimension, list(anchor)) != (self.binding["world_id"], self.binding["dimension"], self.binding["anchor"]):
                     raise Conflict("Session cannot change world or anchor")
+                previous_min_y, previous_max_y = self.build_min_y, self.build_max_y
                 self._apply_build_height_from_bind(data)
                 self.last_migration_warning = migration_warning
                 if migration_warning:
                     logging.warning(migration_warning)
                 self.last_mc_seen = self.clock()
                 self.acknowledged = states
+                self._invalidate_ownership_stats()
                 self.conflicts.clear()
                 self.blocked.clear()
                 # D06: checkpoint failure enters recovery-required (no half-applied bind).
@@ -1048,6 +1077,7 @@ class Engine:
                         self._durable_checkpoint(promote_bak=True)
                     except Exception as persist_error:
                         self.bind_generation = previous_generation
+                        self.build_min_y, self.build_max_y = previous_min_y, previous_max_y
                         self._enter_recovery_failure(
                             f"Bind checkpoint failed after partial in-memory update: {persist_error}"
                         )
@@ -1067,6 +1097,10 @@ class Engine:
             self.last_migration_warning = migration_warning
             if migration_warning:
                 logging.warning(migration_warning)
+            # R8-03: new binding must not inherit another dimension's height clip.
+            previous_min_y, previous_max_y = self.build_min_y, self.build_max_y
+            self.build_min_y = None
+            self.build_max_y = None
             self._apply_build_height_from_bind(data)
             self.binding = {"session_id": session, "world_id": world, "dimension": dimension, "anchor": list(anchor)}
             self.reverse_job = None
@@ -1077,6 +1111,7 @@ class Engine:
             self._material_match_cache.clear()
             self.settings, self.last_request, self.last_ack = None, None, None
             self.desired, self.desired_units, self.acknowledged, self.conflicts = {}, {}, states, {}
+            self._invalidate_ownership_stats()
             self._unit_rank = {}
             self.inflight, self.sequence, self.ready = None, 0, False
             self.retired.clear()
@@ -1101,6 +1136,7 @@ class Engine:
                     self._durable_checkpoint(promote_bak=True)
                 except Exception as persist_error:
                     self.bind_generation = previous_generation
+                    self.build_min_y, self.build_max_y = previous_min_y, previous_max_y
                     self._enter_recovery_failure(
                         f"Bind checkpoint failed after partial in-memory update: {persist_error}"
                     )
@@ -1389,6 +1425,7 @@ class Engine:
                 self.instances, self.contributions = instances, contributions
                 self.mesh_geometry_hashes = committed_next_hashes
                 self.settings, self.desired, self.desired_units = settings, desired, desired_units
+                self._invalidate_ownership_stats()
                 self.color_count = len(matches)
                 self.candidate_count = candidate_count
                 self.exclude = exclude
@@ -1565,6 +1602,7 @@ class Engine:
                         self.acknowledged.pop(item, None)
                         self.conflicts.pop(item, None)
                         self.blocked.discard(item)
+            self._invalidate_ownership_stats()
             if undo_id is not None:
                 self._remember_undo(undo_id, fingerprint)
             self.update_positions(coords)
@@ -1842,9 +1880,8 @@ class Engine:
             # R7-02: owned_blocks = full MC ownership inventory (incl. retained orphans).
             # matched_blocks = ownership still on the current target; orphan_blocks = retained.
             # pending==0 means dispatch converged — not that the world equals the model.
-            orphan_blocks = sum(1 for p in self.acknowledged if p not in self.desired)
-            owned_total = len(self.acknowledged)
-            matched_blocks = owned_total - orphan_blocks
+            # R8-02: cache counts across ack/status polls until ownership maps change.
+            orphan_blocks, matched_blocks, owned_total = self._ownership_stats_tuple()
             return {"protocol": 1, "binding": self.binding, "revision": self.revision,
                     "reverse_pending": self.reverse_job['job_id'] if self.reverse_job and self.reverse_job['session_id'] == self.binding['session_id'] else None,
                     "minecraft_online": self.last_mc_seen is not None and self.clock()-self.last_mc_seen <= 15,

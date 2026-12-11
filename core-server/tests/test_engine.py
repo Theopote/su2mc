@@ -621,6 +621,38 @@ class EngineTests(unittest.TestCase):
         self.assertEqual(self.engine.clipped_out_of_world, 0)
         self.assertIn((0, 80, -1), self.engine.desired)
 
+    def test_r8_03_new_session_bind_clears_stale_build_height(self):
+        """R8-03: a new session must not inherit another binding's height clip."""
+        self.engine.bind({**self.binding, "build_min_y": -64, "build_max_y": 50})
+        self.assertEqual(self.engine.build_max_y, 50)
+        self.engine.bind({
+            "session_id": "other-session",
+            "world_id": "w",
+            "dimension": "minecraft:the_nether",
+            "anchor": [0, 64, 0],
+            "owned": [],
+        })
+        self.assertIsNone(self.engine.build_min_y)
+        self.assertIsNone(self.engine.build_max_y)
+
+    def test_r8_02_ownership_stats_cached_until_maps_change(self):
+        """R8-02: orphan/matched counts recompute only after ack/desired mutations."""
+        self.initial()
+        self.drain()
+        first = self.engine.status()
+        cached = self.engine._ownership_stats
+        self.assertIsNotNone(cached)
+        second = self.engine.status()
+        self.assertEqual(first["orphan_blocks"], second["orphan_blocks"])
+        self.assertIs(self.engine._ownership_stats, cached)
+        # Shrink desired → orphan appears; cache must refresh.
+        self.engine.desired = {}
+        self.engine._invalidate_ownership_stats()
+        self.engine.requeue()
+        status = self.engine.status()
+        self.assertGreaterEqual(status["orphan_blocks"], 1)
+        self.assertIsNot(self.engine._ownership_stats, cached)
+
     def test_retired_batch_and_ack_indexes_are_bounded(self):
         with patch("su2mc_core.engine.MAX_RETIRED_BATCHES",2), \
                 patch("su2mc_core.engine.MAX_RETIRED_ACKS",2):

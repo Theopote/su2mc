@@ -14,6 +14,7 @@ from su2mc_core.engine import Conflict, Engine, IDENTITY
 from su2mc_core.uploads import (
     SceneUploads, UPLOAD_TTL_SECONDS, SCENE_STAGING_CORRUPT, SCENE_WRITE_FAILED, SCENE_BUSY,
     SCENE_UPLOAD_RESTARTED, SCENE_SEGMENT_OUT_OF_ORDER, SCENE_UPLOAD_EXPIRED,
+    SCENE_UPLOAD_INCOMPLETE,
 )
 
 
@@ -397,6 +398,51 @@ class SceneUploadsSafetyTests(unittest.TestCase):
         self.assertIn("revision", again)
         self.assertIn("revision", gone)
         self.assertIsNone(self.upload.identity)
+
+    def test_r8_04_incomplete_commit_has_machine_code(self):
+        """R8-04: incomplete commit must carry SCENE_UPLOAD_INCOMPLETE (not bare 409)."""
+        text = json.dumps(scene_body("inc"))
+        self.upload.part({"session_id": "s", "request_id": "inc", "index": 0, "text": text})
+        with self.assertRaises(Conflict) as raised:
+            self.upload.commit({"session_id": "s", "request_id": "inc", "parts": 2})
+        self.assertEqual(raised.exception.args[0], "Scene upload incomplete")
+        self.assertEqual(raised.exception.code, SCENE_UPLOAD_INCOMPLETE)
+
+    def test_r8_06_cancel_complete_keeps_commit_replay_anchor(self):
+        """R8-06: cancel after COMPLETE must not wipe identity/hashes used for commit replay."""
+        text = json.dumps(scene_body("done-c"))
+        self.upload.part({"session_id": "s", "request_id": "done-c", "index": 0, "text": text})
+        self.upload.commit({"session_id": "s", "request_id": "done-c", "parts": 1})
+        self._wait_job("complete")
+        self.assertTrue(self.upload.started)
+        self.assertEqual(self.upload.identity, ("s", "done-c"))
+        self.upload.cancel({"session_id": "s", "request_id": "done-c"})
+        self.assertEqual(self.upload.identity, ("s", "done-c"))
+        self.assertTrue(self.upload.started)
+        again = self.upload.commit({"session_id": "s", "request_id": "done-c", "parts": 1})
+        self.assertEqual(again["scene_job"]["state"], "complete")
+
+    def test_r8_06_cancel_other_computing_is_busy(self):
+        """R8-06: cancel for a foreign id while another job computes returns SCENE_BUSY."""
+        text = json.dumps(scene_body("owner"))
+        self.upload.part({"session_id": "s", "request_id": "owner", "index": 0, "text": text})
+        hold = threading.Event()
+
+        def slow_scene(*args, **kwargs):
+            hold.wait(timeout=5)
+            return None
+
+        with patch.object(self.engine, "scene", side_effect=slow_scene):
+            self.upload.commit({"session_id": "s", "request_id": "owner", "parts": 1})
+            deadline = time.monotonic() + 2
+            while not self._scene_computing() and time.monotonic() < deadline:
+                time.sleep(0.01)
+            self.assertTrue(self._scene_computing())
+            with self.assertRaises(Conflict) as raised:
+                self.upload.cancel({"session_id": "s", "request_id": "other"})
+            self.assertEqual(raised.exception.code, SCENE_BUSY)
+            hold.set()
+            self._wait_job("complete")
 
     def _scene_computing(self):
         job = self.engine.scene_job

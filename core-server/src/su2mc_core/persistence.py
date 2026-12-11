@@ -10,7 +10,6 @@ import hashlib
 import json
 import logging
 import os
-import re
 import shutil
 import time
 from pathlib import Path
@@ -28,16 +27,60 @@ CHECKPOINT_WAL_BYTES = 16 * 1024 * 1024
 def peek_wal_lsn(text: str):
     """Best-effort LSN extract from a corrupt JSON line (C-02 residual / J-04).
 
-    R7-16: only accept a top-level `"lsn"` near the object start so a nested or
-    coincidental `"lsn":` substring cannot silently skip a live mid-file record.
+    R7-16 / R8-01: only accept a top-level `"lsn"` (object brace depth == 1).
+    Real WAL lines put business fields (and nested `{` in operations/results)
+    before `lsn`, so a fixed 240-char / no-brace window never matches them.
     """
-    match = re.match(r'\s*\{[^{}\n]{0,240}?"lsn"\s*:\s*(\d+)', text)
-    if not match:
+    i = 0
+    n = len(text)
+    while i < n and text[i].isspace():
+        i += 1
+    if i >= n or text[i] != "{":
         return None
-    try:
-        return int(match.group(1))
-    except ValueError:
-        return None
+    depth = 0
+    in_string = False
+    escape = False
+    while i < n:
+        ch = text[i]
+        if in_string:
+            if escape:
+                escape = False
+            elif ch == "\\":
+                escape = True
+            elif ch == '"':
+                in_string = False
+            i += 1
+            continue
+        if ch == '"':
+            if depth == 1 and text.startswith('"lsn"', i):
+                j = i + 5
+                while j < n and text[j].isspace():
+                    j += 1
+                if j >= n or text[j] != ":":
+                    return None
+                j += 1
+                while j < n and text[j].isspace():
+                    j += 1
+                start = j
+                while j < n and text[j].isdigit():
+                    j += 1
+                if j == start:
+                    return None
+                try:
+                    return int(text[start:j])
+                except ValueError:
+                    return None
+            in_string = True
+            i += 1
+            continue
+        if ch == "{":
+            depth += 1
+        elif ch == "}":
+            depth -= 1
+            if depth <= 0:
+                return None
+        i += 1
+    return None
 
 
 class PersistenceError(OSError):

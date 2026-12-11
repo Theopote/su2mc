@@ -343,6 +343,38 @@ class WalPersistenceTests(unittest.TestCase):
         self.assertIsNone(peek_wal_lsn('{"ops":[{"lsn":99}],"type":"x"}'))
         self.assertIsNone(peek_wal_lsn('garbage "lsn": 7 trailing'))
 
+    def test_r8_01_peek_real_batch_issued_and_checkpoint_skip(self):
+        """R8-01: real append_transaction lines put lsn after nested ops; peek must work."""
+        from su2mc_core.persistence import record_checksum
+
+        ops = [
+            {"pos": [i, 80, 0], "op": "set", "block": "minecraft:stone"}
+            for i in range(8)
+        ]
+        good = self.store.append_transaction(_issued("a", ops=ops))
+        raw_line = self.store.wal_path.read_text("utf-8").strip().splitlines()[-1]
+        self.assertGreater(raw_line.find('"lsn"'), 240)
+        self.assertEqual(peek_wal_lsn(raw_line), good["lsn"])
+
+        damaged = raw_line[:-12] + '"checksum":"bad"!!!\n'
+        self.assertEqual(peek_wal_lsn(damaged.strip()), good["lsn"])
+        with self.store.wal_path.open("ab") as stream:
+            stream.write(damaged.encode("utf-8"))
+        above = {
+            "lsn": good["lsn"] + 1,
+            "type": "batch_issued",
+            "batch_id": "b",
+            "session_id": "s",
+            "revision": 1,
+            "operations": [],
+        }
+        above["checksum"] = record_checksum(above)
+        with self.store.wal_path.open("ab") as stream:
+            stream.write((json.dumps(above) + "\n").encode("utf-8"))
+        rows = list(self.store.read_transactions(after_lsn=good["lsn"]))
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0]["batch_id"], "b")
+
     def test_dead_wal_type_between_live_does_not_gap(self):
         """R7-01: skipping legacy dead types must still advance expected_lsn."""
         from su2mc_core.persistence import record_checksum

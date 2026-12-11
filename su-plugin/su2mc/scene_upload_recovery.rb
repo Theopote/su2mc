@@ -136,15 +136,16 @@ module SU2MC
     end
 
     def reset_cycles
-      { corrupt: 0, write_fail: 0 }
+      { corrupt: 0, write_fail: 0, restart: 0 }
     end
 
-    # R7-03: bare restart-from-zero Conflicts — keep session/pending; remint when Core
-    # identity is gone; out-of-order only resets segment index on the same identity.
+    # R7-03 / R8-04: bare restart-from-zero Conflicts — keep session/pending; remint when
+    # Core identity is gone; out-of-order only resets segment index on the same identity.
     RESTART_FROM_ZERO_CODES = %w[
       SCENE_UPLOAD_RESTARTED
       SCENE_UPLOAD_EXPIRED
       SCENE_SEGMENT_OUT_OF_ORDER
+      SCENE_UPLOAD_INCOMPLETE
     ].freeze
 
     def restart_from_zero?(code:, detail: nil)
@@ -153,17 +154,37 @@ module SU2MC
       d = detail.to_s
       d.include?('Upload restarted; resend from segment zero') ||
         d.include?('Scene upload expired; resend from segment zero') ||
-        d.include?('Scene segments must arrive in order')
+        d.include?('Scene segments must arrive in order') ||
+        d.include?('Scene upload incomplete')
     end
 
-    def on_restart_from_zero(code:)
+    # R8-07: share MAX_CYCLES with write_failed / staging_corrupt.
+    def on_restart_from_zero(code:, cycles: nil)
+      next_cycles = begin
+        Integer(cycles || 0) + 1
+      rescue ArgumentError, TypeError
+        MAX_CYCLES + 1
+      end
       remint = code.to_s != 'SCENE_SEGMENT_OUT_OF_ORDER'
-      {
-        action: remint ? :remint_from_zero : :reset_index,
-        remint: remint,
-        keep_pending: true,
-        retry_seconds: 2
-      }
+      if next_cycles > MAX_CYCLES
+        {
+          action: :pause,
+          cycles: next_cycles,
+          pause_auto: true,
+          remint: false,
+          keep_pending: true,
+          retry_seconds: 5
+        }
+      else
+        {
+          action: remint ? :remint_from_zero : :reset_index,
+          cycles: next_cycles,
+          pause_auto: next_cycles >= MAX_CYCLES,
+          remint: remint,
+          keep_pending: true,
+          retry_seconds: 2
+        }
+      end
     end
 
     # Inclusive MC Y from SU meters (SU Z → MC Y via anchor_y + scale * (z_m - origin_z)).

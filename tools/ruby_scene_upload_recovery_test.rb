@@ -47,16 +47,24 @@ check(R.cancel_allows_remint?(409, detail: R::CANCEL_GONE_DETAIL),
       'cancel gone allows remint')
 check(!R.cancel_allows_remint?(500, detail: 'boom'), 'cancel 500 blocks remint')
 check(R.budget_open?(2) && !R.budget_open?(3), 'budget_open')
-check(R.reset_cycles == { corrupt: 0, write_fail: 0 }, 'reset_cycles')
+check(R.reset_cycles == { corrupt: 0, write_fail: 0, restart: 0 }, 'reset_cycles')
 
-# R7-03: restart-from-zero codes keep pending; remint except out-of-order.
+# R7-03 / R8-04: restart-from-zero codes keep pending; remint except out-of-order.
 check(R.restart_from_zero?(code: 'SCENE_UPLOAD_EXPIRED'), 'expired code')
+check(R.restart_from_zero?(code: 'SCENE_UPLOAD_INCOMPLETE'), 'incomplete code')
 check(R.restart_from_zero?(code: '', detail: 'Upload restarted; resend from segment zero'),
       'restarted detail')
+check(R.restart_from_zero?(code: '', detail: 'Scene upload incomplete'), 'incomplete detail')
 exp = R.on_restart_from_zero(code: 'SCENE_UPLOAD_EXPIRED')
 check(exp[:remint] && exp[:keep_pending] && exp[:action] == :remint_from_zero, 'expired remint')
+check(exp[:cycles] == 1 && !exp[:pause_auto], 'expired cycle1')
 ooo = R.on_restart_from_zero(code: 'SCENE_SEGMENT_OUT_OF_ORDER')
 check(!ooo[:remint] && ooo[:action] == :reset_index, 'out-of-order keeps identity')
+# R8-07: restart shares MAX_CYCLES budget.
+r3 = R.on_restart_from_zero(code: 'SCENE_UPLOAD_INCOMPLETE', cycles: 2)
+check(r3[:cycles] == 3 && r3[:pause_auto] && r3[:remint], 'restart last budget remints')
+r4 = R.on_restart_from_zero(code: 'SCENE_UPLOAD_INCOMPLETE', cycles: 3)
+check(r4[:action] == :pause && !r4[:remint] && r4[:pause_auto], 'restart exhausted pauses')
 
 # --- E27-R09: structured failure + strict cancel remint gating ---
 
