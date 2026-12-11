@@ -159,4 +159,18 @@ check(!R.cancel_allows_remint?(409, detail: 'No matching upload'), 'partial No m
 check(!R.cancel_allows_remint?(404, detail: 'not found'), '404 alone blocked')
 check(!R.cancel_allows_remint?(nil, detail: R::CANCEL_GONE_DETAIL), 'nil status blocked')
 
+# Cancel-and-restart helpers (export/upload/voxelize abort; keep world blocks).
+warn = R.cancel_restart_warning
+check(warn.include?('已有方块') && warn.include?('立即同步'), 'cancel restart warning')
+check(R.resolve_cancel_request_id(upload_id: 'u1', processing_job: 'p1', pending: [{ 'request_id' => 'pend' }]) == 'u1',
+      'prefer upload_id')
+check(R.resolve_cancel_request_id(upload_id: nil, processing_job: 'p1', pending: [{ 'request_id' => 'pend' }]) == 'p1',
+      'prefer processing_job')
+check(R.resolve_cancel_request_id(upload_id: nil, processing_job: nil, pending: [{ 'request_id' => 'pend' }]) == 'pend',
+      'fallback pending')
+check(R.resolve_cancel_request_id(upload_id: nil, processing_job: nil, pending: nil).nil?,
+      'nil when nothing in flight')
+check(R.user_cancelled_error?('Voxel computation cancelled'), 'user cancel error match')
+check(!R.user_cancelled_error?('disk full'), 'non-cancel error rejected')
+
 puts 'ruby_scene_upload_recovery_test: ok'

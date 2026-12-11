@@ -28,7 +28,7 @@ public final class SyncPanelOverlay {
     private SyncPanelOverlay() {}
 
     public static boolean isOpen() { return open; }
-    /** Only hide vanilla HUD while the sidebar is actually interactive. */
+    /** Only hide vanilla HUD while the sidebar is visible (including unfocused). */
     public static boolean hidesVanillaHud() { return active(); }
     public static boolean collapsed() { return collapsed; }
 
@@ -65,10 +65,19 @@ public final class SyncPanelOverlay {
     public static void collapse() { collapsed=true; INPUT.reset(); KeyBinding.unpressAll(); }
     public static void expand() { collapsed=false; INPUT.reset(); }
 
+    /**
+     * Sidebar may stay visible after window focus loss (mouse left the game to use
+     * another app). Focus is not required here — see {@link #acceptsInput()}.
+     */
     public static boolean active() {
         var mc=MinecraftClient.getInstance();
         return open && mc.player!=null && mc.player.isInCreativeMode() && mc.world!=null
-            && mc.currentScreen==null && mc.getOverlay()==null && mc.isWindowFocused();
+            && mc.currentScreen==null && mc.getOverlay()==null;
+    }
+
+    /** True only while the window is focused — mouse/keyboard routing stays paused when unfocused. */
+    public static boolean acceptsInput() {
+        return active() && MinecraftClient.getInstance().isWindowFocused();
     }
 
     public static void toggle() { if(open) close(true); else open(); }
@@ -142,9 +151,12 @@ public final class SyncPanelOverlay {
             return;
         }
         ensureCursorState();
+        // Keep the panel on screen when the mouse leaves Minecraft; only pause input.
         if(!mc.isWindowFocused()) {
             if(wasActive) { INPUT.reset(); KeyBinding.unpressAll(); if(panel!=null) panel.blur(); }
             wasActive=false;
+            resize();
+            if(panel!=null) panel.tick();
             return;
         }
         if(!wasActive) INPUT.reset();
@@ -154,9 +166,10 @@ public final class SyncPanelOverlay {
     }
 
     public static void render(DrawContext g,float delta) {
+        // Render even when the window is unfocused so leaving the game does not hide the UI.
         if(!active() || panel==null) return;
         resize();
-        syncMouseFromClient();
+        if(acceptsInput()) syncMouseFromClient();
         if(collapsed) {
             int h=mcHeight();
             g.fill(0,0,12,h,0xED203B39);
@@ -174,7 +187,7 @@ public final class SyncPanelOverlay {
      */
     public static boolean onMouseClick(double x,double y,int button,int action) {
         updateMouse(x,y);
-        if(!active() || panel==null) return false;
+        if(!acceptsInput() || panel==null) return false;
 
         // updateMouse already ran INPUT.move / unpressAll for enter-panel.
         boolean inside=isMouseInsideUI(x,y);
@@ -209,7 +222,7 @@ public final class SyncPanelOverlay {
     /** @return true if a UI drag consumed this move (FormaCraft slider leave-panel behavior). */
     public static boolean onMouseDragged(double x,double y) {
         updateMouse(x,y);
-        if(!active() || panel==null || collapsed) return false;
+        if(!acceptsInput() || panel==null || collapsed) return false;
         if(!INPUT.draggingUi(InputUtil.GLFW_MOUSE_BUTTON_LEFT)) return false;
         panel.mouseDragged(new Click(x,y,new MouseInput(InputUtil.GLFW_MOUSE_BUTTON_LEFT,0)),0,0);
         return true;
@@ -217,7 +230,7 @@ public final class SyncPanelOverlay {
 
     public static void onMouseScroll(double x,double y,double horizontal,double vertical) {
         updateMouse(x,y);
-        if(!active() || panel==null || collapsed) return;
+        if(!acceptsInput() || panel==null || collapsed) return;
         panel.mouseScrolled(x,y,horizontal,vertical);
     }
 
@@ -243,10 +256,13 @@ public final class SyncPanelOverlay {
         }
 
         if(!active()) {
-            // Open but not interactable (screen/survival/unfocused) — force close and pass input through.
+            // Open but not viable (screen/survival/etc.) — force close and pass input through.
             close(false);
             return false;
         }
+
+        // Window unfocused: keep the sidebar visible, do not steal keys.
+        if(!acceptsInput()) return false;
 
         updateMouse(mouseX,mouseY);
         if(!isMouseInsideUI() && press && INPUT.suppressed(keyCode)) {
@@ -285,7 +301,7 @@ public final class SyncPanelOverlay {
     }
 
     public static boolean character(CharInput event) {
-        if(!open || !active()) return false;
+        if(!acceptsInput()) return false;
         if(!isMouseInsideUI()) return false;
         if(!collapsed && panel!=null) panel.charTyped(event);
         return true;

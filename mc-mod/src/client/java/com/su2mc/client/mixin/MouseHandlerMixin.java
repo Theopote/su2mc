@@ -28,7 +28,7 @@ public class MouseHandlerMixin {
 
     @Inject(method="onCursorPos",at=@At("HEAD"))
     private void su2mc$onCursorPosHead(long window,double x,double y,CallbackInfo ci) {
-        if(!SyncPanelOverlay.active()) return;
+        if(!SyncPanelOverlay.acceptsInput()) return;
         // Use the same scaleX/Y math as vanilla Screens / widget hit tests.
         SyncPanelOverlay.updateMouse(Mouse.scaleX(client.getWindow(),x),Mouse.scaleY(client.getWindow(),y));
     }
@@ -36,8 +36,8 @@ public class MouseHandlerMixin {
     @Inject(method="onCursorPos",at=@At("RETURN"))
     private void su2mc$onCursorPosReturn(long window,double x,double y,CallbackInfo ci) {
         // FormaCraft: after vanilla filled cursorDelta*, decide look vs block.
-        // UI closed / inactive → do not touch deltas (other mods keep full look control).
-        if(!SyncPanelOverlay.active()) return;
+        // UI closed / inactive / unfocused → do not touch deltas (other mods keep full look control).
+        if(!SyncPanelOverlay.acceptsInput()) return;
 
         double sx=Mouse.scaleX(client.getWindow(),x);
         double sy=Mouse.scaleY(client.getWindow(),y);
@@ -70,7 +70,7 @@ public class MouseHandlerMixin {
 
     @Inject(method="onMouseButton",at=@At("HEAD"),cancellable=true)
     private void su2mc$onMouseButton(long window,MouseInput mouseInput,int action,CallbackInfo ci) {
-        if(!SyncPanelOverlay.active()) {
+        if(!SyncPanelOverlay.acceptsInput()) {
             su2mc$middleDown=false;
             su2mc$leftDown=false;
             return;
@@ -104,7 +104,7 @@ public class MouseHandlerMixin {
 
     @Inject(method="onMouseScroll",at=@At("HEAD"),cancellable=true)
     private void su2mc$onMouseScroll(long window,double horizontalAmount,double verticalAmount,CallbackInfo ci) {
-        if(!SyncPanelOverlay.active()) return;
+        if(!SyncPanelOverlay.acceptsInput()) return;
 
         double mouseX=SyncPanelOverlay.getMouseX();
         double mouseY=SyncPanelOverlay.getMouseY();

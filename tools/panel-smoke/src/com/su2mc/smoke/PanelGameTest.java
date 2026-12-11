@@ -3254,15 +3254,25 @@ public final class PanelGameTest implements FabricClientGameTest {
             c.runOnClient(mc->SyncTool.clientUse.accept(null)); c.waitTicks(2);
             c.runOnClient(mc->check(SyncPanelOverlay.active(),"repeated tool-use closed sidebar"));
             // The replacement for the removed pauseIfInactive API is verified through this focus callback.
+            // SyncPanelOverlay.acceptsInput() reads MinecraftClient.isWindowFocused() (field
+            // windowFocused), which is updated by MinecraftClient.onWindowFocusChanged(boolean) —
+            // not Window.onWindowFocusChanged(long, boolean).
             c.runOnClient(mc->{
                 check(!mc.options.pauseOnLostFocus,"focus pause still enabled");
-                var focus=mc.getWindow().getClass().getDeclaredMethod("onWindowFocusChanged",long.class,boolean.class); focus.setAccessible(true); focus.invoke(mc.getWindow(),mc.getWindow().getHandle(),false);
-            });
-            c.waitTicks(8);
-            c.runOnClient(mc->{
-                check(SyncPanelOverlay.isOpen(),"sidebar closed after focus loss");
-                check(mc.currentScreen==null && !mc.isPaused(),"game paused on focus loss");
-                var focus=mc.getWindow().getClass().getDeclaredMethod("onWindowFocusChanged",long.class,boolean.class); focus.setAccessible(true); focus.invoke(mc.getWindow(),mc.getWindow().getHandle(),true);
+                try {
+                    var focus=mc.getClass().getDeclaredMethod("onWindowFocusChanged", boolean.class);
+                    focus.setAccessible(true);
+                    focus.invoke(mc, false);
+                    check(SyncPanelOverlay.isOpen(),"sidebar closed after focus loss");
+                    check(SyncPanelOverlay.active(),"sidebar stopped rendering after focus loss");
+                    check(!mc.isWindowFocused(),"client windowFocused stuck true after unfocus");
+                    check(!SyncPanelOverlay.acceptsInput(),"sidebar still accepted input while unfocused");
+                    check(mc.currentScreen==null && !mc.isPaused(),"game paused on focus loss");
+                    focus.invoke(mc, true);
+                    check(SyncPanelOverlay.acceptsInput(),"sidebar did not resume input after focus return");
+                } catch (Exception e) {
+                    throw new RuntimeException(e);
+                }
             });
             c.waitTick();
             double[] collapse=c.computeOnClient(mc->{

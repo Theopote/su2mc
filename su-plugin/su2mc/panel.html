@@ -5,7 +5,8 @@
 </style></head><body>
 <header><h1>SU2MC</h1><span class="badge" id="badge">尚未连接</span></header>
 <div id="status" class="status" role="status" aria-live="polite">正在加载…</div>
-<div id="progress-box" hidden style="margin:8px 0"><label id="progress-label"></label><progress id="progress" style="width:100%;accent-color:#7ee2ba"></progress></div>
+<div id="progress-box" hidden style="margin:8px 0"><label id="progress-label"></label><progress id="progress" style="width:100%;accent-color:#7ee2ba"></progress>
+<button id="cancel-restart" type="button" hidden style="width:100%;margin-top:8px;border-color:#a86a6a;background:#5a3030" onclick="sketchup.cancel_restart()">取消并重来</button></div>
 <button class="primary action" onclick="sketchup.start()">启动并连接</button>
 <div class="reference"><strong id="anchor">模型参考点：等待游戏设点</strong><div class="hint">对应 SketchUp 全局原点 (0, 0, 0)</div></div>
 <button class="primary action" onclick="applyThen('select')">同步所选组 / 组件</button>
@@ -40,9 +41,13 @@ function applyThen(action){ sketchup[action](...settingsArgs()); }
 window.update=function(s){
 document.getElementById('status').textContent=s.status;
 const p=s.progress, bar=document.getElementById('progress');
-document.getElementById('progress-box').hidden=!p;
+document.getElementById('progress-box').hidden=!p && !s.cancellable;
 if(p){document.getElementById('progress-label').textContent=p.label;
 if(p.total!=null&&p.value!=null){bar.max=p.total;bar.value=p.value;}else{bar.removeAttribute('value');}}
+else{document.getElementById('progress-label').textContent=s.cancellable?'正在处理…':'';}
+const cancelBtn=document.getElementById('cancel-restart');
+cancelBtn.hidden=!s.cancellable;
+cancelBtn.disabled=!s.cancellable;
 
 const signature=JSON.stringify(s.palette_categories||[]);
 if((s.palette_categories||[]).length && signature!==categorySignature){

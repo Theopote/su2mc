@@ -235,6 +235,66 @@ module SU2MC
       @sync_job = nil
     end
 
+    def cancellable?
+      !!(@exporting || @pending || @processing_job)
+    end
+
+    def cancel_and_restart
+      return report('当前没有进行中的导出或计算可取消。') unless cancellable?
+      message = SceneUploadRecovery.cancel_restart_warning
+      return report('已继续当前同步。') unless UI.messagebox(message, MB_YESNO) == IDYES
+
+      @sync_abort = true
+      if @export_timer
+        UI.stop_timer(@export_timer) rescue nil
+        @export_timer = nil
+      end
+      @exporting = false
+
+      if @request
+        begin
+          @request.cancel
+        rescue StandardError
+        end
+        @request = nil
+      end
+      @busy = false
+
+      request_id = SceneUploadRecovery.resolve_cancel_request_id(
+        upload_id: @upload_id,
+        processing_job: @processing_job,
+        pending: @pending
+      )
+      session = @session || (@pending && @pending[0] && @pending[0]['session_id'])
+      cancelled_id = request_id
+
+      finish_local = lambda do
+        @pending = nil
+        @upload_id = nil
+        @upload_text = nil
+        @upload_index = 0
+        @processing_job = nil
+        @tracking_import = false
+        @progress = nil
+        clear_sync_job
+        @dirty = false
+        @sync_abort = false
+        @user_cancelled_request_id = cancelled_id
+        report('已取消当前同步；世界中已有方块保留。可再次点同步重来。')
+        refresh
+      end
+
+      if session && request_id
+        body = SceneUploadRecovery.cancel_body(session_id: session, request_id: request_id)
+        request('/v1/scene/cancel', body, failure: proc { |error|
+          finish_local.call
+          report("本地已停止；取消核心任务时：#{SceneUploadRecovery.failure_text(error)}。可再次点同步重来。")
+        }) { |_data| finish_local.call }
+      else
+        finish_local.call
+      end
+    end
+
     def set_progress(label, value = nil, total = nil)
       @progress = { label: label, value: value, total: total }
       refresh
@@ -330,6 +390,7 @@ module SU2MC
         next report('正在处理，请稍候再修改设置。') if @busy || @exporting
         apply_settings(scale, block, mode, palette, exclude_falling, exclude_fluid, announce: true)
       end
+      @dialog.add_action_callback('cancel_restart') { |_ctx| cancel_and_restart }
       @dialog.show
     end
 
@@ -354,6 +415,7 @@ module SU2MC
       data = { status: @status, auto: @auto, scale: @scale, block: @block, mode: @mode, palette: @palette,
                exclude_falling: !!@exclude_falling, exclude_fluid: !!@exclude_fluid,
                roots: @roots.length, revision: @revision, busy: !!(@busy || @exporting || @starting),
+               cancellable: cancellable?,
                anchor: @minecraft_anchor, origin: @origin, core_ready: @core_ready, minecraft_online: @minecraft_online, scope: @scope,
                color_matches: @color_matches, palette_categories: @palette_categories, candidate_count: @candidate_count, progress: @progress,
                materials_library: @materials_library_status }
@@ -635,17 +697,24 @@ module SU2MC
         job = data['scene_job']
         if job && job['session_id'] == @session
           if job['state'] == 'computing'
-            @processing_job = job['request_id']
-            report('正在后台计算体素，可继续建模；完成后逐批生成。')
+            @processing_job = job['request_id'] unless @user_cancelled_request_id == job['request_id']
+            report('正在后台计算体素，可继续建模；完成后逐批生成。') unless @user_cancelled_request_id == job['request_id']
           elsif @processing_job == job['request_id']
             @processing_job = nil
             if job['state'] == 'failed'
-              @auto = false
-              @mesh_hashes = {}; @color_hashes = {}; @instance_hashes = {}; @replace = true
-              report("模型计算失败：#{job['error']}")
+              if @user_cancelled_request_id == job['request_id'] ||
+                  SceneUploadRecovery.user_cancelled_error?(job['error'])
+                @user_cancelled_request_id = nil
+              else
+                @auto = false
+                @mesh_hashes = {}; @color_hashes = {}; @instance_hashes = {}; @replace = true
+                report("模型计算失败：#{job['error']}")
+              end
             else
               report("计算完成：#{data['target_blocks']} 方块，正在逐批生成。")
             end
+          elsif @user_cancelled_request_id == job['request_id'] && job['state'] == 'failed'
+            @user_cancelled_request_id = nil
           end
         elsif @processing_job
           @processing_job = nil
@@ -653,7 +722,10 @@ module SU2MC
         if @tracking_import
           if job && job['state'] == 'failed'
             @tracking_import = false
-            set_progress('计算失败，请查看上方提示')
+            unless @user_cancelled_request_id == (job && job['request_id']) ||
+                SceneUploadRecovery.user_cancelled_error?(job['error'])
+              set_progress('计算失败，请查看上方提示')
+            end
           elsif data['computing']
             set_progress('正在后台计算体素')
           elsif data['ready']
@@ -703,6 +775,7 @@ module SU2MC
         return send_pending
       end
       @exporting = true
+      @sync_abort = false
       @dirty = false
       generation = @generation
       active_path = (@model.active_path || []).map(&:persistent_id)
@@ -724,11 +797,18 @@ module SU2MC
         end
         [meshes, instances]
       end
-      timer = nil
-      timer = UI.start_timer(0.01, true) do
+      @export_timer = UI.start_timer(0.01, true) do
         begin
+          if @sync_abort
+            UI.stop_timer(@export_timer) if @export_timer
+            @export_timer = nil
+            @exporting = false
+            next
+          end
           if generation != @generation || @model != Sketchup.active_model || active_path != (@model.active_path || []).map(&:persistent_id)
-            UI.stop_timer(timer); @exporting = false; @dirty = true
+            UI.stop_timer(@export_timer) if @export_timer
+            @export_timer = nil
+            @exporting = false; @dirty = true
             clear_sync_job
             report('模型已变化，等待下一次同步。')
             next
@@ -736,11 +816,16 @@ module SU2MC
           @slice_deadline = monotonic + 0.004
           result = fiber.resume
           next if fiber.alive?
-          UI.stop_timer(timer); @exporting = false
+          UI.stop_timer(@export_timer) if @export_timer
+          @export_timer = nil
+          @exporting = false
+          next if @sync_abort
           @mesh_cache.delete_if { |cache_key, _| !@used_cache_keys.key?(cache_key) }
           prepare_payload(*result, job)
         rescue StandardError => e
-          UI.stop_timer(timer); @exporting = false; @auto = false
+          UI.stop_timer(@export_timer) if @export_timer
+          @export_timer = nil
+          @exporting = false; @auto = false
           clear_sync_job
           report("导出失败: #{e.message}")
         end
@@ -1124,7 +1209,7 @@ module SU2MC
     end
 
     def send_pending
-      return if @busy || @pending.nil?
+      return if @busy || @pending.nil? || @sync_abort
       pending = @pending
       if @upload_id != pending[0]['request_id']
         @upload_id = pending[0]['request_id']; @upload_text = JSON.generate(pending[0]); @upload_index = 0
@@ -1136,12 +1221,14 @@ module SU2MC
         report("正在上传模型：第 #{@upload_index + 1} / #{parts} 段…")
         request('/v1/scene/part', { 'session_id' => @session, 'request_id' => @upload_id,
                 'index' => @upload_index, 'text' => @upload_text[@upload_index * chunk_size, chunk_size] }) do |_data|
+          next if @sync_abort || !@pending.equal?(pending)
           @upload_index += 1
-          UI.start_timer(0.001, false) { send_pending if @pending.equal?(pending) }
+          UI.start_timer(0.001, false) { send_pending if @pending.equal?(pending) && !@sync_abort }
         end
         return
       end
       request('/v1/scene/commit', { 'session_id' => @session, 'request_id' => @upload_id, 'parts' => parts }) do |data|
+        next if @sync_abort || !@pending.equal?(pending)
         @mesh_hashes = pending[1]; @instance_hashes = pending[2]; @color_hashes = pending[3]
         @core_ready = true; @minecraft_online = data.fetch('minecraft_online', true)
         @tracking_import = true

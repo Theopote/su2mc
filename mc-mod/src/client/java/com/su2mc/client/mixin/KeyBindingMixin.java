@@ -12,6 +12,6 @@ import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
 public class KeyBindingMixin {
     @Inject(method="updatePressedStates",at=@At("HEAD"),cancellable=true)
     private static void su2mc$blockWhileOverUi(CallbackInfo ci) {
-        if(SyncPanelOverlay.active() && SyncPanelOverlay.isMouseInsideUI()) ci.cancel();
+        if(SyncPanelOverlay.acceptsInput() && SyncPanelOverlay.isMouseInsideUI()) ci.cancel();
     }
 }

@@ -15,7 +15,7 @@ import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
 public class MinecraftClientMixin {
     @Inject(method="handleInputEvents",at=@At("HEAD"),cancellable=true)
     private void su2mc$blockWhileOverUi(CallbackInfo ci) {
-        if(!SyncPanelOverlay.active()) return;
+        if(!SyncPanelOverlay.acceptsInput()) return;
         MinecraftClient client=(MinecraftClient)(Object)this;
         if(client.currentScreen!=null) return;
         SyncPanelOverlay.syncMouseFromClient();

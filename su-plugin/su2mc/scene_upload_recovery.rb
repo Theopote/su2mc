@@ -67,6 +67,28 @@ module SU2MC
       { 'session_id' => session_id, 'request_id' => request_id }
     end
 
+    # User-facing confirm for SketchUp「取消并重来」(export / upload / voxelize only).
+    def cancel_restart_warning
+      "取消当前同步并重来？\n\n" \
+        "将停止提取、上传或后台体素计算。\n" \
+        "Minecraft 世界中已经生成的方块会保留，不会自动撤销。\n" \
+        "取消后不会自动再同步；请再次点击「立即同步」或「同步所选」。"
+    end
+
+    def resolve_cancel_request_id(upload_id:, processing_job:, pending:)
+      return upload_id if upload_id && !upload_id.to_s.empty?
+      return processing_job if processing_job && !processing_job.to_s.empty?
+      payload = pending.is_a?(Array) ? pending[0] : nil
+      return nil unless payload.is_a?(Hash)
+      id = payload['request_id']
+      id && !id.to_s.empty? ? id : nil
+    end
+
+    def user_cancelled_error?(error)
+      text = error.to_s.downcase
+      text.include?('voxel computation cancelled')
+    end
+
     # Structured failure payload for request(..., failure:). Timeouts omit status.
     def http_failure(status: nil, code: nil, message: nil)
       code = code.to_s

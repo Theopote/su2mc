@@ -508,6 +508,12 @@ class SceneUploads:
             return self.engine.status()
 
     def cancel(self,data):
+        """Cancel in-flight scene upload or voxelize for a request_id.
+
+        Does not revoke or clear desired/acknowledged. Matching receiving
+        staging is wiped; matching computing jobs are signalled. Missing or
+        already-finished identities succeed idempotently for SketchUp retry.
+        """
         identity=(data['session_id'],data['request_id'])
         with self.lock, self.engine.lock:
             self.engine.check(identity[0])
@@ -521,9 +527,31 @@ class SceneUploads:
                     return self.engine.status()
             if self.engine.cancel_scene(data):
                 return self.engine.status()
-            if identity!=self.identity or not job or job.get('state')!='computing':
-                raise Conflict('No matching scene computation is running')
-            self.cancel_event.set()
+            same_job = bool(
+                job
+                and job.get('session_id') == identity[0]
+                and job.get('request_id') == identity[1]
+            )
+            if (
+                same_job
+                and job.get('state') == 'computing'
+                and self.identity == identity
+            ):
+                self.cancel_event.set()
+                return self.engine.status()
+            # Mid-upload / not yet computing: clear receiving for this identity.
+            if self.identity == identity and not self._scene_computing():
+                self._clear_receiving()
+                if same_job and job.get('state') != 'complete':
+                    self.engine.scene_job = {
+                        'session_id': identity[0],
+                        'request_id': identity[1],
+                        'state': 'failed',
+                        'error': 'Voxel computation cancelled',
+                    }
+                    self.engine.persist()
+                return self.engine.status()
+            # Gone / finished / foreign id — idempotent success (do not touch other uploads).
             return self.engine.status()
 
     def compute(self,identity,cancel):

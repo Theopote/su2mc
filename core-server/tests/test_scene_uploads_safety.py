@@ -335,6 +335,69 @@ class SceneUploadsSafetyTests(unittest.TestCase):
             hold.set()
             self._wait_job("complete")
 
+    def test_cancel_mid_upload_clears_receiving_and_allows_new_request(self):
+        text = json.dumps(scene_body("mid-up"))
+        mid = max(1, len(text) // 2)
+        self.upload.part({
+            "session_id": "s", "request_id": "mid-up", "index": 0, "text": text[:mid],
+        })
+        before_desired = dict(self.engine.desired)
+        before_ack = dict(self.engine.acknowledged)
+        status = self.upload.cancel({"session_id": "s", "request_id": "mid-up"})
+        self.assertIsNone(self.upload.identity)
+        self.assertEqual(self.upload.hashes, [])
+        self.assertEqual(self.engine.desired, before_desired)
+        self.assertEqual(self.engine.acknowledged, before_ack)
+        self.assertIn("revision", status)
+        # Fresh request from segment zero after cancel.
+        text_b = json.dumps(scene_body("after-cancel"))
+        self.upload.part({
+            "session_id": "s", "request_id": "after-cancel", "index": 0, "text": text_b,
+        })
+        self.upload.commit({"session_id": "s", "request_id": "after-cancel", "parts": 1})
+        self._wait_job("complete")
+        self.assertEqual(self.engine.scene_job["request_id"], "after-cancel")
+
+    def test_cancel_while_computing_fails_job_without_changing_desired(self):
+        text = json.dumps(scene_body("comp-cancel"))
+        self.upload.part({
+            "session_id": "s", "request_id": "comp-cancel", "index": 0, "text": text,
+        })
+        hold = threading.Event()
+        cancel_seen = threading.Event()
+
+        def slow_voxelize(*args, **kwargs):
+            hold.set()
+            cancel = kwargs.get("cancel")
+            while cancel is not None and not cancel.is_set():
+                time.sleep(0.01)
+            cancel_seen.set()
+            raise ValueError("Voxel computation cancelled")
+
+        before_desired = dict(self.engine.desired)
+        with patch("su2mc_core.engine.voxelize", side_effect=slow_voxelize):
+            self.upload.commit({"session_id": "s", "request_id": "comp-cancel", "parts": 1})
+            self.assertTrue(hold.wait(5))
+            self.upload.cancel({"session_id": "s", "request_id": "comp-cancel"})
+            self.assertTrue(cancel_seen.wait(5))
+            self._wait_job("failed")
+        self.assertEqual(self.engine.desired, before_desired)
+        self.assertEqual(self.engine.revision, 0)
+        self.assertIn("cancelled", self.engine.scene_job.get("error", "").lower())
+
+    def test_cancel_same_id_is_idempotent(self):
+        text = json.dumps(scene_body("idem"))
+        mid = max(1, len(text) // 2)
+        self.upload.part({
+            "session_id": "s", "request_id": "idem", "index": 0, "text": text[:mid],
+        })
+        self.upload.cancel({"session_id": "s", "request_id": "idem"})
+        again = self.upload.cancel({"session_id": "s", "request_id": "idem"})
+        gone = self.upload.cancel({"session_id": "s", "request_id": "never-existed"})
+        self.assertIn("revision", again)
+        self.assertIn("revision", gone)
+        self.assertIsNone(self.upload.identity)
+
     def _scene_computing(self):
         job = self.engine.scene_job
         return bool(job and job.get("state") == "computing")
