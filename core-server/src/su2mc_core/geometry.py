@@ -4,6 +4,45 @@ from math import ceil, floor, isfinite
 import time
 
 
+def connected_components(positions):
+    """Partition voxel positions into 6-connected components (stable order).
+
+    Each component is a list of ``(x, y, z)`` tuples. Components are sorted by
+    their minimum position so unit ids stay deterministic across runs.
+    """
+    remaining = {tuple(p) for p in positions}
+    components = []
+    while remaining:
+        start = remaining.pop()
+        stack = [start]
+        component = [start]
+        while stack:
+            x, y, z = stack.pop()
+            for neighbor in (
+                (x + 1, y, z), (x - 1, y, z),
+                (x, y + 1, z), (x, y - 1, z),
+                (x, y, z + 1), (x, y, z - 1),
+            ):
+                if neighbor in remaining:
+                    remaining.discard(neighbor)
+                    stack.append(neighbor)
+                    component.append(neighbor)
+        components.append(component)
+    components.sort(key=lambda cells: min(cells))
+    return components
+
+
+def assign_unit_ids(instance_key, positions):
+    """Map each position to ``{instance_key}#{component_index}``."""
+    key = str(instance_key)
+    units = {}
+    for index, component in enumerate(connected_components(positions)):
+        unit_id = f"{key}#{index}"
+        for pos in component:
+            units[pos] = unit_id
+    return units
+
+
 def vector(value, length):
     if not isinstance(value, list) or len(value) != length:
         raise ValueError(f"Expected {length} numbers")

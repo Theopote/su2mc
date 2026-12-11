@@ -13,7 +13,7 @@ import uuid
 import time
 from pathlib import Path
 
-from .geometry import validate_mesh, vector, voxelize
+from .geometry import assign_unit_ids, validate_mesh, vector, voxelize
 from .colors import FAMILIES, DEFAULT_PALETTE, candidates, nearest, normalize_exclude, rgb, color_or_block
 from .palette import PALETTE, PALETTE_VERSION, CATALOG, CATEGORY_LABELS, CATEGORY_BLOCKS, BLOCK_ALLOWLIST
 from .persistence import (
@@ -72,6 +72,9 @@ class Engine:
         self.contributions = {}
         self.settings = None
         self.desired = {}
+        # pos -> unit id (instance path + connected-component index) for blob dispatch order
+        self.desired_units = {}
+        self._unit_rank = {}
         self.acknowledged = {}
         self.conflicts = {}
         self.dispatch_order = deque()
@@ -268,6 +271,7 @@ class Engine:
             },
             "settings": list(self.settings) if self.settings else None,
             "desired": self._encode_positions(self.desired),
+            "desired_units": self._encode_positions(self.desired_units),
             "acknowledged": self._encode_positions(self.acknowledged),
             "conflicts": self._encode_positions(self.conflicts),
             "blocked": [list(item) for item in self.blocked],
@@ -595,6 +599,12 @@ class Engine:
         settings = value.get("settings")
         self.settings = tuple(settings) if settings is not None else None
         self.desired = self._decode_positions(value.get("desired", []))
+        # Older snapshots omit desired_units → empty → chunk-only dispatch order.
+        raw_units = value.get("desired_units", [])
+        self.desired_units = self._decode_positions(raw_units) if raw_units else {}
+        self.desired_units = {
+            pos: str(unit) for pos, unit in self.desired_units.items() if pos in self.desired
+        }
         self.acknowledged = self._decode_positions(value.get("acknowledged", []))
         self.conflicts = self._decode_positions(value.get("conflicts", []))
         self.blocked = {position(item) for item in value.get("blocked", [])}
@@ -906,6 +916,7 @@ class Engine:
             removed += len(invalid)
         for item in invalid_positions:
             self.conflicts.pop(item, None)
+            self.desired_units.pop(item, None)
         if self.inflight:
             invalid = self._sanitize_batch(self.inflight)
             removed += invalid
@@ -1016,7 +1027,8 @@ class Engine:
             self.mesh_geometry_hashes.clear()
             self._material_match_cache.clear()
             self.settings, self.last_request, self.last_ack = None, None, None
-            self.desired, self.acknowledged, self.conflicts = {}, states, {}
+            self.desired, self.desired_units, self.acknowledged, self.conflicts = {}, {}, states, {}
+            self._unit_rank = {}
             self.inflight, self.sequence, self.ready = None, 0, False
             self.retired.clear()
             self.retired_acks.clear()
@@ -1269,13 +1281,16 @@ class Engine:
                 if mesh_id in next_hashes
             }
             desired = {}
+            desired_units = {}
             matches = {}
             for key, cells in contributions.items():
                 instance = instances[key]
                 mesh = meshes[instance['mesh_id']]
                 if mode == 'single':
                     merge_started = time.perf_counter()
-                    desired.update((p, block) for p in cells)
+                    positions = list(cells)
+                    desired.update((p, block) for p in positions)
+                    desired_units.update(assign_unit_ids(key, positions))
                     contribution_merge_ms += (time.perf_counter() - merge_started) * 1000.0
                 else:
                     if cancel is not None and cancel.is_set():
@@ -1290,6 +1305,7 @@ class Engine:
                     material_map_ms += (time.perf_counter() - material_started) * 1000.0
                     merge_started = time.perf_counter()
                     desired.update((p, triangle_blocks[triangle]) for p,triangle in cells.items())
+                    desired_units.update(assign_unit_ids(key, cells.keys()))
                     contribution_merge_ms += (time.perf_counter() - merge_started) * 1000.0
             clear_revoked = data.get('clear_revoked', False)
             if type(clear_revoked) is not bool:
@@ -1303,10 +1319,11 @@ class Engine:
                     self.revoked.clear()
                     self.revoke_epoch += 1
                 desired = {p: block for p, block in desired.items() if p not in self.revoked}
+                desired_units = {p: unit for p, unit in desired_units.items() if p in desired}
                 self.meshes = {i["mesh_id"]: meshes[i["mesh_id"]] for i in instances.values()}
                 self.instances, self.contributions = instances, contributions
                 self.mesh_geometry_hashes = committed_next_hashes
-                self.settings, self.desired = settings, desired
+                self.settings, self.desired, self.desired_units = settings, desired, desired_units
                 self.color_count = len(matches)
                 self.candidate_count = candidate_count
                 self.exclude = exclude
@@ -1580,9 +1597,34 @@ class Engine:
             status = self.ack(data)
             return {**status, 'next': self.batch(data['session_id'])}
 
-    @staticmethod
-    def _queue_key(p):
-        return (p[0] // 16, p[2] // 16, p[1], p[0], p[2])
+    def _rebuild_unit_ranks(self, positions):
+        """Rank placement units by centroid chunk so blobs finish nearby without hopping."""
+        totals = {}
+        for p in positions:
+            unit = self.desired_units.get(p, "")
+            stats = totals.get(unit)
+            if stats is None:
+                totals[unit] = [p[0] // 16, p[2] // 16, 1]
+            else:
+                stats[0] += p[0] // 16
+                stats[1] += p[2] // 16
+                stats[2] += 1
+        ranked = sorted(
+            totals.items(),
+            key=lambda item: (
+                item[1][0] // item[1][2],
+                item[1][1] // item[1][2],
+                item[0],
+            ),
+        )
+        self._unit_rank = {unit: index for index, (unit, _) in enumerate(ranked)}
+
+    def _queue_key(self, p):
+        # Finish one connected unit (group/component blob) before the next; within a
+        # unit keep chunk locality for ticket/prefetch throughput.
+        unit = self.desired_units.get(p, "")
+        rank = self._unit_rank.get(unit, 0)
+        return (rank, p[0] // 16, p[2] // 16, p[1], p[0], p[2])
 
     def _inflight_positions(self):
         if not self.inflight:
@@ -1605,25 +1647,18 @@ class Engine:
         fresh = [p for p in added if p not in self._in_dispatch]
         if not fresh:
             return
+        # Ranks may gain new units from incremental ACKs / forced retries.
+        self._rebuild_unit_ranks(self.remaining | set(fresh))
         fresh.sort(key=self._queue_key)
         if not self.dispatch_order:
             self.dispatch_order = deque(fresh)
             self._in_dispatch.update(fresh)
             return
-        merged = deque()
-        existing = iter(self.dispatch_order)
-        current = next(existing, None)
-        for item in fresh:
-            key = self._queue_key(item)
-            while current is not None and self._queue_key(current) <= key:
-                merged.append(current)
-                current = next(existing, None)
-            merged.append(item)
-            self._in_dispatch.add(item)
-        while current is not None:
-            merged.append(current)
-            current = next(existing, None)
-        self.dispatch_order = merged
+        # Full re-sort: unit ranks can reorder relative to existing entries.
+        combined = list(self.dispatch_order) + fresh
+        combined.sort(key=self._queue_key)
+        self.dispatch_order = deque(combined)
+        self._in_dispatch.update(fresh)
 
     def rebuild_queue(self):
         """Full remaining + dispatch_order rebuild (scene / bind / restore)."""
@@ -1663,6 +1698,7 @@ class Engine:
         changed.difference_update(self.blocked)
         changed.difference_update(inflight_positions)
         self.remaining = changed
+        self._rebuild_unit_ranks(changed)
         ordered = sorted(changed, key=self._queue_key)
         self.dispatch_order = deque(ordered)
         self._in_dispatch = set(ordered)

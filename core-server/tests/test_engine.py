@@ -12,7 +12,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 from su2mc_core.engine import BLOCKS, Conflict, Engine, IDENTITY
-from su2mc_core.geometry import intersects, voxelize
+from su2mc_core.geometry import assign_unit_ids, connected_components, intersects, voxelize
 from su2mc_core.server import handler_factory
 
 
@@ -57,6 +57,16 @@ class GeometryTests(unittest.TestCase):
         mesh={"vertices":[[0,0,0],[1,0,0],[2,0,0]],"triangles":[[0,1,2]]}
         self.assertEqual(voxelize(mesh,IDENTITY,1,[0,0,0],[0,0,0]),set())
 
+    def test_connected_components_splits_separate_blobs(self):
+        cells = {(0, 0, 0), (1, 0, 0), (10, 0, 0), (11, 0, 0)}
+        parts = connected_components(cells)
+        self.assertEqual(len(parts), 2)
+        units = assign_unit_ids("model", cells)
+        self.assertEqual(units[(0, 0, 0)], units[(1, 0, 0)])
+        self.assertEqual(units[(10, 0, 0)], units[(11, 0, 0)])
+        self.assertNotEqual(units[(0, 0, 0)], units[(10, 0, 0)])
+        self.assertTrue(units[(0, 0, 0)].startswith("model#"))
+
 
 class EngineTests(unittest.TestCase):
     def setUp(self):
@@ -91,6 +101,56 @@ class EngineTests(unittest.TestCase):
         binding={**self.binding,"session_id":"new","owned":[{"pos":[0,80,-1],"block":"minecraft:white_concrete"}]}
         self.engine.bind(binding)
         self.assertEqual(self.engine.batch("new")["type"],"idle")
+
+    def test_dispatch_finishes_one_instance_blob_before_next(self):
+        """Groups/components appear as complete blobs instead of interleaved chunks."""
+        self.engine.scene(self.scene(
+            replace=True,
+            meshes={"cube": cube()},
+            instances={"west": instance(0), "east": instance(64)},
+        ))
+        self.assertEqual(len(self.engine.desired), 2)
+        self.assertEqual(len(set(self.engine.desired_units.values())), 2)
+        ops = self.drain()
+        positions = [tuple(op["pos"]) for op in ops]
+        self.assertEqual(len(positions), 2)
+        first_unit = self.engine.desired_units[positions[0]]
+        # After first cell's unit is done, remaining cells must not return to it.
+        seen_other = False
+        for pos in positions[1:]:
+            unit = self.engine.desired_units[pos]
+            if unit != first_unit:
+                seen_other = True
+            elif seen_other:
+                self.fail(f"unit {first_unit} resumed after another unit started")
+        self.assertTrue(seen_other)
+
+    def test_single_instance_splits_disconnected_solids(self):
+        """Ungrouped separate solids inside one instance become separate units."""
+        mesh = {
+            "vertices": [
+                [0, 0, 0], [1, 0, 0], [1, 1, 0], [0, 1, 0],
+                [0, 0, 1], [1, 0, 1], [1, 1, 1], [0, 1, 1],
+                [8, 0, 0], [9, 0, 0], [9, 1, 0], [8, 1, 0],
+                [8, 0, 1], [9, 0, 1], [9, 1, 1], [8, 1, 1],
+            ],
+            "triangles": [
+                [0, 2, 1], [0, 3, 2], [4, 5, 6], [4, 6, 7], [0, 1, 5], [0, 5, 4],
+                [1, 2, 6], [1, 6, 5], [2, 3, 7], [2, 7, 6], [3, 0, 4], [3, 4, 7],
+                [8, 10, 9], [8, 11, 10], [12, 13, 14], [12, 14, 15], [8, 9, 13], [8, 13, 12],
+                [9, 10, 14], [9, 14, 13], [10, 11, 15], [10, 15, 14], [11, 8, 12], [11, 12, 15],
+            ],
+        }
+        self.engine.scene(self.scene(
+            replace=True,
+            meshes={"pair": mesh},
+            instances={"loose": {"mesh_id": "pair", "transform": list(IDENTITY)}},
+        ))
+        units = set(self.engine.desired_units.values())
+        self.assertGreaterEqual(len(units), 2)
+        self.assertTrue(all(u.startswith("loose#") for u in units))
+        # Desired content unchanged vs placement without unit map.
+        self.assertEqual(len(self.engine.desired), len(self.engine.desired_units))
 
     def test_transform_reuses_mesh_and_preserves_old_position(self):
         self.initial(); self.drain()
