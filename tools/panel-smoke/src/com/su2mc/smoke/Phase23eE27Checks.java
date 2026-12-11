@@ -309,6 +309,20 @@ final class Phase23eE27Checks {
                 throw new RuntimeException(e);
             }
         });
+        world.getServer().runOnServer(server -> {
+            try {
+                // Drain leftover Worker force so undoTick is not stuck before COMMIT.
+                Method forceInFlight = SyncBridge.class.getDeclaredMethod("forceInFlight");
+                forceInFlight.setAccessible(true);
+                for (int i = 0; i < 2_000; i++) {
+                    bridge.drainPersistenceForTest(server);
+                    if (!(boolean) forceInFlight.invoke(bridge)) break;
+                }
+                check(!(boolean) forceInFlight.invoke(bridge), "E27-08: force still in flight before undo");
+            } catch (Exception e) {
+                throw new RuntimeException(e);
+            }
+        });
         Boolean can = world.getServer().computeOnServer(s -> bridge.canUndo());
         check(Boolean.TRUE.equals(can), "E27-08: canUndo() false — undo precondition failed");
         Map<BlockPos, String> before = ownedSnapshot(world, bridge);
@@ -324,12 +338,15 @@ final class Phase23eE27Checks {
             }
         });
         long deadline = System.currentTimeMillis() + 60_000L;
+        boolean reachedReady = false;
         while (System.currentTimeMillis() < deadline) {
             world.getServer().runOnServer(server -> {
                 try {
                     Method undoTick = SyncBridge.class.getDeclaredMethod("undoTick");
                     undoTick.setAccessible(true);
-                    undoTick.invoke(bridge);
+                    // Several undoTicks per client tick — persistence/COMMIT can need multiple pumps.
+                    for (int i = 0; i < 8; i++)
+                        undoTick.invoke(bridge);
                     Method tickBody = SyncBridge.class.getDeclaredMethod(
                             "tickBody", MinecraftServer.class);
                     tickBody.setAccessible(true);
@@ -339,9 +356,18 @@ final class Phase23eE27Checks {
                     if (!(boolean) field(bridge, "busy"))
                         tickBody.invoke(bridge, server);
                     bridge.drainPersistenceForTest(server);
+                    ServerWorld level = server.getOverworld();
                     Object ticket = field(bridge, "importChunk");
                     if (ticket instanceof net.minecraft.util.math.ChunkPos chunk)
-                        server.getOverworld().getChunk(chunk.x, chunk.z);
+                        level.getChunk(chunk.x, chunk.z);
+                    @SuppressWarnings("unchecked")
+                    java.util.List<Map.Entry<BlockPos, String>> active =
+                            (java.util.List<Map.Entry<BlockPos, String>>) field(bridge, "undoActiveGroup");
+                    if (active != null) {
+                        for (Map.Entry<BlockPos, String> e : active)
+                            level.getChunk(e.getKey());
+                    }
+                    level.getChunkManager().tick(() -> true, true);
                 } catch (Exception e) {
                     throw new RuntimeException(e);
                 }
@@ -362,8 +388,21 @@ final class Phase23eE27Checks {
                     throw new RuntimeException(e);
                 }
             });
-            if (Boolean.TRUE.equals(done)) break;
+            if (Boolean.TRUE.equals(done)) {
+                reachedReady = true;
+                break;
+            }
         }
+        check(reachedReady, "E27-08: undo wait timed out phase="
+                + world.getServer().computeOnServer(s -> {
+                    try {
+                        return field(bridge, "undoExecPhase") + "/" + field(bridge, "undoCommitPhase")
+                                + " running=" + field(bridge, "undoRunning")
+                                + " status=" + bridge.status();
+                    } catch (Exception e) {
+                        return e.toString();
+                    }
+                }));
         world.getServer().runOnServer(server -> {
             try {
                 Field commit = SyncBridge.class.getDeclaredField("undoCommitPhase");
