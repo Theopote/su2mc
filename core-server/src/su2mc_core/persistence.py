@@ -18,8 +18,9 @@ _MOVEFILE_REPLACE_EXISTING = 0x1
 _MOVEFILE_WRITE_THROUGH = 0x8
 
 # Live types only (C-10). Legacy dead types may still appear in old WAL files.
-WAL_RECORD_TYPES = frozenset({"batch_issued", "batch_ack"})
+WAL_RECORD_TYPES = frozenset({"batch_issued", "batch_ack", "scene_job"})
 DEAD_WAL_RECORD_TYPES = frozenset({"undo_applied", "checkpoint"})
+SCENE_JOB_STATES = frozenset({"computing", "complete", "failed"})
 CHECKPOINT_TX_INTERVAL = 128
 CHECKPOINT_WAL_BYTES = 16 * 1024 * 1024
 
@@ -135,24 +136,31 @@ def write_snapshot(path: Path, value: dict, preserve_backup: bool = False) -> di
     with temporary.open("w", encoding="utf-8") as stream:
         stream.write(payload)
         stream.flush()
+        write_only_ms = (time.perf_counter() - write_started) * 1000.0
+        fsync_started = time.perf_counter()
         os.fsync(stream.fileno())
-    write_ms = (time.perf_counter() - write_started) * 1000.0
+        fsync_ms = (time.perf_counter() - fsync_started) * 1000.0
+    write_ms = write_only_ms + fsync_ms
 
     backup = path.with_name(path.name + ".bak")
     backup_bytes = 0
     backup_ms = 0.0
+    backup_validate_ms = 0.0
     # Only promote current primary → bak when it is known-good (not recovery).
     # C-05: parse primary first so a corrupt primary cannot overwrite a healthy bak.
     if path.exists() and not preserve_backup:
         backup_started = time.perf_counter()
         try:
+            validate_started = time.perf_counter()
             load_snapshot(path)
+            backup_validate_ms = (time.perf_counter() - validate_started) * 1000.0
         except (OSError, ValueError, TypeError, json.JSONDecodeError) as error:
             logging.warning(
                 "Skipping bak promote for %s; primary failed validation: %s",
                 path,
                 error,
             )
+            backup_validate_ms = (time.perf_counter() - backup_started) * 1000.0
         else:
             backup_temporary = backup.with_suffix(backup.suffix + ".tmp")
             with path.open("rb") as source, backup_temporary.open("wb") as target:
@@ -163,14 +171,19 @@ def write_snapshot(path: Path, value: dict, preserve_backup: bool = False) -> di
             replace_snapshot_file(backup_temporary, backup)
             backup_ms = (time.perf_counter() - backup_started) * 1000.0
 
+    replace_started = time.perf_counter()
     replace_snapshot_file(temporary, path)
     _fsync_directory(path)
+    replace_ms = (time.perf_counter() - replace_started) * 1000.0
     elapsed_ms = (time.perf_counter() - started) * 1000.0
     return {
         "snapshot_bytes": payload_bytes,
         "snapshot_ms": round(elapsed_ms - backup_ms, 3),
         "checkpoint_encode_ms": round(encode_ms, 3),
         "checkpoint_write_ms": round(write_ms, 3),
+        "checkpoint_fsync_ms": round(fsync_ms, 3),
+        "checkpoint_replace_ms": round(replace_ms, 3),
+        "backup_validate_ms": round(backup_validate_ms, 3),
         "backup_bytes": backup_bytes,
         "backup_ms": round(backup_ms, 3),
         "persist_bytes": payload_bytes + backup_bytes,
@@ -215,6 +228,16 @@ def _validate_record_fields(record: dict):
         # C-09: require session_id so replay session gates cannot be bypassed.
         if "session_id" not in record:
             raise PersistenceError("batch_ack requires session_id")
+    elif kind == "scene_job":
+        if not isinstance(record.get("session_id"), str) or not record["session_id"]:
+            raise PersistenceError("scene_job requires session_id")
+        if not isinstance(record.get("request_id"), str) or not record["request_id"]:
+            raise PersistenceError("scene_job requires request_id")
+        if record.get("state") not in SCENE_JOB_STATES:
+            raise PersistenceError("scene_job requires state computing|complete|failed")
+        if record.get("state") == "failed" and "error" in record and record["error"] is not None:
+            if not isinstance(record["error"], str):
+                raise PersistenceError("scene_job error must be a string")
 
 
 class Persistence:
@@ -486,11 +509,22 @@ class Persistence:
         self._cached_primary_lsn = None
         self._cached_bak_lsn = None
 
-    def promote_primary_to_bak(self) -> None:
-        """C-16: copy validated primary → bak without a second snapshot encode."""
+    def promote_primary_to_bak(self) -> dict:
+        """C-16: copy validated primary → bak without a second snapshot encode.
+
+        Returns timing/byte stats for bak promote (validate + copy + fsync + replace).
+        """
+        empty = {
+            "bak_promote_ms": 0.0,
+            "bak_promote_validate_ms": 0.0,
+            "bak_promote_copy_ms": 0.0,
+            "bak_promote_bytes": 0,
+        }
         if not self.state_path or not self.state_path.exists():
-            return
+            return empty
+        started = time.perf_counter()
         backup = self.state_path.with_name(self.state_path.name + ".bak")
+        validate_started = time.perf_counter()
         try:
             load_snapshot(self.state_path)
         except (OSError, ValueError, TypeError, json.JSONDecodeError) as error:
@@ -499,16 +533,26 @@ class Persistence:
                 self.state_path,
                 error,
             )
-            return
+            return empty
+        validate_ms = (time.perf_counter() - validate_started) * 1000.0
         backup_temporary = backup.with_suffix(backup.suffix + ".tmp")
+        copy_started = time.perf_counter()
         with self.state_path.open("rb") as source, backup_temporary.open("wb") as target:
             shutil.copyfileobj(source, target)
             target.flush()
             os.fsync(target.fileno())
+        promote_bytes = self.state_path.stat().st_size
         replace_snapshot_file(backup_temporary, backup)
         # R7-05: directory fsync so bak rename is durable (matches write_snapshot).
         _fsync_directory(backup)
+        copy_ms = (time.perf_counter() - copy_started) * 1000.0
         self._cached_bak_lsn = self._cached_primary_lsn
+        return {
+            "bak_promote_ms": round((time.perf_counter() - started) * 1000.0, 3),
+            "bak_promote_validate_ms": round(validate_ms, 3),
+            "bak_promote_copy_ms": round(copy_ms, 3),
+            "bak_promote_bytes": promote_bytes,
+        }
 
     def write_snapshot(self, value: dict, preserve_backup: bool = False) -> dict:
         if not self.state_path:

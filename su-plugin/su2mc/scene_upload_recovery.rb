@@ -237,6 +237,68 @@ module SU2MC
       { mesh_hashes: {}, instance_hashes: {}, color_hashes: {}, replace: true }
     end
 
+    # R10-01: cancel-wait identity binds Session + Request + Connection Generation.
+    def cancel_wait_identity(session_id:, request_id:, connection_generation:)
+      {
+        session_id: session_id.to_s,
+        request_id: request_id.to_s,
+        connection_generation: Integer(connection_generation)
+      }
+    end
+
+    # Resolve whether an awaiting cancel-wait should keep blocking sync.
+    # Outcomes:
+    #   :still_computing — keep wait
+    #   :cancelled — job failed with cancel error (true cancel)
+    #   :already_complete — job finished before cancel took effect
+    #   :failed — job failed for another reason
+    #   :other_job / :job_gone / :session_changed / :stale_connection — clear stale wait
+    def resolve_cancel_wait(wait, job:, session_id:, connection_generation:)
+      return { action: :none, outcome: :none } if wait.nil?
+      wait_gen = Integer(wait[:connection_generation] || wait['connection_generation'])
+      wait_session = (wait[:session_id] || wait['session_id']).to_s
+      wait_request = (wait[:request_id] || wait['request_id']).to_s
+      current_gen = Integer(connection_generation)
+      if wait_gen != current_gen
+        return { action: :clear, outcome: :stale_connection }
+      end
+      if session_id.nil? || session_id.to_s.empty? || wait_session != session_id.to_s
+        return { action: :clear, outcome: :session_changed }
+      end
+      if job.nil?
+        return { action: :clear, outcome: :job_gone }
+      end
+      job_session = job['session_id'] || job[:session_id]
+      job_request = job['request_id'] || job[:request_id]
+      job_state = (job['state'] || job[:state]).to_s
+      job_error = job['error'] || job[:error]
+      if job_session.to_s != session_id.to_s
+        return { action: :clear, outcome: :job_gone }
+      end
+      if job_request.to_s != wait_request
+        return { action: :clear, outcome: :other_job }
+      end
+      return { action: :keep, outcome: :still_computing } if job_state == 'computing'
+      if job_state == 'failed' && user_cancelled_error?(job_error)
+        return { action: :clear, outcome: :cancelled }
+      end
+      return { action: :clear, outcome: :already_complete } if job_state == 'complete'
+      { action: :clear, outcome: :failed }
+    end
+
+    def cancel_wait_message(outcome)
+      case outcome
+      when :cancelled, :job_gone, :other_job, :session_changed, :stale_connection
+        '已取消当前同步；世界中已有方块保留。可再次点同步重来。'
+      when :already_complete
+        '取消前计算已完成；世界中已有方块保留。可再次点同步。'
+      when :failed
+        '后台计算已结束；世界中已有方块保留。可再次点同步重来。'
+      else
+        nil
+      end
+    end
+
     def compute_elapsed_progress_text(elapsed_seconds:)
       secs = Integer(elapsed_seconds || 0)
       return '正在后台计算体素' if secs < 60

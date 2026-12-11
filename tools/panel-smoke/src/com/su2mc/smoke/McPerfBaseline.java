@@ -303,17 +303,13 @@ final class McPerfBaseline {
         });
         JsonObject snap = snapHolder[0];
         if (reportKey != null && !reportKey.isBlank()) {
-            Path repoRoot = findRepoRoot();
-            Path latest = repoRoot.resolve(".su2mc").resolve("mc-baseline-latest.json");
-            JsonObject report = new JsonObject();
-            if (Files.isRegularFile(latest)) {
-                report = com.google.gson.JsonParser.parseString(Files.readString(latest)).getAsJsonObject();
-            }
-            report.add(reportKey, snap);
-            Files.createDirectories(latest.getParent());
-            Files.writeString(latest, new GsonBuilder().setPrettyPrinting().create().toJson(report), StandardCharsets.UTF_8);
+            mergeLatestAndUnique(reportKey, snap);
             if ("1".equals(System.getenv("SU2MC_MC_PERF_WRITE_DOCS"))) {
-                writeDocs(repoRoot.resolve("docs").resolve("phase23c3-wrapup-perf.md"), report);
+                Path latest = findRepoRoot().resolve(".su2mc").resolve("mc-baseline-latest.json");
+                JsonObject report = Files.isRegularFile(latest)
+                        ? com.google.gson.JsonParser.parseString(Files.readString(latest)).getAsJsonObject()
+                        : new JsonObject();
+                writeDocs(findRepoRoot().resolve("docs").resolve("phase23c3-wrapup-perf.md"), report);
             }
         }
         return snap;
@@ -546,14 +542,12 @@ final class McPerfBaseline {
             } catch (Exception e) { throw new RuntimeException(e); }
         });
         JsonObject snap = snapHolder[0];
-        Path latest = findRepoRoot().resolve(".su2mc").resolve("mc-baseline-latest.json");
-        JsonObject report = Files.isRegularFile(latest)
-                ? com.google.gson.JsonParser.parseString(Files.readString(latest)).getAsJsonObject()
-                : new JsonObject();
-        report.add(scenarioId, snap);
-        Files.createDirectories(latest.getParent());
-        Files.writeString(latest, new GsonBuilder().setPrettyPrinting().create().toJson(report), StandardCharsets.UTF_8);
+        mergeLatestAndUnique(scenarioId, snap);
         if ("1".equals(System.getenv("SU2MC_MC_PERF_WRITE_DOCS"))) {
+            Path latest = findRepoRoot().resolve(".su2mc").resolve("mc-baseline-latest.json");
+            JsonObject report = Files.isRegularFile(latest)
+                    ? com.google.gson.JsonParser.parseString(Files.readString(latest)).getAsJsonObject()
+                    : new JsonObject();
             writeUndoDocs(findRepoRoot().resolve("docs").resolve("phase23d2-undo-perf.md"), report);
         }
         return snap;
@@ -584,6 +578,47 @@ final class McPerfBaseline {
             repoRoot = repoRoot.getParent();
         }
         return repoRoot != null ? repoRoot : Path.of("").toAbsolutePath();
+    }
+
+    /** E29-P01: annotate + write a per-run JSON so versions are not mixed into latest only. */
+    private static void writeUniquePerfArtifact(Path outDir, String scenarioId, JsonObject snap) throws Exception {
+        String sha = System.getenv("SU2MC_GIT_SHA");
+        if (sha == null || sha.isBlank()) {
+            sha = System.getenv("GITHUB_SHA");
+        }
+        if (sha == null || sha.isBlank()) {
+            sha = "unknown";
+        }
+        if (sha.length() > 12) {
+            sha = sha.substring(0, 12);
+        }
+        String runId = System.getenv("SU2MC_PERF_RUN_ID");
+        if (runId == null || runId.isBlank()) {
+            runId = Long.toString(System.currentTimeMillis());
+        }
+        snap.addProperty("git_sha", sha);
+        snap.addProperty("run_id", runId);
+        snap.addProperty("jdk", System.getProperty("java.version"));
+        snap.addProperty("os_name", System.getProperty("os.name"));
+        snap.addProperty("ship", System.getenv().getOrDefault("SU2MC_SHIP", "0.10.36"));
+        String safeScenario = scenarioId.replaceAll("[^A-Za-z0-9._-]", "_");
+        Path unique = outDir.resolve("mc-rt-" + sha + "-" + runId + "-" + safeScenario + ".json");
+        Files.writeString(unique, new GsonBuilder().setPrettyPrinting().create().toJson(snap),
+                StandardCharsets.UTF_8);
+    }
+
+    private static void mergeLatestAndUnique(String scenarioId, JsonObject snap) throws Exception {
+        Path repoRoot = findRepoRoot();
+        Path outDir = repoRoot.resolve(".su2mc");
+        Files.createDirectories(outDir);
+        Path latest = outDir.resolve("mc-baseline-latest.json");
+        JsonObject report = Files.isRegularFile(latest)
+                ? com.google.gson.JsonParser.parseString(Files.readString(latest)).getAsJsonObject()
+                : new JsonObject();
+        report.add(scenarioId, snap);
+        Files.writeString(latest, new GsonBuilder().setPrettyPrinting().create().toJson(report),
+                StandardCharsets.UTF_8);
+        writeUniquePerfArtifact(outDir, scenarioId, snap);
     }
 
     private static void assertMetric(JsonObject sample) {

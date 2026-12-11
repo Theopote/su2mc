@@ -74,6 +74,9 @@ class Engine:
         self.desired = {}
         # pos -> unit id (instance path + connected-component index) for blob dispatch order
         self.desired_units = {}
+        # Last scene target before world-height clip (R10-02: shrink then expand can restore).
+        self.scene_target = {}
+        self.scene_target_units = {}
         self._unit_rank = {}
         self.acknowledged = {}
         self.conflicts = {}
@@ -280,6 +283,8 @@ class Engine:
             "settings": list(self.settings) if self.settings else None,
             "desired": self._encode_positions(self.desired),
             "desired_units": self._encode_positions(self.desired_units),
+            "scene_target": self._encode_positions(self.scene_target),
+            "scene_target_units": self._encode_positions(self.scene_target_units),
             "acknowledged": self._encode_positions(self.acknowledged),
             "conflicts": self._encode_positions(self.conflicts),
             "blocked": [list(item) for item in self.blocked],
@@ -383,13 +388,28 @@ class Engine:
         self.perf["wal_fsync_ms"] = float(self.metrics.get("wal_fsync_ms", 0.0))
         self.perf["storage_ms"] = float(self.metrics.get("storage_ms", 0.0))
         self.perf["storage_bytes"] = int(self.metrics.get("storage_bytes", 0))
-        # E29-P02: expose last checkpoint encode/write/bak slices on perf.
+        # E29-P02/P00-B: expose last checkpoint phase slices on perf.
+        if "snapshot_build_ms" in stats:
+            self.perf["scene_storage_build_ms"] = round(stats.get("snapshot_build_ms", 0.0), 3)
         if "checkpoint_encode_ms" in stats:
             self.perf["scene_storage_encode_ms"] = round(stats.get("checkpoint_encode_ms", 0.0), 3)
         if "checkpoint_write_ms" in stats:
             self.perf["scene_storage_write_ms"] = round(stats.get("checkpoint_write_ms", 0.0), 3)
         if "backup_ms" in stats:
             self.perf["scene_storage_bak_ms"] = round(stats.get("backup_ms", 0.0), 3)
+        if "compact_ms" in stats:
+            self.perf["scene_storage_compact_ms"] = round(stats.get("compact_ms", 0.0), 3)
+        if "bak_promote_ms" in stats:
+            self.perf["scene_storage_promote_ms"] = round(stats.get("bak_promote_ms", 0.0), 3)
+            self.perf["scene_storage_promote_validate_ms"] = round(
+                stats.get("bak_promote_validate_ms", 0.0), 3
+            )
+            self.perf["scene_storage_promote_copy_ms"] = round(
+                stats.get("bak_promote_copy_ms", 0.0), 3
+            )
+        # Independent fsync is only available on WAL appends, not snapshot writes.
+        if "wal_fsync_ms" in stats:
+            self.perf["scene_storage_fsync_ms"] = round(stats.get("wal_fsync_ms", 0.0), 3)
 
     def _sync_store(self):
         if not self.state_path:
@@ -403,11 +423,13 @@ class Engine:
     def _write_full_snapshot(self, *, compact: bool, preserve_backup: bool = False):
         """Write full snapshot stamped with last_applied_lsn. Optionally compact WAL."""
         if not self.state_path:
-            return
+            return {}
         self._sync_store()
         up_to = self.last_applied_lsn
+        build_started = time.perf_counter()
         value = self._snapshot_value()
         value["checkpoint_lsn"] = up_to
+        build_ms = (time.perf_counter() - build_started) * 1000.0
         if compact:
             stats = self.store.checkpoint(
                 value,
@@ -421,11 +443,53 @@ class Engine:
             self.store.checkpoint_lsn = up_to
         self.checkpoint_lsn = up_to
         self.store.checkpoint_lsn = up_to
+        stats = {**stats, "snapshot_build_ms": round(build_ms, 3)}
         self._apply_persist_stats(stats)
+        return stats
 
     def persist(self):
         """Full snapshot write (undo / reverse / failed-scene). Advances LSN; no compact."""
         self._write_full_snapshot(compact=False)
+
+    def persist_scene_job(self, job=None):
+        """Lightweight WAL record for scene job lifecycle. No full snapshot."""
+        if job is not None:
+            self.scene_job = job
+        job = self.scene_job
+        if job is None:
+            return
+        record = {
+            "type": "scene_job",
+            "session_id": job["session_id"],
+            "request_id": job["request_id"],
+            "state": job["state"],
+        }
+        if job.get("error") is not None:
+            record["error"] = job["error"]
+        if not self.state_path:
+            return
+        body = self._append_durable_transaction(record)
+        self._mark_applied(body["lsn"])
+        self._maybe_checkpoint()
+
+    def _apply_scene_job_transaction(self, record):
+        job = {
+            "session_id": record["session_id"],
+            "request_id": record["request_id"],
+            "state": record["state"],
+        }
+        if record.get("error") is not None:
+            job["error"] = record["error"]
+        self.scene_job = job
+
+    def _demote_interrupted_scene_job(self):
+        """After restart, in-flight compute cannot continue — mark failed."""
+        if self.scene_job and self.scene_job.get("state") == "computing":
+            self.scene_job = {
+                **self.scene_job,
+                "state": "failed",
+                "error": "Core restarted during scene computation; submit the scene again",
+            }
 
     def _append_durable_transaction(self, record):
         """Append one WAL record before applying memory. No-op store when ephemeral."""
@@ -451,11 +515,23 @@ class Engine:
 
     def _durable_checkpoint(self, *, preserve_backup: bool = False, promote_bak: bool = False):
         """Write snapshot at last_applied_lsn and compact. Optionally promote bak via copy."""
-        self._write_full_snapshot(compact=True, preserve_backup=preserve_backup)
+        stats = self._write_full_snapshot(compact=True, preserve_backup=preserve_backup) or {}
         if promote_bak and self.state_path:
             # C-16: promote bak by copying primary — avoid a second full encode/compact cycle.
             self._sync_store()
-            self.store.promote_primary_to_bak()
+            promote_stats = self.store.promote_primary_to_bak()
+            stats = {**stats, **promote_stats}
+            self._apply_persist_stats({
+                "persist_ms": promote_stats.get("bak_promote_ms", 0.0),
+                "persist_bytes": promote_stats.get("bak_promote_bytes", 0),
+                "snapshot_bytes": 0,
+                "backup_bytes": promote_stats.get("bak_promote_bytes", 0),
+                "backup_ms": promote_stats.get("bak_promote_ms", 0.0),
+                "bak_promote_ms": promote_stats.get("bak_promote_ms", 0.0),
+                "bak_promote_validate_ms": promote_stats.get("bak_promote_validate_ms", 0.0),
+                "bak_promote_copy_ms": promote_stats.get("bak_promote_copy_ms", 0.0),
+            })
+        return stats
 
     def _maybe_checkpoint(self):
         if not self.state_path:
@@ -621,6 +697,17 @@ class Engine:
         # Older snapshots omit desired_units → empty → chunk-only dispatch order.
         raw_units = value.get("desired_units", [])
         self.desired_units = self._decode_positions(raw_units) if raw_units else {}
+        raw_target = value.get("scene_target")
+        if raw_target is None:
+            # Pre-0.10.36 snapshots: fall back to clipped desired as the only known target.
+            self.scene_target = dict(self.desired)
+            self.scene_target_units = dict(self.desired_units)
+        else:
+            self.scene_target = self._decode_positions(raw_target)
+            raw_target_units = value.get("scene_target_units", [])
+            self.scene_target_units = (
+                self._decode_positions(raw_target_units) if raw_target_units else {}
+            )
         self.desired_units = {
             pos: str(unit) for pos, unit in self.desired_units.items() if pos in self.desired
         }
@@ -683,12 +770,7 @@ class Engine:
         self.sequence = int(value.get("sequence", 0))
         self.ready = bool(value.get("ready", False))
         self.scene_job = value.get("scene_job")
-        if self.scene_job and self.scene_job.get("state") == "computing":
-            self.scene_job = {
-                **self.scene_job,
-                "state": "failed",
-                "error": "Core restarted during scene computation; submit the scene again",
-            }
+        self._demote_interrupted_scene_job()
         self.reverse_job = value.get("reverse_job")
         if self.reverse_job:
             self.reverse_job = {
@@ -717,6 +799,8 @@ class Engine:
         # Replay WAL after snapshot, then rebuild queue once.
         try:
             self._replay_wal()
+            # WAL may restore a computing job written after the last checkpoint.
+            self._demote_interrupted_scene_job()
             self.requeue()
             self.recovery_error = None
         except PersistenceError as wal_error:
@@ -789,6 +873,8 @@ class Engine:
                     "stale": stale,
                     "operations": batch["operations"],
                 })
+            elif kind == "scene_job":
+                self._apply_scene_job_transaction(record)
             self._mark_applied(record["lsn"])
 
         # C-11: idempotency ledger is local to one replay pass — not a process-lifetime cache.
@@ -1038,6 +1124,39 @@ class Engine:
                 kept_units[pos] = unit
         return kept, kept_units, clipped
 
+    def _apply_height_to_scene_target(self):
+        """R10-02: re-materialize desired from unclipped scene target under current height."""
+        source = self.scene_target if self.scene_target else self.desired
+        source_units = self.scene_target_units if self.scene_target else self.desired_units
+        desired, desired_units, clipped = self._clip_desired_to_world_height(
+            dict(source), dict(source_units)
+        )
+        self.desired = desired
+        self.desired_units = desired_units
+        self.clipped_out_of_world = clipped
+        self._invalidate_ownership_stats()
+        self._drop_inflight_outside_build_height()
+        return clipped
+
+    def _drop_inflight_outside_build_height(self):
+        """Retire inflight batches that still contain ops outside the active build height."""
+        if self.inflight is None or self.build_min_y is None or self.build_max_y is None:
+            return False
+        lo, hi = self.build_min_y, self.build_max_y
+        operations = self.inflight.get("operations") or []
+        if not any(
+            isinstance(op, dict)
+            and isinstance(op.get("pos"), (list, tuple))
+            and len(op["pos"]) >= 2
+            and (op["pos"][1] < lo or op["pos"][1] > hi)
+            for op in operations
+        ):
+            return False
+        self.retired[self.inflight["batch_id"]] = self.inflight
+        self._trim_retired()
+        self.inflight = None
+        return True
+
     def bind(self, data, expected_generation=None):
         anchor = position(data["anchor"])
         world = str(data["world_id"])
@@ -1076,13 +1195,9 @@ class Engine:
                 self._invalidate_ownership_stats()
                 self.conflicts.clear()
                 self.blocked.clear()
-                # Same-session height change must re-clip existing desired (not only future scenes).
+                # Same-session height change: rebuild from unclipped scene target (shrink+expand).
                 if (self.build_min_y, self.build_max_y) != (previous_min_y, previous_max_y):
-                    self.desired, self.desired_units, clipped = self._clip_desired_to_world_height(
-                        self.desired, self.desired_units
-                    )
-                    self.clipped_out_of_world = clipped
-                    self._invalidate_ownership_stats()
+                    clipped = self._apply_height_to_scene_target()
                     if clipped:
                         logging.warning(
                             "Re-clipped %s desired cell(s) after bind height change Y=%s…%s",
@@ -1134,6 +1249,7 @@ class Engine:
             self._instance_unit_maps.clear()
             self.settings, self.last_request, self.last_ack = None, None, None
             self.desired, self.desired_units, self.acknowledged, self.conflicts = {}, {}, states, {}
+            self.scene_target, self.scene_target_units = {}, {}
             self._invalidate_ownership_stats()
             self._unit_rank = {}
             self.inflight, self.sequence, self.ready = None, 0, False
@@ -1212,9 +1328,8 @@ class Engine:
                     **state,
                 }
                 try:
-                    if state["state"] != "complete":
-                        self.persist()
-                    # complete path already promoted bak inside scene()
+                    # Job lifecycle is WAL-only; scene() already checkpoints heavy data when needed.
+                    self.persist_scene_job()
                 except Exception:
                     if state["state"] != "failed":
                         raise
@@ -1453,6 +1568,9 @@ class Engine:
                     self.revoke_epoch += 1
                 desired = {p: block for p, block in desired.items() if p not in self.revoked}
                 desired_units = {p: unit for p, unit in desired_units.items() if p in desired}
+                # Keep full post-revoke target so height shrink→expand can restore cells.
+                self.scene_target = dict(desired)
+                self.scene_target_units = dict(desired_units)
                 desired, desired_units, clipped = self._clip_desired_to_world_height(
                     desired, desired_units
                 )
@@ -1571,9 +1689,18 @@ class Engine:
                 if heavy_unchanged:
                     scene_storage_ms = 0.0
                     self.perf["scene_storage_skipped"] = 1
-                    self.perf["scene_storage_encode_ms"] = 0.0
-                    self.perf["scene_storage_write_ms"] = 0.0
-                    self.perf["scene_storage_bak_ms"] = 0.0
+                    for key in (
+                        "scene_storage_build_ms",
+                        "scene_storage_encode_ms",
+                        "scene_storage_write_ms",
+                        "scene_storage_bak_ms",
+                        "scene_storage_compact_ms",
+                        "scene_storage_promote_ms",
+                        "scene_storage_promote_validate_ms",
+                        "scene_storage_promote_copy_ms",
+                    ):
+                        self.perf[key] = 0.0
+                    self.perf["scene_storage_fsync_ms"] = None
                 else:
                     self.perf["scene_storage_skipped"] = 0
                     try:

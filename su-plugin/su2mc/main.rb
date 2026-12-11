@@ -13,7 +13,7 @@ require_relative 'scene_upload_recovery'
 module SU2MC
   METERS = 0.0254
   IDENTITY = Geom::Transformation.new
-  VERSION = '0.10.35'
+  VERSION = '0.10.36'
 
   class Changes < Sketchup::ModelObserver
     def onTransactionCommit(_model); SU2MC.changed; end
@@ -61,6 +61,7 @@ module SU2MC
       @scene_restart_cycles = 0
       @request_epoch = 0
       @awaiting_cancel_exit = nil
+      @connection_generation = 0
       @generation = 0
       @mesh_cache = {}
       @material_epoch = 0
@@ -341,8 +342,12 @@ module SU2MC
         @dirty = false
         @sync_abort = false
         @user_cancelled_request_id = cancelled_id
-        if awaiting_compute_exit
-          @awaiting_cancel_exit = cancelled_id
+        if awaiting_compute_exit && session && cancelled_id
+          @awaiting_cancel_exit = SceneUploadRecovery.cancel_wait_identity(
+            session_id: session,
+            request_id: cancelled_id,
+            connection_generation: @connection_generation || 0
+          )
           report('正在取消后台计算…世界中已有方块保留。')
         else
           @awaiting_cancel_exit = nil
@@ -364,6 +369,29 @@ module SU2MC
 
     def cancel_blocking?
       !@awaiting_cancel_exit.nil?
+    end
+
+    def bump_connection_generation!
+      @connection_generation = (@connection_generation || 0) + 1
+    end
+
+    def clear_cancel_wait!(outcome: nil)
+      @awaiting_cancel_exit = nil
+      @user_cancelled_request_id = nil
+      message = SceneUploadRecovery.cancel_wait_message(outcome)
+      report(message) if message
+    end
+
+    def settle_cancel_wait!(job:, session_id:)
+      decision = SceneUploadRecovery.resolve_cancel_wait(
+        @awaiting_cancel_exit,
+        job: job,
+        session_id: session_id,
+        connection_generation: @connection_generation || 0
+      )
+      return decision if decision[:action] != :clear
+      clear_cancel_wait!(outcome: decision[:outcome])
+      decision
     end
 
     def set_progress(label, value = nil, total = nil)
@@ -798,6 +826,8 @@ module SU2MC
         @candidate_count = data['candidate_count']
         binding = data['binding']
         if binding.nil?
+          bump_connection_generation!
+          settle_cancel_wait!(job: nil, session_id: nil)
           clear_sync_job
           clear_sync_stage
           @minecraft_anchor = nil
@@ -808,6 +838,8 @@ module SU2MC
           return report('服务已启动；在 Minecraft 用同步工具右键一个方块设置参考点。')
         end
         if @session != binding['session_id']
+          bump_connection_generation!
+          settle_cancel_wait!(job: data['scene_job'], session_id: binding['session_id'])
           @processing_job = nil; @tracking_import = false; @progress = nil
           clear_sync_stage
           @session = binding['session_id']; @color_hashes = {}; @mesh_hashes = {}; @instance_hashes = {}
@@ -821,10 +853,11 @@ module SU2MC
         @build_min_y = data.key?('build_min_y') ? data['build_min_y'] : @build_min_y
         @build_max_y = data.key?('build_max_y') ? data['build_max_y'] : @build_max_y
         job = data['scene_job']
+        wait_decision = settle_cancel_wait!(job: job, session_id: @session) if @awaiting_cancel_exit
         if job && job['session_id'] == @session
           if job['state'] == 'computing'
-            if @awaiting_cancel_exit == job['request_id'] ||
-                @user_cancelled_request_id == job['request_id']
+            waiting = wait_decision && wait_decision[:outcome] == :still_computing
+            if waiting || @user_cancelled_request_id == job['request_id']
               report('正在取消后台计算…') unless @status.to_s.include?('正在取消')
             else
               @processing_job = job['request_id']
@@ -836,7 +869,6 @@ module SU2MC
               if @user_cancelled_request_id == job['request_id'] ||
                   SceneUploadRecovery.user_cancelled_error?(job['error'])
                 @user_cancelled_request_id = nil
-                @awaiting_cancel_exit = nil if @awaiting_cancel_exit == job['request_id']
                 report('已取消当前同步；世界中已有方块保留。可再次点同步重来。')
               else
                 @auto = false
@@ -849,20 +881,9 @@ module SU2MC
               enter_sync_stage('place')
               maybe_report_height_clip(data)
             end
-          elsif (@user_cancelled_request_id == job['request_id'] ||
-                 @awaiting_cancel_exit == job['request_id']) &&
-              (job['state'] == 'failed' || job['state'] != 'computing')
-            @user_cancelled_request_id = nil
-            @awaiting_cancel_exit = nil
-            report('已取消当前同步；世界中已有方块保留。可再次点同步重来。')
           end
         elsif @processing_job
           @processing_job = nil
-        elsif @awaiting_cancel_exit
-          # Job disappeared from status after cancel — treat as settled.
-          @awaiting_cancel_exit = nil
-          @user_cancelled_request_id = nil
-          report('已取消当前同步；世界中已有方块保留。可再次点同步重来。')
         end
         # Auto-sync / quiet polls: non-modal clip notice once per revision.
         maybe_report_height_clip(data) if data['ready'] && !data['computing']

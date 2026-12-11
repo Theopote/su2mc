@@ -1,5 +1,6 @@
 """Ordered retryable scene uploads, staged on disk and computed off the HTTP thread."""
 import hashlib
+import logging
 import os
 import time
 import json
@@ -503,8 +504,11 @@ class SceneUploads:
                     self._busy_conflict()
                 self.started=True
                 self.cancel_event=threading.Event()
-                self.engine.scene_job={'session_id':identity[0],'request_id':identity[1],'state':'computing'}
-                self.engine.persist()
+                self.engine.persist_scene_job({
+                    'session_id': identity[0],
+                    'request_id': identity[1],
+                    'state': 'computing',
+                })
                 threading.Thread(target=self.compute,args=(identity,self.cancel_event),name='su2mc-voxelize',daemon=True).start()
             return self.engine.status()
 
@@ -550,13 +554,12 @@ class SceneUploads:
             if self.identity == identity and not self._scene_computing():
                 self._clear_receiving()
                 if same_job and job.get('state') != 'complete':
-                    self.engine.scene_job = {
+                    self.engine.persist_scene_job({
                         'session_id': identity[0],
                         'request_id': identity[1],
                         'state': 'failed',
                         'error': 'Voxel computation cancelled',
-                    }
-                    self.engine.persist()
+                    })
                 return self.engine.status()
             # Gone / finished / foreign id — idempotent success (do not touch other uploads).
             return self.engine.status()
@@ -570,8 +573,23 @@ class SceneUploads:
         except Exception as error:
             state={'state':'failed','error':str(error)}
         with self.engine.lock:
-            self.engine.scene_job={'session_id':identity[0],'request_id':identity[1],**state}
-            self.engine.persist()
+            try:
+                self.engine.persist_scene_job({
+                    'session_id': identity[0],
+                    'request_id': identity[1],
+                    **state,
+                })
+            except Exception:
+                # Keep in-memory job for status; durable recovery relies on last checkpoint + WAL.
+                self.engine.scene_job = {
+                    'session_id': identity[0],
+                    'request_id': identity[1],
+                    **state,
+                }
+                logging.exception(
+                    "Scene job %s/%s state=%s could not be WAL-persisted",
+                    identity[0], identity[1], state.get("state"),
+                )
         # Compute released the file — wipe bytes on success only.
         # Keep identity/hashes/started so commit remains idempotent until a new upload.
         with self.lock:

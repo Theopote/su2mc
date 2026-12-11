@@ -369,7 +369,7 @@ class EngineTests(unittest.TestCase):
 
     def test_failed_direct_scene_preserves_original_error_when_persist_fails(self):
         with patch.object(self.engine,"scene",side_effect=ValueError("invalid scene")), \
-                patch.object(self.engine,"persist",side_effect=OSError("disk unavailable")), \
+                patch.object(self.engine,"persist_scene_job",side_effect=OSError("disk unavailable")), \
                 self.assertLogs(level="ERROR"):
             with self.assertRaisesRegex(ValueError,"invalid scene"):
                 self.engine.scene_direct(self.scene())
@@ -644,6 +644,31 @@ class EngineTests(unittest.TestCase):
         self.assertEqual(self.engine.desired, {})
         self.assertEqual(self.engine.clipped_out_of_world, 1)
         self.assertEqual(self.engine.build_max_y, 50)
+
+    def test_r10_02_height_shrink_then_expand_restores_desired(self):
+        """R10-02: shrink then expand rebuilds desired from unclipped scene target."""
+        self.engine.bind({**self.binding, "build_min_y": -64, "build_max_y": 319})
+        self.engine.scene(self.scene(meshes={"cube": cube()}, instances={"a": instance()}))
+        self.assertEqual(len(self.engine.desired), 1)
+        self.assertEqual(len(self.engine.scene_target), 1)
+        self.engine.bind({**self.binding, "build_min_y": -64, "build_max_y": 50})
+        self.assertEqual(self.engine.desired, {})
+        self.assertEqual(self.engine.clipped_out_of_world, 1)
+        self.engine.bind({**self.binding, "build_min_y": -64, "build_max_y": 319})
+        self.assertEqual(len(self.engine.desired), 1)
+        self.assertEqual(self.engine.clipped_out_of_world, 0)
+        self.assertIn((0, 80, -1), self.engine.desired)
+
+    def test_r10_02_height_change_drops_inflight_outside_range(self):
+        """R10-02: inflight ops outside the new height must not keep dispatching."""
+        self.engine.bind({**self.binding, "build_min_y": -64, "build_max_y": 319})
+        self.engine.scene(self.scene(meshes={"cube": cube()}, instances={"a": instance()}))
+        batch = self.engine.batch("session")
+        self.assertEqual(batch["type"], "batch")
+        self.assertIsNotNone(self.engine.inflight)
+        self.engine.bind({**self.binding, "build_min_y": -64, "build_max_y": 50})
+        self.assertIsNone(self.engine.inflight)
+        self.assertEqual(self.engine.desired, {})
 
     def test_e29_p02_noop_scene_skips_durable_checkpoint(self):
         """Unchanged scene content keeps revision and skips snapshot rewrite."""

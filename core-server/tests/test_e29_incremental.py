@@ -88,23 +88,55 @@ def ensure_queue_idle(engine, session: str, limit: int = 20_000) -> None:
         )
 
 
-def drain_all_batch_ops(engine, session: str, limit: int = 20_000) -> int:
-    """ACK every batch for this revision; return total operation count."""
+def drain_all_batch_ops(engine, session: str, limit: int = 20_000) -> tuple[int, dict]:
+    """ACK every batch for this revision; return (ops, ack_perf_snapshot)."""
     total = 0
+    ack_persist_ms = 0.0
+    ack_persist_bytes = 0
+    ack_wal_ms = 0.0
     for _ in range(limit):
         batch = engine.batch(session)
         if batch.get("type") != "batch":
             break
         ops = len(batch.get("operations") or [])
         total += ops
+        before_persist = float(engine.metrics.get("persist_ms", 0.0))
+        before_bytes = int(engine.metrics.get("persist_bytes", 0))
+        before_wal = float(engine.metrics.get("wal_ms", 0.0))
         engine.ack({
             "session_id": session,
             "batch_id": batch["batch_id"],
             "results": ["ok"] * ops,
         })
+        ack_persist_ms += float(engine.metrics.get("persist_ms", 0.0)) - before_persist
+        ack_persist_bytes += int(engine.metrics.get("persist_bytes", 0)) - before_bytes
+        ack_wal_ms += float(engine.metrics.get("wal_ms", 0.0)) - before_wal
     else:
         raise AssertionError("drain_all_batch_ops exceeded limit")
-    return total
+    return total, {
+        "ack_persist_ms": round(ack_persist_ms, 3),
+        "ack_persist_bytes": ack_persist_bytes,
+        "ack_wal_ms": round(ack_wal_ms, 3),
+    }
+
+
+def freeze_scene_storage(perf: dict) -> dict:
+    """Copy scene-phase storage fields; missing fsync is null, never silent 0."""
+    keys = (
+        "scene_storage_ms",
+        "scene_storage_skipped",
+        "scene_storage_build_ms",
+        "scene_storage_encode_ms",
+        "scene_storage_write_ms",
+        "scene_storage_bak_ms",
+        "scene_storage_compact_ms",
+        "scene_storage_promote_ms",
+        "scene_storage_promote_validate_ms",
+        "scene_storage_promote_copy_ms",
+    )
+    out = {key: perf.get(key, 0.0) for key in keys}
+    out["scene_storage_fsync_ms"] = perf.get("scene_storage_fsync_ms", None)
+    return out
 
 
 def git_sha_short() -> str:
@@ -151,16 +183,25 @@ class E29IncrementalTests(unittest.TestCase):
             engine = bind_engine(Path(tmp) / "core-state.json", session="e29")
             req = 0
 
-            def run(label, track_desired=False, **overrides):
+            color_settings = {
+                "mode": "color",
+                "palette": ["concrete", "glass", "wool"],
+            }
+
+            def run(label, track_desired=False, expect_cells=None, **overrides):
                 nonlocal req
                 ensure_queue_idle(engine, "e29")
                 req += 1
                 before_desired = len(engine.desired)
                 before_map = dict(engine.desired) if track_desired else None
+                payload = scene_payload("e29", req, engine.revision, fixture, **overrides)
                 t0 = time.perf_counter()
-                engine.scene(scene_payload("e29", req, engine.revision, fixture, **overrides))
+                engine.scene(payload)
                 wall_ms = round((time.perf_counter() - t0) * 1000.0, 3)
+                # Freeze scene-phase storage before ACK can overwrite perf.
+                scene_storage = freeze_scene_storage(engine.perf)
                 sample = capture_perf(engine)
+                sample.update(scene_storage)
                 desired_delta = abs(len(engine.desired) - before_desired)
                 cell_stats = {
                     "changed_cells": 0,
@@ -170,31 +211,36 @@ class E29IncrementalTests(unittest.TestCase):
                 }
                 if before_map is not None:
                     cell_stats = desired_cell_delta(before_map, engine.desired)
-                batch_ops_total = drain_all_batch_ops(engine, "e29")
+                if expect_cells is not None:
+                    for key, want in expect_cells.items():
+                        self.assertEqual(
+                            cell_stats[key], want,
+                            f"{label}: {key} expected {want}, got {cell_stats}",
+                        )
+                batch_ops_total, ack_stats = drain_all_batch_ops(engine, "e29")
                 status = engine.status()
                 sample.update({
                     "op": label,
                     "wall_ms": wall_ms,
                     "desired_count": len(engine.desired),
                     "desired_delta": desired_delta,
+                    "mode": payload.get("mode"),
                     **cell_stats,
                     "batch_ops_total": batch_ops_total,
                     "pending_after": status.get("pending"),
                     "inflight_after": status.get("inflight"),
-                    "scene_storage_encode_ms": engine.perf.get("scene_storage_encode_ms", 0),
-                    "scene_storage_write_ms": engine.perf.get("scene_storage_write_ms", 0),
-                    "scene_storage_fsync_ms": engine.perf.get("scene_storage_fsync_ms", 0),
+                    **ack_stats,
                 })
                 rows.append(sample)
                 return sample
 
-            first = run("first_generate")
+            first = run("first_generate", **color_settings)
             self.assertGreaterEqual(
                 first["target_blocks"], 100_000,
                 f"fixture too small: targets={first['target_blocks']}",
             )
 
-            noop = run("noop_repeat")
+            noop = run("noop_repeat", **color_settings)
             self.assertEqual(noop["recomputed_instances"], 0)
 
             # Move one repeated component (shared mesh instance).
@@ -209,32 +255,69 @@ class E29IncrementalTests(unittest.TestCase):
                 replace=False,
                 meshes={},
                 track_desired=True,
+                **color_settings,
             )
 
-            # P00: local material in fixed single mode (no global palette/mode switch).
+            # P00-B: local material change stays in Color Mode both before and after.
             window_id = "window"
             colored = {window_id: {
                 **engine.meshes[window_id],
                 "colors": [[40, 180, 220]] * len(engine.meshes[window_id]["triangles"]),
             }}
-            run(
-                "local_material_windows_fixed_mode",
+            local = run(
+                "local_material_windows_color_mode",
                 meshes=colored,
                 instances=moved,
-                mode="single",
                 replace=False,
                 track_desired=True,
+                **color_settings,
+            )
+            self.assertGreater(local["recolored_cells"], 0, local)
+
+            # P00-B: invalid color change under Single Mode — mesh colors ignored.
+            single_settings = {"mode": "single", "block": "minecraft:white_concrete"}
+            run(
+                "switch_to_single_white",
+                meshes={},
+                instances=moved,
+                replace=False,
+                track_desired=True,
+                **single_settings,
+            )
+            noop_color = {window_id: {
+                **engine.meshes[window_id],
+                "colors": [[255, 0, 0]] * len(engine.meshes[window_id]["triangles"]),
+            }}
+            invalid = run(
+                "invalid_color_change_single_mode",
+                meshes=noop_color,
+                instances=moved,
+                replace=False,
+                track_desired=True,
+                expect_cells={"recolored_cells": 0, "added_cells": 0, "removed_cells": 0},
+                **single_settings,
+            )
+            self.assertEqual(invalid["recolored_cells"], 0)
+
+            # P00-B: single block replace (white → orange concrete), still Single Mode.
+            run(
+                "single_block_replace_orange",
+                meshes={},
+                instances=moved,
+                replace=False,
+                track_desired=True,
+                mode="single",
+                block="minecraft:orange_concrete",
             )
 
-            # P00: separate global mode switch experiment.
+            # P00-B: separate global mode switch Single → Color.
             run(
                 "global_mode_switch_to_color",
                 meshes={},
                 instances=moved,
-                mode="color",
-                palette=["concrete", "glass", "wool"],
                 replace=False,
                 track_desired=True,
+                **color_settings,
             )
 
             # Add one building component (new roof-like cube beside campus).
@@ -249,6 +332,7 @@ class E29IncrementalTests(unittest.TestCase):
                 instances=add_instances,
                 replace=False,
                 track_desired=True,
+                **color_settings,
             )
 
             # Modify N unique cells by placing N unit cubes at fresh coords.
@@ -267,13 +351,14 @@ class E29IncrementalTests(unittest.TestCase):
                     instances=instances,
                     replace=False,
                     track_desired=True,
+                    **color_settings,
                 )
                 add_instances = instances
 
         out_dir = Path(__file__).resolve().parents[2] / ".su2mc"
         out_dir.mkdir(parents=True, exist_ok=True)
         payload = {
-            "ship": "0.10.35",
+            "ship": "0.10.36",
             "git_sha": git_sha_short(),
             "fixture": fixture["name"],
             "env": {

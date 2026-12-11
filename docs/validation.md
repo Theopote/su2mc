@@ -1,3 +1,14 @@
+## 最新状态（2026-12-11 · Phase 2.3e E29 E2E Optimize · 0.10.36）
+
+- E29-P02-B：Scene Job 走 WAL `scene_job`；HTTP 无变化路径显式全量 Snapshot **0**，有变更 **1**（`test_e29_scene_job_persist`）。
+- E29-P00-B：Color Mode 局部材质；Scene perf 冻结与 ACK 独立统计；fsync 缺失为 null；bak promote 细分计时。
+- E29-P03：100K 归并微基准有实测（有序归并墙钟低于全量 sort）；Unit Cache 粗估；Chunk/Unit 切换未测。
+- R10-01：Cancel 等待绑定 Session+Request+ConnectionGeneration。
+- R10-02：高度 shrink→expand 经 `scene_target` 恢复；超高 inflight 退役。
+- E29-P01：独立 `mc-rt-<sha>-<runId>-*.json` 产物路径已接入；本机 **Real Tick ≥3 次仍待跑完**（历史对照 0.10.22 234.1/193.2、0.10.34 170.4/116.3）。
+- E28 / SketchUp Live：仍 **NOT RUN**。
+- 架构冻结不变。报告：`docs/phase23e-e29-e2e-0.10.36-acceptance.md`。
+
 ## 最新状态（2026-12-11 · Phase 2.3e E29 Optimization Wave · 0.10.35）
 
 - R9：取消后重置 SketchUp 增量哈希/`replace`；取消中/已退出区分；Compute stall 用累计运行时间（非 HTTP 心跳）；restart `pause_auto` 不再自动 timer；同 session 高度变化会重裁剪 desired。

@@ -221,4 +221,46 @@ check(baseline[:replace] == true && baseline[:mesh_hashes] == {} &&
 check(R.compute_elapsed_progress_text(elapsed_seconds: 30) == '正在后台计算体素', 'compute progress short')
 check(R.compute_elapsed_progress_text(elapsed_seconds: 125).include?('分钟'), 'compute progress long')
 
+# R10-01: cancel wait identity Session + Request + Connection Generation.
+wait = R.cancel_wait_identity(session_id: 's1', request_id: 'r1', connection_generation: 3)
+check(wait[:session_id] == 's1' && wait[:request_id] == 'r1' && wait[:connection_generation] == 3,
+      'cancel wait identity')
+keep = R.resolve_cancel_wait(
+  wait, job: { 'session_id' => 's1', 'request_id' => 'r1', 'state' => 'computing' },
+  session_id: 's1', connection_generation: 3
+)
+check(keep[:action] == :keep && keep[:outcome] == :still_computing, 'keep while computing')
+cancelled = R.resolve_cancel_wait(
+  wait,
+  job: { 'session_id' => 's1', 'request_id' => 'r1', 'state' => 'failed',
+         'error' => 'Voxel computation cancelled' },
+  session_id: 's1', connection_generation: 3
+)
+check(cancelled[:action] == :clear && cancelled[:outcome] == :cancelled, 'true cancel')
+completed = R.resolve_cancel_wait(
+  wait, job: { 'session_id' => 's1', 'request_id' => 'r1', 'state' => 'complete' },
+  session_id: 's1', connection_generation: 3
+)
+check(completed[:action] == :clear && completed[:outcome] == :already_complete,
+      'complete before cancel')
+check(R.cancel_wait_message(:already_complete).include?('取消前计算已完成'),
+      'already_complete message')
+other = R.resolve_cancel_wait(
+  wait, job: { 'session_id' => 's1', 'request_id' => 'r2', 'state' => 'computing' },
+  session_id: 's1', connection_generation: 3
+)
+check(other[:action] == :clear && other[:outcome] == :other_job, 'other job clears wait')
+stale = R.resolve_cancel_wait(
+  wait, job: { 'session_id' => 's1', 'request_id' => 'r1', 'state' => 'computing' },
+  session_id: 's1', connection_generation: 9
+)
+check(stale[:action] == :clear && stale[:outcome] == :stale_connection, 'stale connection')
+gone = R.resolve_cancel_wait(wait, job: nil, session_id: 's1', connection_generation: 3)
+check(gone[:action] == :clear && gone[:outcome] == :job_gone, 'job gone')
+sess = R.resolve_cancel_wait(
+  wait, job: { 'session_id' => 's2', 'request_id' => 'r1', 'state' => 'computing' },
+  session_id: 's2', connection_generation: 3
+)
+check(sess[:action] == :clear && sess[:outcome] == :session_changed, 'session changed')
+
 puts 'ruby_scene_upload_recovery_test: ok'
