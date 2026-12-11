@@ -3381,14 +3381,10 @@ public final class PanelGameTest implements FabricClientGameTest {
                 }
             });
             c.waitTicks(2);
-            // E27: Real Tick paced — production tickBody/HTTP callbacks (not nested Fast Drain).
-            try {
-                Phase23eE27Checks.run(c, world, perfOrigin[0].add(3600, 0, 0));
-            } catch (Exception e) {
-                throw new RuntimeException(e);
-            }
             // Real Tick sample must pace via waitTick on the GameTest thread.
             // L32: PERF || LARGE || XLARGE each enter this path (XLARGE alone used to be nested under PERF).
+            // E29: run Real Tick *before* E27 so a late E27 flake after 100k Fast Drain cannot
+            // erase L23 measurement rows (Fast Drain JSON is already written by McPerfBaseline.run).
             boolean perf = "1".equals(System.getenv("SU2MC_MC_PERF"));
             boolean large = "1".equals(System.getenv("SU2MC_MC_PERF_LARGE"));
             boolean xlarge = "1".equals(System.getenv("SU2MC_MC_PERF_XLARGE"));
@@ -3412,6 +3408,13 @@ public final class PanelGameTest implements FabricClientGameTest {
                 } catch (Exception e) {
                     throw new RuntimeException(e);
                 }
+            }
+            // E27: Real Tick paced — production tickBody/HTTP callbacks (not nested Fast Drain).
+            try {
+                // Far from L23 Real Tick footprints (±3600/4200) so checkpoint world asserts stay clean.
+                Phase23eE27Checks.run(c, world, perfOrigin[0].add(8000, 0, 0));
+            } catch (Exception e) {
+                throw new RuntimeException(e);
             }
             world.getServer().runOnServer(server->check(
                     server.getPlayerManager().getPlayerList().getFirst().changeGameMode(net.minecraft.world.GameMode.SURVIVAL),

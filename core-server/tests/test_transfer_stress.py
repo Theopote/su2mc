@@ -1,6 +1,9 @@
-"""Optional segmented transfer stress (not default CI).
+"""Optional in-process PayloadUploads staging/parse capacity stress (not default CI).
 
 Enable with SU2MC_TRANSFER_STRESS=1.
+Calls PayloadUploads.part / commit_bind directly on Engine — no HTTP server.
+Uses repeated owned JSON filler to pad bytes (not unique-block construction proof).
+For real HTTP transfer timings see test_e29_http_transfer.py (SU2MC_E29_HTTP=1).
 Records serialize/part/commit wall time and staging size for 1/4/16/32 MiB.
 64 MiB covers capacity reject plus one near-cap success when env is set.
 """

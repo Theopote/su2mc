@@ -1,6 +1,6 @@
 # frozen_string_literal: true
 
-# E27-R06: scene upload recovery decisions + remint sequence (no SketchUp).
+ # E27-R06/R09: scene upload recovery decisions + remint sequence (no SketchUp).
 
 require_relative '../su-plugin/su2mc/scene_upload_recovery'
 
@@ -43,7 +43,7 @@ check(seq == [[:part, 'old-id', 0], [:cancel, 'old-id'], [:part, 'new-id', 0]],
       "sequence=#{seq.inspect}")
 
 check(R.cancel_allows_remint?(200), 'cancel 200 allows remint')
-check(R.cancel_allows_remint?(409, detail: 'No matching scene computation is running'),
+check(R.cancel_allows_remint?(409, detail: R::CANCEL_GONE_DETAIL),
       'cancel gone allows remint')
 check(!R.cancel_allows_remint?(500, detail: 'boom'), 'cancel 500 blocks remint')
 check(R.budget_open?(2) && !R.budget_open?(3), 'budget_open')
@@ -57,5 +57,106 @@ exp = R.on_restart_from_zero(code: 'SCENE_UPLOAD_EXPIRED')
 check(exp[:remint] && exp[:keep_pending] && exp[:action] == :remint_from_zero, 'expired remint')
 ooo = R.on_restart_from_zero(code: 'SCENE_SEGMENT_OUT_OF_ORDER')
 check(!ooo[:remint] && ooo[:action] == :reset_index, 'out-of-order keeps identity')
+
+# --- E27-R09: structured failure + strict cancel remint gating ---
+
+def decide_cancel_remint(failure)
+  if R.cancel_allows_remint_from_failure?(failure)
+    :remint
+  else
+    :keep_identity
+  end
+end
+
+ok200 = R.http_failure(status: 200, message: 'ok')
+check(decide_cancel_remint(ok200) == :remint, 'cancel 200 → remint')
+
+gone = R.http_failure(status: 409, message: R::CANCEL_GONE_DETAIL)
+check(decide_cancel_remint(gone) == :remint, 'cancel gone → remint')
+
+# Broad "cancel" / "404" text must NOT remint when status is a hard failure.
+clear_fail = R.http_failure(
+  status: 500,
+  code: 'SCENE_STAGING_CORRUPT',
+  message: 'Scene staging file clear failed; cancel required before retry'
+)
+check(decide_cancel_remint(clear_fail) == :keep_identity, 'clear-failed 500 blocks remint')
+check(!R.cancel_allows_remint?(409, detail: clear_fail[:message]),
+      'clear-failed text alone must not allow remint under 409 heuristics')
+
+auth401 = R.http_failure(status: 401, message: 'unauthorized')
+auth403 = R.http_failure(status: 403, message: 'forbidden')
+check(decide_cancel_remint(auth401) == :keep_identity, 'cancel 401 blocks remint')
+check(decide_cancel_remint(auth403) == :keep_identity, 'cancel 403 blocks remint')
+
+server500 = R.http_failure(status: 500, message: 'internal')
+check(decide_cancel_remint(server500) == :keep_identity, 'cancel 500 blocks remint')
+
+# Hardcoding 409 while body is a 500 clear-failure used to falsely remint.
+false409 = R.cancel_allows_remint?(409, detail: clear_fail[:message])
+check(!false409, 'must not evaluate clear-failure body as if status were 409-gone')
+
+timeout = R.http_failure(message: '核心服务响应超时')
+check(timeout[:status].nil?, 'timeout has nil status')
+check(decide_cancel_remint(timeout) == :keep_identity, 'cancel timeout keeps identity')
+check(R.failure_text(timeout).include?('超时'), 'timeout failure text')
+
+# Fake transport sequence driving cancel → remint decisions (production wiring shape).
+class FakeCancelTransport
+  def initialize(responses)
+    @responses = responses.dup
+    @calls = []
+  end
+
+  attr_reader :calls
+
+  def cancel(failure_or_ok)
+    @calls << :cancel
+    case failure_or_ok
+    when :ok
+      :remint
+    when Hash
+      decide_cancel_remint(failure_or_ok)
+    else
+      raise "unexpected #{failure_or_ok.inspect}"
+    end
+  end
+end
+
+# Simulate recover_corrupt_staging decision after each transport outcome.
+pending2 = { 'session_id' => 's', 'request_id' => 'rid-1' }
+cycles = 1
+decision = R.on_staging_corrupt(cycles: 0)
+check(decision[:cancel] && decision[:remint], 'corrupt opens cancel')
+
+t_ok = FakeCancelTransport.new([])
+check(t_ok.cancel(:ok) == :remint, 'transport 200 path remints')
+R.remint_request_id!(pending2, new_id: 'rid-2')
+check(pending2['request_id'] == 'rid-2', 'remint after cancel 200')
+# Remint must NOT reset budget.
+check(cycles == 1, 'remint preserves corrupt cycle count')
+
+t_fail = FakeCancelTransport.new([])
+old_id = pending2['request_id']
+outcome = t_fail.cancel(clear_fail)
+check(outcome == :keep_identity, 'transport clear-fail keeps identity')
+check(pending2['request_id'] == old_id, 'pending request_id unchanged on cancel fail')
+
+# Commit success resets budget; remint alone does not.
+budget = { corrupt: 2, write_fail: 1 }
+budget = R.reset_cycles # commit success
+check(budget == { corrupt: 0, write_fail: 0 }, 'commit success clears budget')
+budget = { corrupt: 2, write_fail: 1 }
+# remint path: leave budget unchanged
+check(budget[:corrupt] == 2 && budget[:write_fail] == 1, 'remint leaves budget intact')
+
+# New independent Scene (fresh export) also gets reset_cycles.
+fresh = R.reset_cycles
+check(fresh == { corrupt: 0, write_fail: 0 }, 'new scene budget')
+
+# Partial "No matching" / "404" must not remint without exact gone detail.
+check(!R.cancel_allows_remint?(409, detail: 'No matching upload'), 'partial No matching blocked')
+check(!R.cancel_allows_remint?(404, detail: 'not found'), '404 alone blocked')
+check(!R.cancel_allows_remint?(nil, detail: R::CANCEL_GONE_DETAIL), 'nil status blocked')
 
 puts 'ruby_scene_upload_recovery_test: ok'

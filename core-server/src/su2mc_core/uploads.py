@@ -473,8 +473,11 @@ class SceneUploads:
                 and job.get("state") == "computing"
                 and job.get("session_id") == identity[0]
                 and job.get("request_id") == identity[1]
+                and self.started
+                and self.identity == identity
             )
-            # E27-R07: mid-compute same-identity commit returns current status (not expired).
+            # E27-R07/R10: mid-compute same-identity commit returns current status (not expired).
+            # Require current SceneUploads staging identity to avoid cross-scene confusion.
             if same_computing and parts_ok:
                 return self.engine.status()
             if (

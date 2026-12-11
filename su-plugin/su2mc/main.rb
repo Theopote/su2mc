@@ -13,7 +13,7 @@ require_relative 'scene_upload_recovery'
 module SU2MC
   METERS = 0.0254
   IDENTITY = Geom::Transformation.new
-  VERSION = '0.10.33'
+  VERSION = '0.10.34'
 
   class Changes < Sketchup::ModelObserver
     def onTransactionCommit(_model); SU2MC.changed; end
@@ -219,10 +219,8 @@ module SU2MC
         return report('请先选择至少一个组或组件。') unless model.selection.any? { |entity| entity.is_a?(Sketchup::Group) || entity.is_a?(Sketchup::ComponentInstance) }
       end
       return unless confirm_update(kind == :selection ? '同步所选组 / 组件' : '更新当前同步范围到 Minecraft')
-      # E27-R06: 立即同步重新开放上传恢复预算。
-      reset = SceneUploadRecovery.reset_cycles
-      @scene_corrupt_cycles = reset[:corrupt]
-      @scene_write_fail_cycles = reset[:write_fail]
+      # E27-R06/R09: 立即同步重新开放上传恢复预算。
+      apply_recovery_budget_reset!
       show_panel
       set_progress('正在提取模型')
       begin_sync_job(kind == :selection ? :manual_selection : :manual_full)
@@ -392,7 +390,11 @@ module SU2MC
           req.cancel
           @busy = false; @core_ready = false; @minecraft_online = false
           @dirty = true; @retry_at = Time.now + 5
-          failure ? failure.call('核心服务响应超时') : report('服务响应超时，保留同步请求并稍后重试。')
+          if failure
+            failure.call(SceneUploadRecovery.http_failure(message: '核心服务响应超时'))
+          else
+            report('服务响应超时，保留同步请求并稍后重试。')
+          end
         end
       end
       req.start do |_request, response|
@@ -410,7 +412,9 @@ module SU2MC
             detail = body['error'].to_s
             labeled = code.empty? ? detail : "#{detail} (#{code})"
             if failure
-              failure.call("HTTP #{response.status_code}: #{labeled}")
+              failure.call(SceneUploadRecovery.http_failure(
+                status: response.status_code, code: code, message: detail
+              ))
               next
             end
             if [401, 403, 500].include?(response.status_code)
@@ -458,7 +462,7 @@ module SU2MC
         rescue StandardError => e
           @core_ready = false; @minecraft_online = false
           if failure
-            failure.call(e.message)
+            failure.call(SceneUploadRecovery.http_failure(message: e.message))
             next
           end
           # Timeout / transport: keep valid request identity (@pending).
@@ -471,7 +475,7 @@ module SU2MC
     rescue StandardError => e
       UI.stop_timer(timeout_timer) if defined?(timeout_timer) && timeout_timer
       @busy = false
-      return failure.call(e.message) if failure
+      return failure.call(SceneUploadRecovery.http_failure(message: e.message)) if failure
       @dirty = true; @retry_at = Time.now + 5
       @core_ready = false; @minecraft_online = false
       report("连接失败: #{e.message}。点击启动并连接重试。")
@@ -483,7 +487,7 @@ module SU2MC
       @next_health = Time.now + 5
       request('/v1/status', failure: proc { |error|
         @core_ready = false; @minecraft_online = false
-        report("服务未连接：#{error}；每 5 秒自动检测，可点击启动并连接。")
+        report("服务未连接：#{SceneUploadRecovery.failure_text(error)}；每 5 秒自动检测，可点击启动并连接。")
       }) do |data|
         if data['core_version'] != VERSION
           # Never auto-relaunch every poll — that rewrites connection.json ports and
@@ -524,8 +528,9 @@ module SU2MC
     end
 
     def launch_service(error)
-      upgrade = error == 'UPGRADE' || error.include?('Browser requests')
-      if error.start_with?('HTTP ') && !upgrade
+      text = SceneUploadRecovery.failure_text(error)
+      upgrade = text == 'UPGRADE' || text.include?('Browser requests')
+      if text.start_with?('HTTP ') && !upgrade
         @starting = false
         return report('服务已响应但版本或配对不匹配；请退出旧核心服务并更新 RBZ，再重试。')
       end
@@ -1009,6 +1014,9 @@ module SU2MC
         meshes, instances, mesh_hashes, color_hashes, instance_hashes,
         @mesh_hashes, @color_hashes, @instance_hashes, replace: replace
       )
+      # E27-R09: new independent Scene export gets a fresh recovery budget.
+      # Remint of an existing pending must never call this path.
+      apply_recovery_budget_reset!
       payload = { 'session_id' => @session, 'request_id' => SecureRandom.uuid,
                   'base_revision' => @revision, 'replace' => replace,
                   'clear_revoked' => !!clear_revoked,
@@ -1019,6 +1027,12 @@ module SU2MC
                   'instances' => changed_instances, 'deleted' => deleted }
       @pending = [payload, mesh_hashes, instance_hashes, color_hashes]
       send_pending
+    end
+
+    def apply_recovery_budget_reset!
+      reset = SceneUploadRecovery.reset_cycles
+      @scene_corrupt_cycles = reset[:corrupt]
+      @scene_write_fail_cycles = reset[:write_fail]
     end
 
     # R7-03: expired / restarted / out-of-order — keep session+pending; never blanket-clear.
@@ -1034,6 +1048,7 @@ module SU2MC
       @dirty = true
       @retry_at = Time.now + decision[:retry_seconds]
       report("场景上传需从第零段重传 (#{labeled})；已保留待同步数据。")
+      # Network recovery of the authorized upload — independent of @auto.
       UI.start_timer(0.05, false) { send_pending if @pending }
     end
 
@@ -1048,6 +1063,9 @@ module SU2MC
         report("场景写入失败已达恢复上限 (#{labeled})。数据已保留；点击立即同步可重新开放预算。")
       else
         report("场景写入失败 (#{labeled})；保留分段并稍后重试（#{@scene_write_fail_cycles}/#{SceneUploadRecovery::MAX_CYCLES}）。")
+        # E27-R09/P2-02: resume authorized upload even when Auto sync is off.
+        delay = decision[:retry_seconds]
+        UI.start_timer(delay, false) { send_pending if @pending && Time.now >= (@retry_at || Time.at(0)) }
       end
     end
 
@@ -1064,7 +1082,7 @@ module SU2MC
       recover_corrupt_staging(labeled, decision)
     end
 
-    # E27-R06: cancel corrupt staging, remint request_id, restart from segment zero.
+    # E27-R06/R09: cancel corrupt staging, remint request_id, restart from segment zero.
     def recover_corrupt_staging(labeled, decision)
       return report("场景暂存损坏但无待上传数据 (#{labeled})") unless @pending && @pending[0]
       old_id = @upload_id || @pending[0]['request_id']
@@ -1072,16 +1090,15 @@ module SU2MC
       body = SceneUploadRecovery.cancel_body(session_id: session, request_id: old_id)
       report("场景暂存损坏；正在取消旧暂存并换新请求身份…")
       request('/v1/scene/cancel', body, failure: proc { |error|
-        # Cancel Conflict / gone still allows remint — staging may already be cleared.
-        detail = error.to_s
-        if SceneUploadRecovery.cancel_allows_remint?(409, detail: detail) ||
-           detail.include?('No matching') || detail.include?('404')
+        # E27-R09: only remint on explicit cancel success or explicit gone staging.
+        if SceneUploadRecovery.cancel_allows_remint_from_failure?(error)
           finish_corrupt_remint(labeled, decision)
         else
+          # Keep old request_id / pending; do not remint on 5xx / auth / clear failure / timeout.
           @dirty = true
           @retry_at = Time.now + 5
           @auto = false if decision[:pause_auto]
-          report("取消损坏暂存失败: #{error}。点击立即同步重试。")
+          report("取消损坏暂存失败: #{SceneUploadRecovery.failure_text(error)}。点击立即同步重试。")
         end
       }) do |_data|
         finish_corrupt_remint(labeled, decision)
@@ -1090,6 +1107,7 @@ module SU2MC
 
     def finish_corrupt_remint(labeled, decision)
       return unless @pending && @pending[0]
+      # Remint itself must not clear recovery budget (avoids infinite remint loops).
       SceneUploadRecovery.remint_request_id!(@pending[0], new_id: SecureRandom.uuid)
       @upload_id = nil
       @upload_text = nil
@@ -1134,6 +1152,8 @@ module SU2MC
         @color_matches = data['color_matches'] || []
         @palette_categories = data['palette_categories'] || []
         @candidate_count = data['candidate_count']
+        # E27-R09/P2-01: successful Commit ends the logical upload — reset budgets.
+        apply_recovery_budget_reset!
         report('模型上传完成，正在后台计算体素，可继续建模。')
       end
     end
