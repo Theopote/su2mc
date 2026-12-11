@@ -2201,6 +2201,7 @@ public final class SyncBridge {
             JsonObject hello = new JsonObject();
             hello.addProperty("world_id", worldId); hello.addProperty("dimension", dimension());
             hello.addProperty("session_id", session); hello.add("anchor", xyz(anchor)); hello.add("owned", ownedPayload);
+            putBuildHeight(hello);
             request("/v1/bind", hello, this::onBindSuccess);
             return;
         }
@@ -2213,7 +2214,15 @@ public final class SyncBridge {
         commit.addProperty("dimension", dimension());
         commit.addProperty("session_id", session);
         commit.add("anchor", xyz(anchor));
+        putBuildHeight(commit);
         return commit;
+    }
+
+    /** Dimension build limits for Core clip + SketchUp height warnings. */
+    private void putBuildHeight(JsonObject target) {
+        if (level == null) return;
+        target.addProperty("build_min_y", level.getBottomY());
+        target.addProperty("build_max_y", level.getTopYInclusive());
     }
 
     private void onBindSuccess(JsonObject reply) {

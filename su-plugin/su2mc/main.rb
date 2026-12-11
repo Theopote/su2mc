@@ -81,6 +81,9 @@ module SU2MC
       @candidate_count = nil
       @origin = [0.0, 0.0, 0.0]
       @minecraft_anchor = nil
+      @build_min_y = nil
+      @build_max_y = nil
+      @last_clip_report_revision = nil
       @starting = false
       @core_ready = false
       @revision = 0
@@ -202,13 +205,46 @@ module SU2MC
       true
     end
 
-    def confirm_update(action)
+    def confirm_update(action, selection: false)
       point = @minecraft_anchor ? @minecraft_anchor.join(', ') : '尚未设置，连接后确定'
       mode_label = @mode == 'color' ? "材质颜色映射 · #{@palette}" : "单一方块 · #{@block}"
       message = "#{action}？\n\n将向 Minecraft 世界生成方块。\n参考点：#{point}\n比例：#{@scale} 方块 / 米\n输出：#{mode_label}\n已有非空气方块会跳过；可在游戏中撤销最近一次新增。"
+      height_note = height_clip_warning_for_sync(selection: selection)
+      message = "#{message}\n\n#{height_note}" if height_note
       confirmed = UI.messagebox(message, MB_YESNO) == IDYES
       report('已取消更新。') unless confirmed
       confirmed
+    end
+
+    # Approximate vertical range from SketchUp bounds (SU Z → MC Y). Exact clip is Core-side.
+    def height_clip_warning_for_sync(selection: false)
+      return nil unless @minecraft_anchor && !@build_min_y.nil? && !@build_max_y.nil?
+      model = Sketchup.active_model
+      return nil unless model
+      bounds = if selection
+                 sel = model.selection.select { |e| e.is_a?(Sketchup::Group) || e.is_a?(Sketchup::ComponentInstance) }
+                 return nil if sel.empty?
+                 box = sel.first.bounds
+                 sel.drop(1).each { |e| box.add(e.bounds) }
+                 box
+               else
+                 model.bounds
+               end
+      return nil unless bounds && bounds.valid?
+      origin_z = (@origin && @origin[2]) || 0.0
+      range = SceneUploadRecovery.estimate_mc_y_range(
+        anchor_y: @minecraft_anchor[1].to_f,
+        scale: @scale.to_f,
+        origin_z: origin_z.to_f,
+        min_z_m: bounds.min.z * METERS,
+        max_z_m: bounds.max.z * METERS
+      )
+      SceneUploadRecovery.height_clip_confirm_text(
+        model_min_y: range[:min_y],
+        model_max_y: range[:max_y],
+        build_min_y: @build_min_y,
+        build_max_y: @build_max_y
+      )
     end
 
     def manual_update(kind)
@@ -218,7 +254,10 @@ module SU2MC
         return report('请退出组/组件编辑后，选择顶层组或组件。') unless model.active_path.nil?
         return report('请先选择至少一个组或组件。') unless model.selection.any? { |entity| entity.is_a?(Sketchup::Group) || entity.is_a?(Sketchup::ComponentInstance) }
       end
-      return unless confirm_update(kind == :selection ? '同步所选组 / 组件' : '更新当前同步范围到 Minecraft')
+      return unless confirm_update(
+        kind == :selection ? '同步所选组 / 组件' : '更新当前同步范围到 Minecraft',
+        selection: kind == :selection
+      )
       # E27-R06/R09: 立即同步重新开放上传恢复预算。
       apply_recovery_budget_reset!
       show_panel
@@ -681,6 +720,8 @@ module SU2MC
         if binding.nil?
           clear_sync_job
           @minecraft_anchor = nil
+          @build_min_y = nil
+          @build_max_y = nil
           @session = nil; @pending = nil; @processing_job = nil; @tracking_import = false; @progress = nil
           @retry_at = Time.now + 2
           return report('服务已启动；在 Minecraft 用同步工具右键一个方块设置参考点。')
@@ -689,11 +730,14 @@ module SU2MC
           @processing_job = nil; @tracking_import = false; @progress = nil
           @session = binding['session_id']; @color_hashes = {}; @mesh_hashes = {}; @instance_hashes = {}
           @pending = nil; @replace = true
+          @last_clip_report_revision = nil
         elsif @revision != data['revision'] && @pending.nil?
           @color_hashes = {}; @mesh_hashes = {}; @instance_hashes = {}; @replace = true
         end
         changed if @session != previous_session
         @revision = data['revision']
+        @build_min_y = data.key?('build_min_y') ? data['build_min_y'] : @build_min_y
+        @build_max_y = data.key?('build_max_y') ? data['build_max_y'] : @build_max_y
         job = data['scene_job']
         if job && job['session_id'] == @session
           if job['state'] == 'computing'
@@ -712,6 +756,7 @@ module SU2MC
               end
             else
               report("计算完成：#{data['target_blocks']} 方块，正在逐批生成。")
+              maybe_report_height_clip(data)
             end
           elsif @user_cancelled_request_id == job['request_id'] && job['state'] == 'failed'
             @user_cancelled_request_id = nil
@@ -719,6 +764,8 @@ module SU2MC
         elsif @processing_job
           @processing_job = nil
         end
+        # Auto-sync / quiet polls: non-modal clip notice once per revision.
+        maybe_report_height_clip(data) if data['ready'] && !data['computing']
         if @tracking_import
           if job && job['state'] == 'failed'
             @tracking_import = false
@@ -733,9 +780,11 @@ module SU2MC
             remaining = data['pending'].to_i
             if remaining.zero?
               orphans = data['orphan_blocks'].to_i
+              clipped = data['clipped_out_of_world'].to_i
               done = "处理完成：跳过 #{data['skipped']}，失败 #{data['conflicts']}"
               # R7-02: pending=0 is dispatch-done; retained orphans stay in the world on purpose.
               done += "；世界保留旧方块 #{orphans}（可用游戏内撤销清除）" if orphans.positive?
+              done += "；已裁剪超高 #{clipped}" if clipped.positive?
               set_progress(done, 1, 1)
             else
               set_progress("Minecraft 处理中 #{total - remaining} / #{total}", total.zero? ? 1 : total - remaining, [total, 1].max)
@@ -746,6 +795,21 @@ module SU2MC
         @minecraft_anchor = binding['anchor']
         report("#{@minecraft_online ? '已连接' : '服务已连接 · 游戏离线'} · 模型参考点 #{binding['anchor'].join(', ')}") unless quiet && was_ready && @session == previous_session && @minecraft_online == previous_online
         after.call if after
+    end
+
+    def maybe_report_height_clip(data)
+      clipped = data['clipped_out_of_world'].to_i
+      return if clipped <= 0
+      rev = data['revision']
+      return if rev == @last_clip_report_revision
+      text = SceneUploadRecovery.clipped_status_text(
+        clipped: clipped,
+        build_min_y: data['build_min_y'],
+        build_max_y: data['build_max_y']
+      )
+      return unless text
+      @last_clip_report_revision = rev
+      report(text)
     end
 
     def select_roots

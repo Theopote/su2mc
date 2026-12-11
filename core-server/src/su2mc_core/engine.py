@@ -97,6 +97,10 @@ class Engine:
         self.ready = False
         self.last_request = None
         self.last_ack = None
+        # From MC bind: inclusive buildable Y. None = unknown (do not clip).
+        self.build_min_y = None
+        self.build_max_y = None
+        self.clipped_out_of_world = 0
         self.color_matches = []
         self.color_count = 0
         self.exclude = ()
@@ -302,6 +306,9 @@ class Engine:
             "color_count": self.color_count,
             "color_matches": self.color_matches,
             "migration_warning": self.last_migration_warning,
+            "build_min_y": self.build_min_y,
+            "build_max_y": self.build_max_y,
+            "clipped_out_of_world": self.clipped_out_of_world,
         }
 
     def _apply_persist_stats(self, stats):
@@ -611,6 +618,10 @@ class Engine:
         self.revoked = {position(item) for item in value.get("revoked", [])}
         self.revoke_epoch = int(value.get("revoke_epoch", 0))
         self.bind_generation = int(value.get("bind_generation", 0))
+        self.build_min_y, self.build_max_y = self._coerce_build_height(
+            value.get("build_min_y"), value.get("build_max_y")
+        )
+        self.clipped_out_of_world = int(value.get("clipped_out_of_world", 0) or 0)
         self.checkpoint_lsn = int(value.get("checkpoint_lsn", 0))
         self.last_applied_lsn = self.checkpoint_lsn
         self.store.checkpoint_lsn = self.checkpoint_lsn
@@ -954,6 +965,42 @@ class Engine:
             self.retired_acks.pop(batch_id)
             logging.warning("Evicted retired ACK %s beyond retention limit", batch_id)
 
+    @staticmethod
+    def _coerce_build_height(min_y, max_y):
+        """Parse optional inclusive buildable Y from MC bind. Invalid → (None, None)."""
+        if min_y is None and max_y is None:
+            return None, None
+        if type(min_y) is not int or type(max_y) is not int:
+            return None, None
+        if abs(min_y) > 30_000_000 or abs(max_y) > 30_000_000 or min_y > max_y:
+            return None, None
+        return min_y, max_y
+
+    def _apply_build_height_from_bind(self, data):
+        lo, hi = self._coerce_build_height(data.get("build_min_y"), data.get("build_max_y"))
+        if lo is None:
+            return
+        self.build_min_y = lo
+        self.build_max_y = hi
+
+    def _clip_desired_to_world_height(self, desired, desired_units):
+        """Drop cells outside MC build height. Returns (desired, units, clipped_count)."""
+        if self.build_min_y is None or self.build_max_y is None:
+            return desired, desired_units, 0
+        lo, hi = self.build_min_y, self.build_max_y
+        kept = {}
+        kept_units = {}
+        clipped = 0
+        for pos, block in desired.items():
+            if pos[1] < lo or pos[1] > hi:
+                clipped += 1
+                continue
+            kept[pos] = block
+            unit = desired_units.get(pos)
+            if unit is not None:
+                kept_units[pos] = unit
+        return kept, kept_units, clipped
+
     def bind(self, data, expected_generation=None):
         anchor = position(data["anchor"])
         world = str(data["world_id"])
@@ -982,6 +1029,7 @@ class Engine:
             if self.binding and self.binding["session_id"] == session:
                 if (world, dimension, list(anchor)) != (self.binding["world_id"], self.binding["dimension"], self.binding["anchor"]):
                     raise Conflict("Session cannot change world or anchor")
+                self._apply_build_height_from_bind(data)
                 self.last_migration_warning = migration_warning
                 if migration_warning:
                     logging.warning(migration_warning)
@@ -1019,6 +1067,7 @@ class Engine:
             self.last_migration_warning = migration_warning
             if migration_warning:
                 logging.warning(migration_warning)
+            self._apply_build_height_from_bind(data)
             self.binding = {"session_id": session, "world_id": world, "dimension": dimension, "anchor": list(anchor)}
             self.reverse_job = None
             self.reverse_receipt = None
@@ -1034,6 +1083,7 @@ class Engine:
             self.retired_acks.clear()
             self.forced.clear()
             self.remaining, self.skipped = set(), 0
+            self.clipped_out_of_world = 0
             self.blocked.clear()
             self.revoked = revoked if same_target else set()
             if not same_target:
@@ -1320,6 +1370,15 @@ class Engine:
                     self.revoke_epoch += 1
                 desired = {p: block for p, block in desired.items() if p not in self.revoked}
                 desired_units = {p: unit for p, unit in desired_units.items() if p in desired}
+                desired, desired_units, clipped = self._clip_desired_to_world_height(
+                    desired, desired_units
+                )
+                self.clipped_out_of_world = clipped
+                if clipped:
+                    logging.warning(
+                        "Clipped %s target cell(s) outside build height Y=%s…%s",
+                        clipped, self.build_min_y, self.build_max_y,
+                    )
                 self.meshes = {i["mesh_id"]: meshes[i["mesh_id"]] for i in instances.values()}
                 self.instances, self.contributions = instances, contributions
                 self.mesh_geometry_hashes = committed_next_hashes
@@ -1787,6 +1846,8 @@ class Engine:
                     "target_blocks": len(self.desired), "owned_blocks": owned_total,
                     "matched_blocks": matched_blocks,
                     "orphan_blocks": orphan_blocks,
+                    "build_min_y": self.build_min_y, "build_max_y": self.build_max_y,
+                    "clipped_out_of_world": self.clipped_out_of_world,
                     "queued": queued, "inflight": inflight_count, "pending": pending,
                     "skipped": self.skipped, "conflicts": len(self.conflicts), "metrics": dict(self.metrics),
                     "perf": dict(self.perf),

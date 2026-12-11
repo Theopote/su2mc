@@ -438,6 +438,10 @@ class PayloadUploads:
                 "anchor": data["anchor"],
                 "owned": owned,
             }
+            if "build_min_y" in data:
+                bind_data["build_min_y"] = data["build_min_y"]
+            if "build_max_y" in data:
+                bind_data["build_max_y"] = data["build_max_y"]
             result = self.engine.bind(bind_data, expected_generation=expected)
             self._remember_receipt(key, fingerprint, meta_fp, result)
             try:

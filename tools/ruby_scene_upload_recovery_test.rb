@@ -173,4 +173,15 @@ check(R.resolve_cancel_request_id(upload_id: nil, processing_job: nil, pending: 
 check(R.user_cancelled_error?('Voxel computation cancelled'), 'user cancel error match')
 check(!R.user_cancelled_error?('disk full'), 'non-cancel error rejected')
 
+# Build-height estimate + confirm / status copy.
+yr = R.estimate_mc_y_range(anchor_y: 80, scale: 1.0, origin_z: 0.0, min_z_m: 0.0, max_z_m: 300.0)
+check(yr[:min_y] == 80 && yr[:max_y] == 380, "estimate mc y range #{yr}")
+warn = R.height_clip_confirm_text(model_min_y: 80, model_max_y: 380, build_min_y: -64, build_max_y: 319)
+check(warn && warn.include?('超出可建筑高度') && warn.include?('裁剪'), 'height confirm text')
+check(R.height_clip_confirm_text(model_min_y: 0, model_max_y: 100, build_min_y: -64, build_max_y: 319).nil?,
+      'in-range height no warn')
+clip = R.clipped_status_text(clipped: 12, build_min_y: -64, build_max_y: 319)
+check(clip.include?('12') && clip.include?('-64'), 'clipped status text')
+check(R.clipped_status_text(clipped: 0, build_min_y: -64, build_max_y: 319).nil?, 'zero clip silent')
+
 puts 'ruby_scene_upload_recovery_test: ok'

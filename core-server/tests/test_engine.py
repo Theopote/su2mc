@@ -597,6 +597,30 @@ class EngineTests(unittest.TestCase):
                     instances={"a": instance(), "b": instance(2)},
                 ))
 
+    def test_scene_clips_cells_outside_build_height(self):
+        """Build-height clip drops out-of-range Y before dispatch; in-range cells remain."""
+        # Unit cube at origin → MC Y=80 (anchor[1]=80). Cap build max below that.
+        self.engine.bind({**self.binding, "build_min_y": -64, "build_max_y": 50})
+        self.engine.scene(self.scene(meshes={"cube": cube()}, instances={"a": instance()}))
+        self.assertEqual(self.engine.desired, {})
+        self.assertEqual(self.engine.clipped_out_of_world, 1)
+        status = self.engine.status()
+        self.assertEqual(status["clipped_out_of_world"], 1)
+        self.assertEqual(status["build_min_y"], -64)
+        self.assertEqual(status["build_max_y"], 50)
+        self.assertEqual(status["target_blocks"], 0)
+        self.assertEqual(self.engine.batch("session")["type"], "idle")
+
+        # Same session rebind can refresh height; cell at Y=80 fits -64…319.
+        self.engine.bind({**self.binding, "build_min_y": -64, "build_max_y": 319})
+        self.engine.scene(self.scene(
+            meshes={"cube": cube()},
+            instances={"a": instance()},
+        ))
+        self.assertEqual(len(self.engine.desired), 1)
+        self.assertEqual(self.engine.clipped_out_of_world, 0)
+        self.assertIn((0, 80, -1), self.engine.desired)
+
     def test_retired_batch_and_ack_indexes_are_bounded(self):
         with patch("su2mc_core.engine.MAX_RETIRED_BATCHES",2), \
                 patch("su2mc_core.engine.MAX_RETIRED_ACKS",2):

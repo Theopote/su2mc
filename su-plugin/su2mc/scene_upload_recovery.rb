@@ -165,5 +165,27 @@ module SU2MC
         retry_seconds: 2
       }
     end
+
+    # Inclusive MC Y from SU meters (SU Z → MC Y via anchor_y + scale * (z_m - origin_z)).
+    def estimate_mc_y_range(anchor_y:, scale:, origin_z:, min_z_m:, max_z_m:)
+      y0 = (anchor_y + scale * (min_z_m - origin_z)).floor
+      y1 = (anchor_y + scale * (max_z_m - origin_z)).floor
+      lo, hi = [y0, y1].minmax
+      { min_y: lo, max_y: hi }
+    end
+
+    def height_clip_confirm_text(model_min_y:, model_max_y:, build_min_y:, build_max_y:)
+      return nil if build_min_y.nil? || build_max_y.nil?
+      return nil if model_min_y >= build_min_y && model_max_y <= build_max_y
+      "警告：按当前参考点与比例，模型垂直范围约 Y=#{model_min_y}…#{model_max_y}，" \
+        "超出可建筑高度 Y=#{build_min_y}…#{build_max_y}。\n" \
+        "超出部分不会生成（继续将裁剪）。可降低比例、下调参考点或拆分模型。"
+    end
+
+    def clipped_status_text(clipped:, build_min_y:, build_max_y:)
+      n = Integer(clipped || 0)
+      return nil if n <= 0
+      "已裁剪超出世界高度的 #{n} 格（可建筑 Y=#{build_min_y}…#{build_max_y}）。"
+    end
   end
 end
