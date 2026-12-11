@@ -601,7 +601,7 @@ class Engine:
         self.ready = False
 
     def _worker_owns_computing_job(self, identity, bind_generation):
-        """True when this worker may still publish a terminal scene_job receipt."""
+        """True when this worker still owns the live computing slot for identity."""
         if int(bind_generation) != int(self.bind_generation):
             return False
         job = self.scene_job
@@ -612,6 +612,58 @@ class Engine:
             and job.get("request_id") == identity[1]
         )
 
+    def _worker_can_publish_terminal(self, identity, bind_generation):
+        """True when this worker may write a terminal receipt for identity.
+
+        Allows an empty slot (direct ``compute()`` without prior Computing WAL) or the
+        same identity. Blocks other identities and superseded bind generations.
+        """
+        if int(bind_generation) != int(self.bind_generation):
+            return False
+        job = self.scene_job
+        if job is None:
+            return True
+        return (
+            job.get("session_id") == identity[0]
+            and job.get("request_id") == identity[1]
+        )
+
+    def _demote_superseded_computing_job(self, identity, bind_generation):
+        """If this request is still computing after the worker lost ownership, clear it."""
+        session_id, request_id = identity[0], identity[1]
+        job = self.scene_job
+        if (
+            job
+            and job.get("state") == "computing"
+            and job.get("session_id") == session_id
+            and job.get("request_id") == request_id
+        ):
+            self.scene_job = {
+                "session_id": session_id,
+                "request_id": request_id,
+                "state": "failed",
+                "error": "Scene worker superseded before durable receipt",
+            }
+            logging.warning(
+                "Superseded scene worker demoted session=%s request=%s "
+                "worker_gen=%s current_gen=%s",
+                session_id,
+                request_id,
+                bind_generation,
+                self.bind_generation,
+            )
+            return True
+        logging.warning(
+            "Discarding stale scene job terminal session=%s request=%s gen=%s "
+            "(current gen=%s job=%s)",
+            session_id,
+            request_id,
+            bind_generation,
+            self.bind_generation,
+            self.scene_job,
+        )
+        return False
+
     def finalize_scene_job_after_worker(self, identity, bind_generation, state):
         """Publish durable terminal job, or enter receipt recovery. Caller holds lock.
 
@@ -619,39 +671,8 @@ class Engine:
         Never leaves ``computing`` after a worker that no longer runs.
         """
         session_id, request_id = identity[0], identity[1]
-        if not self._worker_owns_computing_job(identity, bind_generation):
-            job = self.scene_job
-            # Worker exited: never leave this request stuck in computing.
-            if (
-                job
-                and job.get("state") == "computing"
-                and job.get("session_id") == session_id
-                and job.get("request_id") == request_id
-            ):
-                self.scene_job = {
-                    "session_id": session_id,
-                    "request_id": request_id,
-                    "state": "failed",
-                    "error": "Scene worker superseded before durable receipt",
-                }
-                logging.warning(
-                    "Superseded scene worker demoted session=%s request=%s "
-                    "worker_gen=%s current_gen=%s",
-                    session_id,
-                    request_id,
-                    bind_generation,
-                    self.bind_generation,
-                )
-            else:
-                logging.warning(
-                    "Discarding stale scene job terminal session=%s request=%s gen=%s "
-                    "(current gen=%s job=%s)",
-                    session_id,
-                    request_id,
-                    bind_generation,
-                    self.bind_generation,
-                    self.scene_job,
-                )
+        if not self._worker_can_publish_terminal(identity, bind_generation):
+            self._demote_superseded_computing_job(identity, bind_generation)
             return "stale"
         terminal = {
             "session_id": session_id,
@@ -668,20 +689,8 @@ class Engine:
                 request_id,
                 state.get("state"),
             )
-        if not self._worker_owns_computing_job(identity, bind_generation):
-            job = self.scene_job
-            if (
-                job
-                and job.get("state") == "computing"
-                and job.get("session_id") == session_id
-                and job.get("request_id") == request_id
-            ):
-                self.scene_job = {
-                    "session_id": session_id,
-                    "request_id": request_id,
-                    "state": "failed",
-                    "error": "Scene worker superseded before durable receipt",
-                }
+        if not self._worker_can_publish_terminal(identity, bind_generation):
+            self._demote_superseded_computing_job(identity, bind_generation)
             logging.warning(
                 "Scene job terminal WAL failed and worker no longer owns job %s/%s",
                 session_id,
