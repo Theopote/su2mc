@@ -187,5 +187,44 @@ module SU2MC
       return nil if n <= 0
       "已裁剪超出世界高度的 #{n} 格（可建筑 Y=#{build_min_y}…#{build_max_y}）。"
     end
+
+    # Sync pipeline stall watchdog (SU→Core→MC). Seconds without progress token change.
+    STALL_SECONDS = {
+      'export' => 90,
+      'upload' => 60,
+      'compute' => 120,
+      'place' => 90
+    }.freeze
+
+    STAGE_LABELS = {
+      'export' => '提取模型',
+      'upload' => '上传模型',
+      'compute' => '后台计算体素',
+      'place' => 'Minecraft 生成方块'
+    }.freeze
+
+    def stall_limit_seconds(stage)
+      STALL_SECONDS[stage.to_s] || 90
+    end
+
+    def stage_label(stage)
+      STAGE_LABELS[stage.to_s] || stage.to_s
+    end
+
+    # Returns nil, or { stage:, elapsed_seconds:, message: } when stalled and not yet warned.
+    def stall_check(stage:, last_progress_at:, now:, already_warned:)
+      return nil if stage.nil? || stage.to_s.empty? || already_warned
+      return nil if last_progress_at.nil?
+      elapsed = now.to_f - last_progress_at.to_f
+      limit = stall_limit_seconds(stage)
+      return nil if elapsed < limit
+      label = stage_label(stage)
+      {
+        stage: stage.to_s,
+        elapsed_seconds: elapsed.round,
+        message: "同步似乎卡住：#{label} 已约 #{elapsed.round} 秒无进展。" \
+                 "可点「取消并重来」，或继续等待大型模型。"
+      }
+    end
   end
 end

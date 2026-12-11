@@ -1137,6 +1137,12 @@ class Engine:
             state = {"state": "complete"}
         except Exception as error:
             state = {"state": "failed", "error": str(error)}
+            logging.warning(
+                "Scene job failed session=%s request=%s: %s",
+                identity[0],
+                identity[1],
+                error,
+            )
             raise
         finally:
             with self.lock:

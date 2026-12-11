@@ -84,6 +84,11 @@ module SU2MC
       @build_min_y = nil
       @build_max_y = nil
       @last_clip_report_revision = nil
+      @sync_stage = nil
+      @sync_stage_started_at = nil
+      @sync_last_progress_at = nil
+      @sync_progress_token = nil
+      @sync_stall_warned = false
       @starting = false
       @core_ready = false
       @revision = 0
@@ -122,7 +127,10 @@ module SU2MC
       end
       update_auto_command
       @toolbar.get_last_state == TB_NEVER_SHOWN ? @toolbar.show : @toolbar.restore
-      @health_timer = UI.start_timer(1, true) { poll_health }
+      @health_timer = UI.start_timer(1, true) do
+        check_sync_stall!
+        poll_health
+      end
       @timer = UI.start_timer(0.35, true) do
         if @auto && @dirty && !@processing_job && !@busy && !@exporting && !@starting &&
             @model == Sketchup.active_model && Time.now >= (@retry_at || Time.at(0)) &&
@@ -315,6 +323,7 @@ module SU2MC
         @processing_job = nil
         @tracking_import = false
         @progress = nil
+        clear_sync_stage
         clear_sync_job
         @dirty = false
         @sync_abort = false
@@ -337,6 +346,47 @@ module SU2MC
     def set_progress(label, value = nil, total = nil)
       @progress = { label: label, value: value, total: total }
       refresh
+    end
+
+    def enter_sync_stage(stage)
+      stage = stage.to_s
+      now = Time.now
+      return if @sync_stage == stage
+      @sync_stage = stage
+      @sync_stage_started_at = now
+      @sync_last_progress_at = now
+      @sync_progress_token = nil
+      @sync_stall_warned = false
+    end
+
+    def note_sync_progress(token = nil)
+      return if @sync_stage.nil?
+      if !token.nil?
+        return if token == @sync_progress_token
+        @sync_progress_token = token
+      end
+      @sync_last_progress_at = Time.now
+      @sync_stall_warned = false
+    end
+
+    def clear_sync_stage
+      @sync_stage = nil
+      @sync_stage_started_at = nil
+      @sync_last_progress_at = nil
+      @sync_progress_token = nil
+      @sync_stall_warned = false
+    end
+
+    def check_sync_stall!
+      hit = SceneUploadRecovery.stall_check(
+        stage: @sync_stage,
+        last_progress_at: @sync_last_progress_at,
+        now: Time.now,
+        already_warned: @sync_stall_warned
+      )
+      return unless hit
+      @sync_stall_warned = true
+      report(hit[:message])
     end
 
     def toggle_auto
@@ -494,7 +544,9 @@ module SU2MC
           if failure
             failure.call(SceneUploadRecovery.http_failure(message: '核心服务响应超时'))
           else
-            report('服务响应超时，保留同步请求并稍后重试。')
+            stage = @sync_stage ? SceneUploadRecovery.stage_label(@sync_stage) : nil
+            tip = stage ? "（阶段：#{stage}）" : ''
+            report("服务响应超时#{tip}，保留同步请求并稍后重试。可点「取消并重来」。")
           end
         end
       end
@@ -719,6 +771,7 @@ module SU2MC
         binding = data['binding']
         if binding.nil?
           clear_sync_job
+          clear_sync_stage
           @minecraft_anchor = nil
           @build_min_y = nil
           @build_max_y = nil
@@ -728,6 +781,7 @@ module SU2MC
         end
         if @session != binding['session_id']
           @processing_job = nil; @tracking_import = false; @progress = nil
+          clear_sync_stage
           @session = binding['session_id']; @color_hashes = {}; @mesh_hashes = {}; @instance_hashes = {}
           @pending = nil; @replace = true
           @last_clip_report_revision = nil
@@ -752,10 +806,12 @@ module SU2MC
               else
                 @auto = false
                 @mesh_hashes = {}; @color_hashes = {}; @instance_hashes = {}; @replace = true
+                clear_sync_stage
                 report("模型计算失败：#{job['error']}")
               end
             else
               report("计算完成：#{data['target_blocks']} 方块，正在逐批生成。")
+              enter_sync_stage('place')
               maybe_report_height_clip(data)
             end
           elsif @user_cancelled_request_id == job['request_id'] && job['state'] == 'failed'
@@ -769,11 +825,14 @@ module SU2MC
         if @tracking_import
           if job && job['state'] == 'failed'
             @tracking_import = false
+            clear_sync_stage
             unless @user_cancelled_request_id == (job && job['request_id']) ||
                 SceneUploadRecovery.user_cancelled_error?(job['error'])
               set_progress('计算失败，请查看上方提示')
             end
           elsif data['computing']
+            enter_sync_stage('compute')
+            note_sync_progress("compute:#{job && job['request_id']}")
             set_progress('正在后台计算体素')
           elsif data['ready']
             total = data['target_blocks'].to_i
@@ -786,7 +845,10 @@ module SU2MC
               done += "；世界保留旧方块 #{orphans}（可用游戏内撤销清除）" if orphans.positive?
               done += "；已裁剪超高 #{clipped}" if clipped.positive?
               set_progress(done, 1, 1)
+              clear_sync_stage
             else
+              enter_sync_stage('place')
+              note_sync_progress("place:#{remaining}")
               set_progress("Minecraft 处理中 #{total - remaining} / #{total}", total.zero? ? 1 : total - remaining, [total, 1].max)
             end
             @tracking_import = false if remaining.zero?
@@ -854,6 +916,7 @@ module SU2MC
       @export_model = @model
       @edit_inverse = @model.edit_transform.inverse
       watch_geometry
+      enter_sync_stage('export')
       set_progress('正在提取模型')
       report('正在提取模型…')
       fiber = Fiber.new do
@@ -875,18 +938,21 @@ module SU2MC
             UI.stop_timer(@export_timer) if @export_timer
             @export_timer = nil
             @exporting = false
+            clear_sync_stage
             next
           end
           if generation != @generation || @model != Sketchup.active_model || active_path != (@model.active_path || []).map(&:persistent_id)
             UI.stop_timer(@export_timer) if @export_timer
             @export_timer = nil
             @exporting = false; @dirty = true
+            clear_sync_stage
             clear_sync_job
             report('模型已变化，等待下一次同步。')
             next
           end
           @slice_deadline = monotonic + 0.004
           result = fiber.resume
+          note_sync_progress("export:#{@face_count.to_i}")
           next if fiber.alive?
           UI.stop_timer(@export_timer) if @export_timer
           @export_timer = nil
@@ -898,6 +964,7 @@ module SU2MC
           UI.stop_timer(@export_timer) if @export_timer
           @export_timer = nil
           @exporting = false; @auto = false
+          clear_sync_stage
           clear_sync_job
           report("导出失败: #{e.message}")
         end
@@ -1288,22 +1355,27 @@ module SU2MC
       end
       chunk_size = 256 * 1024
       parts = (@upload_text.length.to_f / chunk_size).ceil
+      enter_sync_stage('upload')
       if @upload_index < parts
+        note_sync_progress("upload:#{@upload_index}/#{parts}")
         set_progress("上传模型 #{@upload_index} / #{parts} 段", @upload_index, parts)
         report("正在上传模型：第 #{@upload_index + 1} / #{parts} 段…")
         request('/v1/scene/part', { 'session_id' => @session, 'request_id' => @upload_id,
                 'index' => @upload_index, 'text' => @upload_text[@upload_index * chunk_size, chunk_size] }) do |_data|
           next if @sync_abort || !@pending.equal?(pending)
           @upload_index += 1
+          note_sync_progress("upload:#{@upload_index}/#{parts}")
           UI.start_timer(0.001, false) { send_pending if @pending.equal?(pending) && !@sync_abort }
         end
         return
       end
+      note_sync_progress("upload:commit/#{parts}")
       request('/v1/scene/commit', { 'session_id' => @session, 'request_id' => @upload_id, 'parts' => parts }) do |data|
         next if @sync_abort || !@pending.equal?(pending)
         @mesh_hashes = pending[1]; @instance_hashes = pending[2]; @color_hashes = pending[3]
         @core_ready = true; @minecraft_online = data.fetch('minecraft_online', true)
         @tracking_import = true
+        enter_sync_stage('compute')
         set_progress('正在后台计算体素')
         @processing_job = @upload_id
         @upload_text = nil; @upload_id = nil

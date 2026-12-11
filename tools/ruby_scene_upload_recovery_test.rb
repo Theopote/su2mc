@@ -184,4 +184,14 @@ clip = R.clipped_status_text(clipped: 12, build_min_y: -64, build_max_y: 319)
 check(clip.include?('12') && clip.include?('-64'), 'clipped status text')
 check(R.clipped_status_text(clipped: 0, build_min_y: -64, build_max_y: 319).nil?, 'zero clip silent')
 
+# Stall watchdog: no warn before limit; warn once after.
+check(R.stall_check(stage: 'upload', last_progress_at: 100.0, now: 130.0, already_warned: false).nil?,
+      'upload not stalled yet')
+stall = R.stall_check(stage: 'upload', last_progress_at: 100.0, now: 170.0, already_warned: false)
+check(stall && stall[:stage] == 'upload' && stall[:message].include?('卡住'), "upload stall #{stall}")
+check(R.stall_check(stage: 'upload', last_progress_at: 100.0, now: 170.0, already_warned: true).nil?,
+      'already warned silent')
+check(R.stall_limit_seconds('compute') == 120, 'compute limit')
+check(R.stage_label('place').include?('生成'), 'place label')
+
 puts 'ruby_scene_upload_recovery_test: ok'

@@ -7,6 +7,7 @@ import logging
 import threading
 import secrets
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from logging.handlers import RotatingFileHandler
 from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
 
@@ -17,6 +18,35 @@ from .payload_uploads import PayloadUploads
 from .lifecycle import process_alive
 
 MAX_BODY = 8 * 1024 * 1024
+LOG_FORMAT = "%(asctime)s %(levelname)s su2mc-core: %(message)s"
+
+
+def configure_logging(data_dir: Path) -> Path:
+    """Console + rotating ~/.su2mc/core.log for stuck/error triage."""
+    data_dir.mkdir(parents=True, exist_ok=True)
+    log_path = data_dir / "core.log"
+    root = logging.getLogger()
+    root.setLevel(logging.INFO)
+    formatter = logging.Formatter(LOG_FORMAT)
+    # Replace handlers so re-entry (tests / relaunch) does not duplicate streams.
+    for handler in list(root.handlers):
+        root.removeHandler(handler)
+        try:
+            handler.close()
+        except Exception:
+            pass
+    stream = logging.StreamHandler()
+    stream.setFormatter(formatter)
+    root.addHandler(stream)
+    file_handler = RotatingFileHandler(
+        log_path,
+        maxBytes=2_000_000,
+        backupCount=3,
+        encoding="utf-8",
+    )
+    file_handler.setFormatter(formatter)
+    root.addHandler(file_handler)
+    return log_path
 
 
 def handler_factory(engine, token):
@@ -132,7 +162,7 @@ def main():
     parser.add_argument("--data-dir", type=Path, default=Path.home() / ".su2mc")
     args = parser.parse_args()
     args.data_dir.mkdir(parents=True, exist_ok=True)
-    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s su2mc-core: %(message)s")
+    log_path = configure_logging(args.data_dir)
     config_file = args.data_dir / "connection.json"
     token = json.loads(config_file.read_text("utf-8"))["token"] if config_file.exists() else secrets.token_hex(24)
     if not 1 <= args.port <= 65535:
@@ -154,9 +184,16 @@ def main():
     server.daemon_threads = True
     print(f"SU2MC core listening on 127.0.0.1:{args.port}")
     print(f"Pairing file: {config_file.resolve()}")
+    print(f"Log file: {log_path.resolve()}")
     print("Select this file in SketchUp; Minecraft reads it from your home directory.")
     print("Large models: segmented uploads and background voxelization. Keep this console open.", flush=True)
-    logging.info("Core %s ready; data directory %s; loopback port %s", __version__, args.data_dir.resolve(), args.port)
+    logging.info(
+        "Core %s ready; data directory %s; loopback port %s; log %s",
+        __version__,
+        args.data_dir.resolve(),
+        args.port,
+        log_path.resolve(),
+    )
     stopped = threading.Event()
     def watch_owner():
         while not stopped.wait(2):

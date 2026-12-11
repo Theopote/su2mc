@@ -64,6 +64,7 @@ SU2MC 默认采用**非破坏性增量生成**：缩小、删除、移动 Sketch
 Python：设置 PYTHONPATH 为 core-server/src，用 venv/Scripts/python.exe -m unittest discover -s core-server/tests -v。
 Minecraft：在 mc-mod 运行 gradlew.bat --no-daemon --console plain build。
 打包：在根目录用 venv/Scripts/python.exe tools/package.py，再运行 tools/check_package.py。
+排障：核心滚动日志在 `%USERPROFILE%\.su2mc\core.log`；SketchUp 在提取/上传/计算/生成长时间无进展时会状态栏提示，可「取消并重来」。
 ## 材质颜色映射
 
 在 SU2MC 设置面板将“输出模式”改为“材质颜色映射”，选择安全建筑候选类别（默认稳定建筑方块；全部建筑方块 280 种，也可按石材、木材、玻璃、金属、陶瓦或自然地表筛选），然后点立即同步（切换下拉框会自动保存；同步时也会带上当前选项）。开启自动同步后，涂面、更改组/组件材质或修改材质颜色都会自动更新。未着色的面使用“单色 / 未着色回退方块”。
