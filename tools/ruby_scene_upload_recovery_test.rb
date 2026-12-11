@@ -161,7 +161,7 @@ check(!R.cancel_allows_remint?(nil, detail: R::CANCEL_GONE_DETAIL), 'nil status 
 
 # Cancel-and-restart helpers (export/upload/voxelize abort; keep world blocks).
 warn = R.cancel_restart_warning
-check(warn.include?('已有方块') && warn.include?('立即同步'), 'cancel restart warning')
+check(warn.include?('已经生成的方块') && warn.include?('立即同步'), 'cancel restart warning')
 check(R.resolve_cancel_request_id(upload_id: 'u1', processing_job: 'p1', pending: [{ 'request_id' => 'pend' }]) == 'u1',
       'prefer upload_id')
 check(R.resolve_cancel_request_id(upload_id: nil, processing_job: 'p1', pending: [{ 'request_id' => 'pend' }]) == 'p1',

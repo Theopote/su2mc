@@ -309,6 +309,11 @@ final class Phase23eE27Checks {
                 throw new RuntimeException(e);
             }
         });
+        // E27-07 may leave an empty undo window (player-only cells). Seed a removable
+        // cell so undo reaches READY_TO_SEND/COMMIT DURABLE instead of IDLE no-op.
+        int revSeed = core.getJson("/v1/status").get("revision").getAsInt();
+        core.postScene(session, "e27-08-seed", "minecraft:yellow_concrete", 8, revSeed, false);
+        drainProduction(c, world, bridge, core, 30_000L);
         world.getServer().runOnServer(server -> {
             try {
                 // Drain leftover Worker force so undoTick is not stuck before COMMIT.
