@@ -257,6 +257,7 @@ final class McPerfBaseline {
                     try {
                         bridge.notePerfTick(); // K04: advance wait-tick seq without full SyncBridge.tick()
                         applyTick.invoke(bridge);
+                        bridge.perfStats().noteRealTickSample();
                     } catch (Exception e) { throw new RuntimeException(e); }
                 });
                 c.waitTick();
@@ -289,7 +290,11 @@ final class McPerfBaseline {
                 snap.addProperty("ops_per_s", wallSeconds > 0 ? Math.round(count / wallSeconds * 1000.0) / 1000.0 : 0.0);
                 snap.addProperty("mutations_per_s",
                         wallSeconds > 0 ? Math.round(bridge.perfStats().worldMutations() / wallSeconds * 1000.0) / 1000.0 : 0.0);
-                snap.addProperty("note", "server_mspt_ms via L13 perf probe; apply_tick_ms is apply-path only");
+                // E29-P01: surface wait/idle + persist/WAL/chunk fields already collected in McPerfStats.
+                snap.addProperty("idle_ticks", bridge.perfStats().idleTicks());
+                snap.addProperty("productive_ticks", bridge.perfStats().productiveTicks());
+                if (snap.has("idle_tick_ratio")) { /* already from perfSnapshot */ }
+                snap.addProperty("note", "server_mspt_ms via L13 perf probe; apply_tick_ms is apply-path only; idle_ticks=zero-mutation real ticks");
                 for (BlockPos p : positions) {
                     if (level.isChunkLoaded(p)) level.setBlockState(p, Blocks.AIR.getDefaultState(), 3);
                 }
@@ -469,6 +474,7 @@ final class McPerfBaseline {
                 try {
                     bridge.notePerfTick();
                     undoTick.invoke(bridge);
+                    bridge.perfStats().noteRealTickSample();
                     // L32: COMMIT is reset to NOT_WRITTEN after ACK — observe DURABLE while in flight.
                     if ("DURABLE".equals(String.valueOf(commitPhase.get(bridge))))
                         sawCommitDurable[0] = true;
@@ -513,6 +519,8 @@ final class McPerfBaseline {
                 JsonObject snap = annotateUndo(bridge.perfSnapshot(), scenarioId, count, "production_real_tick");
                 snap.addProperty("scene", scenarioId);
                 snap.addProperty("real_tick_count", ticks[0]);
+                snap.addProperty("idle_ticks", bridge.perfStats().idleTicks());
+                snap.addProperty("productive_ticks", bridge.perfStats().productiveTicks());
                 snap.addProperty("residual_tickets", sched.heldCount());
                 snap.addProperty("undo_exec_phase", phase);
                 snap.addProperty("undo_commit_phase", commit);

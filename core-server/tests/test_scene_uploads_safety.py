@@ -203,7 +203,9 @@ class SceneUploadsSafetyTests(unittest.TestCase):
         self.upload.part({"session_id": "s", "request_id": "b", "index": 0, "text": text_b})
         self.upload.commit({"session_id": "s", "request_id": "b", "parts": 1})
         self._wait_job("complete")
-        self.assertGreater(self.engine.revision, rev_after_a)
+        # E29-P02: identical geometry may keep revision (durable snapshot skipped); identity still advances.
+        self.assertGreaterEqual(self.engine.revision, rev_after_a)
+        self.assertEqual(self.engine.last_request[0], "b")
         self.assertGreaterEqual(len(self.engine.desired), 1)
 
     def test_ttl_wipe_fail_retains_identity(self):

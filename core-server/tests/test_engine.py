@@ -635,6 +635,44 @@ class EngineTests(unittest.TestCase):
         self.assertIsNone(self.engine.build_min_y)
         self.assertIsNone(self.engine.build_max_y)
 
+    def test_r9_same_session_bind_height_change_reclips_desired(self):
+        """Same-session height shrink must re-clip existing desired before requeue."""
+        self.engine.bind({**self.binding, "build_min_y": -64, "build_max_y": 319})
+        self.engine.scene(self.scene(meshes={"cube": cube()}, instances={"a": instance()}))
+        self.assertEqual(len(self.engine.desired), 1)
+        self.engine.bind({**self.binding, "build_min_y": -64, "build_max_y": 50})
+        self.assertEqual(self.engine.desired, {})
+        self.assertEqual(self.engine.clipped_out_of_world, 1)
+        self.assertEqual(self.engine.build_max_y, 50)
+
+    def test_e29_p02_noop_scene_skips_durable_checkpoint(self):
+        """Unchanged scene content keeps revision and skips snapshot rewrite."""
+        self.initial()
+        rev = self.engine.revision
+        with patch.object(self.engine, "_durable_checkpoint") as checkpoint:
+            status = self.engine.scene(self.scene(
+                meshes={"cube": cube()},
+                instances={"a": instance()},
+                replace=False,
+            ))
+            checkpoint.assert_not_called()
+        self.assertEqual(self.engine.revision, rev)
+        self.assertEqual(status["revision"], rev)
+        self.assertEqual(self.engine.perf.get("scene_storage_skipped"), 1)
+
+    def test_e29_p03_unit_cache_reused_on_contribution_hit(self):
+        """Cached contribution geometry must not rebuild connected unit maps."""
+        self.initial()
+        self.assertTrue(self.engine._instance_unit_maps)
+        before = dict(self.engine._instance_unit_maps)
+        with patch("su2mc_core.engine.assign_unit_ids", side_effect=AssertionError("unit rebuild")):
+            self.engine.scene(self.scene(
+                meshes={"cube": cube()},
+                instances={"a": instance()},
+                replace=False,
+            ))
+        self.assertEqual(self.engine._instance_unit_maps, before)
+
     def test_r8_02_ownership_stats_cached_until_maps_change(self):
         """R8-02: orphan/matched counts recompute only after ack/desired mutations."""
         self.initial()

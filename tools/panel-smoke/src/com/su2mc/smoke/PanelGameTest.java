@@ -3365,21 +3365,41 @@ public final class PanelGameTest implements FabricClientGameTest {
             input.releaseKey(InputUtil.GLFW_KEY_ESCAPE); c.waitTick();
             c.runOnClient(mc->check(mc.currentScreen==null,"escape release opened pause menu"));
             // Phase 2.3: Fast Drain baseline (S1 + PREPARED; larger via env).
+            // E29-P01: SU2MC_MC_PERF_RT_ONLY=1 → L23 100k Real Tick only (skip Ea–E26 / E27 / Fast Drain).
+            boolean rtOnly = "1".equals(System.getenv("SU2MC_MC_PERF_RT_ONLY"));
             final net.minecraft.util.math.BlockPos[] perfOrigin = {null};
             world.getServer().runOnServer(server -> {
                 try {
                     var player = server.getPlayerManager().getPlayerList().getFirst();
                     perfOrigin[0] = player.getBlockPos().withY(Math.max(player.getBlockPos().getY(), 80));
-                    McPerfBaseline.run(server, perfOrigin[0]);
-                    // Phase 2.3e E-A: E01–E08 basic generation + non-destructive incremental sync.
-                    Phase23eEaChecks.run(server, perfOrigin[0].add(1600, 0, 0));
-                    // Phase 2.3e E-B: E09–E15 player protection + multi-revision undo.
-                    Phase23eEbChecks.run(server, perfOrigin[0].add(2000, 0, 0));
+                    if (!rtOnly) {
+                        McPerfBaseline.run(server, perfOrigin[0]);
+                        // Phase 2.3e E-A: E01–E08 basic generation + non-destructive incremental sync.
+                        Phase23eEaChecks.run(server, perfOrigin[0].add(1600, 0, 0));
+                        // Phase 2.3e E-B: E09–E15 player protection + multi-revision undo.
+                        Phase23eEbChecks.run(server, perfOrigin[0].add(2000, 0, 0));
+                    }
                 } catch (Exception e) {
                     throw new RuntimeException(e);
                 }
             });
             c.waitTicks(2);
+            if (rtOnly) {
+                try {
+                    McPerfBaseline.runRealTickSample(c, world, perfOrigin[0].add(3600, 40, 0), 100_000,
+                            "L23_100k_RT_gen", true, 3, 2);
+                    McPerfBaseline.runRealTickUndo(c, world, perfOrigin[0].add(4200, 42, 0), 100_000, "L23_100k_RT_undo");
+                } catch (Exception e) {
+                    throw new RuntimeException(e);
+                }
+                try {
+                    Files.writeString(Path.of("panel-gametest-result.json"),
+                            "{\"ok\":true,\"checks\":[\"E29-P01 SU2MC_MC_PERF_RT_ONLY L23 100k Real Tick gen+undo\"]}");
+                } catch (Exception e) {
+                    throw new RuntimeException(e);
+                }
+                return;
+            }
             // Separate server callback so E-C gets a fresh GameTest time budget.
             world.getServer().runOnServer(server -> {
                 try {

@@ -1,3 +1,13 @@
+## 最新状态（2026-12-11 · Phase 2.3e E29 Optimization Wave · 0.10.35）
+
+- R9：取消后重置 SketchUp 增量哈希/`replace`；取消中/已退出区分；Compute stall 用累计运行时间（非 HTTP 心跳）；restart `pause_auto` 不再自动 timer；同 session 高度变化会重裁剪 desired。
+- E29-P00：增量测量按坐标计 changed_cells；场景前排空队列；材质固定模式 vs 全局 color 切换拆分。
+- E29-P02：无变化 Scene 跳过全量 snapshot（有 blocked/conflicts 时仍 checkpoint）；`scene_storage_*` 子计时。
+- E29-P03：实例 Unit Cache；dispatch 增量归并（稳定 unit rank）。
+- E29-P01：`SU2MC_MC_PERF_RT_ONLY=1`；Real Tick `idle_ticks`；对照协议写入 `docs/phase23e-e29-performance-baseline.md`（恢复目标仍为 234.1 / 193.2 — **需重测**）。
+- E28 / SketchUp Live：仍 **NOT RUN**。
+- 架构冻结不变。报告：`docs/phase23e-e29-performance-baseline.md`。
+
 ## 最新状态（2026-12-10 · Phase 2.3e E29 Performance Measurement · 0.10.34）
 
 - E27-R09：Cancel 失败保留真实 HTTP Status/Code/Message；禁止固定 409 与宽泛 `cancel`/`404` 文本判断；Commit/新 Scene 重置恢复预算；Auto 关闭时仍 timer 恢复当前上传。

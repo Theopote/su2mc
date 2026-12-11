@@ -202,4 +202,23 @@ check(R.stall_check(stage: 'upload', last_progress_at: 100.0, now: 170.0, alread
 check(R.stall_limit_seconds('compute') == 120, 'compute limit')
 check(R.stage_label('place').include?('生成'), 'place label')
 
+# R9-03: compute stall uses stage_started_at, not poll heartbeats on last_progress_at.
+check(R.stall_check(
+  stage: 'compute', last_progress_at: 200.0, stage_started_at: 100.0, now: 150.0, already_warned: false
+).nil?, 'compute not stalled yet')
+c_stall = R.stall_check(
+  stage: 'compute', last_progress_at: 220.0, stage_started_at: 100.0, now: 230.0, already_warned: false
+)
+check(c_stall && c_stall[:message].include?('后台计算已运行'), "compute elapsed stall #{c_stall}")
+# Fresh last_progress_at alone must not suppress compute elapsed stall.
+check(c_stall[:elapsed_seconds] >= 120, 'compute elapsed from stage start')
+
+# R9-01: cancel baseline reset shape.
+baseline = R.cancel_resets_incremental_baseline
+check(baseline[:replace] == true && baseline[:mesh_hashes] == {} &&
+      baseline[:instance_hashes] == {} && baseline[:color_hashes] == {},
+      'cancel resets incremental baseline')
+check(R.compute_elapsed_progress_text(elapsed_seconds: 30) == '正在后台计算体素', 'compute progress short')
+check(R.compute_elapsed_progress_text(elapsed_seconds: 125).include?('分钟'), 'compute progress long')
+
 puts 'ruby_scene_upload_recovery_test: ok'

@@ -13,7 +13,7 @@ require_relative 'scene_upload_recovery'
 module SU2MC
   METERS = 0.0254
   IDENTITY = Geom::Transformation.new
-  VERSION = '0.10.34'
+  VERSION = '0.10.35'
 
   class Changes < Sketchup::ModelObserver
     def onTransactionCommit(_model); SU2MC.changed; end
@@ -60,6 +60,7 @@ module SU2MC
       @scene_write_fail_cycles = 0
       @scene_restart_cycles = 0
       @request_epoch = 0
+      @awaiting_cancel_exit = nil
       @generation = 0
       @mesh_cache = {}
       @material_epoch = 0
@@ -319,7 +320,15 @@ module SU2MC
       session = @session || (@pending && @pending[0] && @pending[0]['session_id'])
       cancelled_id = request_id
 
+      # R9-02: if Core was computing, wait for job exit before treating cancel as settled.
+      awaiting_compute_exit = !!(@processing_job && cancelled_id && @processing_job == cancelled_id)
+
       finish_local = lambda do
+        reset = SceneUploadRecovery.cancel_resets_incremental_baseline
+        @mesh_hashes = reset[:mesh_hashes]
+        @instance_hashes = reset[:instance_hashes]
+        @color_hashes = reset[:color_hashes]
+        @replace = reset[:replace]
         @pending = nil
         @upload_id = nil
         @upload_text = nil
@@ -332,7 +341,13 @@ module SU2MC
         @dirty = false
         @sync_abort = false
         @user_cancelled_request_id = cancelled_id
-        report('已取消当前同步；世界中已有方块保留。可再次点同步重来。')
+        if awaiting_compute_exit
+          @awaiting_cancel_exit = cancelled_id
+          report('正在取消后台计算…世界中已有方块保留。')
+        else
+          @awaiting_cancel_exit = nil
+          report('已取消当前同步；世界中已有方块保留。可再次点同步重来。')
+        end
         refresh
       end
 
@@ -345,6 +360,10 @@ module SU2MC
       else
         finish_local.call
       end
+    end
+
+    def cancel_blocking?
+      !@awaiting_cancel_exit.nil?
     end
 
     def set_progress(label, value = nil, total = nil)
@@ -385,6 +404,7 @@ module SU2MC
       hit = SceneUploadRecovery.stall_check(
         stage: @sync_stage,
         last_progress_at: @sync_last_progress_at,
+        stage_started_at: @sync_stage_started_at,
         now: Time.now,
         already_warned: @sync_stall_warned
       )
@@ -803,14 +823,21 @@ module SU2MC
         job = data['scene_job']
         if job && job['session_id'] == @session
           if job['state'] == 'computing'
-            @processing_job = job['request_id'] unless @user_cancelled_request_id == job['request_id']
-            report('正在后台计算体素，可继续建模；完成后逐批生成。') unless @user_cancelled_request_id == job['request_id']
+            if @awaiting_cancel_exit == job['request_id'] ||
+                @user_cancelled_request_id == job['request_id']
+              report('正在取消后台计算…') unless @status.to_s.include?('正在取消')
+            else
+              @processing_job = job['request_id']
+              report('正在后台计算体素，可继续建模；完成后逐批生成。')
+            end
           elsif @processing_job == job['request_id']
             @processing_job = nil
             if job['state'] == 'failed'
               if @user_cancelled_request_id == job['request_id'] ||
                   SceneUploadRecovery.user_cancelled_error?(job['error'])
                 @user_cancelled_request_id = nil
+                @awaiting_cancel_exit = nil if @awaiting_cancel_exit == job['request_id']
+                report('已取消当前同步；世界中已有方块保留。可再次点同步重来。')
               else
                 @auto = false
                 @mesh_hashes = {}; @color_hashes = {}; @instance_hashes = {}; @replace = true
@@ -822,11 +849,20 @@ module SU2MC
               enter_sync_stage('place')
               maybe_report_height_clip(data)
             end
-          elsif @user_cancelled_request_id == job['request_id'] && job['state'] == 'failed'
+          elsif (@user_cancelled_request_id == job['request_id'] ||
+                 @awaiting_cancel_exit == job['request_id']) &&
+              (job['state'] == 'failed' || job['state'] != 'computing')
             @user_cancelled_request_id = nil
+            @awaiting_cancel_exit = nil
+            report('已取消当前同步；世界中已有方块保留。可再次点同步重来。')
           end
         elsif @processing_job
           @processing_job = nil
+        elsif @awaiting_cancel_exit
+          # Job disappeared from status after cancel — treat as settled.
+          @awaiting_cancel_exit = nil
+          @user_cancelled_request_id = nil
+          report('已取消当前同步；世界中已有方块保留。可再次点同步重来。')
         end
         # Auto-sync / quiet polls: non-modal clip notice once per revision.
         maybe_report_height_clip(data) if data['ready'] && !data['computing']
@@ -839,10 +875,10 @@ module SU2MC
               set_progress('计算失败，请查看上方提示')
             end
           elsif data['computing']
+            # R9-03: do not treat HTTP status polls as compute progress (keeps stall watchdog honest).
             enter_sync_stage('compute')
-            # R8-09: Core has no mid-compute counters; a live status poll is progress.
-            note_sync_progress
-            set_progress('正在后台计算体素')
+            elapsed = @sync_stage_started_at ? (Time.now - @sync_stage_started_at).to_i : 0
+            set_progress(SceneUploadRecovery.compute_elapsed_progress_text(elapsed_seconds: elapsed))
           elsif data['ready']
             total = data['target_blocks'].to_i
             remaining = data['pending'].to_i
@@ -899,6 +935,8 @@ module SU2MC
     end
 
     def sync_now(job: nil)
+      # R9-02: do not start a new scene while a cancelled compute is still exiting.
+      return report('正在取消后台计算，请稍候。') if cancel_blocking?
       return report('后台正在计算模型，请稍候。') if @processing_job
       if @busy || @exporting
         clear_sync_job if job && job[:intent] != :automatic
@@ -1293,14 +1331,14 @@ module SU2MC
       @dirty = true
       @retry_at = Time.now + decision[:retry_seconds]
       if decision[:pause_auto]
+        # R9-04: match write_failed — pause_auto means no automatic remint timer.
         @auto = false
-        report("场景上传需从第零段重传 (#{labeled})；已保留待同步数据（#{@scene_restart_cycles}/#{SceneUploadRecovery::MAX_CYCLES}）。自动同步已暂停。")
+        report("场景上传需从第零段重传 (#{labeled})；已保留待同步数据（#{@scene_restart_cycles}/#{SceneUploadRecovery::MAX_CYCLES}）。自动同步已暂停；点击立即同步可继续。")
       else
         report("场景上传需从第零段重传 (#{labeled})；已保留待同步数据（#{@scene_restart_cycles}/#{SceneUploadRecovery::MAX_CYCLES}）。")
+        delay = decision[:retry_seconds]
+        UI.start_timer(delay, false) { send_pending if @pending && Time.now >= (@retry_at || Time.at(0)) }
       end
-      # R8-07: honor @retry_at like write_failed (do not bypass with a 0.05s firehose).
-      delay = decision[:retry_seconds]
-      UI.start_timer(delay, false) { send_pending if @pending && Time.now >= (@retry_at || Time.at(0)) }
     end
 
     def handle_scene_write_failed(labeled)
@@ -1376,6 +1414,7 @@ module SU2MC
 
     def send_pending
       return if @busy || @pending.nil? || @sync_abort
+      return report('正在取消后台计算，请稍候。') if cancel_blocking?
       pending = @pending
       if @upload_id != pending[0]['request_id']
         @upload_id = pending[0]['request_id']; @upload_text = JSON.generate(pending[0]); @upload_index = 0

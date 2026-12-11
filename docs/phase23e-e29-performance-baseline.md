@@ -1,6 +1,6 @@
-# Phase 2.3e E29 — First-batch performance baseline (0.10.34)
+# Phase 2.3e E29 — Performance baseline & 0.10.35 optimization wave
 
-Ship: **0.10.34**. Architecture freeze unchanged: Group **64** / prefetch **2** / maxTickets **3** / mutate budget **2 ms**. No SyncBridge split; no `setBlockState` flags / ChunkSection bypass; non-destructive + undo stamp unchanged. **Do not** retune production knobs from this doc.
+Ship: **0.10.35** (measurement rows below retain the **0.10.34** first-batch numbers unless re-run). Architecture freeze unchanged: Group **64** / prefetch **2** / maxTickets **3** / mutate budget **2 ms**. No SyncBridge split; no `setBlockState` flags / ChunkSection bypass; non-destructive + undo stamp unchanged. **Do not** retune production knobs from this doc.
 
 ## How to measure
 
@@ -10,6 +10,7 @@ Ship: **0.10.34**. Architecture freeze unchanged: Group **64** / prefetch **2** 
 | `SU2MC_MC_PERF=1` | + S2 10k loaded, S5 material, S6 undo subset, E12/J08/J09, Real Tick samples |
 | `SU2MC_MC_PERF_LARGE=1` | + S3 100k loaded, `J10_D_100k` cold, S-U3 100k undo |
 | `SU2MC_MC_PERF_XLARGE=1` | + L23 100k Real Tick gen/undo (long; local only) |
+| `SU2MC_MC_PERF_RT_ONLY=1` | **E29-P01**: L23 100k Real Tick gen+undo only (skips Ea–E26 / E27 / Fast Drain) |
 | `SU2MC_MC_PERF_WRITE_DOCS=1` | Merge markdown under `docs/` (optional) |
 | `SU2MC_TRANSFER_STRESS=1` | Core **in-process** PayloadUploads staging/parse capacity stress (`test_transfer_stress.py`) — **not** real HTTP |
 | `SU2MC_E29_HTTP=1` | Real HTTP transfer timing (`test_e29_http_transfer.py`) — unique-coordinate payloads |
@@ -142,9 +143,33 @@ From [`phase23d3-large-model-throughput.md`](phase23d3-large-model-throughput.md
 
 `SU2MC_TRANSFER_STRESS=1` / `test_transfer_stress.py` calls `PayloadUploads.part` / `commit_bind` **in-process** on `Engine`. It pads with **repeated** owned JSON entries. Treat it as **Core staging + parse capacity**, not “HTTP segment stress” and not unique-block construction proof. Real HTTP timings live under E29-C.
 
+## 0.10.35 optimization wave (before/after)
+
+Code changes land in this ship; **repeat local measurement** before claiming restored Real Tick throughput.
+
+| Work item | Change | Safety |
+| --- | --- | --- |
+| R9-01..04 | Cancel resets SU incremental hashes/`replace`; cancel wait vs exited; compute stall uses elapsed wall time (not HTTP heartbeat); restart `pause_auto` skips auto timer | Does not clear MC owned/undo/WAL |
+| E29-P00 | `changed_cells` by unique position (+ added/removed/recolored); full batch drain; split fixed-mode material vs global color switch; JSON includes git SHA | Measurement only |
+| E29-P02 | `scene_storage_*` encode/write/bak slices; **skip durable snapshot** when desired/units/contributions/settings/instances unchanged and no blocked/conflicts retry | Still checkpoints on real edits / retry-needed scenes |
+| E29-P03 | Per-instance unit-map cache (with contribution reuse); `_merge_into_dispatch` merges sorted lists with stable unit ranks | Instance connectivity only (not whole-building) |
+| E29-P01 | `SU2MC_MC_PERF_RT_ONLY=1`; `idle_ticks` / `productive_ticks` on Real Tick samples; L23 JSON keeps persist/WAL/chunk/MSPT fields | No G64/tickets/prefetch/2ms retune |
+
+### Real Tick compare protocol (E29-P01)
+
+1. Same machine / JDK / freeze knobs; clean world each run.
+2. `SU2MC_MC_PERF_RT_ONLY=1` → `runPanelGameTest` (after UI smoke prefix).
+3. Record `.su2mc/mc-baseline-latest.json` keys `L23_100k_RT_gen` / `L23_100k_RT_undo` including `idle_ticks`, `mutations_per_s`, persist/WAL/chunk fields, MSPT percentiles when present.
+4. Repeat **≥3** times per git SHA (`0.10.22` / `0.10.33` / `0.10.34` / `0.10.35`); report median / min / max.
+5. Phase-1 restore targets (do not weaken WAL/undo/player protect): gen **≥ 234.1** mut/s, undo **≥ 193.2** mut/s.
+
+### Core incremental research targets (E29-P02)
+
+After re-running `SU2MC_E29_INCR=1` on 0.10.35, compare noop / move-one `wall_ms` and `scene_storage_ms` vs the 0.10.34 table above. Suggested (not gate): noop ≤200 ms; move-one / add-one ≤300 ms; add-100 ≤500 ms.
+
 ## Acceptance notes
 
-- Default CI stays lean (no PERF / LARGE / XLARGE / TRANSFER_STRESS / E29_HTTP / E29_INCR).
+- Default CI stays lean (no PERF / LARGE / XLARGE / RT_ONLY / TRANSFER_STRESS / E29_HTTP / E29_INCR).
 - Large runs are env-gated / local.
-- This ship recorded real E29-A/B/C numbers; SketchUp live remains **NOT RUN**.
-- Next optimization wave should start from measured Real Tick regression vs 0.10.22 and Core `scene_storage_ms` on small incremental edits — still without breaking the architecture freeze.
+- 0.10.34 recorded real E29-A/B/C numbers; 0.10.35 ships harness + Core/Ruby fixes — **re-measure before declaring Real Tick restored**.
+- SketchUp live remains **NOT RUN** (E28).

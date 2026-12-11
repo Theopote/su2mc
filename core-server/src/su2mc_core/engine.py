@@ -103,6 +103,8 @@ class Engine:
         self.clipped_out_of_world = 0
         # R8-02: (orphan, matched, owned) cache; None means dirty.
         self._ownership_stats = None
+        # E29-P03: per-instance unit maps; invalidated when contribution geometry changes.
+        self._instance_unit_maps = {}
         self.color_matches = []
         self.color_count = 0
         self.exclude = ()
@@ -381,6 +383,13 @@ class Engine:
         self.perf["wal_fsync_ms"] = float(self.metrics.get("wal_fsync_ms", 0.0))
         self.perf["storage_ms"] = float(self.metrics.get("storage_ms", 0.0))
         self.perf["storage_bytes"] = int(self.metrics.get("storage_bytes", 0))
+        # E29-P02: expose last checkpoint encode/write/bak slices on perf.
+        if "checkpoint_encode_ms" in stats:
+            self.perf["scene_storage_encode_ms"] = round(stats.get("checkpoint_encode_ms", 0.0), 3)
+        if "checkpoint_write_ms" in stats:
+            self.perf["scene_storage_write_ms"] = round(stats.get("checkpoint_write_ms", 0.0), 3)
+        if "backup_ms" in stats:
+            self.perf["scene_storage_bak_ms"] = round(stats.get("backup_ms", 0.0), 3)
 
     def _sync_store(self):
         if not self.state_path:
@@ -531,6 +540,7 @@ class Engine:
         self.last_applied_lsn = 0
         self.mesh_geometry_hashes.clear()
         self._material_match_cache.clear()
+        self._instance_unit_maps.clear()
         self.store = Persistence(self.state_path, repair=False)
         self.store.checkpoint_lsn = 0
         self.store.next_lsn = 1
@@ -1066,6 +1076,18 @@ class Engine:
                 self._invalidate_ownership_stats()
                 self.conflicts.clear()
                 self.blocked.clear()
+                # Same-session height change must re-clip existing desired (not only future scenes).
+                if (self.build_min_y, self.build_max_y) != (previous_min_y, previous_max_y):
+                    self.desired, self.desired_units, clipped = self._clip_desired_to_world_height(
+                        self.desired, self.desired_units
+                    )
+                    self.clipped_out_of_world = clipped
+                    self._invalidate_ownership_stats()
+                    if clipped:
+                        logging.warning(
+                            "Re-clipped %s desired cell(s) after bind height change Y=%s…%s",
+                            clipped, self.build_min_y, self.build_max_y,
+                        )
                 # D06: checkpoint failure enters recovery-required (no half-applied bind).
                 previous_generation = self.bind_generation
                 self.bind_generation = previous_generation + 1
@@ -1109,6 +1131,7 @@ class Engine:
             self.meshes, self.instances, self.contributions = {}, {}, {}
             self.mesh_geometry_hashes.clear()
             self._material_match_cache.clear()
+            self._instance_unit_maps.clear()
             self.settings, self.last_request, self.last_ack = None, None, None
             self.desired, self.desired_units, self.acknowledged, self.conflicts = {}, {}, states, {}
             self._invalidate_ownership_stats()
@@ -1375,14 +1398,26 @@ class Engine:
             desired = {}
             desired_units = {}
             matches = {}
+            unit_maps_next = {}
             for key, cells in contributions.items():
                 instance = instances[key]
                 mesh = meshes[instance['mesh_id']]
+                # E29-P03: reuse unit map when contribution geometry object was cached.
+                cached_units = (
+                    self._instance_unit_maps.get(key)
+                    if key in previous and contributions[key] is previous[key]
+                    else None
+                )
                 if mode == 'single':
                     merge_started = time.perf_counter()
                     positions = list(cells)
                     desired.update((p, block) for p in positions)
-                    desired_units.update(assign_unit_ids(key, positions))
+                    if cached_units is not None and len(cached_units) == len(positions):
+                        units = cached_units
+                    else:
+                        units = assign_unit_ids(key, positions)
+                    unit_maps_next[key] = units
+                    desired_units.update(units)
                     contribution_merge_ms += (time.perf_counter() - merge_started) * 1000.0
                 else:
                     if cancel is not None and cancel.is_set():
@@ -1397,7 +1432,13 @@ class Engine:
                     material_map_ms += (time.perf_counter() - material_started) * 1000.0
                     merge_started = time.perf_counter()
                     desired.update((p, triangle_blocks[triangle]) for p,triangle in cells.items())
-                    desired_units.update(assign_unit_ids(key, cells.keys()))
+                    pos_keys = cells.keys()
+                    if cached_units is not None and len(cached_units) == len(cells):
+                        units = cached_units
+                    else:
+                        units = assign_unit_ids(key, pos_keys)
+                    unit_maps_next[key] = units
+                    desired_units.update(units)
                     contribution_merge_ms += (time.perf_counter() - merge_started) * 1000.0
             clear_revoked = data.get('clear_revoked', False)
             if type(clear_revoked) is not bool:
@@ -1421,9 +1462,28 @@ class Engine:
                         "Clipped %s target cell(s) outside build height Y=%s…%s",
                         clipped, self.build_min_y, self.build_max_y,
                     )
-                self.meshes = {i["mesh_id"]: meshes[i["mesh_id"]] for i in instances.values()}
+                next_meshes = {i["mesh_id"]: meshes[i["mesh_id"]] for i in instances.values()}
+                # E29-P02: skip full snapshot when durable scene content is unchanged.
+                # Keep revision stable so clients are not stranded after a crash with a
+                # bumped-but-unpersisted revision. last_request stays in-memory only.
+                previous_inflight = self.inflight
+                # True no-op only: identical durable content and nothing left to re-dispatch.
+                needs_retry = bool(self.blocked) or bool(self.conflicts)
+                heavy_unchanged = (
+                    not clear_revoked
+                    and not needs_retry
+                    and previous_inflight is None
+                    and desired == self.desired
+                    and desired_units == self.desired_units
+                    and contributions == previous
+                    and settings == old_settings
+                    and instances == old_instances
+                    and next_meshes == self.meshes
+                )
+                self.meshes = next_meshes
                 self.instances, self.contributions = instances, contributions
                 self.mesh_geometry_hashes = committed_next_hashes
+                self._instance_unit_maps = unit_maps_next
                 self.settings, self.desired, self.desired_units = settings, desired, desired_units
                 self._invalidate_ownership_stats()
                 self.color_count = len(matches)
@@ -1432,22 +1492,27 @@ class Engine:
                 self.color_matches = [matches[color] for color in sorted(
                     matches, key=lambda key: (0, key) if isinstance(key, str) else (1, key))[:32]]
                 previous_revision = self.revision
-                self.revision = previous_revision + 1
-                previous_inflight = self.inflight
-                if self.inflight:
-                    self.retired[self.inflight["batch_id"]] = self.inflight
-                    self._trim_retired()
-                    self.inflight = None
-                self.skipped = 0
-                self.ready = True
-                # Retry conflicts on an explicit new scene revision, never in a hot loop.
-                self.conflicts.clear()
-                self.blocked.clear()
-                requeue_started = time.perf_counter()
-                self.requeue()
-                requeue_ms = (time.perf_counter() - requeue_started) * 1000.0
                 previous_last_request = self.last_request
                 self.last_request = (data["request_id"], fingerprint)
+                requeue_ms = 0.0
+                if heavy_unchanged:
+                    # No revision bump / requeue / durable rewrite for pure no-op scenes.
+                    self.skipped = 0
+                    self.ready = True
+                else:
+                    self.revision = previous_revision + 1
+                    if self.inflight:
+                        self.retired[self.inflight["batch_id"]] = self.inflight
+                        self._trim_retired()
+                        self.inflight = None
+                    self.skipped = 0
+                    self.ready = True
+                    # Retry conflicts on an explicit new scene revision, never in a hot loop.
+                    self.conflicts.clear()
+                    self.blocked.clear()
+                    requeue_started = time.perf_counter()
+                    self.requeue()
+                    requeue_ms = (time.perf_counter() - requeue_started) * 1000.0
                 self.metrics["mesh_uploads"] += len(uploads)
                 self.metrics["recomputed_instances"] += recomputed
                 self.metrics["cached_instances"] = int(self.metrics.get("cached_instances", 0)) + cached_instances
@@ -1503,25 +1568,33 @@ class Engine:
                     self.metrics.get("material_cache_misses", 0)
                 ) - material_misses_before
                 storage_started = time.perf_counter()
-                try:
-                    # D06: on checkpoint failure enter recovery-required — do not keep
-                    # a half-published scene under a rolled-back revision alone.
-                    self._durable_checkpoint(promote_bak=True)
-                except Exception as persist_error:
-                    self.revision = previous_revision
-                    self.last_request = previous_last_request
-                    if previous_inflight is not None:
-                        self.retired.pop(previous_inflight["batch_id"], None)
-                        self.inflight = previous_inflight
-                    self.ready = False
-                    self._enter_recovery_failure(
-                        f"Scene checkpoint failed after partial in-memory update: {persist_error}"
-                    )
-                    raise Conflict(
-                        f"Core recovery failed; rebind and synchronize selection ({self.recovery_error})",
-                        code=RECOVERY_REQUIRED,
-                    ) from persist_error
-                scene_storage_ms = (time.perf_counter() - storage_started) * 1000.0
+                if heavy_unchanged:
+                    scene_storage_ms = 0.0
+                    self.perf["scene_storage_skipped"] = 1
+                    self.perf["scene_storage_encode_ms"] = 0.0
+                    self.perf["scene_storage_write_ms"] = 0.0
+                    self.perf["scene_storage_bak_ms"] = 0.0
+                else:
+                    self.perf["scene_storage_skipped"] = 0
+                    try:
+                        # D06: on checkpoint failure enter recovery-required — do not keep
+                        # a half-published scene under a rolled-back revision alone.
+                        self._durable_checkpoint(promote_bak=True)
+                    except Exception as persist_error:
+                        self.revision = previous_revision
+                        self.last_request = previous_last_request
+                        if previous_inflight is not None:
+                            self.retired.pop(previous_inflight["batch_id"], None)
+                            self.inflight = previous_inflight
+                        self.ready = False
+                        self._enter_recovery_failure(
+                            f"Scene checkpoint failed after partial in-memory update: {persist_error}"
+                        )
+                        raise Conflict(
+                            f"Core recovery failed; rebind and synchronize selection ({self.recovery_error})",
+                            code=RECOVERY_REQUIRED,
+                        ) from persist_error
+                    scene_storage_ms = (time.perf_counter() - storage_started) * 1000.0
                 self.metrics["scene_storage_ms"] = round(
                     self.metrics.get("scene_storage_ms", 0.0) + scene_storage_ms, 3
                 )
@@ -1725,6 +1798,34 @@ class Engine:
         )
         self._unit_rank = {unit: index for index, (unit, _) in enumerate(ranked)}
 
+    def _ensure_unit_ranks(self, positions):
+        """E29-P03: assign ranks only for unknown units — keep existing ranks stable."""
+        totals = {}
+        for p in positions:
+            unit = self.desired_units.get(p, "")
+            if unit in self._unit_rank:
+                continue
+            stats = totals.get(unit)
+            if stats is None:
+                totals[unit] = [p[0] // 16, p[2] // 16, 1]
+            else:
+                stats[0] += p[0] // 16
+                stats[1] += p[2] // 16
+                stats[2] += 1
+        if not totals:
+            return
+        ranked = sorted(
+            totals.items(),
+            key=lambda item: (
+                item[1][0] // item[1][2],
+                item[1][1] // item[1][2],
+                item[0],
+            ),
+        )
+        base = (max(self._unit_rank.values()) + 1) if self._unit_rank else 0
+        for index, (unit, _) in enumerate(ranked):
+            self._unit_rank[unit] = base + index
+
     def _queue_key(self, p):
         # Finish one connected unit (group/component blob) before the next; within a
         # unit keep chunk locality for ticket/prefetch throughput.
@@ -1755,17 +1856,33 @@ class Engine:
         fresh = [p for p in added if p not in self._in_dispatch]
         if not fresh:
             return
-        # Ranks may gain new units from incremental ACKs / forced retries.
-        self._rebuild_unit_ranks(self.remaining | set(fresh))
+        # E29-P03: append ranks for new units only so existing dispatch order stays valid.
+        self._ensure_unit_ranks(fresh)
         fresh.sort(key=self._queue_key)
         if not self.dispatch_order:
             self.dispatch_order = deque(fresh)
             self._in_dispatch.update(fresh)
             return
-        # Full re-sort: unit ranks can reorder relative to existing entries.
-        combined = list(self.dispatch_order) + fresh
-        combined.sort(key=self._queue_key)
-        self.dispatch_order = deque(combined)
+        # Merge two already-sorted sequences (O(n+m)) instead of full re-sort.
+        existing = self.dispatch_order
+        merged = []
+        i = 0
+        j = 0
+        existing_list = list(existing)
+        n_existing = len(existing_list)
+        n_fresh = len(fresh)
+        while i < n_existing and j < n_fresh:
+            if self._queue_key(fresh[j]) < self._queue_key(existing_list[i]):
+                merged.append(fresh[j])
+                j += 1
+            else:
+                merged.append(existing_list[i])
+                i += 1
+        if i < n_existing:
+            merged.extend(existing_list[i:])
+        if j < n_fresh:
+            merged.extend(fresh[j:])
+        self.dispatch_order = deque(merged)
         self._in_dispatch.update(fresh)
 
     def rebuild_queue(self):

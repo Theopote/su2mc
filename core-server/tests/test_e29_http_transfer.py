@@ -165,7 +165,7 @@ class E29HttpTransferTests(unittest.TestCase):
 
         out_dir = Path(__file__).resolve().parents[2] / ".su2mc"
         out_dir.mkdir(parents=True, exist_ok=True)
-        payload = {"ship": "0.10.34", "rows": rows}
+        payload = {"ship": "0.10.35", "rows": rows}
         (out_dir / "e29-http-transfer-latest.json").write_text(
             json.dumps(payload, indent=2), encoding="utf-8"
         )

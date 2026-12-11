@@ -232,19 +232,45 @@ module SU2MC
       STAGE_LABELS[stage.to_s] || stage.to_s
     end
 
+    # R9-01: cancel must wipe SketchUp incremental baseline (not Minecraft owned/undo).
+    def cancel_resets_incremental_baseline
+      { mesh_hashes: {}, instance_hashes: {}, color_hashes: {}, replace: true }
+    end
+
+    def compute_elapsed_progress_text(elapsed_seconds:)
+      secs = Integer(elapsed_seconds || 0)
+      return '正在后台计算体素' if secs < 60
+      minutes = (secs / 60.0).ceil
+      "后台计算已运行约 #{minutes} 分钟"
+    end
+
     # Returns nil, or { stage:, elapsed_seconds:, message: } when stalled and not yet warned.
-    def stall_check(stage:, last_progress_at:, now:, already_warned:)
+    # R9-03: compute uses stage_started_at (elapsed wall time), not HTTP poll heartbeats.
+    def stall_check(stage:, last_progress_at:, now:, already_warned:, stage_started_at: nil)
       return nil if stage.nil? || stage.to_s.empty? || already_warned
-      return nil if last_progress_at.nil?
-      elapsed = now.to_f - last_progress_at.to_f
-      limit = stall_limit_seconds(stage)
+      stage_s = stage.to_s
+      anchor = if stage_s == 'compute'
+                 stage_started_at.nil? ? last_progress_at : stage_started_at
+               else
+                 last_progress_at
+               end
+      return nil if anchor.nil?
+      elapsed = now.to_f - anchor.to_f
+      limit = stall_limit_seconds(stage_s)
       return nil if elapsed < limit
-      label = stage_label(stage)
+      label = stage_label(stage_s)
+      message = if stage_s == 'compute'
+                  mins = [(elapsed / 60.0).ceil, 1].max
+                  "后台计算已运行约 #{mins} 分钟仍未结束。" \
+                    "可点「取消并重来」，或继续等待大型模型。"
+                else
+                  "同步似乎卡住：#{label} 已约 #{elapsed.round} 秒无进展。" \
+                    "可点「取消并重来」，或继续等待大型模型。"
+                end
       {
-        stage: stage.to_s,
+        stage: stage_s,
         elapsed_seconds: elapsed.round,
-        message: "同步似乎卡住：#{label} 已约 #{elapsed.round} 秒无进展。" \
-                 "可点「取消并重来」，或继续等待大型模型。"
+        message: message
       }
     end
   end

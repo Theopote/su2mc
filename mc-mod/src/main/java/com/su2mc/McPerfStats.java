@@ -107,6 +107,10 @@ public final class McPerfStats {
     private long lastChunkWaitTickSeq = -1;
     private long blocksApplied;
     private long worldMutations;
+    /** E29-P01: Real Tick samples with zero world mutations this waitTick. */
+    private long idleTicks;
+    private long productiveTicks;
+    private long idleMutationBaseline;
     private long recoveredAir;
     private long ownershipChanges;
     private long wallStartNanos;
@@ -167,6 +171,9 @@ public final class McPerfStats {
         lastChunkWaitTickSeq = -1;
         blocksApplied = 0;
         worldMutations = 0;
+        idleTicks = 0;
+        productiveTicks = 0;
+        idleMutationBaseline = 0;
         recoveredAir = 0;
         ownershipChanges = 0;
         wallStartNanos = 0;
@@ -448,6 +455,20 @@ public final class McPerfStats {
         tickMutations += count;
     }
 
+    /**
+     * E29-P01: after one Real Tick applyTick + waitTick, classify idle vs productive.
+     * Call once per paced real tick (not Fast Drain sim ticks).
+     */
+    public void noteRealTickSample() {
+        if (!enabled) return;
+        if (worldMutations == idleMutationBaseline) idleTicks++;
+        else productiveTicks++;
+        idleMutationBaseline = worldMutations;
+    }
+
+    public long idleTicks() { return idleTicks; }
+    public long productiveTicks() { return productiveTicks; }
+
     /** Already-air ownership recoveries (crash/resume path). */
     public void addRecoveredAir(int count) {
         if (!enabled || count <= 0) return;
@@ -523,6 +544,12 @@ public final class McPerfStats {
         out.addProperty("chunk_active_tickets_max", chunkActiveTicketsMax);
         out.addProperty("blocks_applied", blocksApplied);
         out.addProperty("world_mutations", worldMutations);
+        out.addProperty("idle_ticks", idleTicks);
+        out.addProperty("productive_ticks", productiveTicks);
+        out.addProperty("idle_tick_ratio",
+                (idleTicks + productiveTicks) > 0
+                        ? round3((double) idleTicks / (idleTicks + productiveTicks))
+                        : 0.0);
         out.addProperty("recovered_air", recoveredAir);
         out.addProperty("ownership_changes", ownershipChanges);
         double wallSec = wallStartNanos > 0 ? (System.nanoTime() - wallStartNanos) / 1_000_000_000.0 : 0.0;
