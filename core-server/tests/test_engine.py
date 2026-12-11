@@ -368,10 +368,18 @@ class EngineTests(unittest.TestCase):
         self.assertEqual(self.engine.scene_job["state"],"complete")
 
     def test_failed_direct_scene_preserves_original_error_when_persist_fails(self):
-        with patch.object(self.engine,"scene",side_effect=ValueError("invalid scene")), \
-                patch.object(self.engine,"persist_scene_job",side_effect=OSError("disk unavailable")), \
+        real = Engine.persist_scene_job.__get__(self.engine, Engine)
+
+        def selective(job=None):
+            pending = job if job is not None else self.engine.scene_job
+            if pending and pending.get("state") == "failed":
+                raise OSError("disk unavailable")
+            return real(job)
+
+        with patch.object(self.engine, "scene", side_effect=ValueError("invalid scene")), \
+                patch.object(self.engine, "persist_scene_job", side_effect=selective), \
                 self.assertLogs(level="ERROR"):
-            with self.assertRaisesRegex(ValueError,"invalid scene"):
+            with self.assertRaisesRegex(ValueError, "invalid scene"):
                 self.engine.scene_direct(self.scene())
 
     @staticmethod
@@ -450,7 +458,10 @@ class EngineTests(unittest.TestCase):
             engine = Engine(state_path=path)
             self.assertEqual(engine.desired,{(1,80,0):"minecraft:stone"})
             self.assertEqual(engine.acknowledged,{(2,80,0):"minecraft:stone"})
-            self.assertIn("Removed 1",engine.last_migration_warning)
+            # Legacy snapshots omit scene_target → copy of desired; sanitize drops TNT
+            # from both desired and scene_target (R11-03).
+            self.assertEqual(engine.scene_target,{(1,80,0):"minecraft:stone"})
+            self.assertIn("Removed 2",engine.last_migration_warning)
             self.assertFalse(list(Path(directory).glob("*.corrupt-*")))
 
     def test_snapshot_rejects_malformed_batch_and_ack_indexes(self):
@@ -669,6 +680,100 @@ class EngineTests(unittest.TestCase):
         self.engine.bind({**self.binding, "build_min_y": -64, "build_max_y": 50})
         self.assertIsNone(self.engine.inflight)
         self.assertEqual(self.engine.desired, {})
+
+    def test_r11_03_undo_then_height_expand_does_not_restore_revoked(self):
+        """R11-03: Desired = Clip(SceneTarget \\ Revoked) — undo survives height expand."""
+        self.engine.bind({**self.binding, "build_min_y": -64, "build_max_y": 319})
+        self.engine.scene(self.scene(meshes={"cube": cube()}, instances={"a": instance()}))
+        pos = next(iter(self.engine.desired))
+        self.engine.undo({
+            "session_id": "session",
+            "positions": [list(pos)],
+            "undo_id": "u1",
+        })
+        self.assertNotIn(pos, self.engine.desired)
+        self.assertIn(pos, self.engine.revoked)
+        self.assertNotIn(pos, self.engine.scene_target)
+        self.engine.bind({**self.binding, "build_min_y": -64, "build_max_y": 50})
+        self.engine.bind({**self.binding, "build_min_y": -64, "build_max_y": 319})
+        self.assertNotIn(pos, self.engine.desired)
+        self.assertEqual(self.engine.batch("session")["type"], "idle")
+
+    def test_r11_03_undo_restart_then_height_expand(self):
+        """Undo + Core restart + height expand must not requeue revoked cells."""
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "core-state.json"
+            engine = Engine(state_path=path)
+            binding = {
+                "session_id": "session",
+                "world_id": "w",
+                "dimension": "minecraft:overworld",
+                "anchor": [0, 80, 0],
+                "build_min_y": -64,
+                "build_max_y": 319,
+            }
+            engine.bind(binding)
+            engine.scene(self.scene(meshes={"cube": cube()}, instances={"a": instance()}))
+            pos = next(iter(engine.desired))
+            engine.undo({"session_id": "session", "positions": [list(pos)], "undo_id": "u2"})
+            restored = Engine(state_path=path)
+            restored.bind(binding)
+            restored.bind({**binding, "build_min_y": -64, "build_max_y": 50})
+            restored.bind({**binding, "build_min_y": -64, "build_max_y": 319})
+            self.assertNotIn(pos, restored.desired)
+            self.assertIn(pos, restored.revoked)
+
+    def test_r11_03_unsupported_scene_target_not_restored_by_height(self):
+        """R11-03: snapshot sanitize drops illegal scene_target; height expand stays clean."""
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "core-state.json"
+            path.write_text(
+                '{"format":1,'
+                '"binding":{"session_id":"session","world_id":"w",'
+                '"dimension":"minecraft:overworld","anchor":[0,80,0]},'
+                '"desired":[],"acknowledged":[],'
+                '"scene_target":[[[0,80,0],"minecraft:tnt"],'
+                '[[1,80,0],"minecraft:stone"]],'
+                '"build_min_y":-64,"build_max_y":50}',
+                encoding="utf-8",
+            )
+            engine = Engine(state_path=path)
+            self.assertNotIn((0, 80, 0), engine.scene_target)
+            self.assertEqual(engine.scene_target.get((1, 80, 0)), "minecraft:stone")
+            # Same-session height expand rebuilds desired from sanitized scene_target only.
+            engine.bind({
+                "session_id": "session",
+                "world_id": "w",
+                "dimension": "minecraft:overworld",
+                "anchor": [0, 80, 0],
+                "build_min_y": -64,
+                "build_max_y": 319,
+            })
+            self.assertNotIn((0, 80, 0), engine.desired)
+            self.assertNotIn((0, 80, 0), engine.scene_target)
+            self.assertEqual(engine.desired.get((1, 80, 0)), "minecraft:stone")
+
+    def test_r11_03_clear_revoked_allows_regen_after_undo_height(self):
+        """clear_revoked=true after undo+height must allow explicit regeneration."""
+        self.engine.bind({**self.binding, "build_min_y": -64, "build_max_y": 319})
+        self.engine.scene(self.scene(meshes={"cube": cube()}, instances={"a": instance()}))
+        pos = next(iter(self.engine.desired))
+        self.engine.undo({
+            "session_id": "session",
+            "positions": [list(pos)],
+            "undo_id": "u3",
+        })
+        self.engine.bind({**self.binding, "build_min_y": -64, "build_max_y": 50})
+        self.engine.bind({**self.binding, "build_min_y": -64, "build_max_y": 319})
+        self.assertNotIn(pos, self.engine.desired)
+        self.engine.scene(self.scene(
+            meshes={"cube": cube()},
+            instances={"a": instance()},
+            replace=True,
+            clear_revoked=True,
+        ))
+        self.assertIn(pos, self.engine.desired)
+        self.assertNotIn(pos, self.engine.revoked)
 
     def test_e29_p02_noop_scene_skips_durable_checkpoint(self):
         """Unchanged scene content keeps revision and skips snapshot rewrite."""

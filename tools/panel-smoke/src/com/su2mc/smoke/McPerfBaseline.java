@@ -580,11 +580,27 @@ final class McPerfBaseline {
         return repoRoot != null ? repoRoot : Path.of("").toAbsolutePath();
     }
 
-    /** E29-P01: annotate + write a per-run JSON so versions are not mixed into latest only. */
-    private static void writeUniquePerfArtifact(Path outDir, String scenarioId, JsonObject snap) throws Exception {
+    /** Resolve git SHA from env, else `git rev-parse`, and whether the worktree is dirty. */
+    private static String[] resolveGitIdentity(Path repoRoot) {
         String sha = System.getenv("SU2MC_GIT_SHA");
         if (sha == null || sha.isBlank()) {
             sha = System.getenv("GITHUB_SHA");
+        }
+        boolean dirty = false;
+        if (sha == null || sha.isBlank()) {
+            try {
+                Process p = new ProcessBuilder("git", "rev-parse", "--short", "HEAD")
+                        .directory(repoRoot.toFile())
+                        .redirectErrorStream(true)
+                        .start();
+                String out = new String(p.getInputStream().readAllBytes(), StandardCharsets.UTF_8).trim();
+                p.waitFor();
+                if (!out.isBlank()) {
+                    sha = out;
+                }
+            } catch (Exception ignored) {
+                /* fall through */
+            }
         }
         if (sha == null || sha.isBlank()) {
             sha = "unknown";
@@ -592,15 +608,41 @@ final class McPerfBaseline {
         if (sha.length() > 12) {
             sha = sha.substring(0, 12);
         }
+        try {
+            Process p = new ProcessBuilder("git", "status", "--porcelain")
+                    .directory(repoRoot.toFile())
+                    .redirectErrorStream(true)
+                    .start();
+            String out = new String(p.getInputStream().readAllBytes(), StandardCharsets.UTF_8).trim();
+            p.waitFor();
+            dirty = !out.isBlank();
+        } catch (Exception ignored) {
+            dirty = "1".equals(System.getenv("SU2MC_GIT_DIRTY"));
+        }
+        if ("1".equals(System.getenv("SU2MC_GIT_DIRTY"))) {
+            dirty = true;
+        }
+        return new String[]{sha, dirty ? "1" : "0"};
+    }
+
+    /** E29-P01: annotate + write a per-run JSON so versions are not mixed into latest only. */
+    private static void writeUniquePerfArtifact(Path outDir, String scenarioId, JsonObject snap) throws Exception {
+        Path repoRoot = findRepoRoot();
+        String[] identity = resolveGitIdentity(repoRoot);
+        String sha = identity[0];
+        boolean dirty = "1".equals(identity[1]);
         String runId = System.getenv("SU2MC_PERF_RUN_ID");
         if (runId == null || runId.isBlank()) {
             runId = Long.toString(System.currentTimeMillis());
         }
         snap.addProperty("git_sha", sha);
+        snap.addProperty("git_dirty", dirty);
         snap.addProperty("run_id", runId);
         snap.addProperty("jdk", System.getProperty("java.version"));
         snap.addProperty("os_name", System.getProperty("os.name"));
-        snap.addProperty("ship", System.getenv().getOrDefault("SU2MC_SHIP", "0.10.36"));
+        snap.addProperty("ship", System.getenv().getOrDefault("SU2MC_SHIP", "0.10.37"));
+        snap.addProperty("measurement_class",
+                System.getenv().getOrDefault("SU2MC_PERF_CLASS", "strict"));
         String safeScenario = scenarioId.replaceAll("[^A-Za-z0-9._-]", "_");
         Path unique = outDir.resolve("mc-rt-" + sha + "-" + runId + "-" + safeScenario + ".json");
         Files.writeString(unique, new GsonBuilder().setPrettyPrinting().create().toJson(snap),

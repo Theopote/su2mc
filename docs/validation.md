@@ -1,3 +1,12 @@
+## 最新状态（2026-12-11 · Phase 2.3e E29 Final Closeout · 0.10.37）
+
+- R11-01/02/03：Computing WAL 先写后发布；Complete WAL 失败不报假 complete；Desired=Clip(SceneTarget∖Revoked)。
+- E29-P01：同 SHA `bbdc5bb`（dirty）RT_ONLY ≥3 次；Gen 中位 **234.3** / Undo 中位 **167.3**；exploratory 混 SHA 与严格表分列。
+- E29-P02：HTTP Commit→Complete + 137K INCR + `scene_target` Snapshot 体积（~10.3 MB 双份）。
+- E29-P03：前/中/尾/均匀归并微基准 + 生产 `_merge_into_dispatch`。
+- E28：清单推进；全部 **NOT RUN**。
+- E29 专项结束；后续主线 E28 / E30。报告：`docs/phase23e-e29-final-0.10.37-acceptance.md`。
+
 ## 最新状态（2026-12-11 · Phase 2.3e E29 E2E Optimize · 0.10.36）
 
 - E29-P02-B：Scene Job 走 WAL `scene_job`；HTTP 无变化路径显式全量 Snapshot **0**，有变更 **1**（`test_e29_scene_job_persist`）。

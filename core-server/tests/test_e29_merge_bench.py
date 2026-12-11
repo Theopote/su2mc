@@ -1,16 +1,15 @@
-"""E29-P03: wall-clock compare full sort vs ordered merge on a 100K dispatch queue."""
+"""E29-P03: wall-clock compare full sort vs ordered merge / production _merge_into_dispatch."""
 
 from __future__ import annotations
 
 import json
 import statistics
-import sys
 import time
 import unittest
 from collections import deque
 from pathlib import Path
 
-from su2mc_core.engine import Engine
+from su2mc_core.engine import Engine, IDENTITY
 
 
 def _queue_key_factory(unit_rank, desired_units):
@@ -62,45 +61,63 @@ def timed(fn, repeats=5):
     }
 
 
+def make_fresh(existing_sorted, add_n, placement):
+    """Build add_n positions relative to existing even-x lattice."""
+    n = len(existing_sorted)
+    if placement == "front":
+        return [(i * 2 + 1, 80, 0) for i in range(add_n)]
+    if placement == "tail":
+        start = n
+        return [((start + i) * 2 + 1, 80, 0) for i in range(add_n)]
+    if placement == "middle":
+        mid = n // 2
+        return [((mid // 2 + i) * 2 + 1, 80, 0) for i in range(add_n)]
+    # uniform: spread across the x span
+    step = max(n // max(add_n, 1), 1)
+    return [((i * step) * 2 + 1, 80, 0) for i in range(add_n)]
+
+
 class MergeBenchTests(unittest.TestCase):
-    def test_100k_merge_vs_full_sort(self):
+    def test_100k_merge_vs_full_sort_placements(self):
         n = 100_000
-        existing = [(i * 2, 80, 0) for i in range(n)]
-        desired_units = {p: f"u{p[0] // 64}" for p in existing}
+        existing_raw = [(i * 2, 80, 0) for i in range(n)]
+        desired_units = {p: f"u{p[0] // 64}" for p in existing_raw}
         unit_rank = {}
-        for p in existing:
+        for p in existing_raw:
             unit = desired_units[p]
             if unit not in unit_rank:
                 unit_rank[unit] = len(unit_rank)
         key = _queue_key_factory(unit_rank, desired_units)
-        existing = deque(sorted(existing, key=key))
+        existing = deque(sorted(existing_raw, key=key))
 
         rows = []
-        for add_n in (1, 10, 100, 1000):
-            fresh = [(i * 2 + 1, 80, 0) for i in range(add_n)]
-            for p in fresh:
-                desired_units[p] = f"u{p[0] // 64}"
-                unit = desired_units[p]
-                if unit not in unit_rank:
-                    unit_rank[unit] = len(unit_rank)
-            key = _queue_key_factory(unit_rank, desired_units)
-            base = deque(existing)
-            sort_stats = timed(lambda: full_sort_merge(base, fresh, key))
-            merge_stats = timed(lambda: ordered_merge(base, fresh, key))
-            # Correctness: same order.
-            self.assertEqual(
-                list(full_sort_merge(base, fresh, key)),
-                list(ordered_merge(base, fresh, key)),
-            )
-            rows.append({
-                "queue_n": n,
-                "added": add_n,
-                "full_sort": sort_stats,
-                "ordered_merge": merge_stats,
-                "merge_faster": merge_stats["ms_median"] < sort_stats["ms_median"],
-            })
+        for placement in ("front", "middle", "tail", "uniform"):
+            for add_n in (1, 10, 100, 1000):
+                fresh = make_fresh(list(existing), add_n, placement)
+                for p in fresh:
+                    desired_units[p] = f"u{p[0] // 64}"
+                    unit = desired_units[p]
+                    if unit not in unit_rank:
+                        unit_rank[unit] = len(unit_rank)
+                key = _queue_key_factory(unit_rank, desired_units)
+                base = deque(existing)
+                sort_stats = timed(lambda b=base, f=fresh, k=key: full_sort_merge(b, f, k))
+                merge_stats = timed(lambda b=base, f=fresh, k=key: ordered_merge(b, f, k))
+                self.assertEqual(
+                    list(full_sort_merge(base, fresh, key)),
+                    list(ordered_merge(base, fresh, key)),
+                )
+                rows.append({
+                    "queue_n": n,
+                    "placement": placement,
+                    "added": add_n,
+                    "full_sort": sort_stats,
+                    "ordered_merge": merge_stats,
+                    "merge_faster": merge_stats["ms_median"] < sort_stats["ms_median"],
+                })
 
-        # Unit cache memory coarse estimate after a tiny scene.
+        # Production _merge_into_dispatch on a live Engine (smaller n for speed).
+        prod_rows = []
         engine = Engine()
         engine.bind({
             "session_id": "bench",
@@ -108,7 +125,6 @@ class MergeBenchTests(unittest.TestCase):
             "dimension": "minecraft:overworld",
             "anchor": [0, 80, 0],
         })
-        from su2mc_core.engine import IDENTITY
         cube = {
             "vertices": [
                 [0, 0, 0], [1, 0, 0], [1, 1, 0], [0, 1, 0],
@@ -119,6 +135,43 @@ class MergeBenchTests(unittest.TestCase):
                 [1, 2, 6], [1, 6, 5], [2, 3, 7], [2, 7, 6], [3, 0, 4], [3, 4, 7],
             ],
         }
+        # Seed a dense desired/dispatch via direct structure for merge timing.
+        prod_n = 20_000
+        positions = [(i, 80, 0) for i in range(prod_n)]
+        engine.desired = {p: "minecraft:white_concrete" for p in positions}
+        engine.desired_units = {p: f"u{p[0] // 64}" for p in positions}
+        engine._rebuild_unit_ranks(set(positions))
+        engine.dispatch_order = deque(sorted(positions, key=engine._queue_key))
+        engine._in_dispatch = set(engine.dispatch_order)
+        for placement in ("front", "middle", "tail", "uniform"):
+            add_n = 100
+            if placement == "front":
+                added = [(-i - 1, 80, 0) for i in range(add_n)]
+            elif placement == "tail":
+                added = [(prod_n + i, 80, 0) for i in range(add_n)]
+            elif placement == "middle":
+                added = [(prod_n // 2, 80, i + 1) for i in range(add_n)]
+            else:
+                added = [(i * (prod_n // add_n) + 1, 81, 0) for i in range(add_n)]
+            for p in added:
+                engine.desired[p] = "minecraft:orange_concrete"
+                engine.desired_units[p] = f"u{p[0] // 64}"
+            # Reset dispatch to base then merge.
+            base_order = deque(sorted(positions, key=engine._queue_key))
+
+            def run_prod(base=base_order, fresh=added):
+                engine.dispatch_order = deque(base)
+                engine._in_dispatch = set(base)
+                engine._merge_into_dispatch(fresh)
+
+            prod_stats = timed(run_prod, repeats=5)
+            prod_rows.append({
+                "placement": placement,
+                "added": add_n,
+                "queue_n": prod_n,
+                "production_merge": prod_stats,
+            })
+
         engine.scene({
             "session_id": "bench",
             "request_id": "1",
@@ -135,8 +188,9 @@ class MergeBenchTests(unittest.TestCase):
         cache_cells = sum(len(v) for v in engine._instance_unit_maps.values())
 
         payload = {
-            "ship": "0.10.36",
+            "ship": "0.10.37",
             "rows": rows,
+            "production_merge_rows": prod_rows,
             "unit_cache": {
                 "entries": cache_entries,
                 "cells": cache_cells,
@@ -146,22 +200,24 @@ class MergeBenchTests(unittest.TestCase):
         }
         out_dir = Path(__file__).resolve().parents[2] / ".su2mc"
         out_dir.mkdir(parents=True, exist_ok=True)
-        out = out_dir / "e29-merge-bench-latest.json"
-        out.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+        (out_dir / "e29-merge-bench-latest.json").write_text(
+            json.dumps(payload, indent=2), encoding="utf-8"
+        )
         print("E29_MERGE " + json.dumps({
-            "rows": [
+            "placements": sorted({r["placement"] for r in rows}),
+            "sample": [
                 {
+                    "placement": r["placement"],
                     "added": r["added"],
                     "sort_ms": r["full_sort"]["ms_median"],
                     "merge_ms": r["ordered_merge"]["ms_median"],
-                    "merge_faster": r["merge_faster"],
                 }
-                for r in rows
+                for r in rows if r["added"] in (1, 1000) and r["placement"] in ("front", "tail")
             ],
-            "unit_cache": payload["unit_cache"],
+            "production": prod_rows,
         }))
-        # Do not assert merge is faster — Timsort may win for tiny adds.
-        self.assertEqual(len(rows), 4)
+        self.assertEqual(len(rows), 16)
+        self.assertEqual(len(prod_rows), 4)
 
 
 if __name__ == "__main__":

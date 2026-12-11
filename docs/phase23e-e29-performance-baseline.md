@@ -160,7 +160,7 @@ Code changes land in this ship; **repeat local measurement** before claiming res
 1. Same machine / JDK / freeze knobs; clean world each run.
 2. `SU2MC_MC_PERF_RT_ONLY=1` → `runPanelGameTest` (after UI smoke prefix).
 3. Record `.su2mc/mc-baseline-latest.json` keys `L23_100k_RT_gen` / `L23_100k_RT_undo` including `idle_ticks`, `mutations_per_s`, persist/WAL/chunk fields, MSPT percentiles when present.
-4. Repeat **≥3** times per git SHA (`0.10.22` / `0.10.33` / `0.10.34` / `0.10.35` / `0.10.36`); report median / min / max. Keep each run’s `mc-rt-<sha>-<runId>-*.json` (do not treat `latest` alone as cross-version evidence).
+4. Repeat **≥3** times per git SHA (`0.10.22` / `0.10.33` / `0.10.34` / `0.10.35` / `0.10.36` / `0.10.37`); report median / min / max. Keep each run’s `mc-rt-<sha>-<runId>-*.json` (do not treat `latest` alone as cross-version evidence). Treat mixed-SHA series as **exploratory** only; strict tables require one git SHA (record `git_dirty` when the worktree is dirty).
 5. Phase-1 restore targets (do not weaken WAL/undo/player protect): gen **≥ 234.1** mut/s, undo **≥ 193.2** mut/s.
 
 ### Core incremental research targets (E29-P02)

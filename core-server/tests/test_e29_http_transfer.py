@@ -88,8 +88,38 @@ class E29HttpTransferTests(unittest.TestCase):
                     time.sleep(0.05)
                 raise AssertionError(f"scene_job did not reach {state}: {engine.scene_job}")
 
+            def metric_snap():
+                m = engine.metrics
+                return {
+                    "snapshot_calls": int(m.get("snapshot_calls", 0)),
+                    "snapshot_bytes": int(m.get("snapshot_bytes", 0)),
+                    "wal_bytes": int(m.get("wal_bytes", 0)),
+                    "persist_bytes": int(m.get("persist_bytes", 0)),
+                    "wal_calls": int(m.get("wal_calls", 0)),
+                }
+
+            def finish_scene_row(row, before):
+                t_c2c = time.perf_counter()
+                wait_scene("complete")
+                row["commit_to_complete_s"] = round(time.perf_counter() - t_c2c, 4)
+                after = metric_snap()
+                row["delta_snapshot_calls"] = after["snapshot_calls"] - before["snapshot_calls"]
+                row["delta_snapshot_bytes"] = after["snapshot_bytes"] - before["snapshot_bytes"]
+                row["delta_wal_bytes"] = after["wal_bytes"] - before["wal_bytes"]
+                row["delta_persist_bytes"] = after["persist_bytes"] - before["persist_bytes"]
+                row["delta_wal_calls"] = after["wal_calls"] - before["wal_calls"]
+                row["revision"] = engine.revision
+                row["target_blocks"] = engine.status().get("target_blocks")
+                row["scene_target_count"] = len(engine.scene_target)
+                try:
+                    import resource  # type: ignore
+
+                    row["ru_maxrss"] = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
+                except Exception:
+                    row["ru_maxrss"] = None
+                return row
+
             try:
-                # --- SketchUp-scale Scene: many unique instances ---
                 instances = {}
                 for i in range(2_000):
                     m = list(IDENTITY)
@@ -108,8 +138,9 @@ class E29HttpTransferTests(unittest.TestCase):
                     "instances": instances,
                     "deleted": [],
                 }
+                before = metric_snap()
                 rows.append(self._timed_segments(
-                    label="scene",
+                    label="scene_first",
                     serialize=lambda: json.dumps(scene, separators=(",", ":")),
                     part_path="/v1/scene/part",
                     commit_path="/v1/scene/commit",
@@ -119,11 +150,102 @@ class E29HttpTransferTests(unittest.TestCase):
                     commit_extra={},
                     staging_path=scene_uploads.path,
                 ))
-                wait_scene("complete")
-                rows[-1]["revision"] = engine.revision
-                rows[-1]["target_blocks"] = engine.status().get("target_blocks")
+                finish_scene_row(rows[-1], before)
 
-                # --- Minecraft Owned Bind: unique coords ---
+                scene_noop = {**scene, "request_id": "scene-noop", "base_revision": engine.revision}
+                before = metric_snap()
+                rows.append(self._timed_segments(
+                    label="scene_noop",
+                    serialize=lambda: json.dumps(scene_noop, separators=(",", ":")),
+                    part_path="/v1/scene/part",
+                    commit_path="/v1/scene/commit",
+                    session="e29h",
+                    request_id="scene-noop",
+                    call=call,
+                    commit_extra={},
+                    staging_path=scene_uploads.path,
+                ))
+                finish_scene_row(rows[-1], before)
+
+                mesh2 = cube()
+                mesh2["colors"] = [[40, 180, 220]] * 12
+                scene_mat = {
+                    **scene,
+                    "request_id": "scene-mat",
+                    "base_revision": engine.revision,
+                    "replace": False,
+                    "mode": "color",
+                    "palette": ["concrete", "glass", "wool"],
+                    "meshes": {"cube": mesh2},
+                    "instances": instances,
+                }
+                before = metric_snap()
+                rows.append(self._timed_segments(
+                    label="scene_local_material",
+                    serialize=lambda: json.dumps(scene_mat, separators=(",", ":")),
+                    part_path="/v1/scene/part",
+                    commit_path="/v1/scene/commit",
+                    session="e29h",
+                    request_id="scene-mat",
+                    call=call,
+                    commit_extra={},
+                    staging_path=scene_uploads.path,
+                ))
+                finish_scene_row(rows[-1], before)
+
+                moved = dict(instances)
+                m0 = list(moved["i-0"]["transform"])
+                m0[3] += 1.0
+                moved["i-0"] = {**moved["i-0"], "transform": m0}
+                scene_move = {
+                    **scene,
+                    "request_id": "scene-move",
+                    "base_revision": engine.revision,
+                    "replace": False,
+                    "meshes": {},
+                    "instances": moved,
+                }
+                before = metric_snap()
+                rows.append(self._timed_segments(
+                    label="scene_move_instance",
+                    serialize=lambda: json.dumps(scene_move, separators=(",", ":")),
+                    part_path="/v1/scene/part",
+                    commit_path="/v1/scene/commit",
+                    session="e29h",
+                    request_id="scene-move",
+                    call=call,
+                    commit_extra={},
+                    staging_path=scene_uploads.path,
+                ))
+                finish_scene_row(rows[-1], before)
+
+                added = dict(moved)
+                m_add = list(IDENTITY)
+                m_add[3] = 60.0
+                m_add[11] = 60.0
+                added["i-add"] = {"mesh_id": "cube", "transform": m_add}
+                scene_add = {
+                    **scene,
+                    "request_id": "scene-add",
+                    "base_revision": engine.revision,
+                    "replace": False,
+                    "meshes": {"cube": cube()},
+                    "instances": added,
+                }
+                before = metric_snap()
+                rows.append(self._timed_segments(
+                    label="scene_add_component",
+                    serialize=lambda: json.dumps(scene_add, separators=(",", ":")),
+                    part_path="/v1/scene/part",
+                    commit_path="/v1/scene/commit",
+                    session="e29h",
+                    request_id="scene-add",
+                    call=call,
+                    commit_extra={},
+                    staging_path=scene_uploads.path,
+                ))
+                finish_scene_row(rows[-1], before)
+
                 owned = owned_entries(20_000)
                 rows.append(self._timed_segments(
                     label="owned_bind",
@@ -143,7 +265,6 @@ class E29HttpTransferTests(unittest.TestCase):
                 ))
                 rows[-1]["acknowledged"] = len(engine.acknowledged)
 
-                # --- Undo Notice: unique positions ---
                 undo_pos = positions(20_000)
                 rows.append(self._timed_segments(
                     label="undo_notice",
@@ -165,7 +286,7 @@ class E29HttpTransferTests(unittest.TestCase):
 
         out_dir = Path(__file__).resolve().parents[2] / ".su2mc"
         out_dir.mkdir(parents=True, exist_ok=True)
-        payload = {"ship": "0.10.36", "rows": rows}
+        payload = {"ship": "0.10.37", "rows": rows}
         (out_dir / "e29-http-transfer-latest.json").write_text(
             json.dumps(payload, indent=2), encoding="utf-8"
         )

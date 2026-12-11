@@ -452,25 +452,47 @@ class Engine:
         self._write_full_snapshot(compact=False)
 
     def persist_scene_job(self, job=None):
-        """Lightweight WAL record for scene job lifecycle. No full snapshot."""
-        if job is not None:
-            self.scene_job = job
-        job = self.scene_job
-        if job is None:
+        """Lightweight WAL record for scene job lifecycle. No full snapshot.
+
+        R11-01: publish memory only after WAL append succeeds. Periodic checkpoint
+        failure after append leaves the durable job in place (do not roll back LSN).
+        """
+        pending = job if job is not None else self.scene_job
+        if pending is None:
             return
         record = {
             "type": "scene_job",
-            "session_id": job["session_id"],
-            "request_id": job["request_id"],
-            "state": job["state"],
+            "session_id": pending["session_id"],
+            "request_id": pending["request_id"],
+            "state": pending["state"],
         }
-        if job.get("error") is not None:
-            record["error"] = job["error"]
+        if pending.get("error") is not None:
+            record["error"] = pending["error"]
+        published = {
+            "session_id": pending["session_id"],
+            "request_id": pending["request_id"],
+            "state": pending["state"],
+        }
+        if pending.get("error") is not None:
+            published["error"] = pending["error"]
         if not self.state_path:
+            self.scene_job = published
             return
         body = self._append_durable_transaction(record)
         self._mark_applied(body["lsn"])
-        self._maybe_checkpoint()
+        # Publish only after durable append — never leave a memory-only Computing.
+        self.scene_job = published
+        try:
+            self._maybe_checkpoint()
+        except Exception as checkpoint_error:
+            # Job WAL already durable; checkpoint is best-effort compaction.
+            logging.error(
+                "Scene job %s/%s state=%s WAL durable but checkpoint failed: %s",
+                published["session_id"],
+                published["request_id"],
+                published["state"],
+                checkpoint_error,
+            )
 
     def _apply_scene_job_transaction(self, record):
         job = {
@@ -1017,7 +1039,7 @@ class Engine:
     def _sanitize_snapshot_blocks(self):
         removed = 0
         invalid_positions = set()
-        for positions in (self.desired, self.acknowledged):
+        for positions in (self.desired, self.acknowledged, self.scene_target):
             invalid = [item for item, block in positions.items() if block not in BLOCKS]
             for item in invalid:
                 positions.pop(item, None)
@@ -1028,6 +1050,7 @@ class Engine:
         for item in invalid_positions:
             self.conflicts.pop(item, None)
             self.desired_units.pop(item, None)
+            self.scene_target_units.pop(item, None)
         if self.inflight:
             invalid = self._sanitize_batch(self.inflight)
             removed += invalid
@@ -1125,11 +1148,21 @@ class Engine:
         return kept, kept_units, clipped
 
     def _apply_height_to_scene_target(self):
-        """R10-02: re-materialize desired from unclipped scene target under current height."""
-        source = self.scene_target if self.scene_target else self.desired
-        source_units = self.scene_target_units if self.scene_target else self.desired_units
+        """R10-02 / R11-03: Desired = Clip(SceneTarget \\ Revoked)."""
+        source = dict(self.scene_target if self.scene_target else self.desired)
+        source_units = dict(
+            self.scene_target_units if self.scene_target else self.desired_units
+        )
+        if self.revoked:
+            source = {pos: block for pos, block in source.items() if pos not in self.revoked}
+            source_units = {pos: unit for pos, unit in source_units.items() if pos in source}
+        # Drop unsupported materials before clip (same contract as snapshot sanitize).
+        invalid = [pos for pos, block in source.items() if block not in BLOCKS]
+        for pos in invalid:
+            source.pop(pos, None)
+            source_units.pop(pos, None)
         desired, desired_units, clipped = self._clip_desired_to_world_height(
-            dict(source), dict(source_units)
+            source, source_units
         )
         self.desired = desired
         self.desired_units = desired_units
@@ -1302,11 +1335,12 @@ class Engine:
             if self.computing.locked() or (self.scene_job and self.scene_job["state"] == "computing"):
                 raise Conflict("Scene computing; retry shortly")
             self.direct_cancel_events[identity] = cancel
-            self.scene_job = {
+            # R11-01: durable Computing before work begins.
+            self.persist_scene_job({
                 "session_id": identity[0],
                 "request_id": identity[1],
                 "state": "computing",
-            }
+            })
         try:
             self.scene(data, cancel=cancel)
             state = {"state": "complete"}
@@ -1322,18 +1356,34 @@ class Engine:
         finally:
             with self.lock:
                 self.direct_cancel_events.pop(identity, None)
-                self.scene_job = {
-                    "session_id": identity[0],
-                    "request_id": identity[1],
-                    **state,
-                }
                 try:
                     # Job lifecycle is WAL-only; scene() already checkpoints heavy data when needed.
-                    self.persist_scene_job()
+                    self.persist_scene_job({
+                        "session_id": identity[0],
+                        "request_id": identity[1],
+                        **state,
+                    })
                 except Exception:
-                    if state["state"] != "failed":
-                        raise
-                    logging.exception("Could not persist failed scene job")
+                    if state["state"] == "complete":
+                        # R11-02: never leave an undurable complete receipt in memory.
+                        try:
+                            self.persist_scene_job({
+                                "session_id": identity[0],
+                                "request_id": identity[1],
+                                "state": "failed",
+                                "error": (
+                                    "Scene job receipt could not be persisted; "
+                                    "scene data may already be durable — resubmit after recovery"
+                                ),
+                            })
+                        except Exception:
+                            logging.exception("Could not persist scene job receipt failure")
+                            raise Conflict(
+                                "Scene job receipt could not be persisted; retry status after Core recovery",
+                                code=RECOVERY_REQUIRED,
+                            )
+                    else:
+                        logging.exception("Could not persist failed scene job")
         return self.status()
 
     def cancel_scene(self, data):
@@ -1793,6 +1843,9 @@ class Engine:
                 self.revoked.update(coords)
                 for item in coords:
                     self.desired.pop(item, None)
+                    self.scene_target.pop(item, None)
+                    self.scene_target_units.pop(item, None)
+                    self.desired_units.pop(item, None)
                     self.acknowledged.pop(item, None)
                     self.conflicts.pop(item, None)
                     self.blocked.discard(item)

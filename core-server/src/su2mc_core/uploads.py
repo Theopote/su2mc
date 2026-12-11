@@ -502,14 +502,45 @@ class SceneUploads:
             ):
                 if self.engine.computing.locked() or (job and job.get('state')=='computing'):
                     self._busy_conflict()
-                self.started=True
-                self.cancel_event=threading.Event()
-                self.engine.persist_scene_job({
-                    'session_id': identity[0],
-                    'request_id': identity[1],
-                    'state': 'computing',
-                })
-                threading.Thread(target=self.compute,args=(identity,self.cancel_event),name='su2mc-voxelize',daemon=True).start()
+                # R11-01: durable Computing WAL before started/worker — no ghost Computing.
+                cancel_event = threading.Event()
+                try:
+                    self.engine.persist_scene_job({
+                        'session_id': identity[0],
+                        'request_id': identity[1],
+                        'state': 'computing',
+                    })
+                except Exception as persist_error:
+                    raise Conflict(
+                        f'Scene job could not be persisted; retry commit ({persist_error})',
+                        code=SCENE_WRITE_FAILED,
+                    ) from persist_error
+                self.started = True
+                self.cancel_event = cancel_event
+                try:
+                    threading.Thread(
+                        target=self.compute,
+                        args=(identity, self.cancel_event),
+                        name='su2mc-voxelize',
+                        daemon=True,
+                    ).start()
+                except Exception as start_error:
+                    try:
+                        self.engine.persist_scene_job({
+                            'session_id': identity[0],
+                            'request_id': identity[1],
+                            'state': 'failed',
+                            'error': f'Failed to start voxelize worker: {start_error}',
+                        })
+                    except Exception:
+                        logging.exception(
+                            'Voxelize worker start failed and failed-job WAL also failed'
+                        )
+                    # Keep staging; failed job allows commit retry via same identity.
+                    raise Conflict(
+                        f'Scene worker could not start; retry commit ({start_error})',
+                        code=SCENE_WRITE_FAILED,
+                    ) from start_error
             return self.engine.status()
 
     def cancel(self,data):
@@ -572,6 +603,7 @@ class SceneUploads:
             state={'state':'complete'}
         except Exception as error:
             state={'state':'failed','error':str(error)}
+        receipt_durable = False
         with self.engine.lock:
             try:
                 self.engine.persist_scene_job({
@@ -579,22 +611,55 @@ class SceneUploads:
                     'request_id': identity[1],
                     **state,
                 })
+                receipt_durable = True
             except Exception:
-                # Keep in-memory job for status; durable recovery relies on last checkpoint + WAL.
-                self.engine.scene_job = {
-                    'session_id': identity[0],
-                    'request_id': identity[1],
-                    **state,
-                }
                 logging.exception(
                     "Scene job %s/%s state=%s could not be WAL-persisted",
                     identity[0], identity[1], state.get("state"),
                 )
-        # Compute released the file — wipe bytes on success only.
-        # Keep identity/hashes/started so commit remains idempotent until a new upload.
+                # R11-02: never publish undurable complete; try durable failed receipt.
+                if state.get("state") == "complete":
+                    try:
+                        self.engine.persist_scene_job({
+                            'session_id': identity[0],
+                            'request_id': identity[1],
+                            'state': 'failed',
+                            'error': (
+                                'Scene job receipt could not be persisted; '
+                                'scene data may already be durable — check status after recovery'
+                            ),
+                        })
+                        receipt_durable = True
+                    except Exception:
+                        logging.exception(
+                            "Scene job receipt-failure WAL also failed session=%s request=%s",
+                            identity[0], identity[1],
+                        )
+                else:
+                    try:
+                        self.engine.persist_scene_job({
+                            'session_id': identity[0],
+                            'request_id': identity[1],
+                            **state,
+                        })
+                        receipt_durable = True
+                    except Exception:
+                        logging.exception(
+                            "Scene job failed-state WAL retry also failed session=%s request=%s",
+                            identity[0], identity[1],
+                        )
+        # Wipe staging only after a durable complete receipt (not memory-only).
         with self.lock:
             self.last_activity = time.monotonic()
-            if state.get("state") == "complete":
+            job = self.engine.scene_job
+            if (
+                receipt_durable
+                and state.get("state") == "complete"
+                and job
+                and job.get("state") == "complete"
+                and job.get("session_id") == identity[0]
+                and job.get("request_id") == identity[1]
+            ):
                 if self.identity == identity and self.started:
                     try:
                         self._wipe_receiving()

@@ -178,26 +178,109 @@ class SceneJobPersistTests(unittest.TestCase):
         self.assertEqual(restored.scene_job["request_id"], "done")
 
     def test_persist_failure_on_complete_surfaces(self):
+        """R11-02: Complete WAL failure must not report undurable complete or wipe staging."""
         text = json.dumps(scene_body("pfail"))
         self.upload.part({"session_id": "s", "request_id": "pfail", "index": 0, "text": text})
+        staging_before = self.upload.path.stat().st_size
+
+        real = Engine.persist_scene_job.__get__(self.engine, Engine)
 
         def boom(job=None):
             if job is not None and job.get("state") == "complete":
                 raise OSError("disk full")
-            return Engine.persist_scene_job(self.engine, job)
+            return real(job)
 
         with patch.object(self.engine, "persist_scene_job", side_effect=boom):
             self.upload.commit({"session_id": "s", "request_id": "pfail", "parts": 1})
-            # Compute thread swallows persist errors into failed state via exception path?
-            # uploads.compute wraps scene in try/except; persist is outside scene try.
-            deadline = time.monotonic() + 3
+            deadline = time.monotonic() + 5
             while time.monotonic() < deadline:
                 job = self.engine.scene_job
-                if job and job.get("state") in ("complete", "failed"):
+                if job and job.get("state") != "computing":
                     break
                 time.sleep(0.01)
-        # Job may be complete in memory even if WAL write failed; next restart is the recovery case.
-        self.assertIsNotNone(self.engine.scene_job)
+        job = self.engine.scene_job
+        self.assertIsNotNone(job)
+        self.assertNotEqual(job.get("state"), "complete", job)
+        self.assertEqual(job.get("state"), "failed", job)
+        self.assertIn("receipt", (job.get("error") or "").lower())
+        # Staging must remain for safe retry (not wiped on undurable complete).
+        self.assertGreater(self.upload.path.stat().st_size, 0)
+        self.assertGreaterEqual(self.upload.path.stat().st_size, staging_before // 2)
+        restored = Engine(state_path=self.state_path)
+        self.assertNotEqual(restored.scene_job.get("state"), "complete")
+
+    def test_computing_wal_append_failure_leaves_no_ghost(self):
+        """R11-01: Computing WAL append failure must not leave started Computing without worker."""
+        text = json.dumps(scene_body("ghost"))
+        self.upload.part({"session_id": "s", "request_id": "ghost", "index": 0, "text": text})
+        before_job = self.engine.scene_job
+
+        def boom(job=None):
+            raise OSError("wal append failed")
+
+        with patch.object(self.engine, "persist_scene_job", side_effect=boom):
+            from su2mc_core.engine import Conflict
+            with self.assertRaises(Conflict):
+                self.upload.commit({"session_id": "s", "request_id": "ghost", "parts": 1})
+        self.assertFalse(self.upload.started)
+        self.assertEqual(self.engine.scene_job, before_job)
+        # Retry after fixing persistence must be allowed (not stuck busy Computing).
+        self.upload.commit({"session_id": "s", "request_id": "ghost", "parts": 1})
+        self._wait_job("complete")
+        self.assertEqual(self.engine.scene_job["state"], "complete")
+
+    def test_computing_checkpoint_failure_keeps_durable_job(self):
+        """R11-01: checkpoint after Computing WAL must not roll back published job."""
+        text = json.dumps(scene_body("ckpt"))
+        self.upload.part({"session_id": "s", "request_id": "ckpt", "index": 0, "text": text})
+
+        def boom_checkpoint():
+            raise OSError("checkpoint disk full")
+
+        with patch.object(self.engine, "_maybe_checkpoint", side_effect=boom_checkpoint):
+            self.upload.commit({"session_id": "s", "request_id": "ckpt", "parts": 1})
+        job = self.engine.scene_job
+        self.assertIsNotNone(job)
+        self.assertEqual(job.get("session_id"), "s")
+        self.assertEqual(job.get("request_id"), "ckpt")
+        # Durable computing (or already finished) — never rolled back to absent.
+        self.assertIn(job.get("state"), ("computing", "complete", "failed"), job)
+        self.assertTrue(self.upload.started or job.get("state") in ("complete", "failed"))
+        # Worker must still be able to finish / retry must not be stuck forever.
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline:
+            state = (self.engine.scene_job or {}).get("state")
+            if state in ("complete", "failed"):
+                break
+            time.sleep(0.02)
+        self.assertIn((self.engine.scene_job or {}).get("state"), ("complete", "failed"))
+
+    def test_thread_start_failure_marks_failed_keeps_staging(self):
+        """R11-01: Thread start failure → failed job, staging retained, retry OK."""
+        text = json.dumps(scene_body("thr"))
+        self.upload.part({"session_id": "s", "request_id": "thr", "index": 0, "text": text})
+        staging_before = self.upload.path.stat().st_size
+
+        class BoomThread:
+            def __init__(self, *args, **kwargs):
+                pass
+
+            def start(self):
+                raise RuntimeError("thread start denied")
+
+        from su2mc_core.engine import Conflict
+        with patch("su2mc_core.uploads.threading.Thread", BoomThread):
+            with self.assertRaises(Conflict):
+                self.upload.commit({"session_id": "s", "request_id": "thr", "parts": 1})
+        job = self.engine.scene_job
+        self.assertEqual(job.get("state"), "failed", job)
+        self.assertIn("worker", (job.get("error") or "").lower())
+        self.assertGreater(self.upload.path.stat().st_size, 0)
+        self.assertGreaterEqual(self.upload.path.stat().st_size, staging_before // 2)
+        # Retry after worker can start again.
+        self.upload.commit({"session_id": "s", "request_id": "thr", "parts": 1})
+        self._wait_job("complete")
+        self.assertEqual(self.engine.scene_job["state"], "complete")
 
 
 if __name__ == "__main__":

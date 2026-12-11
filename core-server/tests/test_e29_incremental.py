@@ -219,6 +219,12 @@ class E29IncrementalTests(unittest.TestCase):
                         )
                 batch_ops_total, ack_stats = drain_all_batch_ops(engine, "e29")
                 status = engine.status()
+                target_encoded = Engine._encode_positions(engine.scene_target)
+                target_units_encoded = Engine._encode_positions(engine.scene_target_units)
+                target_bytes = len(json.dumps(target_encoded, separators=(",", ":")).encode())
+                target_units_bytes = len(
+                    json.dumps(target_units_encoded, separators=(",", ":")).encode()
+                )
                 sample.update({
                     "op": label,
                     "wall_ms": wall_ms,
@@ -229,6 +235,10 @@ class E29IncrementalTests(unittest.TestCase):
                     "batch_ops_total": batch_ops_total,
                     "pending_after": status.get("pending"),
                     "inflight_after": status.get("inflight"),
+                    "scene_target_count": len(engine.scene_target),
+                    "scene_target_json_bytes": target_bytes,
+                    "scene_target_units_json_bytes": target_units_bytes,
+                    "scene_target_pair_json_bytes": target_bytes + target_units_bytes,
                     **ack_stats,
                 })
                 rows.append(sample)
@@ -259,10 +269,11 @@ class E29IncrementalTests(unittest.TestCase):
             )
 
             # P00-B: local material change stays in Color Mode both before and after.
+            # Use a far-red tint so nearest() leaves glass/cyan family (window default).
             window_id = "window"
             colored = {window_id: {
                 **engine.meshes[window_id],
-                "colors": [[40, 180, 220]] * len(engine.meshes[window_id]["triangles"]),
+                "colors": [[220, 40, 40]] * len(engine.meshes[window_id]["triangles"]),
             }}
             local = run(
                 "local_material_windows_color_mode",
@@ -358,7 +369,7 @@ class E29IncrementalTests(unittest.TestCase):
         out_dir = Path(__file__).resolve().parents[2] / ".su2mc"
         out_dir.mkdir(parents=True, exist_ok=True)
         payload = {
-            "ship": "0.10.36",
+            "ship": "0.10.37",
             "git_sha": git_sha_short(),
             "fixture": fixture["name"],
             "env": {
