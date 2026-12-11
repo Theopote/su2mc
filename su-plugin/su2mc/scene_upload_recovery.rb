@@ -1,10 +1,12 @@
 # frozen_string_literal: true
 
 module SU2MC
-  # Pure helpers for Scene part/commit recovery (E27-R06). SketchUp UI calls these;
+  # Pure helpers for Scene part/commit recovery (E27-R06/R09). SketchUp UI calls these;
   # headless tests assert decisions and remint sequences without SketchUp::Http.
   module SceneUploadRecovery
     MAX_CYCLES = 3
+    # Exact Core Conflict when cancel targets a gone staging/compute identity.
+    CANCEL_GONE_DETAIL = 'No matching scene computation is running'
 
     module_function
 
@@ -65,19 +67,50 @@ module SU2MC
       { 'session_id' => session_id, 'request_id' => request_id }
     end
 
-    # Conflict / gone cancel responses still allow remint (staging already cleared).
+    # Structured failure payload for request(..., failure:). Timeouts omit status.
+    def http_failure(status: nil, code: nil, message: nil)
+      code = code.to_s
+      message = message.to_s
+      labeled = code.empty? ? message : "#{message} (#{code})"
+      text = if status.nil?
+               message.empty? ? '核心服务响应超时' : message
+             else
+               "HTTP #{status}: #{labeled}"
+             end
+      {
+        status: status.nil? ? nil : status.to_i,
+        code: code,
+        message: message,
+        labeled: labeled,
+        text: text
+      }
+    end
+
+    def failure_text(error)
+      return error[:text].to_s if error.is_a?(Hash) && error.key?(:text)
+      return error[:labeled].to_s if error.is_a?(Hash) && !error[:labeled].to_s.empty?
+      return error[:message].to_s if error.is_a?(Hash)
+      error.to_s
+    end
+
+    # Only explicit cancel success or explicit gone staging/compute may remint.
+    # No broad include?('cancel') / include?('404') heuristics.
     def cancel_allows_remint?(status_code, body_code: nil, detail: nil)
+      return false if status_code.nil?
       return true if status_code.to_i == 200
       detail = detail.to_s
-      code = body_code.to_s
-      return true if status_code.to_i == 409 && (
-        detail.include?('No matching scene') ||
-        detail.include?('cancel') ||
-        code == 'SCENE_STAGING_CORRUPT' ||
-        detail.include?('not found') ||
-        detail.include?('Upload restarted')
-      )
+      return true if status_code.to_i == 409 && detail == CANCEL_GONE_DETAIL
       false
+    end
+
+    def cancel_allows_remint_from_failure?(failure)
+      return false unless failure.is_a?(Hash)
+      return false if failure[:status].nil?
+      cancel_allows_remint?(
+        failure[:status],
+        body_code: failure[:code],
+        detail: failure[:message]
+      )
     end
 
     def reset_cycles

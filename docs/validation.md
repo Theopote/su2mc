@@ -1,3 +1,13 @@
+## 最新状态（2026-12-10 · Phase 2.3e E29 Performance Measurement · 0.10.34）
+
+- E27-R09：Cancel 失败保留真实 HTTP Status/Code/Message；禁止固定 409 与宽泛 `cancel`/`404` 文本判断；Commit/新 Scene 重置恢复预算；Auto 关闭时仍 timer 恢复当前上传。
+- E27-R10：mid-compute Commit 校验 `SceneUploads.identity`；配对属性恢复不再写入 env；E27-10 标注为 Checkpoint 级测试。
+- E29-A 实测：Fast Drain 10k/100k/cold/undo + Real Tick L23 gen **170.4** mut/s（587 s）/ undo **116.3** mut/s（860 s）；对照 0.10.22 **234.1** / **193.2**。
+- E29-B：Core 137k campus 增量矩阵（noop recomputed=0；edit_add_10..10000）；E29-C：真实 HTTP Scene/Bind/Undo 计时。
+- E28 / SketchUp Live：仍 **NOT RUN**。
+- 本机核验：Core unittest（含新 E29 门控用例）版本钉一致；`runPanelGameTest` PERF+LARGE+XLARGE 完成 L23 后 E27-10 在污染世界失败（测量 JSON 已写入）；默认 CI 仍为 lean E27 闸。
+- 报告：`docs/phase23e-e29-performance-baseline.md`。架构冻结不变。
+
 ## 最新状态（2026-12-10 · Phase 2.3e E27 Final & E29 · 0.10.33）
 
 - E27-R06：SketchUp CORRUPT cancel+remint / WRITE_FAILED 同身份重试；预算 3；立即同步重置计数。

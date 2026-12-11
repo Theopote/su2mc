@@ -299,6 +299,42 @@ class SceneUploadsSafetyTests(unittest.TestCase):
             hold.set()
             self._wait_job("complete")
 
+    def test_commit_during_compute_requires_staging_identity(self):
+        """E27-R10: mid-compute replay must match SceneUploads.identity, not only scene_job."""
+        text = json.dumps(scene_body("id-busy"))
+        self.upload.part({"session_id": "s", "request_id": "id-busy", "index": 0, "text": text})
+        hold = threading.Event()
+
+        def slow_scene(*args, **kwargs):
+            hold.wait(timeout=5)
+            return None
+
+        with patch.object(self.engine, "scene", side_effect=slow_scene):
+            self.upload.commit({"session_id": "s", "request_id": "id-busy", "parts": 1})
+            deadline = time.monotonic() + 2
+            while not self._scene_computing() and time.monotonic() < deadline:
+                time.sleep(0.01)
+            self.assertTrue(self._scene_computing())
+            # Job still matches id-busy, but staging identity is forced to another request.
+            self.upload.identity = ("s", "other-request")
+            with self.assertRaises(Conflict) as raised:
+                self.upload.commit({"session_id": "s", "request_id": "id-busy", "parts": 1})
+            # Must not take the same_computing soft path (which returns status).
+            self.assertIn(
+                raised.exception.args[0],
+                (
+                    "Scene upload incomplete",
+                    "Scene computing; retry shortly",
+                    "Scene upload expired; resend from segment zero",
+                ),
+            )
+            # Restore identity so same-computing path still works.
+            self.upload.identity = ("s", "id-busy")
+            status = self.upload.commit({"session_id": "s", "request_id": "id-busy", "parts": 1})
+            self.assertEqual(status["scene_job"]["state"], "computing")
+            hold.set()
+            self._wait_job("complete")
+
     def _scene_computing(self):
         job = self.engine.scene_job
         return bool(job and job.get("state") == "computing")
