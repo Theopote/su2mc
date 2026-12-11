@@ -233,32 +233,36 @@ class IncrementalQueueTests(unittest.TestCase):
             engine.forced.add((48, 80, 0))
             engine.update_positions([(48, 80, 0)])
             live = live_dispatch(engine)
-            self.assertEqual(live, sorted(live, key=Engine._queue_key))
+            # Bound method — unit-rank prefix then chunk-major (not unbound Engine._queue_key).
+            self.assertEqual(live, sorted(live, key=engine._queue_key))
             self.assertIn((48, 80, 0), live)
 
     def test_queue_key_is_chunk_major_lexicographic(self):
-        """G11: production order stays chunk-X, chunk-Z, then Y/X/Z — not serpentine."""
-        cells = [
-            (0, 80, 0),
-            (0, 81, 0),
-            (15, 80, 0),
-            (16, 80, 0),
-            (16, 80, 16),
-            (0, 80, 16),
-        ]
-        ordered = sorted(cells, key=Engine._queue_key)
-        # Key is (chunkX, chunkZ, y, x, z) — within a chunk, lower Y before higher Y.
-        self.assertEqual(
-            ordered,
-            [
+        """G11: with equal unit rank, order is chunk-X, chunk-Z, then Y/X/Z — not serpentine."""
+        with tempfile.TemporaryDirectory() as tmp:
+            engine = bind_engine(Path(tmp) / "key.json")
+            cells = [
                 (0, 80, 0),
-                (15, 80, 0),
                 (0, 81, 0),
-                (0, 80, 16),
+                (15, 80, 0),
                 (16, 80, 0),
                 (16, 80, 16),
-            ],
-        )
+                (0, 80, 16),
+            ]
+            seed_scene(engine, cells)
+            ordered = sorted(cells, key=engine._queue_key)
+            # Key is (unit_rank, chunkX, chunkZ, y, x, z) — equal ranks → chunk-major.
+            self.assertEqual(
+                ordered,
+                [
+                    (0, 80, 0),
+                    (15, 80, 0),
+                    (0, 81, 0),
+                    (0, 80, 16),
+                    (16, 80, 0),
+                    (16, 80, 16),
+                ],
+            )
 
     def test_serpentine_candidate_is_not_production_key(self):
         """G11 control: serpentine may shorten jumps but must not replace _queue_key."""
@@ -268,11 +272,14 @@ class IncrementalQueueTests(unittest.TestCase):
             z_key = p[2] if (cx % 2) == 0 else -p[2]
             return (cx, z_key, p[1], p[0], p[2])
 
-        cells = [(0, 80, 0), (0, 80, 16), (16, 80, 0), (16, 80, 16)]
-        lex = sorted(cells, key=Engine._queue_key)
-        snake = sorted(cells, key=serpentine)
-        self.assertEqual(lex, sorted(cells, key=Engine._queue_key))
-        self.assertNotEqual(lex, snake)
+        with tempfile.TemporaryDirectory() as tmp:
+            engine = bind_engine(Path(tmp) / "snake.json")
+            cells = [(0, 80, 0), (0, 80, 16), (16, 80, 0), (16, 80, 16)]
+            seed_scene(engine, cells)
+            lex = sorted(cells, key=engine._queue_key)
+            snake = sorted(cells, key=serpentine)
+            self.assertEqual(lex, sorted(cells, key=engine._queue_key))
+            self.assertNotEqual(lex, snake)
 
 
 if __name__ == "__main__":
