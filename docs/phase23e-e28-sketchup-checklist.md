@@ -1,6 +1,6 @@
 # Phase 2.3e E28 — SketchUp human checklist (NOT RUN)
 
-Ship: **0.10.37**. This document is a human live checklist only. **Do not mark rows passed** for this release — every row is **NOT RUN**.
+Ship: **0.10.38**. This document is a human live checklist only. **Do not mark rows passed** for this release — every row is **NOT RUN**.
 
 Ruby unit tests and plugin smoke do **not** satisfy E28.
 

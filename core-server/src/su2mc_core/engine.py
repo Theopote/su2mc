@@ -578,6 +578,143 @@ class Engine:
         self._in_dispatch.clear()
         self.scene_job = None
 
+    def _enter_scene_receipt_recovery(self, session_id, request_id, error):
+        """Worker finished (or never started) but terminal job WAL could not be written.
+
+        E30-A01: leave memory ``failed`` (never ``computing``), set ``recovery_error``,
+        keep Desired / Owned / Revoked / durable Scene. Do not wipe staging here.
+        """
+        message = str(error)
+        logging.error(
+            "Scene receipt recovery session=%s request=%s (scene data retained): %s",
+            session_id,
+            request_id,
+            message,
+        )
+        self.scene_job = {
+            "session_id": session_id,
+            "request_id": request_id,
+            "state": "failed",
+            "error": message,
+        }
+        self.recovery_error = message
+        self.ready = False
+
+    def _worker_owns_computing_job(self, identity, bind_generation):
+        """True when this worker may still publish a terminal scene_job receipt."""
+        if int(bind_generation) != int(self.bind_generation):
+            return False
+        job = self.scene_job
+        if not job or job.get("state") != "computing":
+            return False
+        return (
+            job.get("session_id") == identity[0]
+            and job.get("request_id") == identity[1]
+        )
+
+    def finalize_scene_job_after_worker(self, identity, bind_generation, state):
+        """Publish durable terminal job, or enter receipt recovery. Caller holds lock.
+
+        Returns ``\"published\"``, ``\"stale\"``, or ``\"recovery\"``.
+        Never leaves ``computing`` after a worker that no longer runs.
+        """
+        session_id, request_id = identity[0], identity[1]
+        if not self._worker_owns_computing_job(identity, bind_generation):
+            job = self.scene_job
+            # Worker exited: never leave this request stuck in computing.
+            if (
+                job
+                and job.get("state") == "computing"
+                and job.get("session_id") == session_id
+                and job.get("request_id") == request_id
+            ):
+                self.scene_job = {
+                    "session_id": session_id,
+                    "request_id": request_id,
+                    "state": "failed",
+                    "error": "Scene worker superseded before durable receipt",
+                }
+                logging.warning(
+                    "Superseded scene worker demoted session=%s request=%s "
+                    "worker_gen=%s current_gen=%s",
+                    session_id,
+                    request_id,
+                    bind_generation,
+                    self.bind_generation,
+                )
+            else:
+                logging.warning(
+                    "Discarding stale scene job terminal session=%s request=%s gen=%s "
+                    "(current gen=%s job=%s)",
+                    session_id,
+                    request_id,
+                    bind_generation,
+                    self.bind_generation,
+                    self.scene_job,
+                )
+            return "stale"
+        terminal = {
+            "session_id": session_id,
+            "request_id": request_id,
+            **state,
+        }
+        try:
+            self.persist_scene_job(terminal)
+            return "published"
+        except Exception:
+            logging.exception(
+                "Scene job %s/%s state=%s could not be WAL-persisted",
+                session_id,
+                request_id,
+                state.get("state"),
+            )
+        if not self._worker_owns_computing_job(identity, bind_generation):
+            job = self.scene_job
+            if (
+                job
+                and job.get("state") == "computing"
+                and job.get("session_id") == session_id
+                and job.get("request_id") == request_id
+            ):
+                self.scene_job = {
+                    "session_id": session_id,
+                    "request_id": request_id,
+                    "state": "failed",
+                    "error": "Scene worker superseded before durable receipt",
+                }
+            logging.warning(
+                "Scene job terminal WAL failed and worker no longer owns job %s/%s",
+                session_id,
+                request_id,
+            )
+            return "stale"
+        failed_error = state.get("error") or (
+            "Scene job receipt could not be persisted; "
+            "scene data may already be durable — check status after recovery"
+        )
+        if state.get("state") != "failed":
+            failed_error = (
+                "Scene job receipt could not be persisted; "
+                "scene data may already be durable — check status after recovery"
+            )
+        failed = {
+            "session_id": session_id,
+            "request_id": request_id,
+            "state": "failed",
+            "error": failed_error,
+        }
+        try:
+            self.persist_scene_job(failed)
+            return "published"
+        except Exception:
+            logging.exception(
+                "Scene job receipt-failure WAL also failed session=%s request=%s",
+                session_id,
+                request_id,
+            )
+        self._enter_scene_receipt_recovery(session_id, request_id, failed_error)
+        return "recovery"
+
     def _bootstrap_persistence(self):
         """Load primary or bak; map WAL/snapshot failures to recovery_error without crashing."""
         if not self.state_path:
@@ -1335,12 +1472,14 @@ class Engine:
             if self.computing.locked() or (self.scene_job and self.scene_job["state"] == "computing"):
                 raise Conflict("Scene computing; retry shortly")
             self.direct_cancel_events[identity] = cancel
+            worker_generation = self.bind_generation
             # R11-01: durable Computing before work begins.
             self.persist_scene_job({
                 "session_id": identity[0],
                 "request_id": identity[1],
                 "state": "computing",
             })
+        state = {"state": "failed", "error": "Scene job interrupted before terminal state"}
         try:
             self.scene(data, cancel=cancel)
             state = {"state": "complete"}
@@ -1356,34 +1495,15 @@ class Engine:
         finally:
             with self.lock:
                 self.direct_cancel_events.pop(identity, None)
-                try:
-                    # Job lifecycle is WAL-only; scene() already checkpoints heavy data when needed.
-                    self.persist_scene_job({
-                        "session_id": identity[0],
-                        "request_id": identity[1],
-                        **state,
-                    })
-                except Exception:
-                    if state["state"] == "complete":
-                        # R11-02: never leave an undurable complete receipt in memory.
-                        try:
-                            self.persist_scene_job({
-                                "session_id": identity[0],
-                                "request_id": identity[1],
-                                "state": "failed",
-                                "error": (
-                                    "Scene job receipt could not be persisted; "
-                                    "scene data may already be durable — resubmit after recovery"
-                                ),
-                            })
-                        except Exception:
-                            logging.exception("Could not persist scene job receipt failure")
-                            raise Conflict(
-                                "Scene job receipt could not be persisted; retry status after Core recovery",
-                                code=RECOVERY_REQUIRED,
-                            )
-                    else:
-                        logging.exception("Could not persist failed scene job")
+                # E30-A01/A02: identity-gated terminal publish or receipt recovery.
+                outcome = self.finalize_scene_job_after_worker(
+                    identity, worker_generation, state
+                )
+                if outcome == "recovery":
+                    raise Conflict(
+                        f"Core recovery failed; rebind and synchronize selection ({self.recovery_error})",
+                        code=RECOVERY_REQUIRED,
+                    )
         return self.status()
 
     def cancel_scene(self, data):

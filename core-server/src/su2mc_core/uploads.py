@@ -12,7 +12,7 @@ import threading
 from collections.abc import Mapping
 from io import StringIO
 from pathlib import Path
-from .engine import Conflict
+from .engine import Conflict, RECOVERY_REQUIRED
 from .lifecycle import process_alive
 from .staging_file import StagingFile, STAGING_CORRUPT, STAGING_WRITE_FAILED
 
@@ -504,6 +504,7 @@ class SceneUploads:
                     self._busy_conflict()
                 # R11-01: durable Computing WAL before started/worker — no ghost Computing.
                 cancel_event = threading.Event()
+                worker_generation = self.engine.bind_generation
                 try:
                     self.engine.persist_scene_job({
                         'session_id': identity[0],
@@ -520,23 +521,26 @@ class SceneUploads:
                 try:
                     threading.Thread(
                         target=self.compute,
-                        args=(identity, self.cancel_event),
+                        args=(identity, self.cancel_event, worker_generation),
                         name='su2mc-voxelize',
                         daemon=True,
                     ).start()
                 except Exception as start_error:
-                    try:
-                        self.engine.persist_scene_job({
-                            'session_id': identity[0],
-                            'request_id': identity[1],
+                    # E30-A01: Worker never ran — still must leave computing if Failed WAL dies.
+                    outcome = self.engine.finalize_scene_job_after_worker(
+                        identity,
+                        worker_generation,
+                        {
                             'state': 'failed',
                             'error': f'Failed to start voxelize worker: {start_error}',
-                        })
-                    except Exception:
-                        logging.exception(
-                            'Voxelize worker start failed and failed-job WAL also failed'
-                        )
-                    # Keep staging; failed job allows commit retry via same identity.
+                        },
+                    )
+                    if outcome == 'recovery':
+                        raise Conflict(
+                            f'Core recovery failed; rebind and synchronize selection ({self.engine.recovery_error})',
+                            code=RECOVERY_REQUIRED,
+                        ) from start_error
+                    # Keep staging; durable failed allows commit retry via same identity.
                     raise Conflict(
                         f'Scene worker could not start; retry commit ({start_error})',
                         code=SCENE_WRITE_FAILED,
@@ -581,6 +585,14 @@ class SceneUploads:
             ):
                 self.cancel_event.set()
                 return self.engine.status()
+            # E30-A01: failed / receipt-recovery is not live computing — allow staging clear.
+            if (
+                same_job
+                and job.get('state') == 'failed'
+                and self.identity == identity
+            ):
+                self._clear_receiving()
+                return self.engine.status()
             # Mid-upload / not yet computing: clear receiving for this identity.
             if self.identity == identity and not self._scene_computing():
                 self._clear_receiving()
@@ -595,70 +607,43 @@ class SceneUploads:
             # Gone / finished / foreign id — idempotent success (do not touch other uploads).
             return self.engine.status()
 
-    def compute(self,identity,cancel):
+    def compute(self, identity, cancel, bind_generation=None):
+        if bind_generation is None:
+            bind_generation = self.engine.bind_generation
         try:
-            with self.path.open(encoding='utf-8') as stream, StagedScene(stream,cancel) as data:
-                if (data['session_id'],data['request_id'])!=identity: raise ValueError('Scene identity mismatch')
-                self.engine.scene(data,cancel=cancel,fingerprint=data.fingerprint())
-            state={'state':'complete'}
+            with self.path.open(encoding='utf-8') as stream, StagedScene(stream, cancel) as data:
+                if (data['session_id'], data['request_id']) != identity:
+                    raise ValueError('Scene identity mismatch')
+                self.engine.scene(data, cancel=cancel, fingerprint=data.fingerprint())
+            state = {'state': 'complete'}
         except Exception as error:
-            state={'state':'failed','error':str(error)}
+            state = {'state': 'failed', 'error': str(error)}
         receipt_durable = False
         with self.engine.lock:
-            try:
-                self.engine.persist_scene_job({
-                    'session_id': identity[0],
-                    'request_id': identity[1],
-                    **state,
-                })
-                receipt_durable = True
-            except Exception:
-                logging.exception(
-                    "Scene job %s/%s state=%s could not be WAL-persisted",
-                    identity[0], identity[1], state.get("state"),
+            # E30-A01/A02: publish only if this worker still owns computing; else recovery.
+            outcome = self.engine.finalize_scene_job_after_worker(
+                identity, bind_generation, state
+            )
+            receipt_durable = outcome == 'published' and state.get('state') == 'complete'
+            if outcome == 'published' and state.get('state') == 'complete':
+                job = self.engine.scene_job
+                receipt_durable = bool(
+                    job
+                    and job.get('state') == 'complete'
+                    and job.get('session_id') == identity[0]
+                    and job.get('request_id') == identity[1]
                 )
-                # R11-02: never publish undurable complete; try durable failed receipt.
-                if state.get("state") == "complete":
-                    try:
-                        self.engine.persist_scene_job({
-                            'session_id': identity[0],
-                            'request_id': identity[1],
-                            'state': 'failed',
-                            'error': (
-                                'Scene job receipt could not be persisted; '
-                                'scene data may already be durable — check status after recovery'
-                            ),
-                        })
-                        receipt_durable = True
-                    except Exception:
-                        logging.exception(
-                            "Scene job receipt-failure WAL also failed session=%s request=%s",
-                            identity[0], identity[1],
-                        )
-                else:
-                    try:
-                        self.engine.persist_scene_job({
-                            'session_id': identity[0],
-                            'request_id': identity[1],
-                            **state,
-                        })
-                        receipt_durable = True
-                    except Exception:
-                        logging.exception(
-                            "Scene job failed-state WAL retry also failed session=%s request=%s",
-                            identity[0], identity[1],
-                        )
         # Wipe staging only after a durable complete receipt (not memory-only).
         with self.lock:
             self.last_activity = time.monotonic()
             job = self.engine.scene_job
             if (
                 receipt_durable
-                and state.get("state") == "complete"
+                and state.get('state') == 'complete'
                 and job
-                and job.get("state") == "complete"
-                and job.get("session_id") == identity[0]
-                and job.get("request_id") == identity[1]
+                and job.get('state') == 'complete'
+                and job.get('session_id') == identity[0]
+                and job.get('request_id') == identity[1]
             ):
                 if self.identity == identity and self.started:
                     try:

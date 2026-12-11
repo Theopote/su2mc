@@ -1,3 +1,11 @@
+## 最新状态（2026-12-11 · Phase 2.3e E30-A Persistence Failure Recovery · 0.10.38）
+
+- E30-A01：Worker 退出后终态 WAL 双重失败 → receipt recovery（非 Computing、非假 Complete）。
+- E30-A02：旧 Worker 终态发布校验 `bind_generation` + identity；superseded → memory failed。
+- E30-A03：故障注入测（持续 WAL 失败 / scene_direct / 竞态 / rebind 恢复）。
+- E29 遗留：HTTP Commit-to-Complete 计时起点修正；局部修改固定 Color Settings。
+- E28：清单 **NOT RUN**。E29 正式结束。报告：`docs/phase23e-e30a-0.10.38-acceptance.md`。
+
 ## 最新状态（2026-12-11 · Phase 2.3e E29 Final Closeout · 0.10.37）
 
 - R11-01/02/03：Computing WAL 先写后发布；Complete WAL 失败不报假 complete；Desired=Clip(SceneTarget∖Revoked)。

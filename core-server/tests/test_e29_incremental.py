@@ -369,7 +369,7 @@ class E29IncrementalTests(unittest.TestCase):
         out_dir = Path(__file__).resolve().parents[2] / ".su2mc"
         out_dir.mkdir(parents=True, exist_ok=True)
         payload = {
-            "ship": "0.10.37",
+            "ship": "0.10.38",
             "git_sha": git_sha_short(),
             "fixture": fixture["name"],
             "env": {
