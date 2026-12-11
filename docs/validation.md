@@ -128,6 +128,8 @@
 
 - 已修：J-08 `clearAppendBlock` + `wal_append_blocked`；J-03 owned 主备双坏隔离并暂停；J-04/C-02 残留（不可解析行可 peek LSN 后按检查点跳过）；J-02 `HttpTimeout` 不再重试；J-07 队列满不再 sync force；C-08 `_sync_store(repair=False)`；C-10 拒绝死 WAL 类型写入；C-11 去掉进程内死账本写入；C-15 收据缓存 32；C-16 bak 提升改为拷贝（频率/节流仍未做）；J-05 禁止混用 LSN/legacy 行；J-06 SyncJob generation 校验。
 - **定夺落地**：C-01 = 单次选中 **100 万 contribution cells**（超限拆选同步）；E4 = 撤销/通知日志损坏行**逐行跳过**（原文件保留并打日志）。
+- **R7-02 定夺**：不自动 `release`（产品：SU 删除不擦游戏建筑）；孤儿留在 `acknowledged`；`status` 暴露 `orphan_blocks` / `matched_blocks`；清理路径=游戏内撤销。不采用有上限自动清理队列，也不从 ack 剪枝到旁路集合。
+- **C-16 定夺**：接受「每次仍全量快照+bak 拷贝、无节流」；拷贝已去掉双编码，频率优化延后。
 - **E6**：本机 Windows 已跑通 `runPanelGameTest`（0.10.9 / 2.3c.2 异步排空）；CI 仍以 Linux xvfb game-test 为主，未加 Windows runner 门禁。
 
 ## 最新状态（2026-12-07 · Phase 2.3c.2 Batch 热路径异步）

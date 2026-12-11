@@ -26,8 +26,12 @@ CHECKPOINT_WAL_BYTES = 16 * 1024 * 1024
 
 
 def peek_wal_lsn(text: str):
-    """Best-effort LSN extract from a corrupt JSON line (C-02 residual / J-04)."""
-    match = re.search(r'"lsn"\s*:\s*(\d+)', text)
+    """Best-effort LSN extract from a corrupt JSON line (C-02 residual / J-04).
+
+    R7-16: only accept a top-level `"lsn"` near the object start so a nested or
+    coincidental `"lsn":` substring cannot silently skip a live mid-file record.
+    """
+    match = re.match(r'\s*\{[^{}\n]{0,240}?"lsn"\s*:\s*(\d+)', text)
     if not match:
         return None
     try:
@@ -265,6 +269,11 @@ class Persistence:
                     peek_text = ""
                 peeked = peek_wal_lsn(peek_text)
                 if peeked is not None and peeked <= after_lsn:
+                    logging.warning(
+                        "Skipping checkpoint-covered corrupt WAL line at offset %s (peeked lsn %s)",
+                        offset,
+                        peeked,
+                    )
                     offset = line_end
                     continue
                 if at_eof:

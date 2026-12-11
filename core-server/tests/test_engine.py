@@ -583,8 +583,19 @@ class EngineTests(unittest.TestCase):
         self.assertEqual(self.engine.acknowledged,{(1,80,0):"minecraft:stone"})
         self.assertIn("Ignored 1",self.engine.last_migration_warning)
         self.assertEqual(status["owned_blocks"],1)
+        self.assertEqual(status["orphan_blocks"], 1)
+        self.assertEqual(status["matched_blocks"], 0)
         self.engine.bind(self.binding)
         self.assertIsNone(self.engine.last_migration_warning)
+
+    def test_c01_contribution_cell_limit_rejected(self):
+        """C-01: scene must refuse when cumulative contribution cells exceed the cap."""
+        with patch("su2mc_core.engine.MAX_CONTRIBUTION_CELLS", 1):
+            with self.assertRaisesRegex(ValueError, "contribution limit exceeded"):
+                self.engine.scene(self.scene(
+                    meshes={"cube": cube()},
+                    instances={"a": instance(), "b": instance(2)},
+                ))
 
     def test_retired_batch_and_ack_indexes_are_bounded(self):
         with patch("su2mc_core.engine.MAX_RETIRED_BATCHES",2), \

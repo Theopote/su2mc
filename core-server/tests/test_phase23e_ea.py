@@ -132,6 +132,13 @@ class Phase23eEaCoreTests(unittest.TestCase):
         self.assertIn((0, 80, -1), self.engine.acknowledged)
         self.assertIn((5, 80, -1), self.engine.acknowledged)
         self.assertNotIn((5, 80, -1), self.engine.desired)
+        status = self.engine.status()
+        # R7-02: retain ownership; expose matched vs orphan without auto-release.
+        self.assertEqual(status["orphan_blocks"], 1)
+        self.assertEqual(status["matched_blocks"], 1)
+        self.assertEqual(status["owned_blocks"], 2)
+        self.assertEqual(status["target_blocks"], 1)
+        self.assertEqual(status["pending"], 0)
 
     def test_e08_move_sets_new_retains_old_ack(self):
         self.initial()

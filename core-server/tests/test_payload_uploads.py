@@ -337,6 +337,7 @@ class PayloadUploadTests(unittest.TestCase):
         self.assertIn("pending", status)
 
     def test_commit_without_staging_or_receipt_asks_restart(self):
+        # R7-13: no receipt → keep PAYLOAD_INCOMPLETE (do not lie as EXPIRED/segment-zero).
         with self.assertRaises(Conflict) as raised:
             self.payloads.commit_bind({
                 "session_id": "ghost",
@@ -346,7 +347,8 @@ class PayloadUploadTests(unittest.TestCase):
                 "dimension": "minecraft:overworld",
                 "anchor": [0, 80, 0],
             })
-        self.assertIn("segment zero", str(raised.exception).lower())
+        self.assertEqual(raised.exception.code, "PAYLOAD_INCOMPLETE")
+        self.assertIn("incomplete", str(raised.exception).lower())
 
     def test_other_session_part0_does_not_clobber_staging(self):
         """C-07: foreign part(0) must Conflict instead of silent _reset."""
@@ -870,6 +872,38 @@ class PayloadUploadTests(unittest.TestCase):
                 "session_id": "s1", "request_id": "big", "kind": "bind", "index": 1, "text": huge,
             })
         self.assertEqual(raised.exception.code, "PAYLOAD_TOO_LARGE")
+
+    def test_r7_13_incomplete_commit_without_receipt_keeps_code(self):
+        """R7-13: first-time incomplete commit must not become PAYLOAD_EXPIRED."""
+        with self.assertRaises(Conflict) as raised:
+            self.payloads.commit_bind({
+                "session_id": "s1",
+                "request_id": "missing",
+                "parts": 1,
+                "world_id": "w",
+                "dimension": "minecraft:overworld",
+                "anchor": [0, 80, 0],
+            })
+        self.assertEqual(raised.exception.code, "PAYLOAD_INCOMPLETE")
+
+    def test_r7_17_cancel_abandons_identity_when_wipe_fails(self):
+        """R7-17: cancel must clear memory identity even if staging wipe keeps failing."""
+        text = json.dumps(owned_entries(1), separators=(",", ":"))
+        self.payloads.part({
+            "session_id": "s1", "request_id": "stuck", "kind": "bind", "index": 0, "text": text,
+        })
+
+        def boom():
+            raise OSError("injected wipe failure")
+
+        self.payloads._wipe_payload_file = boom  # type: ignore[method-assign]
+        out = self.payloads.cancel({
+            "session_id": "s1", "request_id": "stuck", "kind": "bind",
+        })
+        self.assertTrue(out["cancelled"])
+        self.assertTrue(out.get("staging_corrupt"))
+        self.assertIsNone(self.payloads.identity)
+        self.assertTrue(self.payloads.staging_corrupt)
 
 
 if __name__ == "__main__":

@@ -9,6 +9,7 @@ from su2mc_core.persistence import (
     Persistence,
     PersistenceError,
     load_snapshot,
+    peek_wal_lsn,
     write_snapshot,
 )
 
@@ -335,6 +336,12 @@ class WalPersistenceTests(unittest.TestCase):
         with self.assertRaises(PersistenceError) as ctx:
             list(self.store.read_transactions(after_lsn=0))
         self.assertIn("gap", str(ctx.exception).lower())
+
+    def test_r7_16_peek_wal_lsn_requires_top_level_key(self):
+        """R7-16: nested / trailing 'lsn' substrings must not fake a top-level LSN."""
+        self.assertEqual(peek_wal_lsn('{"lsn": 12, "type": "x"'), 12)
+        self.assertIsNone(peek_wal_lsn('{"ops":[{"lsn":99}],"type":"x"}'))
+        self.assertIsNone(peek_wal_lsn('garbage "lsn": 7 trailing'))
 
     def test_dead_wal_type_between_live_does_not_gap(self):
         """R7-01: skipping legacy dead types must still advance expected_lsn."""

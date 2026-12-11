@@ -731,7 +731,15 @@ module SU2MC
           elsif data['ready']
             total = data['target_blocks'].to_i
             remaining = data['pending'].to_i
-            set_progress(remaining.zero? ? "处理完成：跳过 #{data['skipped']}，失败 #{data['conflicts']}" : "Minecraft 处理中 #{total - remaining} / #{total}", total.zero? ? 1 : total - remaining, [total, 1].max)
+            if remaining.zero?
+              orphans = data['orphan_blocks'].to_i
+              done = "处理完成：跳过 #{data['skipped']}，失败 #{data['conflicts']}"
+              # R7-02: pending=0 is dispatch-done; retained orphans stay in the world on purpose.
+              done += "；世界保留旧方块 #{orphans}（可用游戏内撤销清除）" if orphans.positive?
+              set_progress(done, 1, 1)
+            else
+              set_progress("Minecraft 处理中 #{total - remaining} / #{total}", total.zero? ? 1 : total - remaining, [total, 1].max)
+            end
             @tracking_import = false if remaining.zero?
           end
         end

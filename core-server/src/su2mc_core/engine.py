@@ -1531,6 +1531,9 @@ class Engine:
                     if p in self.desired:
                         operation.update(op="set", block=self.desired[p])
                     else:
+                        # R7-02: unreachable for new dispatch — `_position_needs_dispatch`
+                        # never enqueues acknowledged orphans. Kept for WAL-replayed
+                        # inflight batches that still carry legacy release ops.
                         operation["op"] = "release"
                     operations.append(operation)
                     taken.append(p)
@@ -1636,8 +1639,10 @@ class Engine:
             return False
         block = self.desired.get(p)
         if block is None:
-            # Shrink / delete / selection replace: leave existing Minecraft blocks alone.
-            # Do not enqueue release for acknowledged orphans (avoids multi-minute chunk walks).
+            # R7-02 product policy: never auto-release on shrink/delete/move.
+            # SU delete must not erase Minecraft buildings; leftovers stay in
+            # `acknowledged` so ownership, conflicts, and explicit undo still work.
+            # (Also avoids multi-minute chunk walks on large orphan sets.)
             return False
         if p in self.forced:
             return True
@@ -1769,11 +1774,19 @@ class Engine:
             queued = len(self.remaining) if self.ready else 0
             inflight_count = len(self.inflight["operations"]) if self.inflight else 0
             pending = queued + inflight_count if self.ready else 0
+            # R7-02: owned_blocks = full MC ownership inventory (incl. retained orphans).
+            # matched_blocks = ownership still on the current target; orphan_blocks = retained.
+            # pending==0 means dispatch converged — not that the world equals the model.
+            orphan_blocks = sum(1 for p in self.acknowledged if p not in self.desired)
+            owned_total = len(self.acknowledged)
+            matched_blocks = owned_total - orphan_blocks
             return {"protocol": 1, "binding": self.binding, "revision": self.revision,
                     "reverse_pending": self.reverse_job['job_id'] if self.reverse_job and self.reverse_job['session_id'] == self.binding['session_id'] else None,
                     "minecraft_online": self.last_mc_seen is not None and self.clock()-self.last_mc_seen <= 15,
                     "ready": self.ready, "computing": self.computing.locked() or bool(self.scene_job and self.scene_job["state"] == "computing"), "scene_job": self.scene_job,
-                    "target_blocks": len(self.desired), "owned_blocks": len(self.acknowledged),
+                    "target_blocks": len(self.desired), "owned_blocks": owned_total,
+                    "matched_blocks": matched_blocks,
+                    "orphan_blocks": orphan_blocks,
                     "queued": queued, "inflight": inflight_count, "pending": pending,
                     "skipped": self.skipped, "conflicts": len(self.conflicts), "metrics": dict(self.metrics),
                     "perf": dict(self.perf),

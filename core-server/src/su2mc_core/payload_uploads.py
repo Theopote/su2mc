@@ -272,11 +272,25 @@ class PayloadUploads:
         with self.lock:
             # Allow cancel of matching identity without live binding check so MC can
             # abandon after reconnect/world-exit even when bind session already moved.
+            # R7-15: when identity is already gone but staging_corrupt remains, any
+            # well-formed cancel is the intentional wipe-escape (paired Core + bearer
+            # auth). Do not require a ghost request_id match.
             if self.identity is None and not self.staging_corrupt:
                 raise Conflict("No matching payload upload in progress", code=PAYLOAD_EXPIRED)
             if self.identity is not None and identity != self.identity:
                 raise Conflict("Payload cancel identity mismatch", code=PAYLOAD_IDENTITY_CONFLICT)
-            self._clear_staging()
+            try:
+                self._clear_staging()
+            except Conflict as exc:
+                # R7-17: wipe may keep failing (disk full). Still abandon memory identity
+                # so the client can remint; staging_corrupt stays latched until wipe works.
+                if getattr(exc, "code", None) != PAYLOAD_STAGING_CORRUPT:
+                    raise
+                self.identity = None
+                self.hashes = []
+                self.total_bytes = 0
+                self.staging_bind_generation = None
+                return {"cancelled": True, "kind": kind, "staging_corrupt": True}
             return {"cancelled": True, "kind": kind}
 
     def part(self, data):
@@ -383,16 +397,15 @@ class PayloadUploads:
                 owned, raw = self._assembled_unlocked(data, "bind")
             except Conflict as exc:
                 # EC-R14: clear-after-commit failure leaves staging_corrupt; replay receipt.
-                if key in self.receipts and getattr(exc, "code", None) in (
-                    PAYLOAD_INCOMPLETE,
-                    PAYLOAD_EXPIRED,
-                    PAYLOAD_STAGING_CORRUPT,
-                ):
-                    return self._replay_receipt(key, meta_fp)
-                if getattr(exc, "code", None) in (PAYLOAD_INCOMPLETE, PAYLOAD_EXPIRED):
-                    return self._replay_receipt(key, meta_fp)
+                # R7-13: only replay when a receipt exists — never convert a first-time
+                # INCOMPLETE into PAYLOAD_EXPIRED via empty `_replay_receipt`.
+                code = getattr(exc, "code", None)
                 message = str(exc).lower()
-                if "incomplete" in message or "expired" in message:
+                if key in self.receipts and (
+                    code in (PAYLOAD_INCOMPLETE, PAYLOAD_EXPIRED, PAYLOAD_STAGING_CORRUPT)
+                    or "incomplete" in message
+                    or "expired" in message
+                ):
                     return self._replay_receipt(key, meta_fp)
                 raise
             if not isinstance(owned, list):
@@ -440,16 +453,14 @@ class PayloadUploads:
             try:
                 positions, raw = self._assembled_unlocked(data, "undo")
             except Conflict as exc:
-                if key in self.receipts and getattr(exc, "code", None) in (
-                    PAYLOAD_INCOMPLETE,
-                    PAYLOAD_EXPIRED,
-                    PAYLOAD_STAGING_CORRUPT,
-                ):
-                    return self._replay_receipt(key, meta_fp)
-                if getattr(exc, "code", None) in (PAYLOAD_INCOMPLETE, PAYLOAD_EXPIRED):
-                    return self._replay_receipt(key, meta_fp)
+                # R7-13: replay only with a remembered receipt (same as commit_bind).
+                code = getattr(exc, "code", None)
                 message = str(exc).lower()
-                if "incomplete" in message or "expired" in message:
+                if key in self.receipts and (
+                    code in (PAYLOAD_INCOMPLETE, PAYLOAD_EXPIRED, PAYLOAD_STAGING_CORRUPT)
+                    or "incomplete" in message
+                    or "expired" in message
+                ):
                     return self._replay_receipt(key, meta_fp)
                 raise
             if not isinstance(positions, list):

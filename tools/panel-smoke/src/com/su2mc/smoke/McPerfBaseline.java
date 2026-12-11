@@ -954,6 +954,16 @@ final class McPerfBaseline {
         return Double.toString(m.get("max").getAsDouble());
     }
 
+    /** R7-28: scalar fields missing from a row render as N/A, not 0. */
+    private static String numberOrNa(JsonObject row, String key) {
+        if (row == null || !row.has(key) || row.get(key).isJsonNull()) return "N/A";
+        try {
+            return row.get(key).getAsNumber().toString();
+        } catch (ClassCastException | IllegalStateException | NumberFormatException ex) {
+            return "N/A";
+        }
+    }
+
     /** U53: drop forced tickets and tick so target chunks can unload before cold undo. */
     private static void unloadTargetChunks(ServerWorld level, List<BlockPos> positions) {
         java.util.HashSet<Long> seen = new java.util.HashSet<>();
@@ -1284,17 +1294,21 @@ final class McPerfBaseline {
                     : (r.has("blocks_per_second") ? r.get("blocks_per_second").getAsDouble() : 0);
             md.append("| ").append(e.getKey())
                     .append(" | ").append(r.has("mode") ? r.get("mode").getAsString() : "fast_drain")
-                    .append(" | ").append(r.has("target_blocks") ? r.get("target_blocks").getAsInt() : 0)
-                    .append(" | ").append(r.has("wall_seconds") ? r.get("wall_seconds").getAsDouble() : 0)
-                    .append(" | ").append(blocksPerSec)
-                    .append(" | ").append(r.has("state_write_bytes") ? r.get("state_write_bytes").getAsLong() : 0)
-                    .append(" | ").append(r.has("total_persist_bytes") ? r.get("total_persist_bytes").getAsLong() : 0)
-                    .append(" | ").append(tick.has("max") ? tick.get("max").getAsDouble() : 0)
-                    .append(" | ").append(tick.has("p95") ? tick.get("p95").getAsDouble() : 0)
-                    .append(" | ").append(undoTick.has("max") ? undoTick.get("max").getAsDouble() : 0)
-                    .append(" | ").append(r.has("batch_wal_bytes") ? r.get("batch_wal_bytes").getAsLong() : 0)
-                    .append(" | ").append(r.has("owned_checkpoint_bytes") ? r.get("owned_checkpoint_bytes").getAsLong() : 0)
-                    .append(" | ").append(r.has("chunk_wait_ticks") ? r.get("chunk_wait_ticks").getAsLong() : 0)
+                    .append(" | ").append(numberOrNa(r, "target_blocks"))
+                    .append(" | ").append(numberOrNa(r, "wall_seconds"))
+                    .append(" | ").append(blocksPerSec > 0 || r.has("undo_blocks_per_second") || r.has("blocks_per_second")
+                            ? Double.toString(blocksPerSec) : "N/A")
+                    .append(" | ").append(numberOrNa(r, "state_write_bytes"))
+                    .append(" | ").append(numberOrNa(r, "total_persist_bytes"))
+                    .append(" | ").append(tick.has("max") && tick.has("count") && tick.get("count").getAsLong() > 0
+                            ? tick.get("max").getAsDouble() : "N/A")
+                    .append(" | ").append(tick.has("p95") && tick.has("count") && tick.get("count").getAsLong() > 0
+                            ? tick.get("p95").getAsDouble() : "N/A")
+                    .append(" | ").append(undoTick.has("max") && undoTick.has("count") && undoTick.get("count").getAsLong() > 0
+                            ? undoTick.get("max").getAsDouble() : "N/A")
+                    .append(" | ").append(numberOrNa(r, "batch_wal_bytes"))
+                    .append(" | ").append(numberOrNa(r, "owned_checkpoint_bytes"))
+                    .append(" | ").append(numberOrNa(r, "chunk_wait_ticks"))
                     .append(" |\n");
         }
         md.append("\nIdeal scheduling upper bound (WAL_GROUP=64 × 20 TPS) ≈ 1280 ops/s if every tick completes a full group.\n\n");
