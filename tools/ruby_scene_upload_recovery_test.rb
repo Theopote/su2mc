@@ -151,16 +151,16 @@ check(outcome == :keep_identity, 'transport clear-fail keeps identity')
 check(pending2['request_id'] == old_id, 'pending request_id unchanged on cancel fail')
 
 # Commit success resets budget; remint alone does not.
-budget = { corrupt: 2, write_fail: 1 }
+budget = { corrupt: 2, write_fail: 1, restart: 2 }
 budget = R.reset_cycles # commit success
-check(budget == { corrupt: 0, write_fail: 0 }, 'commit success clears budget')
-budget = { corrupt: 2, write_fail: 1 }
+check(budget == { corrupt: 0, write_fail: 0, restart: 0 }, 'commit success clears budget')
+budget = { corrupt: 2, write_fail: 1, restart: 2 }
 # remint path: leave budget unchanged
-check(budget[:corrupt] == 2 && budget[:write_fail] == 1, 'remint leaves budget intact')
+check(budget[:corrupt] == 2 && budget[:write_fail] == 1 && budget[:restart] == 2, 'remint leaves budget intact')
 
 # New independent Scene (fresh export) also gets reset_cycles.
 fresh = R.reset_cycles
-check(fresh == { corrupt: 0, write_fail: 0 }, 'new scene budget')
+check(fresh == { corrupt: 0, write_fail: 0, restart: 0 }, 'new scene budget')
 
 # Partial "No matching" / "404" must not remint without exact gone detail.
 check(!R.cancel_allows_remint?(409, detail: 'No matching upload'), 'partial No matching blocked')
