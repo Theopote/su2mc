@@ -5,7 +5,7 @@
 - E29-P03：100K 归并微基准有实测（有序归并墙钟低于全量 sort）；Unit Cache 粗估；Chunk/Unit 切换未测。
 - R10-01：Cancel 等待绑定 Session+Request+ConnectionGeneration。
 - R10-02：高度 shrink→expand 经 `scene_target` 恢复；超高 inflight 退役。
-- E29-P01：独立 `mc-rt-<sha>-<runId>-*.json` 产物路径已接入；本机 **Real Tick ≥3 次仍待跑完**（历史对照 0.10.22 234.1/193.2、0.10.34 170.4/116.3）。
+- E29-P01：本机 RT_ONLY **3 次**完成；Gen 中位 **239.4** mut/s（≥0.10.22 234.1）；Undo 中位 **179.4**（>0.10.34 116.3，仍 <193.2）。原始 `mc-rt-*-r{1,2,3}-*.json`。
 - E28 / SketchUp Live：仍 **NOT RUN**。
 - 架构冻结不变。报告：`docs/phase23e-e29-e2e-0.10.36-acceptance.md`。
 

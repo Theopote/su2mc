@@ -12,7 +12,7 @@
 | E29-P03 归并微基准 | **通过（有实测）** — 100K 队列 + 1/10/100/1000：有序归并墙钟更快 |
 | R10-01 Cancel 等待 | **通过（代码+纯 Ruby 逻辑测）** — Session+Request+ConnectionGeneration；本机无 Ruby 解释器未跑脚本 |
 | R10-02 高度 shrink→expand | **通过** — `scene_target` 重建；inflight 超高退役 |
-| E29-P01 Real Tick ≥3 次 | **NOT RUN** 本机（见下文协议与产物路径）；历史对照保留 |
+| E29-P01 Real Tick ≥3 次 | **已跑 3 次**（本机 JDK 25）；Gen 中位 **239.4** mut/s 已回到/超过 0.10.22；Undo 中位 **179.4** 仍低于 193.2 |
 | E28 SketchUp Live | **NOT RUN** |
 | 架构冻结 | **保持** G64 / Prefetch 2 / Max Tickets 3 / 2 ms；无 SyncBridge 拆分；无 setBlockState/ChunkSection bypass |
 
@@ -83,17 +83,24 @@ cd mc-mod
 
 字段要求：git_sha、run_id、jdk、os、world mutations、idle/productive ticks、mutations_per_s、MSPT（若有）、persist/WAL/chunk 等待归因（现有 Phase 字段优先）。
 
-### 本轮执行状态
+### 本轮执行状态（本机 Windows 11 · Temurin JDK 25.0.4.1 · `SU2MC_MC_PERF_RT_ONLY=1`）
 
 | 版本 | Runs | Gen mut/s | Undo mut/s | 原始文件 |
 | --- | --- | --- | --- | --- |
 | 0.10.22（历史） | — | **234.1** | **193.2** | 历史基线 |
 | 0.10.34（历史） | — | **170.4** | **116.3** | 历史基线 |
-| 0.10.36 | **NOT RUN** | — | — | 待按上表三次独立运行 |
+| 0.10.36 r1 | 1 | 232.039 | 169.251 | `mc-rt-9698c9f-r1-L23_100k_RT_{gen,undo}.json` |
+| 0.10.36 r2 | 1 | 239.381 | 179.356 | `mc-rt-9698c9f-r2-L23_100k_RT_{gen,undo}.json` |
+| 0.10.36 r3 | 1 | 240.630 | 188.038 | `mc-rt-0b898de-r3-L23_100k_RT_{gen,undo}.json` |
+| 0.10.36 **median** | 3 | **239.381** | **179.356** | — |
 
-本机验收会话未启动完整 `runPanelGameTest`（耗时长 / 需 JDK25+Fabric 客户端）。工具链已写入独立 JSON 路径；**不得**在未产出三次 JSON 前宣布 Real Tick 回退已修复。
+Idle Tick（本轮）：Gen idle_tick_ratio ≈ 0.70–0.71；Undo ≈ 0.69–0.71。有效 Tick 内施工已较高；Undo 仍受等待 Tick 拖累（相对 0.10.22）。
 
-0.10.22 复测：若缺 `RT_ONLY`，用兼容驱动并在报告记录差异。
+解读：
+
+- **正向生成**：相对 0.10.34（170.4）明显恢复，中位已 **≥ 0.10.22 的 234.1**。
+- **Undo**：相对 0.10.34（116.3）明显恢复，但中位 **179.4 < 193.2**，不能宣布 Undo 完全回到 0.10.22。
+- **0.10.22 本机等价复测**：本轮 **NOT RUN**（未切历史树；沿用历史对照值）。下轮若需严格同机复测，检出 `0.10.22` 用兼容驱动并注明 RT_ONLY 差异。
 
 ## 6. 版本钉
 
@@ -101,10 +108,11 @@ cd mc-mod
 
 ## 7. 剩余瓶颈
 
-1. **Real Tick 回退原因未定位** — Idle Tick 分类（WAL/Chunk/Persistence/Undo/Batch/Budget）待 RT 数据后归因。
+1. **Undo Real Tick** 中位 179.4 仍低于 0.10.22 的 193.2；Idle ≈70%，下一步用现有 Phase 字段归因 WAL/Persistence/Chunk/Undo PREPARE·COMMIT 等待。
 2. SketchUp Live（E28）仍未跑。
-3. 生产路径 Snapshot 次数已降；bak promote / encode 在有变更 Scene 上仍可能占数百 ms — 需结合 `scene_storage_*` 再拆。
+3. 有变更 Scene 的 bak promote / encode 仍可能占可观时间 — 结合 `scene_storage_*` 继续拆。
 4. Chunk-first vs Unit-first 切换未测。
+5. 0.10.22 同机复测未做（仅历史对照）。
 
 ## 架构冻结（再次确认）
 
