@@ -640,7 +640,7 @@ final class McPerfBaseline {
         snap.addProperty("run_id", runId);
         snap.addProperty("jdk", System.getProperty("java.version"));
         snap.addProperty("os_name", System.getProperty("os.name"));
-        snap.addProperty("ship", System.getenv().getOrDefault("SU2MC_SHIP", "0.10.42"));
+        snap.addProperty("ship", System.getenv().getOrDefault("SU2MC_SHIP", "0.10.43"));
         snap.addProperty("measurement_class",
                 System.getenv().getOrDefault("SU2MC_PERF_CLASS", "strict"));
         String safeScenario = scenarioId.replaceAll("[^A-Za-z0-9._-]", "_");

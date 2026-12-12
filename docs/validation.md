@@ -1,3 +1,12 @@
+## 最新状态（2026-12-12 · Phase 2.3e E30-D1/D2 Ownership & Restart Lifecycle · 0.10.43）
+
+- E30-D1-01：`acknowledged_seq`（batch sequence）定材料序；红迟到 orphan 胜；旧白不回写。
+- E30-D1-02/03：所有权冲突矩阵；SimWorld full/protected 收敛；过滤后 Scene Target/Units oracle。
+- E30-D2-01/02：重启窗口 + Inflight/Retired/Owned/幂等四路径（含子进程杀）。
+- E30-D2-03：Pending+staging → resume / from-zero / re-export；sticky「存储已恢复」。
+- **E30-C 结束**；本轮 **E30-D1/D2**；下一站 **E30-D3**；E28 **NOT RUN**。
+- 报告：`docs/phase23e-e30d-0.10.43-acceptance.md`。
+
 ## 最新状态（2026-12-12 · Phase 2.3e E30-C Final Ownership Reconciliation · 0.10.42）
 
 - E30-C-R07：迟到 SET orphan 写入 `acknowledged`（不覆盖较新、不复活 Revoked）。

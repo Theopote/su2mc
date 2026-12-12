@@ -108,9 +108,23 @@ module SU2MC
       }
     end
 
+    # Sticky notice after storage recovery so ordinary "已连接" polls do not wipe it.
+    STORAGE_RECOVERED_STICKY_SECONDS = 8
+    STORAGE_RECOVERED_NOTICE = '存储已恢复，请重新导出 / 立即同步。'
+
+    def storage_recovered_notice(reason: nil)
+      reason = reason.to_s
+      return STORAGE_RECOVERED_NOTICE if reason.empty?
+      "#{STORAGE_RECOVERED_NOTICE}（#{reason}）"
+    end
+
     # After storage_fault clears: decide whether kept Pending is still safe to resume.
-    # Unsafe → remint / re-export (never blind-send a stale incremental).
-    def pending_safe_after_recovery?(pending:, session_id:, core_revision:)
+    # Identity must pass first; then staging/job state may force restart-from-zero
+    # (never blind-continue @upload_index into a missing/expired/corrupt staging).
+    #
+    # staging_status: nil/:ok, :missing/:lost/:expired, :corrupt, :complete
+    def pending_safe_after_recovery?(pending:, session_id:, core_revision:,
+                                     staging_status: nil, scene_job: nil)
       payload = pending.is_a?(Array) ? pending[0] : pending
       return { safe: false, action: :clear_pending, reason: 'no_pending' } if payload.nil?
       return { safe: false, action: :clear_pending, reason: 'pending_not_hash' } unless payload.is_a?(Hash)
@@ -124,13 +138,37 @@ module SU2MC
       rescue ArgumentError, TypeError
         return { safe: false, action: :clear_pending, reason: 'revision_not_integer' }
       end
-      # Exact base match required for incremental resume.
+      # Exact base match required for incremental resume; otherwise re-export.
       if base_i != core_i
-        return { safe: false, action: :clear_pending, reason: 'base_revision_stale' }
+        return { safe: false, action: :clear_and_reexport, reason: 'base_revision_stale' }
       end
       rid = payload['request_id'].to_s
       return { safe: false, action: :clear_pending, reason: 'request_id_missing' } if rid.empty?
-      { safe: true, action: :resume_pending, reason: 'ok' }
+
+      # Request already complete on Core → idempotent (drop pending, do not re-upload).
+      if scene_job.is_a?(Hash)
+        job_rid = (scene_job['request_id'] || scene_job[:request_id]).to_s
+        job_state = (scene_job['state'] || scene_job[:state]).to_s
+        if job_rid == rid && job_state == 'complete'
+          return { safe: true, action: :idempotent_complete, reason: 'request_already_complete' }
+        end
+      end
+
+      status = staging_status.nil? ? nil : staging_status.to_s.downcase
+      case status
+      when nil, '', 'ok', 'ready', 'present'
+        { safe: true, action: :resume_pending, reason: 'ok' }
+      when 'missing', 'lost', 'expired'
+        # Staging gone: restart from segment zero (cancel/remint path), keep pending body.
+        { safe: false, action: :restart_from_zero, reason: "staging_#{status}" }
+      when 'corrupt', 'corrupted'
+        { safe: false, action: :cancel_then_remint, reason: 'staging_corrupt' }
+      when 'complete'
+        { safe: true, action: :idempotent_complete, reason: 'staging_complete' }
+      else
+        # Unknown staging hint — fail closed to re-export rather than blind resume.
+        { safe: false, action: :clear_and_reexport, reason: "staging_unknown:#{status}" }
+      end
     end
 
     # Structured failure payload for request(..., failure:). Timeouts omit status.

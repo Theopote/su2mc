@@ -13,7 +13,7 @@ require_relative 'scene_upload_recovery'
 module SU2MC
   METERS = 0.0254
   IDENTITY = Geom::Transformation.new
-  VERSION = '0.10.42'
+  VERSION = '0.10.43'
 
   class Changes < Sketchup::ModelObserver
     def onTransactionCommit(_model); SU2MC.changed; end
@@ -99,6 +99,7 @@ module SU2MC
       @core_connected = false
       @scene_ready = false
       @storage_fault = false
+      @status_sticky_until = nil
       @revision = 0
       @replace = true
       @color_hashes = {}; @mesh_hashes = {}
@@ -571,10 +572,24 @@ module SU2MC
       @dialog.execute_script("window.update(#{JSON.generate(data)})")
     end
 
-    def report(message)
+    def report(message, sticky_seconds: nil)
       @status = message
+      if sticky_seconds
+        @status_sticky_until = Time.now + Float(sticky_seconds)
+      else
+        @status_sticky_until = nil
+      end
       Sketchup.status_text = "SU2MC: #{message}"
       refresh
+    end
+
+    # Skip ordinary connection chatter while a sticky recovery notice is active.
+    def report_unless_sticky(message)
+      if @status_sticky_until && Time.now < @status_sticky_until
+        refresh
+        return
+      end
+      report(message)
     end
 
     def request(path, payload = nil, failure: nil, &callback)
@@ -897,21 +912,18 @@ module SU2MC
         @color_matches = data['color_matches'] || []
         @palette_categories = data['palette_categories'] || []
         @candidate_count = data['candidate_count']
-        # E30-C-R: fault cleared with retained Pending — validate before resume.
+        # E30-C/D2: fault cleared with retained Pending — validate identity + staging.
         if previous_fault && !@storage_fault && @pending
+          staging_hint = data['staging_status'] ||
+                         (data['scene_upload'].is_a?(Hash) ? data['scene_upload']['status'] : nil)
           decision = SceneUploadRecovery.pending_safe_after_recovery?(
             pending: @pending,
             session_id: (data['binding'] && data['binding']['session_id']) || @session,
-            core_revision: data.key?('revision') ? data['revision'] : @revision
+            core_revision: data.key?('revision') ? data['revision'] : @revision,
+            staging_status: staging_hint,
+            scene_job: data['scene_job']
           )
-          unless decision[:safe]
-            @pending = nil
-            @color_hashes = {}
-            @mesh_hashes = {}
-            @instance_hashes = {}
-            @replace = true
-            report("存储已恢复，但先前同步请求已失效（#{decision[:reason]}）；请重新导出 / 立即同步。")
-          end
+          apply_pending_recovery_decision!(decision)
         end
         binding = data['binding']
         if binding.nil?
@@ -1030,11 +1042,56 @@ module SU2MC
           "已连接 · 可以同步 · 模型参考点 #{binding['anchor'].join(', ')}"
         end
         if status_line && !(quiet && was_connected && !previous_fault && @session == previous_session && @minecraft_online == previous_online)
-          report(status_line)
+          report_unless_sticky(status_line)
         elsif quiet
           refresh
         end
         after.call if after
+    end
+
+    def apply_pending_recovery_decision!(decision)
+      return if decision.nil?
+      notice = SceneUploadRecovery.storage_recovered_notice(reason: decision[:reason])
+      sticky = SceneUploadRecovery::STORAGE_RECOVERED_STICKY_SECONDS
+      case decision[:action]
+      when :resume_pending
+        # Identity + staging ok — keep @pending and @upload_index.
+        nil
+      when :idempotent_complete
+        @pending = nil
+        @upload_index = 0
+        report('存储已恢复；先前请求已完成，无需重传。', sticky_seconds: sticky)
+      when :restart_from_zero
+        # Staging lost/expired: never blind-continue mid-upload index.
+        @upload_index = 0
+        handle_scene_restart_from_zero(
+          'SCENE_UPLOAD_EXPIRED',
+          "staging recovery (#{decision[:reason]})"
+        )
+        report(notice, sticky_seconds: sticky)
+      when :cancel_then_remint
+        @upload_index = 0
+        handle_scene_staging_corrupt("staging recovery (#{decision[:reason]})")
+        report(notice, sticky_seconds: sticky)
+      when :clear_and_reexport, :clear_pending
+        @pending = nil
+        @upload_index = 0
+        @color_hashes = {}
+        @mesh_hashes = {}
+        @instance_hashes = {}
+        @replace = true
+        report(notice, sticky_seconds: sticky)
+      else
+        unless decision[:safe]
+          @pending = nil
+          @upload_index = 0
+          @color_hashes = {}
+          @mesh_hashes = {}
+          @instance_hashes = {}
+          @replace = true
+          report(notice, sticky_seconds: sticky)
+        end
+      end
     end
 
     def maybe_report_height_clip(data)

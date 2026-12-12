@@ -281,11 +281,52 @@ stale = R.pending_safe_after_recovery?(
   pending: { 'session_id' => 's1', 'request_id' => 'r1', 'base_revision' => 2 },
   session_id: 's1', core_revision: 5
 )
-check(!stale[:safe] && stale[:reason] == 'base_revision_stale', 'stale base clears')
+check(!stale[:safe] && stale[:action] == :clear_and_reexport && stale[:reason] == 'base_revision_stale',
+      'stale base re-exports')
 sess = R.pending_safe_after_recovery?(
   pending: { 'session_id' => 'other', 'request_id' => 'r1', 'base_revision' => 3 },
   session_id: 's1', core_revision: 3
 )
 check(!sess[:safe] && sess[:reason] == 'session_mismatch', 'session mismatch clears')
+
+# E30-D2-03: Pending + staging combination matrix.
+pending_ok = { 'session_id' => 's1', 'request_id' => 'r1', 'base_revision' => 3 }
+resume = R.pending_safe_after_recovery?(
+  pending: pending_ok, session_id: 's1', core_revision: 3, staging_status: 'ok'
+)
+check(resume[:safe] && resume[:action] == :resume_pending, 'staging ok resumes')
+
+lost = R.pending_safe_after_recovery?(
+  pending: pending_ok, session_id: 's1', core_revision: 3, staging_status: 'lost'
+)
+check(!lost[:safe] && lost[:action] == :restart_from_zero && lost[:reason] == 'staging_lost',
+      'staging lost → restart_from_zero')
+
+expired = R.pending_safe_after_recovery?(
+  pending: pending_ok, session_id: 's1', core_revision: 3, staging_status: 'expired'
+)
+check(!expired[:safe] && expired[:action] == :restart_from_zero, 'staging expired → from-zero')
+
+corrupt = R.pending_safe_after_recovery?(
+  pending: pending_ok, session_id: 's1', core_revision: 3, staging_status: 'corrupt'
+)
+check(!corrupt[:safe] && corrupt[:action] == :cancel_then_remint, 'staging corrupt → remint')
+
+complete = R.pending_safe_after_recovery?(
+  pending: pending_ok, session_id: 's1', core_revision: 3,
+  scene_job: { 'request_id' => 'r1', 'state' => 'complete' }
+)
+check(complete[:safe] && complete[:action] == :idempotent_complete,
+      'request complete → idempotent')
+
+staging_done = R.pending_safe_after_recovery?(
+  pending: pending_ok, session_id: 's1', core_revision: 3, staging_status: 'complete'
+)
+check(staging_done[:safe] && staging_done[:action] == :idempotent_complete,
+      'staging complete → idempotent')
+
+notice = R.storage_recovered_notice(reason: 'staging_lost')
+check(notice.include?('存储已恢复') && notice.include?('staging_lost'), 'sticky notice text')
+check(R::STORAGE_RECOVERED_STICKY_SECONDS >= 5, 'sticky seconds')
 
 puts 'ruby_scene_upload_recovery_test: ok'

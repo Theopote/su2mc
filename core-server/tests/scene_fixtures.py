@@ -281,6 +281,7 @@ def full_scene_oracle_maps(session, fixture, *, build_min_y=-64, build_max_y=319
     return {
         "desired": dict(engine.desired),
         "scene_target": dict(engine.scene_target),
+        "scene_target_units": dict(engine.scene_target_units),
         "desired_units": dict(engine.desired_units),
         "revoked": set(engine.revoked),
         "contributions": dict(engine.contributions),

@@ -198,11 +198,16 @@ class SimWorld:
         self.blocks: dict[tuple[int, int, int], str] = {}
         self.owned: dict[tuple[int, int, int], str] = {}
         self.player_protected: set[tuple[int, int, int]] = set()
+        # pos -> material that must survive SU2MC placement (player-protect contract).
+        self.player_expected: dict[tuple[int, int, int], str] = {}
 
     def player_protect(self, pos: tuple[int, int, int], block: str | None = None) -> None:
         self.player_protected.add(pos)
         if block is not None:
             self.blocks[pos] = block
+            self.player_expected[pos] = block
+        elif pos in self.blocks:
+            self.player_expected[pos] = self.blocks[pos]
 
     def execute(self, operations: list) -> list[str]:
         """Apply ops locally; return per-op ok/skipped/conflict (never fake ok)."""
@@ -257,9 +262,7 @@ class SimWorld:
                     f"SimWorld mismatch at {pos}: world={got!r} desired={block!r}"
                 )
 
-    def assert_ownership_reconciled(self, engine: Engine) -> None:
-        """Desired materials in world; Owned ↔ Acknowledged explainable (incl. orphans)."""
-        self.assert_matches_desired(engine.desired)
+    def _assert_owned_ack(self, engine: Engine) -> None:
         if set(self.owned) != set(engine.acknowledged):
             only_world = set(self.owned) - set(engine.acknowledged)
             only_core = set(engine.acknowledged) - set(self.owned)
@@ -275,14 +278,47 @@ class SimWorld:
                     f"world={block!r} core={engine.acknowledged.get(pos)!r}"
                 )
             if pos not in engine.desired:
-                # Orphan leftover must still exist in the world (non-destructive).
                 if self.blocks.get(pos) != block:
                     raise AssertionError(f"orphan owned missing world block at {pos}")
         if engine.desired.keys() & engine.revoked:
             raise AssertionError("Desired intersects Revoked")
-        for pos in self.player_protected:
-            # Protected cells must not have been force-overwritten by a forged ok.
-            pass
+
+    def _assert_player_materials_intact(self) -> None:
+        for pos, expected in self.player_expected.items():
+            got = self.blocks.get(pos)
+            if got != expected:
+                raise AssertionError(
+                    f"player-protected material destroyed at {pos}: "
+                    f"expected={expected!r} world={got!r}"
+                )
+
+    def assert_full_convergence(self, engine: Engine) -> None:
+        """No player-protect: Desired must fully match world materials + ownership."""
+        self.assert_matches_desired(engine.desired)
+        self._assert_owned_ack(engine)
+
+    def assert_protected_convergence(self, engine: Engine) -> None:
+        """With player-protect: Desired may stay blocked/conflict; protect materials intact."""
+        self._assert_player_materials_intact()
+        for pos, block in engine.desired.items():
+            if pos in self.player_protected:
+                continue
+            if pos in engine.blocked or pos in engine.conflicts:
+                continue
+            got = self.blocks.get(pos)
+            if got != block:
+                raise AssertionError(
+                    f"SimWorld protected-convergence mismatch at {pos}: "
+                    f"world={got!r} desired={block!r}"
+                )
+        self._assert_owned_ack(engine)
+
+    def assert_ownership_reconciled(self, engine: Engine) -> None:
+        """Dispatch full vs protected convergence based on player-protect state."""
+        if self.player_protected or self.player_expected:
+            self.assert_protected_convergence(engine)
+        else:
+            self.assert_full_convergence(engine)
 
 
 def issue_and_ack(
@@ -418,6 +454,10 @@ def assert_oracle(
     expected_target = {
         pos: block for pos, block in ref["scene_target"].items() if pos not in revoked
     }
+    ref_target_units = ref.get("scene_target_units") or ref["desired_units"]
+    expected_target_units = {
+        pos: unit for pos, unit in ref_target_units.items() if pos in expected_target
+    }
     expected_units = {
         pos: unit for pos, unit in ref["desired_units"].items() if pos not in revoked
     }
@@ -429,15 +469,28 @@ def assert_oracle(
         )
     if engine.desired.keys() & revoked:
         raise AssertionError("Desired intersects expected_revoked")
-    # Scene target may still hold pre-undo cells in runtime; Desired already filtered.
-    # Compare clipped Desired units; contributions stay instance-geometry (independent of revoke).
     if {p: u for p, u in engine.desired_units.items() if p in engine.desired} != expected_units:
         raise AssertionError("desired_units mismatch vs oracle (filtered)")
     if engine.contributions != ref["contributions"]:
         raise AssertionError("contributions mismatch vs oracle")
-    # When no revoke history, full scene_target must match.
-    if not revoked and engine.scene_target != expected_target:
-        raise AssertionError("scene_target mismatch vs oracle")
+    # Always compare revoke-filtered Scene Target / Units (E30-D1-03).
+    engine_target = {
+        pos: block for pos, block in engine.scene_target.items() if pos not in revoked
+    }
+    if engine_target != expected_target:
+        only_eng = set(engine_target) - set(expected_target)
+        only_ref = set(expected_target) - set(engine_target)
+        raise AssertionError(
+            f"scene_target mismatch vs oracle (filtered) "
+            f"eng_only={len(only_eng)} ref_only={len(only_ref)}"
+        )
+    engine_target_units = {
+        pos: unit
+        for pos, unit in engine.scene_target_units.items()
+        if pos in engine_target
+    }
+    if engine_target_units != expected_target_units:
+        raise AssertionError("scene_target_units mismatch vs oracle (filtered)")
 
 
 class OpCounters:
@@ -1017,7 +1070,7 @@ class E30CLongHarness(unittest.TestCase):
                 # Flush partial samples on failure
                 write_artifact(
                     f"e30c-mode-a-{tag}-FAILED",
-                    {"ship": "0.10.42", "samples": samples, "sha": git_sha_short()},
+                    {"ship": "0.10.43", "samples": samples, "sha": git_sha_short()},
                     profile=profile,
                 )
                 raise
@@ -1027,7 +1080,7 @@ class E30CLongHarness(unittest.TestCase):
             ).strip() != ""
             valid_times = [t for t in scene_times if t > 0]
             report = {
-                "ship": "0.10.42",
+                "ship": "0.10.43",
                 "mode": "A",
                 "tag": tag,
                 "sha": git_sha_short(),
@@ -1161,7 +1214,7 @@ class E30CLongHarness(unittest.TestCase):
             self.assertEqual(status.get("inflight"), 0)
             samples.append(sample_resources(engine, path, "converged", n, mem_profile=mem))
             report = {
-                "ship": "0.10.42",
+                "ship": "0.10.43",
                 "mode": "B",
                 "tag": tag,
                 "ops": n,

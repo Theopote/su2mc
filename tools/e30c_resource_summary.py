@@ -124,11 +124,11 @@ def main() -> None:
         summarize_report("500-B", load("e30c-mode-b-500-latest.json")),
     ]
     out = {
-        "ship": "0.10.42",
+        "ship": "0.10.43",
         "source": "existing .su2mc/*-latest.json (no re-run)",
         "rows": rows,
     }
-    path = ARTIFACT / "e30c-resource-summary-0.10.42.json"
+    path = ARTIFACT / "e30c-resource-summary-0.10.43.json"
     path.write_text(json.dumps(out, indent=2), encoding="utf-8")
     print(json.dumps({"wrote": str(path), "rows": len(rows)}, indent=2))
     # Brief console table for 500-A

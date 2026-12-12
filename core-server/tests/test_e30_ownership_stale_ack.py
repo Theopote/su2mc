@@ -180,6 +180,90 @@ class StaleAckOrphanOwnershipTests(unittest.TestCase):
         for p, block in before.items():
             self.assertEqual(self.engine.acknowledged.get(p), block)
 
+    def test_late_red_ack_updates_orphan_after_white(self):
+        """E30-D1-01: white ACK → red deferred → delete → late red must win orphan."""
+        # 1) White SET → ACK
+        self._scene("init", {"a": self.instances["a"]}, meshes=self.meshes, replace=True)
+        batch_white = self.engine.batch(self.session)
+        ops_white = list(batch_white["operations"])
+        results_white = self.world.execute(ops_white)
+        self.assertTrue(all(r == "ok" for r in results_white))
+        self.engine.ack({
+            "session_id": self.session,
+            "batch_id": batch_white["batch_id"],
+            "results": results_white,
+        })
+        white_pos = {
+            tuple(op["pos"]) for op in ops_white if op.get("op") == "set"
+        }
+        for p in white_pos:
+            self.assertEqual(self.engine.acknowledged.get(p), "minecraft:white_concrete")
+            self.assertEqual(self.engine.acknowledged_seq.get(p), batch_white["sequence"])
+
+        # 2) Recolor red → batch → SimWorld builds red → defer ACK
+        mesh = copy.deepcopy(self.meshes["cube"])
+        mesh["colors"] = [[200, 40, 40]] * len(mesh["triangles"])
+        self.meshes = {"cube": mesh}
+        self._scene("recolor-red", {"a": self.instances["a"]}, meshes={"cube": mesh})
+        batch_red = self.engine.batch(self.session)
+        self.assertEqual(batch_red.get("type"), "batch")
+        ops_red = list(batch_red["operations"])
+        set_red = [op for op in ops_red if op.get("op") == "set"]
+        self.assertTrue(set_red, "recolor should emit SET ops")
+        red_blocks = {op["block"] for op in set_red}
+        self.assertTrue(any("red" in b for b in red_blocks), red_blocks)
+        results_red = self.world.execute(ops_red)
+        self.assertTrue(all(r == "ok" for r in results_red))
+        self.assertGreater(batch_red["sequence"], batch_white["sequence"])
+
+        # 3) Delete instance → Desired empty at those cells; white still acknowledged
+        self._scene("delete-a", {}, meshes={}, deleted=["a"])
+        for p in white_pos:
+            self.assertNotIn(p, self.engine.desired)
+            self.assertEqual(self.engine.acknowledged.get(p), "minecraft:white_concrete")
+
+        # 4) Late red ACK → orphan material must become red (MC Owned)
+        self.engine.ack({
+            "session_id": self.session,
+            "batch_id": batch_red["batch_id"],
+            "results": results_red,
+        })
+        for op in set_red:
+            p = tuple(op["pos"])
+            if p not in self.engine.desired and p not in self.engine.revoked:
+                self.assertEqual(
+                    self.engine.acknowledged.get(p),
+                    op["block"],
+                    f"orphan {p} should adopt late red material",
+                )
+                self.assertEqual(self.engine.acknowledged_seq.get(p), batch_red["sequence"])
+                self.assertEqual(self.world.owned.get(p), op["block"])
+
+        # 5) Reverse: older white late ACK must not clobber newer red
+        # Re-inject white as a synthetic retired batch with lower sequence.
+        older_id = "retired-older-white"
+        sample = next(iter(set_red))
+        sample_pos = tuple(sample["pos"])
+        self.engine.retired[older_id] = {
+            "batch_id": older_id,
+            "sequence": batch_white["sequence"],
+            "operations": [{
+                "op": "set",
+                "pos": list(sample_pos),
+                "block": "minecraft:white_concrete",
+            }],
+        }
+        before_block = self.engine.acknowledged[sample_pos]
+        before_seq = self.engine.acknowledged_seq[sample_pos]
+        self.engine.ack({
+            "session_id": self.session,
+            "batch_id": older_id,
+            "results": ["ok"],
+        })
+        self.assertEqual(self.engine.acknowledged.get(sample_pos), before_block)
+        self.assertEqual(self.engine.acknowledged_seq.get(sample_pos), before_seq)
+        self.assertNotEqual(before_block, "minecraft:white_concrete")
+
     def test_orphan_survives_restart_and_bind(self):
         self._scene("init", self.instances, meshes=self.meshes, replace=True)
         batch_a = self.engine.batch(self.session)
@@ -288,6 +372,235 @@ class E30DPrepTests(unittest.TestCase):
             self.assertEqual(dict(restored.acknowledged), dict(world.owned))
         finally:
             tmp.cleanup()
+
+
+class OwnershipConflictMatrixTests(unittest.TestCase):
+    """E30-D1-02: small always-on ownership conflict matrix."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
+        self.path = Path(self.tmp.name) / "core-state.json"
+        self.session = "own"
+        self.engine = _bind(self.path, self.session)
+        self.world = SimWorld()
+        self.meshes = {"cube": unit_cube_mesh()}
+        self.instance = translated(0, 0, 0, "cube")
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def _scene(self, request_id, instances, meshes=None, deleted=None, replace=False, **extra):
+        body = scene_payload(
+            self.session,
+            request_id,
+            self.engine.revision,
+            {
+                "meshes": meshes if meshes is not None else ({} if not replace else self.meshes),
+                "instances": instances,
+            },
+            replace=replace,
+            **COLOR,
+        )
+        if meshes == {}:
+            body["meshes"] = {}
+        if deleted is not None:
+            body["deleted"] = deleted
+        if replace:
+            body["meshes"] = self.meshes if meshes is None else meshes
+        body.update(extra)
+        self.engine.scene(body)
+
+    def _ack_all(self, batch):
+        ops = list(batch["operations"])
+        results = self.world.execute(ops)
+        self.engine.ack({
+            "session_id": self.session,
+            "batch_id": batch["batch_id"],
+            "results": results,
+        })
+        return ops, results
+
+    def test_stale_release_clears_orphan(self):
+        self._scene("init", {"a": self.instance}, meshes=self.meshes, replace=True)
+        batch = self.engine.batch(self.session)
+        self._ack_all(batch)
+        pos = next(iter(self.engine.acknowledged))
+        seq = self.engine.acknowledged_seq[pos]
+        # Delete → orphan remains owned.
+        self._scene("delete", {}, meshes={}, deleted=["a"])
+        self.assertNotIn(pos, self.engine.desired)
+        self.assertIn(pos, self.engine.acknowledged)
+        # Late RELEASE with higher seq clears ownership.
+        release_id = "stale-release"
+        self.engine.retired[release_id] = {
+            "batch_id": release_id,
+            "sequence": seq + 1,
+            "operations": [{"op": "release", "pos": list(pos)}],
+        }
+        self.engine.ack({
+            "session_id": self.session,
+            "batch_id": release_id,
+            "results": ["ok"],
+        })
+        self.assertNotIn(pos, self.engine.acknowledged)
+        self.assertNotIn(pos, self.engine.acknowledged_seq)
+
+    def test_multi_material_seq_monotonic(self):
+        self._scene("init", {"a": self.instance}, meshes=self.meshes, replace=True)
+        batch_w = self.engine.batch(self.session)
+        self._ack_all(batch_w)
+        pos = next(p for p, b in self.engine.acknowledged.items() if b == "minecraft:white_concrete")
+        mesh = copy.deepcopy(self.meshes["cube"])
+        mesh["colors"] = [[200, 40, 40]] * len(mesh["triangles"])
+        self.meshes = {"cube": mesh}
+        self._scene("red", {"a": self.instance}, meshes={"cube": mesh})
+        batch_r = self.engine.batch(self.session)
+        self._ack_all(batch_r)
+        self.assertIn("red", self.engine.acknowledged[pos])
+        self.assertGreater(self.engine.acknowledged_seq[pos], batch_w["sequence"])
+        red_block = self.engine.acknowledged[pos]
+        red_seq = self.engine.acknowledged_seq[pos]
+        mesh2 = copy.deepcopy(mesh)
+        # Near-black → black_concrete (distinct from white/red).
+        mesh2["colors"] = [[20, 20, 20]] * len(mesh2["triangles"])
+        self.meshes = {"cube": mesh2}
+        self._scene("dark", {"a": self.instance}, meshes={"cube": mesh2})
+        batch_b = self.engine.batch(self.session)
+        self._ack_all(batch_b)
+        self.assertNotEqual(self.engine.acknowledged[pos], red_block)
+        self.assertNotEqual(self.engine.acknowledged[pos], "minecraft:white_concrete")
+        self.assertEqual(self.engine.acknowledged_seq[pos], batch_b["sequence"])
+        self.assertGreater(self.engine.acknowledged_seq[pos], red_seq)
+
+    def test_undo_then_late_ack_ignored(self):
+        self._scene("init", {"a": self.instance}, meshes=self.meshes, replace=True)
+        batch = self.engine.batch(self.session)
+        ops = list(batch["operations"])
+        results = self.world.execute(ops)
+        self.engine.ack({
+            "session_id": self.session,
+            "batch_id": batch["batch_id"],
+            "results": results,
+        })
+        pos = next(iter(self.engine.acknowledged))
+        block = self.engine.acknowledged[pos]
+        self.engine.undo({
+            "session_id": self.session,
+            "positions": [list(pos)],
+            "undo_id": "matrix-undo",
+        })
+        self.assertIn(pos, self.engine.revoked)
+        self.assertNotIn(pos, self.engine.acknowledged)
+        self.assertNotIn(pos, self.engine.acknowledged_seq)
+        late_id = "late-after-undo"
+        self.engine.retired[late_id] = {
+            "batch_id": late_id,
+            "sequence": batch["sequence"] + 5,
+            "operations": [{"op": "set", "pos": list(pos), "block": block}],
+        }
+        self.engine.ack({
+            "session_id": self.session,
+            "batch_id": late_id,
+            "results": ["ok"],
+        })
+        self.assertNotIn(pos, self.engine.acknowledged)
+        self.assertIn(pos, self.engine.revoked)
+
+    def test_clear_revoked_allows_rebuild(self):
+        self._scene("init", {"a": self.instance}, meshes=self.meshes, replace=True)
+        batch = self.engine.batch(self.session)
+        self._ack_all(batch)
+        pos = next(iter(self.engine.acknowledged))
+        self.engine.undo({
+            "session_id": self.session,
+            "positions": [list(pos)],
+            "undo_id": "matrix-clear-undo",
+        })
+        self.assertIn(pos, self.engine.revoked)
+        # clear_revoked regenerates Desired including the cell.
+        body = scene_payload(
+            self.session,
+            "rebuild",
+            self.engine.revision,
+            {"meshes": self.meshes, "instances": {"a": self.instance}},
+            replace=True,
+            **COLOR,
+        )
+        body["clear_revoked"] = True
+        self.engine.scene(body)
+        self.assertNotIn(pos, self.engine.revoked)
+        self.assertIn(pos, self.engine.desired)
+        batch2 = self.engine.batch(self.session)
+        self.assertEqual(batch2.get("type"), "batch")
+        self._ack_all(batch2)
+        self.assertIn(pos, self.engine.acknowledged)
+
+    def test_player_skipped_does_not_claim_ownership(self):
+        self._scene("init", {"a": self.instance}, meshes=self.meshes, replace=True)
+        batch = self.engine.batch(self.session)
+        ops = list(batch["operations"])
+        first = tuple(ops[0]["pos"])
+        self.world.player_protect(first, "minecraft:dirt")
+        results = self.world.execute(ops)
+        self.assertEqual(results[0], "skipped")
+        self.engine.ack({
+            "session_id": self.session,
+            "batch_id": batch["batch_id"],
+            "results": results,
+        })
+        self.assertNotIn(first, self.engine.acknowledged)
+        self.assertNotIn(first, self.engine.acknowledged_seq)
+        self.assertIn(first, self.engine.blocked)
+
+    def test_height_clip_orphan_keeps_ack_seq(self):
+        # Build at y=80, then shrink build_max_y so desired clips; orphan ack remains.
+        self._scene("init", {"a": self.instance}, meshes=self.meshes, replace=True)
+        batch = self.engine.batch(self.session)
+        self._ack_all(batch)
+        pos = next(iter(self.engine.acknowledged))
+        seq = self.engine.acknowledged_seq[pos]
+        block = self.engine.acknowledged[pos]
+        self.engine.bind({
+            "session_id": self.session,
+            "world_id": "w",
+            "dimension": "minecraft:overworld",
+            "anchor": [0, 80, 0],
+            "build_min_y": -64,
+            "build_max_y": 40,
+            "owned": self.world.owned_payload(),
+        })
+        # Height change re-clips desired; owned bind keeps ack + raises seq floor.
+        self.assertEqual(self.engine.acknowledged.get(pos), block)
+        self.assertGreaterEqual(self.engine.acknowledged_seq.get(pos, 0), seq)
+        self.assertNotIn(pos, self.engine.desired)
+
+    def test_wal_restore_preserves_acknowledged_seq(self):
+        self._scene("init", {"a": self.instance}, meshes=self.meshes, replace=True)
+        batch = self.engine.batch(self.session)
+        self._ack_all(batch)
+        expected = dict(self.engine.acknowledged_seq)
+        self.assertTrue(expected)
+        restored = Engine(state_path=self.path)
+        self.assertEqual(restored.acknowledged_seq, expected)
+        # Older late SET must still lose after restore.
+        pos = next(iter(expected))
+        older_id = "wal-older"
+        restored.retired[older_id] = {
+            "batch_id": older_id,
+            "sequence": expected[pos] - 1 if expected[pos] > 0 else 0,
+            "operations": [{
+                "op": "set",
+                "pos": list(pos),
+                "block": "minecraft:orange_concrete",
+            }],
+        }
+        before = restored.acknowledged[pos]
+        restored.ack({
+            "session_id": self.session,
+            "batch_id": older_id,
+            "results": ["ok"],
+        })
+        self.assertEqual(restored.acknowledged.get(pos), before)
 
 
 if __name__ == "__main__":
