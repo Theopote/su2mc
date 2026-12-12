@@ -1,3 +1,12 @@
+## 最新状态（2026-12-12 · Phase 2.3e E30-C Final Ownership Reconciliation · 0.10.42）
+
+- E30-C-R07：迟到 SET orphan 写入 `acknowledged`（不覆盖较新、不复活 Revoked）。
+- E30-C-R08/R09：SimWorld execute→ACK；Owned 对账；`expected_revoked` 完整 oracle。
+- E30-C-R10：已有 mid/100/500 JSON 资源摘要（RSS/Heap unavailable）；Run ID artifact 名。
+- SketchUp：故障恢复后 Pending 安全校验，否则重新导出。
+- **E30-C 正式结束**；E30-D 跨端生命周期下一阶段；E28 **NOT RUN**。
+- 报告：`docs/phase23e-e30c-0.10.42-acceptance.md`。
+
 ## 最新状态（2026-12-12 · Phase 2.3e E30-C Validation Hardening · 0.10.41）
 
 - E30-C-R01/R02：删除吞 ACK；SimWorld；多 batch 立即/延迟/乱序 ACK 协议矩阵。

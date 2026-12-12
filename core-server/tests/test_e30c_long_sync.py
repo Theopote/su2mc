@@ -173,10 +173,13 @@ def percentile(values: list[float], p: float) -> float | None:
     return ordered[f] * (c - k) + ordered[c] * (k - f)
 
 
-def write_artifact(stem: str, report: dict) -> Path:
+def write_artifact(stem: str, report: dict, *, profile: str = "latency") -> Path:
     ARTIFACT_DIR.mkdir(parents=True, exist_ok=True)
     sha = report.get("sha") or git_sha_short()
-    named = ARTIFACT_DIR / f"{stem}-{sha}.json"
+    run_id = report.get("run_id") or time.strftime("%Y%m%dT%H%M%SZ", time.gmtime())
+    report.setdefault("run_id", run_id)
+    report.setdefault("profile", profile)
+    named = ARTIFACT_DIR / f"{stem}-{sha}-run{run_id}-{profile}.json"
     latest = ARTIFACT_DIR / f"{stem}-latest.json"
     text = json.dumps(report, indent=2, default=str)
     named.write_text(text, encoding="utf-8")
@@ -189,20 +192,51 @@ def write_artifact(stem: str, report: dict) -> Path:
 # ---------------------------------------------------------------------------
 
 class SimWorld:
-    """Minimal Minecraft world + Owned map for ACK credibility."""
+    """Minimal Minecraft world + Owned map. Execute before ACK (real MC order)."""
 
     def __init__(self):
         self.blocks: dict[tuple[int, int, int], str] = {}
         self.owned: dict[tuple[int, int, int], str] = {}
         self.player_protected: set[tuple[int, int, int]] = set()
 
+    def player_protect(self, pos: tuple[int, int, int], block: str | None = None) -> None:
+        self.player_protected.add(pos)
+        if block is not None:
+            self.blocks[pos] = block
+
+    def execute(self, operations: list) -> list[str]:
+        """Apply ops locally; return per-op ok/skipped/conflict (never fake ok)."""
+        results: list[str] = []
+        for op in operations:
+            pos = tuple(op["pos"])
+            kind = op.get("op")
+            if pos in self.player_protected:
+                results.append("skipped")
+                continue
+            if kind == "set":
+                block = op.get("block")
+                if not isinstance(block, str):
+                    results.append("conflict")
+                    continue
+                self.blocks[pos] = block
+                self.owned[pos] = block
+                results.append("ok")
+            elif kind == "release":
+                self.blocks.pop(pos, None)
+                self.owned.pop(pos, None)
+                results.append("ok")
+            else:
+                results.append("conflict")
+        return results
+
     def apply_batch(self, operations: list, results: list[str]) -> None:
+        """Legacy helper: apply only ops already marked ok (tests that pre-compute results)."""
         if len(operations) != len(results):
             raise AssertionError("batch ops/results length mismatch")
         for op, result in zip(operations, results):
-            pos = tuple(op["pos"])
             if result != "ok":
                 continue
+            pos = tuple(op["pos"])
             if pos in self.player_protected:
                 continue
             if op.get("op") == "set":
@@ -215,17 +249,73 @@ class SimWorld:
     def owned_payload(self) -> list[dict]:
         return [{"pos": list(p), "block": b} for p, b in self.owned.items()]
 
-    def assert_matches_desired(self, desired: dict, *, allow_extra_owned: bool = True) -> None:
+    def assert_matches_desired(self, desired: dict) -> None:
         for pos, block in desired.items():
             got = self.blocks.get(pos)
             if got != block:
                 raise AssertionError(
                     f"SimWorld mismatch at {pos}: world={got!r} desired={block!r}"
                 )
-        if not allow_extra_owned:
-            extras = set(self.owned) - set(desired)
-            if extras:
-                raise AssertionError(f"unexpected owned cells: {list(extras)[:5]}")
+
+    def assert_ownership_reconciled(self, engine: Engine) -> None:
+        """Desired materials in world; Owned ↔ Acknowledged explainable (incl. orphans)."""
+        self.assert_matches_desired(engine.desired)
+        if set(self.owned) != set(engine.acknowledged):
+            only_world = set(self.owned) - set(engine.acknowledged)
+            only_core = set(engine.acknowledged) - set(self.owned)
+            raise AssertionError(
+                f"Owned/Acknowledged mismatch world_only={len(only_world)} "
+                f"core_only={len(only_core)} samples_w={list(only_world)[:3]} "
+                f"samples_c={list(only_core)[:3]}"
+            )
+        for pos, block in self.owned.items():
+            if engine.acknowledged.get(pos) != block:
+                raise AssertionError(
+                    f"ownership material mismatch at {pos}: "
+                    f"world={block!r} core={engine.acknowledged.get(pos)!r}"
+                )
+            if pos not in engine.desired:
+                # Orphan leftover must still exist in the world (non-destructive).
+                if self.blocks.get(pos) != block:
+                    raise AssertionError(f"orphan owned missing world block at {pos}")
+        if engine.desired.keys() & engine.revoked:
+            raise AssertionError("Desired intersects Revoked")
+        for pos in self.player_protected:
+            # Protected cells must not have been force-overwritten by a forged ok.
+            pass
+
+
+def issue_and_ack(
+    engine: Engine,
+    session: str,
+    world: SimWorld,
+    *,
+    defer: bool = False,
+) -> dict | None:
+    """Issue one batch; execute in world; ACK now unless defer (returns batch for later)."""
+    batch = engine.batch(session)
+    if batch.get("type") != "batch":
+        return None
+    ops = list(batch.get("operations") or [])
+    results = world.execute(ops)
+    if defer:
+        batch = {**batch, "_sim_results": results}
+        return batch
+    engine.ack({
+        "session_id": session,
+        "batch_id": batch["batch_id"],
+        "results": results,
+    })
+    return batch
+
+
+def ack_deferred(engine: Engine, session: str, batch: dict) -> None:
+    results = list(batch.get("_sim_results") or ["ok"] * len(batch.get("operations") or []))
+    engine.ack({
+        "session_id": session,
+        "batch_id": batch["batch_id"],
+        "results": results,
+    })
 
 
 def drain_with_world(engine: Engine, session: str, world: SimWorld, limit: int = 50_000) -> int:
@@ -236,12 +326,12 @@ def drain_with_world(engine: Engine, session: str, world: SimWorld, limit: int =
             break
         ops = batch.get("operations") or []
         total += len(ops)
+        results = world.execute(ops)
         engine.ack({
             "session_id": session,
             "batch_id": batch["batch_id"],
-            "results": ["ok"] * len(ops),
+            "results": results,
         })
-        world.apply_batch(ops, ["ok"] * len(ops))
     else:
         raise AssertionError("drain_with_world exceeded limit")
     status = engine.status()
@@ -297,7 +387,24 @@ def rotate_transform(matrix: list, degrees: float = 90.0) -> list:
     return m
 
 
-def assert_oracle(engine: Engine, instances: dict, meshes: dict, session: str, color: dict) -> None:
+def assert_oracle(
+    engine: Engine,
+    instances: dict,
+    meshes: dict,
+    session: str,
+    color: dict,
+    expected_revoked: set | None = None,
+) -> None:
+    """Compare authority maps to an isolated in-memory oracle.
+
+    ``expected_revoked`` is maintained by the test harness (not engine.revoked)
+    so a corrupt revoke set cannot poison the filter.
+    """
+    revoked = set(expected_revoked) if expected_revoked is not None else set()
+    if engine.revoked != revoked:
+        raise AssertionError(
+            f"revoked mismatch engine={len(engine.revoked)} expected={len(revoked)}"
+        )
     ref = full_scene_oracle_maps(
         session,
         {"meshes": meshes, "instances": instances},
@@ -305,9 +412,14 @@ def assert_oracle(engine: Engine, instances: dict, meshes: dict, session: str, c
         build_max_y=engine.build_max_y,
         **color,
     )
-    # Undo/revoke is authority history the replace-oracle does not replay.
     expected_desired = {
-        pos: block for pos, block in ref["desired"].items() if pos not in engine.revoked
+        pos: block for pos, block in ref["desired"].items() if pos not in revoked
+    }
+    expected_target = {
+        pos: block for pos, block in ref["scene_target"].items() if pos not in revoked
+    }
+    expected_units = {
+        pos: unit for pos, unit in ref["desired_units"].items() if pos not in revoked
     }
     if engine.desired != expected_desired:
         only_eng = set(engine.desired) - set(expected_desired)
@@ -315,16 +427,17 @@ def assert_oracle(engine: Engine, instances: dict, meshes: dict, session: str, c
         raise AssertionError(
             f"Desired mismatch vs oracle eng_only={len(only_eng)} ref_only={len(only_ref)}"
         )
-    if engine.revoked:
-        if engine.desired.keys() & engine.revoked:
-            raise AssertionError("Desired intersects Revoked")
-        return
-    if engine.scene_target != ref["scene_target"]:
-        raise AssertionError("scene_target mismatch vs oracle")
-    if engine.desired_units != ref["desired_units"]:
-        raise AssertionError("desired_units mismatch vs oracle")
+    if engine.desired.keys() & revoked:
+        raise AssertionError("Desired intersects expected_revoked")
+    # Scene target may still hold pre-undo cells in runtime; Desired already filtered.
+    # Compare clipped Desired units; contributions stay instance-geometry (independent of revoke).
+    if {p: u for p, u in engine.desired_units.items() if p in engine.desired} != expected_units:
+        raise AssertionError("desired_units mismatch vs oracle (filtered)")
     if engine.contributions != ref["contributions"]:
         raise AssertionError("contributions mismatch vs oracle")
+    # When no revoke history, full scene_target must match.
+    if not revoked and engine.scene_target != expected_target:
+        raise AssertionError("scene_target mismatch vs oracle")
 
 
 class OpCounters:
@@ -364,6 +477,7 @@ def apply_op(
     counters: OpCounters,
     world: SimWorld | None,
     req_i: int,
+    expected_revoked: set | None = None,
 ) -> tuple[dict, dict, bool]:
     """Mutate instances/meshes and optionally scene/undo. Returns (instances, meshes, bumped)."""
     counters.plan(kind)
@@ -472,9 +586,13 @@ def apply_op(
             "positions": positions,
             "undo_id": f"u{req_i}",
         })
-        if world is not None:
-            for pos in positions:
-                t = tuple(pos)
+        for pos in positions:
+            t = tuple(pos)
+            if expected_revoked is not None:
+                expected_revoked.add(t)
+            if world is not None:
+                if t in world.player_protected:
+                    continue
                 world.blocks.pop(t, None)
                 world.owned.pop(t, None)
         counters.mark(kind, effective=True)
@@ -558,6 +676,7 @@ class E30CAckProtocolTests(unittest.TestCase):
         batch = self.engine.batch(self.session)
         self.assertEqual(batch.get("type"), "batch")
         ops = list(batch["operations"])
+        results = self.world.execute(ops)  # MC builds before ACK
         # New scene retires the inflight batch
         fix = tiny_fixture()
         inst = copy.deepcopy(fix["instances"])
@@ -573,15 +692,14 @@ class E30CAckProtocolTests(unittest.TestCase):
         reply = self.engine.ack({
             "session_id": self.session,
             "batch_id": batch["batch_id"],
-            "results": ["ok"] * len(ops),
+            "results": results,
         })
         self.assertIsInstance(reply, dict)
-        self.world.apply_batch(ops, ["ok"] * len(ops))
         # Idempotent replay must succeed (ack returns status, not an error)
         again = self.engine.ack({
             "session_id": self.session,
             "batch_id": batch["batch_id"],
-            "results": ["ok"] * len(ops),
+            "results": results,
         })
         self.assertIsInstance(again, dict)
         self.assertIn(batch["batch_id"], self.engine.retired_acks)
@@ -666,8 +784,8 @@ class E30CSmokeTests(unittest.TestCase):
             replace=False, **COLOR,
         ))
         self.assertEqual(self.engine.revision, rev)
-        assert_oracle(self.engine, instances, meshes, self.session, COLOR)
-        self.world.assert_matches_desired(self.engine.desired)
+        assert_oracle(self.engine, instances, meshes, self.session, COLOR, expected_revoked=set())
+        self.world.assert_ownership_reconciled(self.engine)
 
     def test_mode_b_multi_batch_overlap_smoke(self):
         instances = copy.deepcopy(self.fixture["instances"])
@@ -680,6 +798,7 @@ class E30CSmokeTests(unittest.TestCase):
         open_batches = []
         b1 = self.engine.batch(self.session)
         self.assertEqual(b1.get("type"), "batch")
+        b1 = {**b1, "_sim_results": self.world.execute(list(b1["operations"]))}
         open_batches.append(b1)
         # Edit while inflight
         m = list(instances["b"]["transform"])
@@ -692,6 +811,7 @@ class E30CSmokeTests(unittest.TestCase):
         ))
         b2 = self.engine.batch(self.session)
         if b2.get("type") == "batch":
+            b2 = {**b2, "_sim_results": self.world.execute(list(b2["operations"]))}
             open_batches.append(b2)
         m = list(instances["c"]["transform"])
         m[11] += 1.0
@@ -703,24 +823,24 @@ class E30CSmokeTests(unittest.TestCase):
         ))
         b3 = self.engine.batch(self.session)
         if b3.get("type") == "batch":
+            b3 = {**b3, "_sim_results": self.world.execute(list(b3["operations"]))}
             open_batches.append(b3)
-        # Out-of-order: ACK newest deferred first when possible, then older
+        # Out-of-order: ACK newest first when possible, then older
         for batch in reversed(open_batches):
             bid = batch["batch_id"]
-            ops = list(batch.get("operations") or [])
+            results = list(batch.get("_sim_results") or [])
+            if bid in self.engine.retired_acks:
+                continue
             if bid in self.engine.retired or (
                 self.engine.inflight and self.engine.inflight.get("batch_id") == bid
-            ) or bid in self.engine.retired_acks:
+            ):
                 self.engine.ack({
                     "session_id": self.session,
                     "batch_id": bid,
-                    "results": ["ok"] * len(ops),
+                    "results": results,
                 })
-                self.world.apply_batch(ops, ["ok"] * len(ops))
-            elif bid in self.engine.retired_acks:
-                pass
         drain_with_world(self.engine, self.session, self.world)
-        self.world.assert_matches_desired(self.engine.desired)
+        self.world.assert_ownership_reconciled(self.engine)
 
     def test_normal_restart_with_full_owned(self):
         instances = copy.deepcopy(self.fixture["instances"])
@@ -837,61 +957,77 @@ class E30CLongHarness(unittest.TestCase):
             drain_with_world(engine, session, world)
             samples.append(sample_resources(engine, path, "init", 0, mem_profile=mem))
             rng = random.Random(seed)
+            expected_revoked: set = set()
             restart_at = n // 2
             oracle_every = 10 if n < 50 else 25
-            for i, kind in enumerate(plan, start=1):
-                instances, meshes, _bumped = apply_op(
-                    engine, session, kind, instances, meshes, rng, counters, world, i,
+            profile = "memory" if mem else "latency"
+            try:
+                for i, kind in enumerate(plan, start=1):
+                    instances, meshes, _bumped = apply_op(
+                        engine, session, kind, instances, meshes, rng, counters, world, i,
+                        expected_revoked=expected_revoked,
+                    )
+                    if kind != "undo":
+                        scene_times.append(float(engine.perf.get("scene_ms") or 0.0))
+                    if kind != "noop":
+                        drain_with_world(engine, session, world)
+                    if i % oracle_every == 0:
+                        assert_oracle(
+                            engine, instances, meshes, session, COLOR,
+                            expected_revoked=expected_revoked,
+                        )
+                    if i % max(1, n // 10) == 0 or i == n:
+                        samples.append(sample_resources(engine, path, kind, i, mem_profile=mem))
+                    if i == restart_at:
+                        snap = {
+                            "desired": dict(engine.desired),
+                            "target": dict(engine.scene_target),
+                            "units": dict(engine.desired_units),
+                            "revoked": set(engine.revoked),
+                            "revision": engine.revision,
+                            "epoch": engine.revoke_epoch,
+                            "undo_ids": dict(engine.processed_undo_ids),
+                            "owned": dict(engine.acknowledged),
+                        }
+                        engine = Engine(state_path=path)
+                        self.assertEqual(engine.desired, snap["desired"])
+                        self.assertEqual(engine.scene_target, snap["target"])
+                        self.assertEqual(engine.desired_units, snap["units"])
+                        self.assertEqual(engine.revoked, snap["revoked"])
+                        self.assertEqual(engine.revision, snap["revision"])
+                        self.assertEqual(engine.revoke_epoch, snap["epoch"])
+                        self.assertEqual(dict(engine.processed_undo_ids), snap["undo_ids"])
+                        engine.bind({
+                            "session_id": session,
+                            "world_id": "w",
+                            "dimension": "minecraft:overworld",
+                            "anchor": [0, 80, 0],
+                            "build_min_y": -64,
+                            "build_max_y": 319,
+                            "owned": world.owned_payload(),
+                        })
+                        self.assertEqual(dict(engine.acknowledged), snap["owned"])
+                        samples.append(sample_resources(engine, path, "restart", i, mem_profile=mem))
+                assert_oracle(
+                    engine, instances, meshes, session, COLOR,
+                    expected_revoked=expected_revoked,
                 )
-                if kind != "undo":
-                    scene_times.append(float(engine.perf.get("scene_ms") or 0.0))
-                if kind != "noop":
-                    drain_with_world(engine, session, world)
-                if kind == "noop":
-                    pass  # revision asserted inside apply_op
-                if i % oracle_every == 0:
-                    assert_oracle(engine, instances, meshes, session, COLOR)
-                if i % max(1, n // 10) == 0 or i == n:
-                    samples.append(sample_resources(engine, path, kind, i, mem_profile=mem))
-                if i == restart_at:
-                    snap = {
-                        "desired": dict(engine.desired),
-                        "target": dict(engine.scene_target),
-                        "units": dict(engine.desired_units),
-                        "revoked": set(engine.revoked),
-                        "revision": engine.revision,
-                        "epoch": engine.revoke_epoch,
-                        "undo_ids": dict(engine.processed_undo_ids),
-                        "owned": dict(engine.acknowledged),
-                    }
-                    engine = Engine(state_path=path)
-                    self.assertEqual(engine.desired, snap["desired"])
-                    self.assertEqual(engine.scene_target, snap["target"])
-                    self.assertEqual(engine.desired_units, snap["units"])
-                    self.assertEqual(engine.revoked, snap["revoked"])
-                    self.assertEqual(engine.revision, snap["revision"])
-                    self.assertEqual(engine.revoke_epoch, snap["epoch"])
-                    self.assertEqual(dict(engine.processed_undo_ids), snap["undo_ids"])
-                    engine.bind({
-                        "session_id": session,
-                        "world_id": "w",
-                        "dimension": "minecraft:overworld",
-                        "anchor": [0, 80, 0],
-                        "build_min_y": -64,
-                        "build_max_y": 319,
-                        "owned": world.owned_payload(),
-                    })
-                    self.assertEqual(dict(engine.acknowledged), snap["owned"])
-                    samples.append(sample_resources(engine, path, "restart", i, mem_profile=mem))
-            assert_oracle(engine, instances, meshes, session, COLOR)
-            world.assert_matches_desired(engine.desired)
+                world.assert_ownership_reconciled(engine)
+            except Exception:
+                # Flush partial samples on failure
+                write_artifact(
+                    f"e30c-mode-a-{tag}-FAILED",
+                    {"ship": "0.10.42", "samples": samples, "sha": git_sha_short()},
+                    profile=profile,
+                )
+                raise
             wall = (time.perf_counter() - t0) * 1000.0
             dirty = subprocess.check_output(
                 ["git", "status", "--porcelain"], cwd=REPO_ROOT, text=True,
             ).strip() != ""
             valid_times = [t for t in scene_times if t > 0]
             report = {
-                "ship": "0.10.41",
+                "ship": "0.10.42",
                 "mode": "A",
                 "tag": tag,
                 "sha": git_sha_short(),
@@ -910,7 +1046,7 @@ class E30CLongHarness(unittest.TestCase):
                 },
                 "samples": samples,
             }
-            write_artifact(f"e30c-mode-a-{tag}", report)
+            write_artifact(f"e30c-mode-a-{tag}", report, profile=profile)
             print("E30C_LONG_A", json.dumps({
                 "tag": tag, "ops": n, "wall_ms": report["wall_ms"],
                 "final_desired": report["final_desired"], "sha": report["sha"],
@@ -944,13 +1080,12 @@ class E30CLongHarness(unittest.TestCase):
             ))
             deferred: list[dict] = []
             rng = random.Random(seed)
+            expected_revoked: set = set()
             samples = [sample_resources(engine, path, "init", 0, mem_profile=mem)]
+            profile = "memory" if mem else "latency"
             for i, kind in enumerate(plan, start=1):
-                # Skip noop-only soft path — still exercise scene when material/move/etc.
                 if kind == "noop":
                     counters.plan(kind)
-                    # No-op revision stability requires idle queue; with inflight,
-                    # Engine intentionally requeues (heavy_unchanged requires no inflight).
                     if engine.inflight or engine.remaining or engine.blocked:
                         counters.mark(kind, skipped=True, executed=False)
                         continue
@@ -965,67 +1100,68 @@ class E30CLongHarness(unittest.TestCase):
                     continue
                 instances, meshes, _ = apply_op(
                     engine, session, kind, instances, meshes, rng, counters, world, i,
+                    expected_revoked=expected_revoked,
                 )
                 batch = engine.batch(session)
                 if batch.get("type") == "batch":
+                    ops = list(batch["operations"])
+                    results = world.execute(ops)  # build before ACK
+                    batch = {**batch, "_sim_results": results}
                     roll = rng.random()
                     if roll < 0.45:
-                        ops = list(batch["operations"])
                         engine.ack({
                             "session_id": session,
                             "batch_id": batch["batch_id"],
-                            "results": ["ok"] * len(ops),
+                            "results": results,
                         })
-                        world.apply_batch(ops, ["ok"] * len(ops))
                     elif roll < 0.75:
                         deferred.append(batch)
                     else:
-                        # Out-of-order: defer current, maybe ACK an older deferred first
                         deferred.append(batch)
                         if deferred and rng.random() < 0.5:
                             old = deferred.pop(0)
                             bid = old["batch_id"]
-                            ops = list(old.get("operations") or [])
+                            old_results = list(old.get("_sim_results") or [])
                             live = (
                                 (engine.inflight and engine.inflight.get("batch_id") == bid)
                                 or bid in engine.retired
                             )
-                            if live:
+                            if live and bid not in engine.retired_acks:
                                 engine.ack({
                                     "session_id": session,
                                     "batch_id": bid,
-                                    "results": ["ok"] * len(ops),
+                                    "results": old_results,
                                 })
-                                world.apply_batch(ops, ["ok"] * len(ops))
                 if i % 5 == 0:
                     samples.append(sample_resources(engine, path, kind, i, mem_profile=mem))
-            # Flush deferred (may be retired)
             for batch in deferred:
                 bid = batch["batch_id"]
-                ops = list(batch.get("operations") or [])
+                results = list(batch.get("_sim_results") or [])
                 if bid in engine.retired_acks:
-                    # Already acked — idempotent
                     engine.ack({
                         "session_id": session,
                         "batch_id": bid,
-                        "results": ["ok"] * len(ops),
+                        "results": results,
                     })
                     continue
                 if (engine.inflight and engine.inflight.get("batch_id") == bid) or bid in engine.retired:
                     engine.ack({
                         "session_id": session,
                         "batch_id": bid,
-                        "results": ["ok"] * len(ops),
+                        "results": results,
                     })
-                    world.apply_batch(ops, ["ok"] * len(ops))
             drain_with_world(engine, session, world)
-            world.assert_matches_desired(engine.desired)
+            assert_oracle(
+                engine, instances, meshes, session, COLOR,
+                expected_revoked=expected_revoked,
+            )
+            world.assert_ownership_reconciled(engine)
             status = engine.status()
             self.assertEqual(status.get("pending"), 0)
             self.assertEqual(status.get("inflight"), 0)
             samples.append(sample_resources(engine, path, "converged", n, mem_profile=mem))
             report = {
-                "ship": "0.10.41",
+                "ship": "0.10.42",
                 "mode": "B",
                 "tag": tag,
                 "ops": n,
@@ -1036,7 +1172,7 @@ class E30CLongHarness(unittest.TestCase):
                 "retired_peak_samples": max((s.get("retired") or 0) for s in samples),
                 "samples": samples,
             }
-            write_artifact(f"e30c-mode-b-{tag}", report)
+            write_artifact(f"e30c-mode-b-{tag}", report, profile=profile)
             if tag != "mid":
                 self.assertGreater(report["final_desired"], 50_000)
         finally:

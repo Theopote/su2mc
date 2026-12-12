@@ -13,7 +13,7 @@ require_relative 'scene_upload_recovery'
 module SU2MC
   METERS = 0.0254
   IDENTITY = Geom::Transformation.new
-  VERSION = '0.10.41'
+  VERSION = '0.10.42'
 
   class Changes < Sketchup::ModelObserver
     def onTransactionCommit(_model); SU2MC.changed; end
@@ -897,6 +897,22 @@ module SU2MC
         @color_matches = data['color_matches'] || []
         @palette_categories = data['palette_categories'] || []
         @candidate_count = data['candidate_count']
+        # E30-C-R: fault cleared with retained Pending — validate before resume.
+        if previous_fault && !@storage_fault && @pending
+          decision = SceneUploadRecovery.pending_safe_after_recovery?(
+            pending: @pending,
+            session_id: (data['binding'] && data['binding']['session_id']) || @session,
+            core_revision: data.key?('revision') ? data['revision'] : @revision
+          )
+          unless decision[:safe]
+            @pending = nil
+            @color_hashes = {}
+            @mesh_hashes = {}
+            @instance_hashes = {}
+            @replace = true
+            report("存储已恢复，但先前同步请求已失效（#{decision[:reason]}）；请重新导出 / 立即同步。")
+          end
+        end
         binding = data['binding']
         if binding.nil?
           bump_connection_generation!

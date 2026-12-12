@@ -231,7 +231,11 @@ class Phase23eEbCoreTests(unittest.TestCase):
             "results": ["ok"] * len(batch["operations"]),
         })
         self.assertEqual(self.engine.revision, rev_before + 1)
-        self.assertNotIn((0, 80, -1), self.engine.acknowledged)  # never applied under new desired
+        # E30-C-R07: leftover at old pos becomes orphan ownership; Desired not resurrected.
+        self.assertEqual(
+            self.engine.acknowledged.get((0, 80, -1)), "minecraft:white_concrete"
+        )
+        self.assertNotIn((0, 80, -1), self.engine.desired)
         # Current desired at x=5 still needs dispatch (not corrupted by late ACK).
         ops = self.drain()
         self.assertIn(

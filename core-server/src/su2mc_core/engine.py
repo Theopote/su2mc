@@ -1348,7 +1348,18 @@ class Engine:
             if stale:
                 if result == "ok":
                     if op.get("op") == "set":
-                        self.forced.add(p)
+                        if p in self.desired:
+                            # Still on target — force re-coordination with current Desired.
+                            self.forced.add(p)
+                        elif p in self.revoked:
+                            # Undo tombstone: do not resurrect ownership from a late SET.
+                            pass
+                        elif p not in self.acknowledged:
+                            # Leftover building (non-destructive shrink): record orphan
+                            # ownership. Never overwrite a newer ACK already present.
+                            block = op.get("block")
+                            if isinstance(block, str):
+                                self.acknowledged[p] = block
                     elif op.get("op") == "release":
                         self.acknowledged.pop(p, None)
                 continue

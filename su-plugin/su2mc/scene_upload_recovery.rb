@@ -108,6 +108,31 @@ module SU2MC
       }
     end
 
+    # After storage_fault clears: decide whether kept Pending is still safe to resume.
+    # Unsafe → remint / re-export (never blind-send a stale incremental).
+    def pending_safe_after_recovery?(pending:, session_id:, core_revision:)
+      payload = pending.is_a?(Array) ? pending[0] : pending
+      return { safe: false, action: :clear_pending, reason: 'no_pending' } if payload.nil?
+      return { safe: false, action: :clear_pending, reason: 'pending_not_hash' } unless payload.is_a?(Hash)
+      sid = payload['session_id'].to_s
+      return { safe: false, action: :clear_pending, reason: 'session_mismatch' } if sid.empty? || sid != session_id.to_s
+      base = payload['base_revision']
+      return { safe: false, action: :clear_pending, reason: 'base_revision_missing' } if base.nil?
+      begin
+        base_i = Integer(base)
+        core_i = Integer(core_revision)
+      rescue ArgumentError, TypeError
+        return { safe: false, action: :clear_pending, reason: 'revision_not_integer' }
+      end
+      # Exact base match required for incremental resume.
+      if base_i != core_i
+        return { safe: false, action: :clear_pending, reason: 'base_revision_stale' }
+      end
+      rid = payload['request_id'].to_s
+      return { safe: false, action: :clear_pending, reason: 'request_id_missing' } if rid.empty?
+      { safe: true, action: :resume_pending, reason: 'ok' }
+    end
+
     # Structured failure payload for request(..., failure:). Timeouts omit status.
     def http_failure(status: nil, code: nil, message: nil)
       code = code.to_s

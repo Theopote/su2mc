@@ -199,10 +199,18 @@ class EngineTests(unittest.TestCase):
         current=self.engine.batch("session")
         self.assertNotEqual(current["batch_id"],batch["batch_id"])
         self.engine.ack({"session_id":"session","batch_id":batch["batch_id"],"results":["ok"]})
-        self.assertEqual(self.engine.acknowledged,{})
+        # E30-C-R07: late SET for leftover cells records orphan ownership (non-destructive).
+        self.assertEqual(self.engine.acknowledged,{(0,80,-1):"minecraft:white_concrete"})
+        self.assertNotIn((0,80,-1), self.engine.desired)
         self.assertEqual(self.engine.batch("session"),current)
         self.drain()
-        self.assertEqual(self.engine.acknowledged,{(2,80,-1):"minecraft:white_concrete"})
+        self.assertEqual(
+            self.engine.acknowledged,
+            {
+                (0,80,-1):"minecraft:white_concrete",
+                (2,80,-1):"minecraft:white_concrete",
+            },
+        )
 
     def test_stale_ack_is_idempotent_and_does_not_block_current_batch(self):
         self.initial()

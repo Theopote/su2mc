@@ -271,4 +271,21 @@ rec = R.on_recovery_required
 check(rec[:action] == :storage_fault && rec[:pause_auto] && rec[:keep_pending], 'recovery decision')
 check(!rec[:remint] && !rec[:cancel], 'recovery does not remint/cancel')
 
+# E30-C pending resume after recovery.
+ok_p = R.pending_safe_after_recovery?(
+  pending: { 'session_id' => 's1', 'request_id' => 'r1', 'base_revision' => 3 },
+  session_id: 's1', core_revision: 3
+)
+check(ok_p[:safe] && ok_p[:action] == :resume_pending, 'matching pending resumes')
+stale = R.pending_safe_after_recovery?(
+  pending: { 'session_id' => 's1', 'request_id' => 'r1', 'base_revision' => 2 },
+  session_id: 's1', core_revision: 5
+)
+check(!stale[:safe] && stale[:reason] == 'base_revision_stale', 'stale base clears')
+sess = R.pending_safe_after_recovery?(
+  pending: { 'session_id' => 'other', 'request_id' => 'r1', 'base_revision' => 3 },
+  session_id: 's1', core_revision: 3
+)
+check(!sess[:safe] && sess[:reason] == 'session_mismatch', 'session mismatch clears')
+
 puts 'ruby_scene_upload_recovery_test: ok'
