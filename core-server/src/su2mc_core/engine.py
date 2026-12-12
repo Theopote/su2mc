@@ -777,7 +777,26 @@ class Engine:
             identity, bind_generation, worker_token
         ):
             if committed:
-                # Generation/token slot lost after durable Scene — still emit complete.
+                # Post-checkpoint complete is only for THIS request identity.
+                # Never overwrite a newer/different scene_job slot.
+                job = self.scene_job
+                same_identity = (
+                    job is None
+                    or (
+                        job.get("session_id") == session_id
+                        and job.get("request_id") == request_id
+                    )
+                )
+                if not same_identity:
+                    logging.warning(
+                        "Skipping post-checkpoint complete; slot held by other job "
+                        "session=%s request=%s current=%s",
+                        session_id,
+                        request_id,
+                        job,
+                    )
+                    self._clear_worker_token_if(worker_token)
+                    return "stale"
                 terminal = {
                     "session_id": session_id,
                     "request_id": request_id,
@@ -1737,6 +1756,10 @@ class Engine:
                 if fingerprint != self.last_request[1]:
                     raise Conflict("Request ID reused with different content")
                 self._durable_checkpoint(promote_bak=True)
+                # Idempotent replay still marks this worker's durable commit point.
+                self._mark_worker_scene_committed(
+                    (data["session_id"], data["request_id"]), worker_token
+                )
                 return self.status()
             if type(data["base_revision"]) is not int or data["base_revision"] != self.revision:
                 raise Conflict("Scene revision mismatch; synchronize selection again")

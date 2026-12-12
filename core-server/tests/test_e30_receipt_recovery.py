@@ -339,6 +339,53 @@ class E30ReceiptRecoveryTests(unittest.TestCase):
                 worker_token=token_new,
             )
 
+    def test_post_commit_complete_does_not_overwrite_other_request(self):
+        """Committed old worker must not persist complete over a newer request job."""
+        with self.engine.lock:
+            gen_old, token_old = self.engine._begin_computing_job("s", "old-req")
+            self.engine._mark_worker_scene_committed(("s", "old-req"), token_old)
+            # Newer request occupies the slot (same session).
+            gen_new, token_new = self.engine._begin_computing_job("s", "new-req")
+            self.assertEqual(self.engine.scene_job.get("request_id"), "new-req")
+            # Simulate rebind so old worker fails _worker_can_publish_terminal.
+            self.engine.bind_generation = int(gen_old) + 1
+            outcome = self.engine.finalize_scene_job_after_worker(
+                ("s", "old-req"),
+                gen_old,
+                {"state": "complete"},
+                worker_token=token_old,
+            )
+        self.assertEqual(outcome, "stale")
+        self.assertEqual(self.engine.scene_job.get("request_id"), "new-req")
+        self.assertEqual(self.engine.scene_job.get("state"), "computing")
+        with self.engine.lock:
+            self.engine.finalize_scene_job_after_worker(
+                ("s", "new-req"),
+                self.engine.bind_generation,
+                {"state": "failed", "error": "cleanup"},
+                worker_token=token_new,
+            )
+
+    def test_idempotent_scene_replay_marks_commit_token(self):
+        """Same request_id replay after checkpoint still records worker commit marker."""
+        body = scene_body("idem")
+        with self.engine.lock:
+            gen, token = self.engine._begin_computing_job("s", "idem")
+        self.engine.scene(body, bind_generation=gen, worker_token=token)
+        self.assertTrue(self.engine._worker_has_committed_scene(("s", "idem"), token))
+        self.engine._clear_worker_token_if(token)
+        with self.engine.lock:
+            gen2, token2 = self.engine._begin_computing_job("s", "idem")
+        # Replay same body / request id
+        self.engine.scene(body, bind_generation=gen2, worker_token=token2)
+        self.assertTrue(self.engine._worker_has_committed_scene(("s", "idem"), token2))
+        with self.engine.lock:
+            outcome = self.engine.finalize_scene_job_after_worker(
+                ("s", "idem"), gen2, {"state": "complete"}, worker_token=token2
+            )
+        self.assertEqual(outcome, "published")
+        self.assertEqual(self.engine.scene_job.get("state"), "complete")
+
 
 if __name__ == "__main__":
     unittest.main()

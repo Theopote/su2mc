@@ -259,8 +259,11 @@ def triangle_count(meshes):
     return sum(len(mesh.get("triangles", [])) for mesh in meshes.values())
 
 
-def full_scene_oracle(session, fixture, **scene_kwargs):
-    """Fresh Engine full rebuild used as correctness reference."""
+def full_scene_oracle_maps(session, fixture, *, build_min_y=-64, build_max_y=319, **scene_kwargs):
+    """Fresh in-memory Engine rebuild (no state_path / no shared WAL).
+
+    Returns Desired, SceneTarget, Units, Revoked, Contributions for E30-C checks.
+    """
     from su2mc_core.engine import Engine
 
     engine = Engine()
@@ -269,8 +272,21 @@ def full_scene_oracle(session, fixture, **scene_kwargs):
         "world_id": "w",
         "dimension": "minecraft:overworld",
         "anchor": [0, 80, 0],
+        "build_min_y": build_min_y,
+        "build_max_y": build_max_y,
         "owned": [],
     })
     payload = scene_payload(session, "oracle", 0, fixture, replace=True, **scene_kwargs)
     engine.scene(payload)
-    return dict(engine.desired)
+    return {
+        "desired": dict(engine.desired),
+        "scene_target": dict(engine.scene_target),
+        "desired_units": dict(engine.desired_units),
+        "revoked": set(engine.revoked),
+        "contributions": dict(engine.contributions),
+    }
+
+
+def full_scene_oracle(session, fixture, **scene_kwargs):
+    """Back-compat: Desired map only (legacy scene performance callers)."""
+    return full_scene_oracle_maps(session, fixture, **scene_kwargs)["desired"]

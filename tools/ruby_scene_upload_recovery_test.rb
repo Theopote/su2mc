@@ -263,4 +263,12 @@ sess = R.resolve_cancel_wait(
 )
 check(sess[:action] == :clear && sess[:outcome] == :session_changed, 'session changed')
 
+# E30-B-R03: RECOVERY_REQUIRED → storage fault decision (keep pending, pause auto).
+check(R.recovery_required?(code: 'RECOVERY_REQUIRED'), 'recovery code')
+check(R.recovery_required?(code: '', detail: 'Core recovery failed; rebind'), 'recovery detail')
+check(!R.recovery_required?(code: 'SCENE_BUSY', detail: 'Scene computing; retry'), 'busy not recovery')
+rec = R.on_recovery_required
+check(rec[:action] == :storage_fault && rec[:pause_auto] && rec[:keep_pending], 'recovery decision')
+check(!rec[:remint] && !rec[:cancel], 'recovery does not remint/cancel')
+
 puts 'ruby_scene_upload_recovery_test: ok'

@@ -89,6 +89,25 @@ module SU2MC
       text.include?('voxel computation cancelled')
     end
 
+    RECOVERY_REQUIRED = 'RECOVERY_REQUIRED'
+
+    def recovery_required?(code: nil, detail: nil)
+      code = code.to_s
+      detail = detail.to_s
+      return true if code == RECOVERY_REQUIRED
+      detail.include?('Core recovery failed') || detail.include?('RECOVERY_REQUIRED')
+    end
+
+    def on_recovery_required
+      {
+        action: :storage_fault,
+        pause_auto: true,
+        keep_pending: true,
+        remint: false,
+        cancel: false
+      }
+    end
+
     # Structured failure payload for request(..., failure:). Timeouts omit status.
     def http_failure(status: nil, code: nil, message: nil)
       code = code.to_s

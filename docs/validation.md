@@ -1,3 +1,13 @@
+## 最新状态（2026-12-12 · Phase 2.3e E30-C Validation Hardening · 0.10.41）
+
+- E30-C-R01/R02：删除吞 ACK；SimWorld；多 batch 立即/延迟/乱序 ACK 协议矩阵。
+- E30-C-R03/R04：隔离 oracle（无共享 WAL）；rotate/新 mesh/真 material；planned/executed/effective/skipped。
+- E30-C-R05/R06：完整 Owned 正常重启；RSS/Heap bytes 拆分；独立 JSON artifact + P50/P95/Max。
+- E30-B-R03：`RECOVERY_REQUIRED` 存储门禁；`core_connected` 断开统一；fault 下允许 health。
+- Worker：异 request 不覆盖 post-commit complete；幂等 scene 记 commit marker。
+- 长跑：mid×100、137K×100、137K×500 均有证据（500 Mode A ≈1540s）。
+- E28：**NOT RUN**。报告：`docs/phase23e-e30c-0.10.41-acceptance.md`。
+
 ## 最新状态（2026-12-12 · Phase 2.3e E30-C Long-running Incremental Sync · 0.10.40）
 
 - E30-B-R01：SketchUp `@core_connected` / `@scene_ready` / `@storage_fault` 拆分；Session 生命周期先于 fault UI；同步门禁共享。

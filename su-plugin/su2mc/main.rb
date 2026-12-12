@@ -13,7 +13,7 @@ require_relative 'scene_upload_recovery'
 module SU2MC
   METERS = 0.0254
   IDENTITY = Geom::Transformation.new
-  VERSION = '0.10.40'
+  VERSION = '0.10.41'
 
   class Changes < Sketchup::ModelObserver
     def onTransactionCommit(_model); SU2MC.changed; end
@@ -601,7 +601,8 @@ module SU2MC
           finished = true
           req.cancel
           next if epoch != @request_epoch.to_i
-          @busy = false; @core_ready = false; @minecraft_online = false
+          @busy = false
+          set_core_disconnected!
           @dirty = true; @retry_at = Time.now + 5
           if failure
             failure.call(SceneUploadRecovery.http_failure(message: '核心服务响应超时'))
@@ -629,14 +630,22 @@ module SU2MC
             detail = body['error'].to_s
             labeled = code.empty? ? detail : "#{detail} (#{code})"
             if failure
+              # Still apply storage-fault gate before caller-specific failure handling.
+              if response.status_code == 409 && code == 'RECOVERY_REQUIRED'
+                enter_storage_fault!(message: "服务拒绝: #{labeled}。已暂停自动同步。", keep_pending: true)
+              end
               failure.call(SceneUploadRecovery.http_failure(
                 status: response.status_code, code: code, message: detail
               ))
               next
             end
             if [401, 403, 500].include?(response.status_code)
-              @core_ready = false
-              @minecraft_online = false
+              set_core_disconnected!
+            end
+            # E30-B-R03: recovery gate before generic 409 session clear.
+            if response.status_code == 409 && code == 'RECOVERY_REQUIRED'
+              enter_storage_fault!(message: "服务拒绝: #{labeled}。已暂停自动同步。", keep_pending: true)
+              next
             end
             # E27-R03/R06 + R7-03: structured scene codes — never blanket-clear pending on every 409.
             scene_busy = code == 'SCENE_BUSY' || detail.start_with?('Scene computing; retry')
@@ -662,7 +671,8 @@ module SU2MC
               @dirty = true
             end
             if response.status_code == 403 && detail.include?('Browser requests')
-              @session = nil; @pending = nil; @core_ready = false
+              @session = nil; @pending = nil
+              set_core_disconnected!
               @dirty = true
               @retry_at = Time.now + 5
               report('检测到旧核心服务，正在切换到新版…')
@@ -677,7 +687,7 @@ module SU2MC
             end
           end
         rescue StandardError => e
-          @core_ready = false; @minecraft_online = false
+          set_core_disconnected!
           if failure
             failure.call(SceneUploadRecovery.http_failure(message: e.message))
             next
@@ -694,16 +704,18 @@ module SU2MC
       @busy = false
       return failure.call(SceneUploadRecovery.http_failure(message: e.message)) if failure
       @dirty = true; @retry_at = Time.now + 5
-      @core_ready = false; @minecraft_online = false
+      set_core_disconnected!
       report("连接失败: #{e.message}。点击启动并连接重试。")
     end
 
     def poll_health
-      return unless @connection_wanted && !@busy && !@exporting && !@starting && @pending.nil?
+      # Storage fault: still allow lightweight status (clear/confirm recovery) but not uploads.
+      return unless @connection_wanted && !@busy && !@exporting && !@starting
+      return unless @pending.nil? || @storage_fault
       return if Time.now < (@next_health || Time.at(0))
       @next_health = Time.now + 5
       request('/v1/status', failure: proc { |error|
-        @core_ready = false; @minecraft_online = false
+        set_core_disconnected!
         report("服务未连接：#{SceneUploadRecovery.failure_text(error)}；每 5 秒自动检测，可点击启动并连接。")
       }) do |data|
         if data['core_version'] != VERSION
@@ -845,6 +857,27 @@ module SU2MC
       true
     end
 
+    # Derived readiness: HTTP connected and not in storage fault.
+    def refresh_core_ready!
+      @core_ready = !!@core_connected && !@storage_fault
+    end
+
+    def set_core_disconnected!(minecraft_offline: true)
+      @core_connected = false
+      @minecraft_online = false if minecraft_offline
+      refresh_core_ready!
+    end
+
+    def enter_storage_fault!(message: nil, keep_pending: true)
+      @storage_fault = true
+      @auto = false
+      @pending = nil unless keep_pending
+      refresh_core_ready!
+      text = message.to_s
+      text = 'Core 存储异常 · 需要恢复连接。已暂停同步；模型与建筑保留。' if text.empty?
+      report(text)
+    end
+
     def accept_status(data, quiet: false, &after)
         was_connected = @core_connected
         previous_session = @session
@@ -857,8 +890,9 @@ module SU2MC
         # E30-B-R01: HTTP connected ≠ Engine.ready (scene dispatchable).
         @core_connected = true
         @scene_ready = data.key?('ready') ? !!data['ready'] : false
-        @storage_fault = !recovery_error.empty? || wal_blocked
-        @core_ready = @core_connected && !@storage_fault
+        fault_from_status = !recovery_error.empty? || wal_blocked
+        @storage_fault = fault_from_status
+        refresh_core_ready!
         @minecraft_online = data.fetch('minecraft_online', true)
         @color_matches = data['color_matches'] || []
         @palette_categories = data['palette_categories'] || []
@@ -873,9 +907,14 @@ module SU2MC
           @build_min_y = nil
           @build_max_y = nil
           @session = nil; @pending = nil; @processing_job = nil; @tracking_import = false; @progress = nil
-          @storage_fault = false
+          # Keep storage_fault when Core still reports recovery/WAL block without a binding.
+          @storage_fault = fault_from_status
           @scene_ready = false
+          refresh_core_ready!
           @retry_at = Time.now + 2
+          if @storage_fault
+            return report('Core 存储异常 · 需要恢复；Minecraft 参考点尚未绑定。')
+          end
           return report('服务已启动；在 Minecraft 用同步工具右键一个方块设置参考点。')
         end
         # Session lifecycle always before recovery UI (even under storage_fault).
