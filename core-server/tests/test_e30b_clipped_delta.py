@@ -75,25 +75,108 @@ class E30BClippedDeltaTests(unittest.TestCase):
         # Runtime still has full target.
         self.assertEqual(self.engine.scene_target, self.engine.desired)
 
-    def test_partial_clip_persists_sparse_delta_and_restores(self):
+    def test_full_clip_persists_sparse_delta_and_restores(self):
         # Unit cube at Y≈80; clip max_y=50 → all clipped into delta, desired empty.
-        # Then expand so delta reconstitutes desired (same as R10-02 via new snapshot form).
         self.engine.bind({**self.binding, "build_min_y": -64, "build_max_y": 50})
         self.engine.scene(scene_payload(request_id="tall"))
         self.assertEqual(self.engine.desired, {})
         self.assertGreater(self.engine.clipped_out_of_world, 0)
         delta, _ = self.engine._clipped_delta_maps()
         self.assertTrue(delta)
-        self.assertTrue(set(delta).isdisjoint(self.engine.desired))
-        snap = self._snap()
-        self.assertTrue(snap["clipped_delta"])
-        self.assertNotIn("scene_target", snap)
         restored = Engine(state_path=self.path)
-        self.assertEqual(restored.scene_target, self.engine.scene_target)
-        self.assertEqual(restored.desired, {})
         restored.bind({**self.binding, "build_min_y": -64, "build_max_y": 319})
         self.assertEqual(restored.desired, restored.scene_target)
         self.assertTrue(restored.desired)
+
+    def test_partial_clip_persists_sparse_delta_and_restores(self):
+        """True partial clip: Desired and Delta both non-empty and disjoint.
+
+        Axis map: SU +Z → MC +Y, so raise ``translated(..., z=…)`` for height.
+        """
+        from scene_fixtures import translated
+
+        low = translated(0, 0, 0, "cube")  # MC Y≈80
+        high = translated(0, 0, 40, "cube")  # MC Y≈120
+        self.engine.bind({**self.binding, "build_min_y": -64, "build_max_y": 100})
+        self.engine.scene(scene_payload(
+            request_id="partial",
+            instances={"low": low, "high": high},
+        ))
+        self.assertTrue(self.engine.desired, "low cells should remain in Desired")
+        delta, delta_units = self.engine._clipped_delta_maps()
+        self.assertTrue(delta, "high cells should land in Clipped Delta")
+        self.assertTrue(set(delta).isdisjoint(self.engine.desired))
+        self.assertTrue(set(delta_units).issubset(set(delta)))
+        self.assertGreater(self.engine.clipped_out_of_world, 0)
+        snap = self._snap()
+        self.assertTrue(snap["desired"])
+        self.assertTrue(snap["clipped_delta"])
+        self.assertNotIn("scene_target", snap)
+        restored = Engine(state_path=self.path)
+        self.assertTrue(restored.desired)
+        rdelta, _ = restored._clipped_delta_maps()
+        self.assertTrue(rdelta)
+        self.assertTrue(set(rdelta).isdisjoint(restored.desired))
+        restored.bind({**self.binding, "build_min_y": -64, "build_max_y": 319})
+        self.assertEqual(len(restored.desired), len(restored.scene_target))
+
+    def test_partial_clip_undo_restart_expand_keeps_revoked(self):
+        """Height shrink → Undo → restart → expand: clipped restores; revoked does not."""
+        from scene_fixtures import translated
+
+        low = translated(0, 0, 0, "cube")
+        high = translated(0, 0, 40, "cube")
+        self.engine.bind({**self.binding, "build_min_y": -64, "build_max_y": 319})
+        self.engine.scene(scene_payload(
+            request_id="mix",
+            instances={"low": low, "high": high},
+        ))
+        low_pos = next(p for p in self.engine.desired if p[1] < 100)
+        high_pos = next(p for p in self.engine.scene_target if p[1] >= 100)
+        self.engine.bind({**self.binding, "build_min_y": -64, "build_max_y": 100})
+        self.assertIn(low_pos, self.engine.desired)
+        self.assertNotIn(high_pos, self.engine.desired)
+        self.assertIn(high_pos, self.engine.scene_target)
+        self.engine.undo({
+            "session_id": "s",
+            "positions": [list(low_pos)],
+            "undo_id": "u-mix",
+        })
+        self.assertIn(low_pos, self.engine.revoked)
+        self.assertNotIn(low_pos, self.engine.desired)
+        restored = Engine(state_path=self.path)
+        self.assertIn(low_pos, restored.revoked)
+        self.assertIn(high_pos, restored.scene_target)
+        restored.bind({**self.binding, "build_min_y": -64, "build_max_y": 319})
+        self.assertNotIn(low_pos, restored.desired)
+        self.assertIn(high_pos, restored.desired)
+
+    def test_overlap_delta_desired_sanitized_on_load(self):
+        path = Path(self.tmp.name) / "overlap.json"
+        path.write_text(
+            json.dumps({
+                "format": 1,
+                "binding": {
+                    "session_id": "s",
+                    "world_id": "w",
+                    "dimension": "minecraft:overworld",
+                    "anchor": [0, 80, 0],
+                },
+                "desired": [[[0, 80, 0], "minecraft:stone"]],
+                "clipped_delta": [
+                    [[0, 80, 0], "minecraft:orange_concrete"],
+                    [[0, 200, 0], "minecraft:white_concrete"],
+                ],
+                "revoked": [[0, 200, 0]],
+                "build_min_y": -64,
+                "build_max_y": 100,
+            }),
+            encoding="utf-8",
+        )
+        engine = Engine(state_path=path)
+        self.assertEqual(engine.desired.get((0, 80, 0)), "minecraft:stone")
+        self.assertNotIn((0, 200, 0), engine.scene_target)
+        self.assertIn((0, 200, 0), engine.revoked)
 
     def test_height_shrink_expand_roundtrip_via_delta(self):
         self.engine.scene(scene_payload(request_id="h1"))

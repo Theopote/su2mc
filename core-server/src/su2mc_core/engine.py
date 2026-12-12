@@ -86,6 +86,9 @@ class Engine:
         # Runtime-only: distinguishes concurrent compute attempts with the same request_id.
         # Never written to WAL / snapshot (E30-A-R02).
         self._active_worker_token = None
+        # Token that already durable-checkpointed Scene for its request (E30-A-R04).
+        self._worker_committed_token = None
+        self._worker_committed_identity = None
         self.remaining = set()
         self.blocked = set()
         self.revoked = set()
@@ -631,11 +634,32 @@ class Engine:
         })
         token = str(uuid.uuid4())
         self._active_worker_token = token
+        # New compute attempt — previous commit marker is not for this worker.
+        if self._worker_committed_token != token:
+            self._worker_committed_token = None
+            self._worker_committed_identity = None
         return self.bind_generation, token
 
     def _clear_worker_token_if(self, worker_token):
         if worker_token is not None and self._active_worker_token == worker_token:
             self._active_worker_token = None
+        if worker_token is not None and self._worker_committed_token == worker_token:
+            self._worker_committed_token = None
+            self._worker_committed_identity = None
+
+    def _mark_worker_scene_committed(self, identity, worker_token):
+        """Record that this worker durable-checkpointed Scene for identity."""
+        if worker_token is None:
+            return
+        self._worker_committed_token = worker_token
+        self._worker_committed_identity = (identity[0], identity[1])
+
+    def _worker_has_committed_scene(self, identity, worker_token):
+        return (
+            worker_token is not None
+            and self._worker_committed_token == worker_token
+            and self._worker_committed_identity == (identity[0], identity[1])
+        )
 
     def _worker_owns_computing_job(self, identity, bind_generation, worker_token=None):
         """True when this worker still owns the live computing slot for identity."""
@@ -649,15 +673,15 @@ class Engine:
             or job.get("request_id") != identity[1]
         ):
             return False
-        if worker_token is not None and self._active_worker_token is not None:
-            return worker_token == self._active_worker_token
+        if self._active_worker_token is not None:
+            return worker_token is not None and worker_token == self._active_worker_token
         return True
 
     def _worker_can_publish_terminal(self, identity, bind_generation, worker_token=None):
         """True when this worker may write a terminal receipt for identity.
 
         Empty slot: allow (direct ``scene()`` failure without Computing WAL).
-        Computing same identity: require matching runtime worker_token when set.
+        Active computing token: require matching worker_token.
         Blocks other identities, superseded generations, and newer same-id workers.
         """
         if int(bind_generation) != int(self.bind_generation):
@@ -671,12 +695,6 @@ class Engine:
             or job.get("request_id") != identity[1]
         ):
             return False
-        if job.get("state") == "computing":
-            if self._active_worker_token is not None:
-                return worker_token is not None and worker_token == self._active_worker_token
-            return True
-        # Same identity already terminal — allow only if this token still owns the slot
-        # (empty token / cleared) to avoid overwriting a newer attempt's receipt.
         if self._active_worker_token is not None:
             return worker_token is not None and worker_token == self._active_worker_token
         return True
@@ -686,12 +704,12 @@ class Engine:
         if self.recovery_error:
             return False
         if bind_generation is None:
-            return True
+            # Direct test/scene() without a Computing worker: only when no active token.
+            return self._active_worker_token is None
         if int(bind_generation) != int(self.bind_generation):
             return False
-        if worker_token is not None and self._active_worker_token is not None:
-            if worker_token != self._active_worker_token:
-                return False
+        if self._active_worker_token is not None:
+            return worker_token is not None and worker_token == self._active_worker_token
         return True
 
     def _demote_superseded_computing_job(self, identity, bind_generation, worker_token=None):
@@ -747,11 +765,47 @@ class Engine:
 
         Returns ``\"published\"``, ``\"stale\"``, or ``\"recovery\"``.
         Never leaves ``computing`` after a worker that no longer runs.
+
+        E30-A-R04: if this worker already durable-checkpointed Scene, a later rebind
+        must still publish ``complete`` — not demote to superseded/failed.
         """
         session_id, request_id = identity[0], identity[1]
+        committed = self._worker_has_committed_scene(identity, worker_token)
+        if committed and state.get("state") != "failed":
+            state = {"state": "complete"}
         if not self._worker_can_publish_terminal(
             identity, bind_generation, worker_token
         ):
+            if committed:
+                # Generation/token slot lost after durable Scene — still emit complete.
+                terminal = {
+                    "session_id": session_id,
+                    "request_id": request_id,
+                    "state": "complete",
+                }
+                try:
+                    self.persist_scene_job(terminal)
+                    self._clear_worker_token_if(worker_token)
+                    logging.info(
+                        "Published complete for post-checkpoint superseded worker "
+                        "session=%s request=%s",
+                        session_id,
+                        request_id,
+                    )
+                    return "published"
+                except Exception:
+                    logging.exception(
+                        "Post-checkpoint complete receipt failed session=%s request=%s",
+                        session_id,
+                        request_id,
+                    )
+                    self._enter_scene_receipt_recovery(
+                        session_id,
+                        request_id,
+                        "Scene durable but receipt could not be persisted after rebind",
+                    )
+                    self._clear_worker_token_if(worker_token)
+                    return "recovery"
             self._demote_superseded_computing_job(
                 identity, bind_generation, worker_token
             )
@@ -775,6 +829,14 @@ class Engine:
         if not self._worker_can_publish_terminal(
             identity, bind_generation, worker_token
         ):
+            if committed:
+                self._enter_scene_receipt_recovery(
+                    session_id,
+                    request_id,
+                    "Scene durable but receipt could not be persisted after rebind",
+                )
+                self._clear_worker_token_if(worker_token)
+                return "recovery"
             self._demote_superseded_computing_job(
                 identity, bind_generation, worker_token
             )
@@ -967,15 +1029,27 @@ class Engine:
             # E30-B01: SceneTarget = Desired ∪ ClippedDelta.
             delta = self._decode_positions(raw_delta)
             raw_delta_units = value.get("clipped_delta_units", [])
-            delta_units = (
-                self._decode_positions(raw_delta_units) if raw_delta_units else {}
-            )
+            delta_units = {
+                pos: unit
+                for pos, unit in (
+                    self._decode_positions(raw_delta_units) if raw_delta_units else {}
+                ).items()
+                if pos in delta
+            }
+            # E30-B-R02: Desired ∩ Delta = ∅ — drop overlap from delta (Desired wins).
+            overlap = set(delta) & set(self.desired)
+            if overlap:
+                logging.warning(
+                    "Snapshot clipped_delta overlaps desired at %s cell(s); dropping overlap",
+                    len(overlap),
+                )
+                for pos in overlap:
+                    delta.pop(pos, None)
+                    delta_units.pop(pos, None)
             self.scene_target = dict(self.desired)
             self.scene_target.update(delta)
             self.scene_target_units = dict(self.desired_units)
-            self.scene_target_units.update(
-                {pos: unit for pos, unit in delta_units.items() if pos in delta}
-            )
+            self.scene_target_units.update(delta_units)
         else:
             # Pre-0.10.36 snapshots: fall back to clipped desired as the only known target.
             self.scene_target = dict(self.desired)
@@ -993,6 +1067,18 @@ class Engine:
         self.conflicts = self._decode_positions(value.get("conflicts", []))
         self.blocked = {position(item) for item in value.get("blocked", [])}
         self.revoked = {position(item) for item in value.get("revoked", [])}
+        # E30-B-R02: SceneTarget ∩ Revoked = ∅
+        revoked_hit = [pos for pos in self.revoked if pos in self.scene_target]
+        if revoked_hit:
+            logging.warning(
+                "Snapshot scene_target contained %s revoked cell(s); dropping",
+                len(revoked_hit),
+            )
+            for pos in revoked_hit:
+                self.scene_target.pop(pos, None)
+                self.scene_target_units.pop(pos, None)
+                self.desired.pop(pos, None)
+                self.desired_units.pop(pos, None)
         self.revoke_epoch = int(value.get("revoke_epoch", 0))
         self.bind_generation = int(value.get("bind_generation", 0))
         self.build_min_y, self.build_max_y = self._coerce_build_height(
@@ -2004,6 +2090,10 @@ class Engine:
                     ):
                         self.perf[key] = 0.0
                     self.perf["scene_storage_fsync_ms"] = None
+                    # No-op still counts as committed for this worker's request.
+                    self._mark_worker_scene_committed(
+                        (data["session_id"], data["request_id"]), worker_token
+                    )
                 else:
                     self.perf["scene_storage_skipped"] = 0
                     try:
@@ -2025,6 +2115,9 @@ class Engine:
                             code=RECOVERY_REQUIRED,
                         ) from persist_error
                     scene_storage_ms = (time.perf_counter() - storage_started) * 1000.0
+                    self._mark_worker_scene_committed(
+                        (data["session_id"], data["request_id"]), worker_token
+                    )
                 self.metrics["scene_storage_ms"] = round(
                     self.metrics.get("scene_storage_ms", 0.0) + scene_storage_ms, 3
                 )

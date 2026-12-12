@@ -13,7 +13,7 @@ require_relative 'scene_upload_recovery'
 module SU2MC
   METERS = 0.0254
   IDENTITY = Geom::Transformation.new
-  VERSION = '0.10.39'
+  VERSION = '0.10.40'
 
   class Changes < Sketchup::ModelObserver
     def onTransactionCommit(_model); SU2MC.changed; end
@@ -95,6 +95,10 @@ module SU2MC
       @sync_stall_warned = false
       @starting = false
       @core_ready = false
+      # E30-B-R01: do not overload Engine.ready as "HTTP connected".
+      @core_connected = false
+      @scene_ready = false
+      @storage_fault = false
       @revision = 0
       @replace = true
       @color_hashes = {}; @mesh_hashes = {}
@@ -557,7 +561,11 @@ module SU2MC
                exclude_falling: !!@exclude_falling, exclude_fluid: !!@exclude_fluid,
                roots: @roots.length, revision: @revision, busy: !!(@busy || @exporting || @starting),
                cancellable: cancellable?,
-               anchor: @minecraft_anchor, origin: @origin, core_ready: @core_ready, minecraft_online: @minecraft_online, scope: @scope,
+               anchor: @minecraft_anchor, origin: @origin,
+               core_ready: @core_connected && !@storage_fault,
+               core_connected: !!@core_connected, scene_ready: !!@scene_ready,
+               storage_fault: !!@storage_fault, computing: !!@processing_job,
+               minecraft_online: @minecraft_online, scope: @scope,
                color_matches: @color_matches, palette_categories: @palette_categories, candidate_count: @candidate_count, progress: @progress,
                materials_library: @materials_library_status }
       @dialog.execute_script("window.update(#{JSON.generate(data)})")
@@ -814,18 +822,43 @@ module SU2MC
       end
     end
 
+    def apply_binding_session_change!(binding, data)
+      return if @session == binding['session_id']
+      bump_connection_generation!
+      settle_cancel_wait!(job: data['scene_job'], session_id: binding['session_id'])
+      @processing_job = nil
+      @tracking_import = false
+      @progress = nil
+      clear_sync_stage
+      @session = binding['session_id']
+      @color_hashes = {}
+      @mesh_hashes = {}
+      @instance_hashes = {}
+      @pending = nil
+      @replace = true
+      @last_clip_report_revision = nil
+    end
+
+    def sync_blocked_by_storage?
+      return false unless @storage_fault
+      report('Core 存储异常 · 需要恢复连接。已暂停同步；模型与建筑保留。')
+      true
+    end
+
     def accept_status(data, quiet: false, &after)
-        was_ready = @core_ready
+        was_connected = @core_connected
         previous_session = @session
         previous_online = @minecraft_online
+        previous_fault = @storage_fault
         @connection_wanted = true
         recovery_error = data['recovery_error'].to_s
         wal_blocked = data['wal_append_blocked'] == true ||
                       recovery_error.downcase.include?('append_blocked')
-        # E30-A-R03: Recovery Required outranks ordinary "connected".
-        storage_fault = !recovery_error.empty? || wal_blocked
-        core_ready_flag = data.key?('ready') ? !!data['ready'] : true
-        @core_ready = core_ready_flag && !storage_fault
+        # E30-B-R01: HTTP connected ≠ Engine.ready (scene dispatchable).
+        @core_connected = true
+        @scene_ready = data.key?('ready') ? !!data['ready'] : false
+        @storage_fault = !recovery_error.empty? || wal_blocked
+        @core_ready = @core_connected && !@storage_fault
         @minecraft_online = data.fetch('minecraft_online', true)
         @color_matches = data['color_matches'] || []
         @palette_categories = data['palette_categories'] || []
@@ -840,36 +873,30 @@ module SU2MC
           @build_min_y = nil
           @build_max_y = nil
           @session = nil; @pending = nil; @processing_job = nil; @tracking_import = false; @progress = nil
+          @storage_fault = false
+          @scene_ready = false
           @retry_at = Time.now + 2
           return report('服务已启动；在 Minecraft 用同步工具右键一个方块设置参考点。')
         end
-        if storage_fault
-          @auto = false
-          clear_sync_stage if @tracking_import
-          @tracking_import = false
-          detail = recovery_error.empty? ? 'ready=false' : recovery_error
-          report("Core 存储异常 · 需要恢复连接（#{detail}）。已暂停自动同步；模型与建筑保留。")
-          @minecraft_anchor = binding['anchor']
-          @session = binding['session_id'] if @session != binding['session_id']
-          @revision = data['revision'] if data.key?('revision')
-          after.call if after
-          return
-        end
-        if @session != binding['session_id']
-          bump_connection_generation!
-          settle_cancel_wait!(job: data['scene_job'], session_id: binding['session_id'])
-          @processing_job = nil; @tracking_import = false; @progress = nil
-          clear_sync_stage
-          @session = binding['session_id']; @color_hashes = {}; @mesh_hashes = {}; @instance_hashes = {}
-          @pending = nil; @replace = true
-          @last_clip_report_revision = nil
-        elsif @revision != data['revision'] && @pending.nil?
+        # Session lifecycle always before recovery UI (even under storage_fault).
+        apply_binding_session_change!(binding, data)
+        if @revision != data['revision'] && @pending.nil? && @session == binding['session_id']
           @color_hashes = {}; @mesh_hashes = {}; @instance_hashes = {}; @replace = true
         end
         changed if @session != previous_session
-        @revision = data['revision']
+        @revision = data['revision'] if data.key?('revision')
         @build_min_y = data.key?('build_min_y') ? data['build_min_y'] : @build_min_y
         @build_max_y = data.key?('build_max_y') ? data['build_max_y'] : @build_max_y
+        @minecraft_anchor = binding['anchor']
+        if @storage_fault
+          @auto = false
+          clear_sync_stage if @tracking_import
+          @tracking_import = false
+          detail = recovery_error.empty? ? 'wal_append_blocked' : recovery_error
+          report("Core 存储异常 · 需要恢复连接（#{detail}）。已暂停自动同步；模型与建筑保留。")
+          # Do not invoke connect/sync callbacks while faulted.
+          return
+        end
         job = data['scene_job']
         wait_decision = settle_cancel_wait!(job: job, session_id: @session) if @awaiting_cancel_exit
         if job && job['session_id'] == @session
@@ -938,8 +965,20 @@ module SU2MC
             @tracking_import = false if remaining.zero?
           end
         end
-        @minecraft_anchor = binding['anchor']
-        report("#{@minecraft_online ? '已连接 · 可以同步' : '服务已连接 · 游戏离线'} · 模型参考点 #{binding['anchor'].join(', ')}") unless quiet && was_ready && @session == previous_session && @minecraft_online == previous_online
+        status_line = if !@minecraft_online
+          "服务已连接 · 游戏离线 · 模型参考点 #{binding['anchor'].join(', ')}"
+        elsif @processing_job || data['computing']
+          nil # job branch already reported
+        elsif @scene_ready
+          "游戏在线 · 可以同步 · 模型参考点 #{binding['anchor'].join(', ')}"
+        else
+          "已连接 · 可以同步 · 模型参考点 #{binding['anchor'].join(', ')}"
+        end
+        if status_line && !(quiet && was_connected && !previous_fault && @session == previous_session && @minecraft_online == previous_online)
+          report(status_line)
+        elsif quiet
+          refresh
+        end
         after.call if after
     end
 
@@ -976,6 +1015,7 @@ module SU2MC
     def sync_now(job: nil)
       # R9-02: do not start a new scene while a cancelled compute is still exiting.
       return report('正在取消后台计算，请稍候。') if cancel_blocking?
+      return if sync_blocked_by_storage?
       return report('后台正在计算模型，请稍候。') if @processing_job
       if @busy || @exporting
         clear_sync_job if job && job[:intent] != :automatic
@@ -988,7 +1028,7 @@ module SU2MC
         clear_sync_job
         return report('同步暂停：请切回已绑定的 SketchUp 文档。')
       end
-      return connect { sync_now(job: job) } unless @session
+      return connect { sync_now(job: job) unless @storage_fault } unless @session
       if @pending
         # An older queued payload must not consume a fresh manual clear_revoked grant.
         clear_sync_job
@@ -1454,6 +1494,7 @@ module SU2MC
     def send_pending
       return if @busy || @pending.nil? || @sync_abort
       return report('正在取消后台计算，请稍候。') if cancel_blocking?
+      return if sync_blocked_by_storage?
       pending = @pending
       if @upload_id != pending[0]['request_id']
         @upload_id = pending[0]['request_id']; @upload_text = JSON.generate(pending[0]); @upload_index = 0
@@ -1467,18 +1508,24 @@ module SU2MC
         report("正在上传模型：第 #{@upload_index + 1} / #{parts} 段…")
         request('/v1/scene/part', { 'session_id' => @session, 'request_id' => @upload_id,
                 'index' => @upload_index, 'text' => @upload_text[@upload_index * chunk_size, chunk_size] }) do |_data|
-          next if @sync_abort || !@pending.equal?(pending)
+          next if @sync_abort || !@pending.equal?(pending) || @storage_fault
           @upload_index += 1
           note_sync_progress("upload:#{@upload_index}/#{parts}")
-          UI.start_timer(0.001, false) { send_pending if @pending.equal?(pending) && !@sync_abort }
+          UI.start_timer(0.001, false) {
+            send_pending if @pending.equal?(pending) && !@sync_abort && !@storage_fault
+          }
         end
         return
       end
       note_sync_progress("upload:commit/#{parts}")
       request('/v1/scene/commit', { 'session_id' => @session, 'request_id' => @upload_id, 'parts' => parts }) do |data|
-        next if @sync_abort || !@pending.equal?(pending)
+        next if @sync_abort || !@pending.equal?(pending) || @storage_fault
         @mesh_hashes = pending[1]; @instance_hashes = pending[2]; @color_hashes = pending[3]
-        @core_ready = true; @minecraft_online = data.fetch('minecraft_online', true)
+        # Keep connection semantics; do not clear storage_fault from commit alone.
+        @core_connected = true
+        @core_ready = !@storage_fault
+        @minecraft_online = data.fetch('minecraft_online', true)
+        @scene_ready = data.key?('ready') ? !!data['ready'] : @scene_ready
         @tracking_import = true
         enter_sync_stage('compute')
         set_progress('正在后台计算体素')

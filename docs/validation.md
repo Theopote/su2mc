@@ -1,3 +1,11 @@
+## 最新状态（2026-12-12 · Phase 2.3e E30-C Long-running Incremental Sync · 0.10.40）
+
+- E30-B-R01：SketchUp `@core_connected` / `@scene_ready` / `@storage_fault` 拆分；Session 生命周期先于 fault UI；同步门禁共享。
+- E30-A-R04：checkpoint 后终态仍 `complete`；Worker token 收紧；提交前 rebind 仍 demote。
+- E30-B-R02：真部分裁剪 + Undo/重启/高度扩大；load `Desired∩Delta=∅` sanitize；旧 Core 不识 delta 降级说明。
+- E30-C01–C04：默认 CI 小 fixture Mode A/B + 重启烟测；`SU2MC_E30C=1|100|500` 门控 137K 长跑与采样 JSON。
+- E28：清单 **NOT RUN**。报告：`docs/phase23e-e30c-0.10.40-acceptance.md`。
+
 ## 最新状态（2026-12-12 · Phase 2.3e E30-B Persistence Resource Optimization · 0.10.39）
 
 - E30-A-R01/R02：Scene 数据提交与终态回执共用 `bind_generation` + 运行时 `worker_token`；Computing WAL 后再注册 cancel。

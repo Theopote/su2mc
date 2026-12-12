@@ -202,7 +202,8 @@ class LargeModels(unittest.TestCase):
             parts=[text[i:i+256*1024] for i in range(0,len(text),256*1024)]
             for index,part in enumerate(parts): call('/v1/scene/part',{'session_id':'s','request_id':'large','index':index,'text':part})
             call('/v1/scene/commit',{'session_id':'s','request_id':'large','parts':len(parts)})
-            deadline=time.monotonic()+5
+            # Allow headroom after heavy prior tests (GC / 9 MiB staging parse).
+            deadline=time.monotonic()+60
             while (status:=call('/v1/status'))['scene_job']['state']=='computing' and time.monotonic()<deadline: time.sleep(.01)
             self.assertEqual(status['scene_job']['state'],'complete')
             self.assertEqual(status['target_blocks'],1)

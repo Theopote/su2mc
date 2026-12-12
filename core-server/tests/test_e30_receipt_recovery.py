@@ -222,12 +222,12 @@ class E30ReceiptRecoveryTests(unittest.TestCase):
         self.assertFalse(self.engine._worker_owns_computing_job(("s", "old"), gen_before))
 
     def test_stale_worker_after_scene_before_terminal(self):
-        """E30-A02: generation bump before terminal WAL drops publish (no lock deadlock)."""
+        """E30-A-R04: post-checkpoint rebind still publishes complete (data already durable)."""
         original_finalize = self.engine.finalize_scene_job_after_worker
         outcomes = []
 
         def gated_finalize(identity, bind_generation, state, worker_token=None):
-            # Same-session rebind bumps generation while this worker still holds the lock.
+            # Same-session rebind bumps generation after durable Scene checkpoint.
             self.engine.bind_generation = int(bind_generation) + 1
             result = original_finalize(
                 identity, bind_generation, state, worker_token=worker_token
@@ -240,9 +240,10 @@ class E30ReceiptRecoveryTests(unittest.TestCase):
         with patch.object(self.engine, "finalize_scene_job_after_worker", side_effect=gated_finalize):
             self.upload.commit({"session_id": "s", "request_id": "late", "parts": 1})
             job = self._wait_not_computing()
-        self.assertEqual(outcomes, ["stale"])
-        self.assertEqual(job.get("state"), "failed", job)
-        self.assertIn("superseded", (job.get("error") or "").lower())
+        self.assertEqual(outcomes, ["published"])
+        self.assertEqual(job.get("state"), "complete", job)
+        self.assertGreater(self.engine.revision, 0)
+        self.assertTrue(self.engine.desired)
 
     def test_cancel_while_worker_completing_does_not_leave_computing(self):
         """E30-A02: cancel racing complete still ends non-computing."""

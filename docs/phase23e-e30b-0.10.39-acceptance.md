@@ -54,10 +54,14 @@ WAL：观测 `append_blocked` + `repair_wal_tail`；**未**缩短 checkpoint，*
 
 七处 + McPerf / E29 ship 字符串 → **0.10.39**。
 
-## 6. 移交
+## 6. 旧 Core 降级限制
+
+不识 `clipped_delta` 的旧 Core 加载新 Snapshot 时：若无 legacy `scene_target`，只能回退 Desired（裁剪层丢失）。升级后先用识 delta 的 Core 再恢复；运行时完整 `scene_target` 本轮不重构。
+
+## 7. 移交
 
 - **E28**：继续 NOT RUN。
-- **E30-C**：长时间连续增量与内存增长。
+- **E30-C**：长时间连续增量与内存增长（见 `phase23e-e30c-0.10.40-acceptance.md`）。
 - 可选后续：精简运行时 `scene_target` 内存表示（本轮刻意未做）。
 
 ## 架构冻结

@@ -57,8 +57,18 @@ if((s.palette_categories||[]).length && signature!==categorySignature){
 }
 document.getElementById('matches').textContent=(s.color_matches||[]).slice(0,6).map(m=>m.source==='material_id'?m.block+'（精确）':'RGB '+m.rgb.join(',')+' → '+m.block+' (ΔE '+m.delta_e+')').join('；');
 document.getElementById('materials-library').textContent=s.materials_library||'';
-document.getElementById('badge').textContent=!s.core_ready?'服务未连接':s.anchor?(s.minecraft_online?'游戏在线':'游戏离线'):'等待游戏设点';
-document.getElementById('badge').style.color=(!s.core_ready||!s.minecraft_online)?'#ff8a8a':'#a9ead6';
+const connected=s.core_connected!==undefined?!!s.core_connected:!!s.core_ready;
+const fault=!!s.storage_fault;
+const computing=!!s.computing;
+let badge='等待连接';
+if(fault) badge='存储异常 · 需要恢复';
+else if(!connected) badge='服务未连接';
+else if(!s.anchor) badge='已连接 · 等待设点';
+else if(computing) badge='正在同步建筑';
+else if(!s.minecraft_online) badge='游戏离线';
+else badge='游戏在线 · 可以同步';
+document.getElementById('badge').textContent=badge;
+document.getElementById('badge').style.color=(fault||!connected||!s.minecraft_online)?'#ff8a8a':'#a9ead6';
 document.getElementById('anchor').textContent=s.anchor?'模型参考点：('+s.anchor.join(', ')+')':'模型参考点：等待游戏设点';
 document.getElementById('auto').textContent='自动同步：'+(s.auto?'开':'关');
 document.getElementById('auto').classList.toggle('active',s.auto);
