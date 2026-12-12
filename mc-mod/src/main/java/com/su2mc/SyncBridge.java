@@ -142,7 +142,14 @@ public final class SyncBridge {
     public void undoImport(MinecraftServer target, UUID playerId) {
         if(target!=server || !worldLoaded) { undoStatus=status="请先连接当前世界"; return; }
         var player=target.getPlayerManager().getPlayer(playerId);
-        if(player==null || player.getEntityWorld()!=level || player.isSpectator()) { undoStatus=status="请回到绑定维度"; return; }
+        if(player==null || player.isSpectator() || !playerInBoundDimension(player)) {
+            undoStatus=status="请回到绑定维度并以创造模式操作";
+            return;
+        }
+        if (!player.isInCreativeMode()) {
+            undoStatus=status="SU2MC 撤销仅支持创造模式";
+            return;
+        }
         if (!canStartUndo()) {
             if (walRecoveryBlocked || ownedCheckpointBlocked)
                 undoStatus = status = "存档恢复未完成，暂不可撤销";
@@ -228,6 +235,12 @@ public final class SyncBridge {
 
     private void undoTick() {
         long undoTickStarted = System.nanoTime();
+        // E30-D3.1: soft hold pauses new Undo world writes; FORCE/byte retries may still drain.
+        // userPaused alone must not block — undoImport sets it while Undo is in progress.
+        if (!allowsUndoWorldMutation() && !undoForceOnlyPending && pendingUndoWalBytes == null) {
+            finishUndoTick(undoTickStarted);
+            return;
+        }
         // U42: structural fault freezes Undo execution/retries.
         if (undoDiskStructurallyBlocked()) {
             finishUndoTick(undoTickStarted);
@@ -1276,6 +1289,8 @@ public final class SyncBridge {
     /** U14/U28: process recovery queue; retain RESULT rows on the transaction list. */
     private void undoRecoveryTick() {
         if (!undoRecoveryActive && undoRecoveryQueue.isEmpty()) return;
+        // E30-D3.1: recovery that writes blocks requires undo admission (not userPaused).
+        if (!allowsUndoWorldMutation()) return;
         // U34: at most one RESULT persistence task while recovering.
         if (forceInFlight() || undoDiskBusy()) return;
         undoRecoveryActive = true;
@@ -1690,6 +1705,14 @@ public final class SyncBridge {
     /** Soft-park when the reference player leaves creative — keep world/owned/anchor. */
     private boolean creativeParked;
     private boolean parkedWantedConnect;
+    /**
+     * E30-D3.1: why world mutation is held. Soft holds must not invalidate persistence.
+     * {@link #creativeParked} remains true whenever this is not {@code NONE} (GameTest compat).
+     */
+    public enum LifecycleHoldReason {
+        NONE, USER_PAUSED, NON_CREATIVE, OFF_DIMENSION, PLAYER_ABSENT
+    }
+    private LifecycleHoldReason lifecycleHold = LifecycleHoldReason.NONE;
     /** Debounce pairing file port/token flips before abandoning the live session. */
     private int pairingChangeVotes;
     private int pendingPairingPort;
@@ -2008,10 +2031,49 @@ public final class SyncBridge {
     public String status() { return status; }
     static boolean supportsBlock(String id) { return ALLOWED.contains(id); }
     public boolean connected() { return connected && reachable; }
-    public boolean paused() { return userPaused || persistenceBlocked; }
+    public boolean paused() { return userPaused || persistenceBlocked || lifecycleHold != LifecycleHoldReason.NONE; }
     public boolean userPaused() { return userPaused; }
     public boolean persistenceBlocked() { return persistenceBlocked; }
-    public boolean canGenerate() { return !userPaused && !persistenceBlocked; }
+    public LifecycleHoldReason lifecycleHoldReason() { return lifecycleHold; }
+    /** E30-D3.1: SET / new batch world mutation. Soft holds and userPaused block this. */
+    public boolean allowsWorldMutation() {
+        if (!worldLoaded || level == null || server == null) return false;
+        if (userPaused || persistenceBlocked) return false;
+        if (lifecycleHold != LifecycleHoldReason.NONE || creativeParked) return false;
+        if (referencePlayer != null) {
+            ServerPlayerEntity player = server.getPlayerManager().getPlayer(referencePlayer);
+            if (player == null || player.isSpectator() || !player.isInCreativeMode()) return false;
+            if (!playerInBoundDimension(player)) return false;
+        }
+        return true;
+    }
+    /**
+     * Undo world writes: soft lifecycle holds still block; {@link #userPaused} does not —
+     * {@link #undoImport} intentionally pauses generation while Undo runs.
+     */
+    public boolean allowsUndoWorldMutation() {
+        if (!worldLoaded || level == null || server == null) return false;
+        if (persistenceBlocked) return false;
+        if (lifecycleHold == LifecycleHoldReason.OFF_DIMENSION
+                || lifecycleHold == LifecycleHoldReason.PLAYER_ABSENT
+                || lifecycleHold == LifecycleHoldReason.NON_CREATIVE)
+            return false;
+        if (creativeParked && lifecycleHold != LifecycleHoldReason.NONE
+                && lifecycleHold != LifecycleHoldReason.USER_PAUSED)
+            return false;
+        if (referencePlayer != null) {
+            ServerPlayerEntity player = server.getPlayerManager().getPlayer(referencePlayer);
+            if (player == null || player.isSpectator() || !player.isInCreativeMode()) return false;
+            if (!playerInBoundDimension(player)) return false;
+        }
+        return true;
+    }
+    /** E30-D3.1: persistence wrap-up allowed while soft-held (not after hard world stop). */
+    public boolean allowsPersistenceDrain() {
+        return worldLoaded && level != null && server != null && !archiveWriteBlocked;
+    }
+    /** Production mutation gate for new SET batches — includes player/dimension/creative soft holds. */
+    public boolean canGenerate() { return allowsWorldMutation(); }
     public PersistenceBlockReason persistenceBlockReason() { return persistenceBlockReason; }
     /** Typed persistence / disk failure reasons for resume (I01). */
     public enum PersistenceBlockReason {
@@ -3148,7 +3210,7 @@ public final class SyncBridge {
             }
         }
         connected = false; reachable = false; busy = false; userPaused = false; persistenceBlocked = false; persistenceBlockReason=PersistenceBlockReason.NONE; checkpointMaintenancePending=false; checkpointMaintenanceError=null; bindCleanupPending=false; pendingRecovered=false; bindAfterRecovery=false; recoveryWalReplayed=false; recoveryFocusChunk=null;
-        creativeParked=false; parkedWantedConnect=false;
+        creativeParked=false; parkedWantedConnect=false; lifecycleHold=LifecycleHoldReason.NONE;
         pairingChangeVotes=0; pendingPairingPort=0; pendingPairingToken=null;
         // Keep walRecoveryBlocked / error / quarantine path in lean state — restore on next prepareWorld (T06).
         cancelActivePayload("world-exit"); payloadUndoNotice=null; payloadOversized=false; payloadSendTerminal=false; payloadTerminalOwnedCount=-1;
@@ -3181,35 +3243,85 @@ public final class SyncBridge {
         status = "世界已关闭 · 重新进入后连接";
     }
 
-    /** Leave creative: pause networking without wiping world/owned/anchor (other mods stay usable). */
-    private void parkForNonCreative() {
-        releaseImportChunk(); // G15
+    /**
+     * Bound dimension check — compare the player's world to {@link #anchorDimension}.
+     * Never retarget {@link #level} to the player's current world.
+     */
+    private boolean playerInBoundDimension(ServerPlayerEntity player) {
+        if (player == null) return false;
+        String playerDim = player.getEntityWorld().getRegistryKey().getValue().toString();
+        if (anchorDimension != null && !anchorDimension.isEmpty())
+            return anchorDimension.equals(playerDim);
+        return level != null && player.getEntityWorld() == level;
+    }
 
-        if(!creativeParked) {
-            creativeParked=true;
-            parkedWantedConnect=connected || automaticConnect || bindAfterRecovery || payloadParts!=null;
-            generation++;
-            invalidateActivePersistence();
-            connected=false;
-            reachable=false;
-            busy=false;
-            automaticConnect=false;
-            bindCleanupPending=false;
-            if(payloadUndoNotice!=null) { undoNotice=payloadUndoNotice; payloadUndoNotice=null; }
-            cancelActivePayload("creative-park");
-            pairingChangeVotes=0; pendingPairingPort=0; pendingPairingToken=null;
-            status="SU2MC 已暂停：切回创造模式后自动继续（不影响其他模组）";
+    private void applyLifecycleHoldStatus(LifecycleHoldReason reason) {
+        switch (reason) {
+            case OFF_DIMENSION ->
+                    status = "SU2MC 已暂停：请返回绑定维度后继续同步";
+            case PLAYER_ABSENT ->
+                    status = "SU2MC 已暂停：绑定玩家不在线，暂不施工";
+            case NON_CREATIVE ->
+                    status = "SU2MC 已暂停：切回创造模式后自动继续（不影响其他模组）";
+            case USER_PAUSED -> { /* userPaused path sets its own status */ }
+            case NONE -> { }
         }
     }
 
-    private void resumeFromCreativePark() {
-        creativeParked=false;
-        if(parkedWantedConnect && anchor!=null && worldLoaded) {
-            automaticConnect=true;
-            nextConnect=0;
-            status="已回到创造模式，正在重新连接…";
+    /**
+     * E30-D3.1 soft hold: pause mutation + soft-pause network; keep persistence context.
+     * Does not bump generation or invalidate active WAL handles.
+     */
+    private void enterLifecycleHold(LifecycleHoldReason reason) {
+        if (reason == null || reason == LifecycleHoldReason.NONE) return;
+        releaseImportChunk(); // G15
+        boolean first = lifecycleHold == LifecycleHoldReason.NONE || !creativeParked;
+        lifecycleHold = reason;
+        creativeParked = true;
+        if (first) {
+            parkedWantedConnect = connected || automaticConnect || bindAfterRecovery || payloadParts != null;
+            connected = false;
+            reachable = false;
+            busy = false;
+            automaticConnect = false;
+            bindCleanupPending = false;
+            if (payloadUndoNotice != null) {
+                undoNotice = payloadUndoNotice;
+                payloadUndoNotice = null;
+            }
+            cancelActivePayload("lifecycle-hold");
+            pairingChangeVotes = 0;
+            pendingPairingPort = 0;
+            pendingPairingToken = null;
         }
-        parkedWantedConnect=false;
+        applyLifecycleHoldStatus(reason);
+    }
+
+    /** Leave creative: soft hold without wiping world/owned/anchor or persistence context. */
+    private void parkForNonCreative() {
+        enterLifecycleHold(LifecycleHoldReason.NON_CREATIVE);
+    }
+
+    /** Test / direct resume path — clears soft hold; does not clear {@link #userPaused}. */
+    private void resumeFromCreativePark() {
+        lifecycleHold = LifecycleHoldReason.NONE;
+        creativeParked = false;
+        if (parkedWantedConnect && anchor != null && worldLoaded) {
+            automaticConnect = true;
+            nextConnect = 0;
+            status = "已回到创造模式，正在重新连接…";
+        }
+        parkedWantedConnect = false;
+    }
+
+    /** Resume soft hold only when player is creative in the bound dimension. */
+    private void resumeLifecycleHoldIfReady(ServerPlayerEntity player) {
+        if (lifecycleHold == LifecycleHoldReason.NONE && !creativeParked) return;
+        if (player == null || player.isSpectator() || !player.isInCreativeMode()) return;
+        if (!playerInBoundDimension(player)) return;
+        resumeFromCreativePark();
+        if (!userPaused && (status == null || status.startsWith("SU2MC 已暂停")))
+            status = "已满足施工条件，正在重新连接…";
     }
 
     /**
@@ -3297,25 +3409,34 @@ public final class SyncBridge {
     }
 
     private void tickBody(MinecraftServer target) {
-        if(referencePlayer!=null) {
-            ServerPlayerEntity player=target.getPlayerManager().getPlayer(referencePlayer);
-            if(player!=null && !player.isInCreativeMode()) {
-                parkForNonCreative();
-                return;
+        // E30-D3.1: admission snapshot — soft hold never early-returns before persistence drain.
+        if (referencePlayer != null) {
+            ServerPlayerEntity player = target.getPlayerManager().getPlayer(referencePlayer);
+            if (player == null) {
+                enterLifecycleHold(LifecycleHoldReason.PLAYER_ABSENT);
+            } else if (player.isSpectator() || !player.isInCreativeMode()) {
+                enterLifecycleHold(LifecycleHoldReason.NON_CREATIVE);
+            } else if (!playerInBoundDimension(player)) {
+                enterLifecycleHold(LifecycleHoldReason.OFF_DIMENSION);
+            } else {
+                resumeLifecycleHoldIfReady(player);
             }
-            if(creativeParked) resumeFromCreativePark();
         }
         // Non-hot-path async FORCE bridge (2.3c.1): only when not mid-apply / Undo disk busy (U39).
-        if (batchWalDirty && !forceInFlight() && !undoDiskBusy() && batch == null && ack == null)
+        // Soft holds still allow drain when the archive is valid.
+        if (allowsPersistenceDrain()
+                && batchWalDirty && !forceInFlight() && !undoDiskBusy() && batch == null && ack == null)
             scheduleForceBatchWalAsync();
         // C02: retry undo persistence by phase before any Core undo send.
-        if (undoPersistPhase != UndoPersistPhase.IDLE
-                && undoPersistPhase != UndoPersistPhase.READY_TO_SEND) {
-            advanceUndoPersist();
-        } else if (undoOwnedWalBlocked || !pendingUndoOwnedWal.isEmpty()) {
-            if (undoPersistPhase == UndoPersistPhase.IDLE)
-                undoPersistPhase = UndoPersistPhase.OWNED_WAL_PENDING;
-            advanceUndoPersist();
+        if (allowsPersistenceDrain()) {
+            if (undoPersistPhase != UndoPersistPhase.IDLE
+                    && undoPersistPhase != UndoPersistPhase.READY_TO_SEND) {
+                advanceUndoPersist();
+            } else if (undoOwnedWalBlocked || !pendingUndoOwnedWal.isEmpty()) {
+                if (undoPersistPhase == UndoPersistPhase.IDLE)
+                    undoPersistPhase = UndoPersistPhase.OWNED_WAL_PENDING;
+                advanceUndoPersist();
+            }
         }
         if(connected && bindCleanupPending) {
             if(System.currentTimeMillis()>=nextBindCleanup) finishBindCleanup();
@@ -3324,7 +3445,10 @@ public final class SyncBridge {
             return;
         }
         if (undoExecBusy()) {
-            undoTick(); keepAlive(); return;
+            // undoTick self-gates world mutations under soft hold; FORCE retries still run.
+            undoTick();
+            keepAlive();
+            return;
         }
         if (reverseScanning) scanReverseTick();
         // ED-R01/R02: cancel recovery owns the tick — never send payload parts until IDLE.
@@ -4120,6 +4244,13 @@ public final class SyncBridge {
                     BatchPersistPhase.RESULT_PENDING, BatchPersistPhase.IDLE,
                     null,
                     outcome -> handleWalGroupFailure(outcome, () -> pendingResultWal.addAll(0, snapshot)));
+            finishApplyTick(tickStarted);
+            return;
+        }
+        // E30-D3.1: soft hold / pause blocks new prepare+apply; drain paths above still run.
+        // tickBody already gates via canGenerate(); this is defense for soft-hold races.
+        if (userPaused || persistenceBlocked
+                || lifecycleHold != LifecycleHoldReason.NONE || creativeParked) {
             finishApplyTick(tickStarted);
             return;
         }

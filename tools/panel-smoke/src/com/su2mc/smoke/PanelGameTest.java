@@ -3404,6 +3404,7 @@ public final class PanelGameTest implements FabricClientGameTest {
             world.getServer().runOnServer(server -> {
                 try {
                     Phase23eEcChecks.run(server, perfOrigin[0].add(2400, 0, 0));
+                    E30D3LifecycleChecks.run(server, perfOrigin[0].add(2600, 0, 0));
                     Phase23eEdChecks.run(server, perfOrigin[0].add(2800, 0, 0));
                     Phase23eE26Checks.run(server, perfOrigin[0].add(3200, 0, 0));
                 } catch (Exception e) {
