@@ -161,19 +161,29 @@ class E30ReceiptRecoveryTests(unittest.TestCase):
         self.assertTrue(self.engine.desired)
 
     def test_stale_worker_does_not_overwrite_after_rebind(self):
-        """E30-A02: same-session rebind bumps generation; old worker must not publish."""
+        """E30-A-R01: same-session rebind invalidates data commit and terminal."""
         hold = threading.Event()
         entered = threading.Event()
         original_scene = self.engine.scene
         gen_before = self.engine.bind_generation
+        # Seed authority so we can prove the old worker does not mutate it.
+        seed = scene_body("seed", block="minecraft:orange_concrete")
+        self.engine.scene_direct(seed)
+        rev_before = self.engine.revision
 
-        def blocked_scene(data, cancel=None, fingerprint=None):
+        def blocked_scene(data, cancel=None, fingerprint=None, bind_generation=None, worker_token=None):
             entered.set()
             if not hold.wait(timeout=5):
                 raise TimeoutError("hold not released")
-            return original_scene(data, cancel=cancel, fingerprint=fingerprint)
+            return original_scene(
+                data,
+                cancel=cancel,
+                fingerprint=fingerprint,
+                bind_generation=bind_generation,
+                worker_token=worker_token,
+            )
 
-        text = json.dumps(scene_body("old"))
+        text = json.dumps(scene_body("old", base_revision=rev_before, replace=True))
         self.upload.part({"session_id": "s", "request_id": "old", "index": 0, "text": text})
         with patch.object(self.engine, "scene", side_effect=blocked_scene):
             self.upload.commit({"session_id": "s", "request_id": "old", "parts": 1})
@@ -189,11 +199,26 @@ class E30ReceiptRecoveryTests(unittest.TestCase):
                 "build_max_y": 319,
             })
             self.assertNotEqual(self.engine.bind_generation, gen_before)
+            # Authority after rebind (height may re-clip); old worker must not change it.
+            rev_before = self.engine.revision
+            desired_before = dict(self.engine.desired)
+            target_before = dict(self.engine.scene_target)
+            revoked_before = set(self.engine.revoked)
+            queue_before = list(self.engine.dispatch_order)
             hold.set()
             job = self._wait_not_computing()
         self.assertEqual(job.get("state"), "failed", job)
-        self.assertIn("superseded", (job.get("error") or "").lower())
+        err = (job.get("error") or "").lower()
+        self.assertTrue(
+            "superseded" in err or "rebind" in err,
+            job,
+        )
         self.assertNotEqual(job.get("state"), "complete")
+        self.assertEqual(self.engine.revision, rev_before)
+        self.assertEqual(self.engine.desired, desired_before)
+        self.assertEqual(self.engine.scene_target, target_before)
+        self.assertEqual(self.engine.revoked, revoked_before)
+        self.assertEqual(list(self.engine.dispatch_order), queue_before)
         self.assertFalse(self.engine._worker_owns_computing_job(("s", "old"), gen_before))
 
     def test_stale_worker_after_scene_before_terminal(self):
@@ -201,10 +226,12 @@ class E30ReceiptRecoveryTests(unittest.TestCase):
         original_finalize = self.engine.finalize_scene_job_after_worker
         outcomes = []
 
-        def gated_finalize(identity, bind_generation, state):
+        def gated_finalize(identity, bind_generation, state, worker_token=None):
             # Same-session rebind bumps generation while this worker still holds the lock.
             self.engine.bind_generation = int(bind_generation) + 1
-            result = original_finalize(identity, bind_generation, state)
+            result = original_finalize(
+                identity, bind_generation, state, worker_token=worker_token
+            )
             outcomes.append(result)
             return result
 
@@ -223,13 +250,19 @@ class E30ReceiptRecoveryTests(unittest.TestCase):
         entered = threading.Event()
         original_scene = self.engine.scene
 
-        def blocked_scene(data, cancel=None, fingerprint=None):
+        def blocked_scene(data, cancel=None, fingerprint=None, bind_generation=None, worker_token=None):
             entered.set()
             if not hold.wait(timeout=5):
                 raise TimeoutError("hold not released")
             if cancel is not None and cancel.is_set():
                 raise ValueError("Voxel computation cancelled")
-            return original_scene(data, cancel=cancel, fingerprint=fingerprint)
+            return original_scene(
+                data,
+                cancel=cancel,
+                fingerprint=fingerprint,
+                bind_generation=bind_generation,
+                worker_token=worker_token,
+            )
 
         text = json.dumps(scene_body("race"))
         self.upload.part({"session_id": "s", "request_id": "race", "index": 0, "text": text})
@@ -271,6 +304,39 @@ class E30ReceiptRecoveryTests(unittest.TestCase):
         self.upload.commit({"session_id": "s", "request_id": "rec2", "parts": 1})
         job = self._wait_not_computing()
         self.assertEqual(job.get("state"), "complete", job)
+
+    def test_scene_direct_cancel_not_registered_when_computing_wal_fails(self):
+        """E30-A-R02: Computing WAL failure must not leak direct_cancel_events."""
+        def boom(job=None):
+            raise OSError("cannot write computing")
+
+        before = len(self.engine.direct_cancel_events)
+        with patch.object(self.engine, "persist_scene_job", side_effect=boom):
+            with self.assertRaises(Exception):
+                self.engine.scene_direct(scene_body("cancel-leak"))
+        self.assertEqual(len(self.engine.direct_cancel_events), before)
+
+    def test_old_token_does_not_demote_newer_computing(self):
+        """E30-A-R02: superseded token must not clear a newer same-identity Computing."""
+        with self.engine.lock:
+            gen, token_old = self.engine._begin_computing_job("s", "tok")
+        with self.engine.lock:
+            gen2, token_new = self.engine._begin_computing_job("s", "tok")
+        self.assertNotEqual(token_old, token_new)
+        with self.engine.lock:
+            demoted = self.engine._demote_superseded_computing_job(
+                ("s", "tok"), gen, worker_token=token_old
+            )
+        self.assertFalse(demoted)
+        self.assertEqual(self.engine.scene_job.get("state"), "computing")
+        self.assertEqual(self.engine._active_worker_token, token_new)
+        with self.engine.lock:
+            self.engine.finalize_scene_job_after_worker(
+                ("s", "tok"),
+                gen2,
+                {"state": "failed", "error": "cleanup"},
+                worker_token=token_new,
+            )
 
 
 if __name__ == "__main__":

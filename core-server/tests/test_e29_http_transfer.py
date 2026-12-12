@@ -250,12 +250,13 @@ class E29HttpTransferTests(unittest.TestCase):
                 m_add[11] = 60.0
                 added["i-add"] = {"mesh_id": "cube", "transform": m_add}
                 desired_before = dict(engine.desired)
+                # Reuse existing mesh (empty uploads) — do not re-upload mesh0 or recolor.
                 scene_add = {
                     **scene,
                     "request_id": "scene-add",
                     "base_revision": engine.revision,
                     "replace": False,
-                    "meshes": {"cube": mesh0},
+                    "meshes": {},
                     "instances": added,
                     **color_settings,
                 }
@@ -274,6 +275,12 @@ class E29HttpTransferTests(unittest.TestCase):
                 ))
                 finish_scene_row(rows[-1], before, desired_before=desired_before)
                 self.assertGreater(rows[-1]["changed_cells"], 0, rows[-1])
+                for pos, block in desired_before.items():
+                    self.assertEqual(
+                        engine.desired.get(pos),
+                        block,
+                        f"existing cell recolored at {pos}",
+                    )
 
                 owned = owned_entries(20_000)
                 rows.append(self._timed_segments(
@@ -315,7 +322,7 @@ class E29HttpTransferTests(unittest.TestCase):
 
         out_dir = Path(__file__).resolve().parents[2] / ".su2mc"
         out_dir.mkdir(parents=True, exist_ok=True)
-        payload = {"ship": "0.10.38", "rows": rows}
+        payload = {"ship": "0.10.39", "rows": rows}
         (out_dir / "e29-http-transfer-latest.json").write_text(
             json.dumps(payload, indent=2), encoding="utf-8"
         )

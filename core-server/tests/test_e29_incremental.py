@@ -225,6 +225,13 @@ class E29IncrementalTests(unittest.TestCase):
                 target_units_bytes = len(
                     json.dumps(target_units_encoded, separators=(",", ":")).encode()
                 )
+                delta, delta_units = engine._clipped_delta_maps()
+                delta_encoded = Engine._encode_positions(delta)
+                delta_units_encoded = Engine._encode_positions(delta_units)
+                delta_bytes = len(json.dumps(delta_encoded, separators=(",", ":")).encode())
+                delta_units_bytes = len(
+                    json.dumps(delta_units_encoded, separators=(",", ":")).encode()
+                )
                 sample.update({
                     "op": label,
                     "wall_ms": wall_ms,
@@ -239,6 +246,8 @@ class E29IncrementalTests(unittest.TestCase):
                     "scene_target_json_bytes": target_bytes,
                     "scene_target_units_json_bytes": target_units_bytes,
                     "scene_target_pair_json_bytes": target_bytes + target_units_bytes,
+                    "clipped_delta_count": len(delta),
+                    "clipped_delta_pair_json_bytes": delta_bytes + delta_units_bytes,
                     **ack_stats,
                 })
                 rows.append(sample)
@@ -369,7 +378,7 @@ class E29IncrementalTests(unittest.TestCase):
         out_dir = Path(__file__).resolve().parents[2] / ".su2mc"
         out_dir.mkdir(parents=True, exist_ok=True)
         payload = {
-            "ship": "0.10.38",
+            "ship": "0.10.39",
             "git_sha": git_sha_short(),
             "fixture": fixture["name"],
             "env": {

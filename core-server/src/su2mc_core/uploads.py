@@ -502,15 +502,12 @@ class SceneUploads:
             ):
                 if self.engine.computing.locked() or (job and job.get('state')=='computing'):
                     self._busy_conflict()
-                # R11-01: durable Computing WAL before started/worker — no ghost Computing.
+                # R11-01 / E30-A-R02: durable Computing WAL + runtime worker_token.
                 cancel_event = threading.Event()
-                worker_generation = self.engine.bind_generation
                 try:
-                    self.engine.persist_scene_job({
-                        'session_id': identity[0],
-                        'request_id': identity[1],
-                        'state': 'computing',
-                    })
+                    worker_generation, worker_token = self.engine._begin_computing_job(
+                        identity[0], identity[1]
+                    )
                 except Exception as persist_error:
                     raise Conflict(
                         f'Scene job could not be persisted; retry commit ({persist_error})',
@@ -521,7 +518,7 @@ class SceneUploads:
                 try:
                     threading.Thread(
                         target=self.compute,
-                        args=(identity, self.cancel_event, worker_generation),
+                        args=(identity, self.cancel_event, worker_generation, worker_token),
                         name='su2mc-voxelize',
                         daemon=True,
                     ).start()
@@ -534,6 +531,7 @@ class SceneUploads:
                             'state': 'failed',
                             'error': f'Failed to start voxelize worker: {start_error}',
                         },
+                        worker_token=worker_token,
                     )
                     if outcome == 'recovery':
                         raise Conflict(
@@ -607,14 +605,20 @@ class SceneUploads:
             # Gone / finished / foreign id — idempotent success (do not touch other uploads).
             return self.engine.status()
 
-    def compute(self, identity, cancel, bind_generation=None):
+    def compute(self, identity, cancel, bind_generation=None, worker_token=None):
         if bind_generation is None:
             bind_generation = self.engine.bind_generation
         try:
             with self.path.open(encoding='utf-8') as stream, StagedScene(stream, cancel) as data:
                 if (data['session_id'], data['request_id']) != identity:
                     raise ValueError('Scene identity mismatch')
-                self.engine.scene(data, cancel=cancel, fingerprint=data.fingerprint())
+                self.engine.scene(
+                    data,
+                    cancel=cancel,
+                    fingerprint=data.fingerprint(),
+                    bind_generation=bind_generation,
+                    worker_token=worker_token,
+                )
             state = {'state': 'complete'}
         except Exception as error:
             state = {'state': 'failed', 'error': str(error)}
@@ -622,7 +626,7 @@ class SceneUploads:
         with self.engine.lock:
             # E30-A01/A02: publish only if this worker still owns computing; else recovery.
             outcome = self.engine.finalize_scene_job_after_worker(
-                identity, bind_generation, state
+                identity, bind_generation, state, worker_token=worker_token
             )
             receipt_durable = outcome == 'published' and state.get('state') == 'complete'
             if outcome == 'published' and state.get('state') == 'complete':

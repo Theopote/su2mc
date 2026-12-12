@@ -83,6 +83,9 @@ class Engine:
         self.dispatch_order = deque()
         self._in_dispatch = set()  # membership for dispatch_order (lazy tombstones allowed)
         self.scene_job = None
+        # Runtime-only: distinguishes concurrent compute attempts with the same request_id.
+        # Never written to WAL / snapshot (E30-A-R02).
+        self._active_worker_token = None
         self.remaining = set()
         self.blocked = set()
         self.revoked = set()
@@ -269,7 +272,22 @@ class Engine:
         matches[source] = hit
         return hit["block"]
 
+    def _clipped_delta_maps(self):
+        """Sparse SceneTarget \\ Desired for snapshot (E30-B01). Runtime keeps full target."""
+        delta = {
+            pos: block
+            for pos, block in self.scene_target.items()
+            if pos not in self.desired
+        }
+        delta_units = {
+            pos: unit
+            for pos, unit in self.scene_target_units.items()
+            if pos in delta
+        }
+        return delta, delta_units
+
     def _snapshot_value(self):
+        clipped_delta, clipped_delta_units = self._clipped_delta_maps()
         return {
             "format": 1,
             "binding": self.binding,
@@ -283,8 +301,9 @@ class Engine:
             "settings": list(self.settings) if self.settings else None,
             "desired": self._encode_positions(self.desired),
             "desired_units": self._encode_positions(self.desired_units),
-            "scene_target": self._encode_positions(self.scene_target),
-            "scene_target_units": self._encode_positions(self.scene_target_units),
+            # E30-B01: persist sparse clipped_delta instead of full scene_target*.
+            "clipped_delta": self._encode_positions(clipped_delta),
+            "clipped_delta_units": self._encode_positions(clipped_delta_units),
             "acknowledged": self._encode_positions(self.acknowledged),
             "conflicts": self._encode_positions(self.conflicts),
             "blocked": [list(item) for item in self.blocked],
@@ -305,8 +324,8 @@ class Engine:
             "reverse_job": self.reverse_job,
             "reverse_receipt": self.reverse_receipt,
             "skipped": self.skipped,
-            "sequence": self.sequence,
             "ready": self.ready,
+            "sequence": self.sequence,
             "last_request": self.last_request,
             "last_ack": self.last_ack,
             "metrics": self.metrics,
@@ -600,50 +619,106 @@ class Engine:
         self.recovery_error = message
         self.ready = False
 
-    def _worker_owns_computing_job(self, identity, bind_generation):
+    def _begin_computing_job(self, session_id, request_id):
+        """Durable Computing WAL then mint a runtime worker token. Caller holds lock.
+
+        Returns ``(bind_generation, worker_token)``. Token is memory-only (not WAL).
+        """
+        self.persist_scene_job({
+            "session_id": session_id,
+            "request_id": request_id,
+            "state": "computing",
+        })
+        token = str(uuid.uuid4())
+        self._active_worker_token = token
+        return self.bind_generation, token
+
+    def _clear_worker_token_if(self, worker_token):
+        if worker_token is not None and self._active_worker_token == worker_token:
+            self._active_worker_token = None
+
+    def _worker_owns_computing_job(self, identity, bind_generation, worker_token=None):
         """True when this worker still owns the live computing slot for identity."""
         if int(bind_generation) != int(self.bind_generation):
             return False
         job = self.scene_job
         if not job or job.get("state") != "computing":
             return False
-        return (
-            job.get("session_id") == identity[0]
-            and job.get("request_id") == identity[1]
-        )
+        if (
+            job.get("session_id") != identity[0]
+            or job.get("request_id") != identity[1]
+        ):
+            return False
+        if worker_token is not None and self._active_worker_token is not None:
+            return worker_token == self._active_worker_token
+        return True
 
-    def _worker_can_publish_terminal(self, identity, bind_generation):
+    def _worker_can_publish_terminal(self, identity, bind_generation, worker_token=None):
         """True when this worker may write a terminal receipt for identity.
 
-        Allows an empty slot (direct ``compute()`` without prior Computing WAL) or the
-        same identity. Blocks other identities and superseded bind generations.
+        Empty slot: allow (direct ``scene()`` failure without Computing WAL).
+        Computing same identity: require matching runtime worker_token when set.
+        Blocks other identities, superseded generations, and newer same-id workers.
         """
         if int(bind_generation) != int(self.bind_generation):
             return False
         job = self.scene_job
         if job is None:
+            # Empty slot — only for paths that never established Computing.
             return True
-        return (
-            job.get("session_id") == identity[0]
-            and job.get("request_id") == identity[1]
-        )
+        if (
+            job.get("session_id") != identity[0]
+            or job.get("request_id") != identity[1]
+        ):
+            return False
+        if job.get("state") == "computing":
+            if self._active_worker_token is not None:
+                return worker_token is not None and worker_token == self._active_worker_token
+            return True
+        # Same identity already terminal — allow only if this token still owns the slot
+        # (empty token / cleared) to avoid overwriting a newer attempt's receipt.
+        if self._active_worker_token is not None:
+            return worker_token is not None and worker_token == self._active_worker_token
+        return True
 
-    def _demote_superseded_computing_job(self, identity, bind_generation):
-        """If this request is still computing after the worker lost ownership, clear it."""
+    def _worker_may_commit_scene(self, identity, bind_generation, worker_token=None):
+        """Gate before Desired/Revision/Scene mutations. Same generation+token contract."""
+        if self.recovery_error:
+            return False
+        if bind_generation is None:
+            return True
+        if int(bind_generation) != int(self.bind_generation):
+            return False
+        if worker_token is not None and self._active_worker_token is not None:
+            if worker_token != self._active_worker_token:
+                return False
+        return True
+
+    def _demote_superseded_computing_job(self, identity, bind_generation, worker_token=None):
+        """If this worker's computing slot is still live, clear it. Never touch a newer token."""
         session_id, request_id = identity[0], identity[1]
         job = self.scene_job
-        if (
+        owns_slot = (
             job
             and job.get("state") == "computing"
             and job.get("session_id") == session_id
             and job.get("request_id") == request_id
-        ):
+            and (
+                self._active_worker_token is None
+                or (
+                    worker_token is not None
+                    and worker_token == self._active_worker_token
+                )
+            )
+        )
+        if owns_slot:
             self.scene_job = {
                 "session_id": session_id,
                 "request_id": request_id,
                 "state": "failed",
                 "error": "Scene worker superseded before durable receipt",
             }
+            self._clear_worker_token_if(worker_token)
             logging.warning(
                 "Superseded scene worker demoted session=%s request=%s "
                 "worker_gen=%s current_gen=%s",
@@ -655,24 +730,31 @@ class Engine:
             return True
         logging.warning(
             "Discarding stale scene job terminal session=%s request=%s gen=%s "
-            "(current gen=%s job=%s)",
+            "(current gen=%s job=%s token_match=%s)",
             session_id,
             request_id,
             bind_generation,
             self.bind_generation,
             self.scene_job,
+            worker_token is not None and worker_token == self._active_worker_token,
         )
         return False
 
-    def finalize_scene_job_after_worker(self, identity, bind_generation, state):
+    def finalize_scene_job_after_worker(
+        self, identity, bind_generation, state, worker_token=None
+    ):
         """Publish durable terminal job, or enter receipt recovery. Caller holds lock.
 
         Returns ``\"published\"``, ``\"stale\"``, or ``\"recovery\"``.
         Never leaves ``computing`` after a worker that no longer runs.
         """
         session_id, request_id = identity[0], identity[1]
-        if not self._worker_can_publish_terminal(identity, bind_generation):
-            self._demote_superseded_computing_job(identity, bind_generation)
+        if not self._worker_can_publish_terminal(
+            identity, bind_generation, worker_token
+        ):
+            self._demote_superseded_computing_job(
+                identity, bind_generation, worker_token
+            )
             return "stale"
         terminal = {
             "session_id": session_id,
@@ -681,6 +763,7 @@ class Engine:
         }
         try:
             self.persist_scene_job(terminal)
+            self._clear_worker_token_if(worker_token)
             return "published"
         except Exception:
             logging.exception(
@@ -689,8 +772,12 @@ class Engine:
                 request_id,
                 state.get("state"),
             )
-        if not self._worker_can_publish_terminal(identity, bind_generation):
-            self._demote_superseded_computing_job(identity, bind_generation)
+        if not self._worker_can_publish_terminal(
+            identity, bind_generation, worker_token
+        ):
+            self._demote_superseded_computing_job(
+                identity, bind_generation, worker_token
+            )
             logging.warning(
                 "Scene job terminal WAL failed and worker no longer owns job %s/%s",
                 session_id,
@@ -714,6 +801,7 @@ class Engine:
         }
         try:
             self.persist_scene_job(failed)
+            self._clear_worker_token_if(worker_token)
             return "published"
         except Exception:
             logging.exception(
@@ -722,6 +810,7 @@ class Engine:
                 request_id,
             )
         self._enter_scene_receipt_recovery(session_id, request_id, failed_error)
+        self._clear_worker_token_if(worker_token)
         return "recovery"
 
     def _bootstrap_persistence(self):
@@ -866,18 +955,38 @@ class Engine:
         raw_units = value.get("desired_units", [])
         self.desired_units = self._decode_positions(raw_units) if raw_units else {}
         raw_target = value.get("scene_target")
-        if raw_target is None:
-            # Pre-0.10.36 snapshots: fall back to clipped desired as the only known target.
-            self.scene_target = dict(self.desired)
-            self.scene_target_units = dict(self.desired_units)
-        else:
+        raw_delta = value.get("clipped_delta")
+        if raw_target is not None:
+            # Legacy dual-target snapshots (pre E30-B clipped_delta).
             self.scene_target = self._decode_positions(raw_target)
             raw_target_units = value.get("scene_target_units", [])
             self.scene_target_units = (
                 self._decode_positions(raw_target_units) if raw_target_units else {}
             )
+        elif raw_delta is not None:
+            # E30-B01: SceneTarget = Desired ∪ ClippedDelta.
+            delta = self._decode_positions(raw_delta)
+            raw_delta_units = value.get("clipped_delta_units", [])
+            delta_units = (
+                self._decode_positions(raw_delta_units) if raw_delta_units else {}
+            )
+            self.scene_target = dict(self.desired)
+            self.scene_target.update(delta)
+            self.scene_target_units = dict(self.desired_units)
+            self.scene_target_units.update(
+                {pos: unit for pos, unit in delta_units.items() if pos in delta}
+            )
+        else:
+            # Pre-0.10.36 snapshots: fall back to clipped desired as the only known target.
+            self.scene_target = dict(self.desired)
+            self.scene_target_units = dict(self.desired_units)
         self.desired_units = {
             pos: str(unit) for pos, unit in self.desired_units.items() if pos in self.desired
+        }
+        self.scene_target_units = {
+            pos: str(unit)
+            for pos, unit in self.scene_target_units.items()
+            if pos in self.scene_target
         }
         self.acknowledged = self._decode_positions(value.get("acknowledged", []))
         self._invalidate_ownership_stats()
@@ -1476,21 +1585,25 @@ class Engine:
     def scene_direct(self, data):
         identity = (data["session_id"], data["request_id"])
         cancel = threading.Event()
+        worker_generation = None
+        worker_token = None
         with self.lock:
             self.check(identity[0])
             if self.computing.locked() or (self.scene_job and self.scene_job["state"] == "computing"):
                 raise Conflict("Scene computing; retry shortly")
+            # E30-A-R02: Computing WAL first, then register cancel (no leak on WAL fail).
+            worker_generation, worker_token = self._begin_computing_job(
+                identity[0], identity[1]
+            )
             self.direct_cancel_events[identity] = cancel
-            worker_generation = self.bind_generation
-            # R11-01: durable Computing before work begins.
-            self.persist_scene_job({
-                "session_id": identity[0],
-                "request_id": identity[1],
-                "state": "computing",
-            })
         state = {"state": "failed", "error": "Scene job interrupted before terminal state"}
         try:
-            self.scene(data, cancel=cancel)
+            self.scene(
+                data,
+                cancel=cancel,
+                bind_generation=worker_generation,
+                worker_token=worker_token,
+            )
             state = {"state": "complete"}
         except Exception as error:
             state = {"state": "failed", "error": str(error)}
@@ -1506,7 +1619,7 @@ class Engine:
                 self.direct_cancel_events.pop(identity, None)
                 # E30-A01/A02: identity-gated terminal publish or receipt recovery.
                 outcome = self.finalize_scene_job_after_worker(
-                    identity, worker_generation, state
+                    identity, worker_generation, state, worker_token=worker_token
                 )
                 if outcome == "recovery":
                     raise Conflict(
@@ -1523,13 +1636,17 @@ class Engine:
             event.set()
             return True
 
-    def scene(self, data, cancel=None, fingerprint=None):
+    def scene(self, data, cancel=None, fingerprint=None, bind_generation=None, worker_token=None):
         if fingerprint is None:
             fingerprint = digest(data)
         with self.lock:
             self.check(data["session_id"])
             if cancel is not None and cancel.is_set():
                 raise ValueError("Voxel computation cancelled")
+            if bind_generation is not None and not self._worker_may_commit_scene(
+                (data["session_id"], data["request_id"]), bind_generation, worker_token
+            ):
+                raise ValueError("Scene worker superseded by rebind")
             if self.last_request and data["request_id"] == self.last_request[0]:
                 if fingerprint != self.last_request[1]:
                     raise Conflict("Request ID reused with different content")
@@ -1742,6 +1859,13 @@ class Engine:
                 self.check(data["session_id"])
                 if cancel is not None and cancel.is_set():
                     raise ValueError("Voxel computation cancelled")
+                # E30-A-R01: same bind_generation (+ token) contract as terminal publish.
+                if not self._worker_may_commit_scene(
+                    (data["session_id"], data["request_id"]),
+                    bind_generation,
+                    worker_token,
+                ):
+                    raise ValueError("Scene worker superseded by rebind")
                 if clear_revoked:
                     self.revoked.clear()
                     self.revoke_epoch += 1

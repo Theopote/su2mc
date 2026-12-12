@@ -13,7 +13,7 @@ require_relative 'scene_upload_recovery'
 module SU2MC
   METERS = 0.0254
   IDENTITY = Geom::Transformation.new
-  VERSION = '0.10.38'
+  VERSION = '0.10.39'
 
   class Changes < Sketchup::ModelObserver
     def onTransactionCommit(_model); SU2MC.changed; end
@@ -819,7 +819,13 @@ module SU2MC
         previous_session = @session
         previous_online = @minecraft_online
         @connection_wanted = true
-        @core_ready = true
+        recovery_error = data['recovery_error'].to_s
+        wal_blocked = data['wal_append_blocked'] == true ||
+                      recovery_error.downcase.include?('append_blocked')
+        # E30-A-R03: Recovery Required outranks ordinary "connected".
+        storage_fault = !recovery_error.empty? || wal_blocked
+        core_ready_flag = data.key?('ready') ? !!data['ready'] : true
+        @core_ready = core_ready_flag && !storage_fault
         @minecraft_online = data.fetch('minecraft_online', true)
         @color_matches = data['color_matches'] || []
         @palette_categories = data['palette_categories'] || []
@@ -836,6 +842,18 @@ module SU2MC
           @session = nil; @pending = nil; @processing_job = nil; @tracking_import = false; @progress = nil
           @retry_at = Time.now + 2
           return report('服务已启动；在 Minecraft 用同步工具右键一个方块设置参考点。')
+        end
+        if storage_fault
+          @auto = false
+          clear_sync_stage if @tracking_import
+          @tracking_import = false
+          detail = recovery_error.empty? ? 'ready=false' : recovery_error
+          report("Core 存储异常 · 需要恢复连接（#{detail}）。已暂停自动同步；模型与建筑保留。")
+          @minecraft_anchor = binding['anchor']
+          @session = binding['session_id'] if @session != binding['session_id']
+          @revision = data['revision'] if data.key?('revision')
+          after.call if after
+          return
         end
         if @session != binding['session_id']
           bump_connection_generation!
@@ -874,7 +892,7 @@ module SU2MC
                 @auto = false
                 @mesh_hashes = {}; @color_hashes = {}; @instance_hashes = {}; @replace = true
                 clear_sync_stage
-                report("模型计算失败：#{job['error']}")
+                report("模型计算失败 · 可以重试：#{job['error']}")
               end
             else
               report("计算完成：#{data['target_blocks']} 方块，正在逐批生成。")
@@ -921,7 +939,7 @@ module SU2MC
           end
         end
         @minecraft_anchor = binding['anchor']
-        report("#{@minecraft_online ? '已连接' : '服务已连接 · 游戏离线'} · 模型参考点 #{binding['anchor'].join(', ')}") unless quiet && was_ready && @session == previous_session && @minecraft_online == previous_online
+        report("#{@minecraft_online ? '已连接 · 可以同步' : '服务已连接 · 游戏离线'} · 模型参考点 #{binding['anchor'].join(', ')}") unless quiet && was_ready && @session == previous_session && @minecraft_online == previous_online
         after.call if after
     end
 

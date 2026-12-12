@@ -1,3 +1,11 @@
+## 最新状态（2026-12-12 · Phase 2.3e E30-B Persistence Resource Optimization · 0.10.39）
+
+- E30-A-R01/R02：Scene 数据提交与终态回执共用 `bind_generation` + 运行时 `worker_token`；Computing WAL 后再注册 cancel。
+- E30-A-R03：Ruby `recovery_error` / `wal_append_blocked` 优先提示；暂停不安全自动同步。
+- E30-B01：Snapshot 改存 `clipped_delta*`（无裁剪≈空）；运行时仍保留完整 `scene_target`。
+- E30-B02/B03：裁剪/高度/Undo/bak/旧格式恢复测；相对 0.10.37 双份 target（~10.3 MB）无裁剪时可接近消除。
+- E28：清单 **NOT RUN**。报告：`docs/phase23e-e30b-0.10.39-acceptance.md`。
+
 ## 最新状态（2026-12-11 · Phase 2.3e E30-A Persistence Failure Recovery · 0.10.38）
 
 - E30-A01：Worker 退出后终态 WAL 双重失败 → receipt recovery（非 Computing、非假 Complete）。
