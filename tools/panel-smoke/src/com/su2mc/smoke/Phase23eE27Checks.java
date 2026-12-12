@@ -382,13 +382,18 @@ final class Phase23eE27Checks {
                 try {
                     Field exec = SyncBridge.class.getDeclaredField("undoExecPhase");
                     exec.setAccessible(true);
+                    Field commit = SyncBridge.class.getDeclaredField("undoCommitPhase");
+                    commit.setAccessible(true);
                     Field running = SyncBridge.class.getDeclaredField("undoRunning");
                     running.setAccessible(true);
                     Field requested = SyncBridge.class.getDeclaredField("undoRequested");
                     requested.setAccessible(true);
                     String phase = String.valueOf(exec.get(bridge));
+                    String cp = String.valueOf(commit.get(bridge));
                     boolean busyUndo = (boolean) running.get(bridge) || (boolean) requested.get(bridge);
-                    return !busyUndo && ("READY_TO_SEND".equals(phase) || "ACKED".equals(phase));
+                    // READY_TO_SEND can precede COMMIT DURABLE (async force). Wait for both.
+                    return !busyUndo && "DURABLE".equals(cp)
+                            && ("READY_TO_SEND".equals(phase) || "ACKED".equals(phase));
                 } catch (Exception e) {
                     throw new RuntimeException(e);
                 }
