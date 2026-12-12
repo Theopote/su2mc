@@ -3796,7 +3796,9 @@ public final class SyncBridge {
                 reply.addProperty("undo_tracking", true);
                 prepareBatch(reply);
                 ack = null;
-                batchPersistPhase = BatchPersistPhase.IDLE;
+                // prepareBatch already submitted batch_begin as BEGIN_PENDING (F07/G01).
+                // Do not clobber that phase — otherwise !batchBeginDurable + IDLE skips retry
+                // until an async failure callback races back into BEGIN_PENDING.
                 preparedGroup.clear();
                 pendingPrepareRows = null;
                 pendingApplyResultRows = null;
@@ -4219,6 +4221,11 @@ public final class SyncBridge {
         }
         // G01: BEGIN retry — never mutate until batch_begin is durable.
         if (batchPersistPhase == BatchPersistPhase.BEGIN_PENDING || !batchBeginDurable) {
+            // Heal accept/race windows that left !durable with IDLE but retained begin bytes.
+            if (batchPersistPhase != BatchPersistPhase.BEGIN_PENDING
+                    && pendingBeginBytes != null && pendingBeginBytes.length > 0) {
+                batchPersistPhase = BatchPersistPhase.BEGIN_PENDING;
+            }
             if (batchPersistPhase == BatchPersistPhase.BEGIN_PENDING) retryPendingBegin();
             return;
         }

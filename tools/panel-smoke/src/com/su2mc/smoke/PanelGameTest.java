@@ -1213,20 +1213,23 @@ public final class PanelGameTest implements FabricClientGameTest {
                         level.setBlockState(e01Pos,net.minecraft.block.Blocks.AIR.getDefaultState(),3);
                         var e01Paused=com.su2mc.SyncBridge.class.getDeclaredField("persistenceBlocked"); e01Paused.setAccessible(true);
                         // G01: BEGIN append failure must enter BEGIN_PENDING and recover after fault clear.
-                        boolean g01SawPending=false;
                         try {
                             com.su2mc.persistence.PersistenceIoFault.failNextWrites(64);
                             check((boolean)acceptMb.invoke(e01Bridge,oneOpBatch.apply(e01Pos)),"G01 BEGIN-fail accept");
+                            // acceptBatch must not clobber prepareBatch's BEGIN_PENDING (CI flake root cause).
+                            check(!e01BeginDurable.getBoolean(e01Bridge)
+                                            && e01PersistPhase.get(e01Bridge).toString().equals("BEGIN_PENDING"),
+                                    "G01 BEGIN fail never entered BEGIN_PENDING");
                             for(int i=0;i<48;i++){
                                 applyE01.invoke(e01Bridge);
                                 e01Bridge.drainPersistenceForTest(server);
                                 if(!e01BeginDurable.getBoolean(e01Bridge)
-                                        && e01PersistPhase.get(e01Bridge).toString().equals("BEGIN_PENDING")) {
-                                    g01SawPending=true;
+                                        && e01PersistPhase.get(e01Bridge).toString().equals("BEGIN_PENDING"))
                                     break;
-                                }
                             }
-                            check(g01SawPending,"G01 BEGIN fail never entered BEGIN_PENDING");
+                            check(!e01BeginDurable.getBoolean(e01Bridge)
+                                            && e01PersistPhase.get(e01Bridge).toString().equals("BEGIN_PENDING"),
+                                    "G01 BEGIN_PENDING lost during fault drain");
                         } finally {
                             com.su2mc.persistence.PersistenceIoFault.clear();
                         }
