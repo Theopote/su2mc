@@ -33,6 +33,8 @@ MAX_CONTRIBUTION_CELLS = 1_000_000
 MAX_SCENE_SECONDS = 120
 MAX_RETIRED_BATCHES = 32
 MAX_RETIRED_ACKS = 64
+# Sparse ownership-op floors without acknowledged material (RELEASE/undo/bind drops).
+MAX_ACK_SEQ_TOMBSTONES = 64
 
 
 class Conflict(ValueError):
@@ -1090,10 +1092,10 @@ class Engine:
         if not isinstance(raw_ack_seq, list):
             raw_ack_seq = []
         decoded_seq = self._decode_positions(raw_ack_seq)
+        # Keep tombstone floors (pos without acknowledged material) for late-ACK protection.
         self.acknowledged_seq = {
             pos: int(seq)
             for pos, seq in decoded_seq.items()
-            if pos in self.acknowledged
         }
         self._invalidate_ownership_stats()
         self.conflicts = self._decode_positions(value.get("conflicts", []))
@@ -1290,6 +1292,7 @@ class Engine:
             "sequence": int(record.get("sequence", self.sequence + 1)),
             "session_id": record["session_id"],
             "revision": int(record["revision"]),
+            "bind_generation": int(record.get("bind_generation", self.bind_generation)),
             "operations": operations,
         }
         for operation in operations:
@@ -1320,6 +1323,10 @@ class Engine:
             raise Conflict("Unknown batch")
         if batch.get("_invalidated"):
             raise Conflict("Batch invalidated by palette migration; reconnect")
+        # E30-D-R03: Owned rebind bumps bind_generation; pre-rebind ACKs must not reverse Owned.
+        batch_gen = batch.get("bind_generation")
+        if batch_gen is not None and int(batch_gen) < int(self.bind_generation):
+            raise Conflict("Batch superseded by a newer Owned bind; reconnect")
         results = data["results"]
         operations = batch["operations"]
         if len(results) != len(operations) or any(r not in ("ok", "skipped", "conflict") for r in results):
@@ -1337,9 +1344,13 @@ class Engine:
             "operations": operations,
         }
 
-    def _ack_clear(self, p):
+    def _ack_clear(self, p, *, floor=None):
+        """Drop acknowledged material; keep/raise ownership-op seq floor (tombstone)."""
         self.acknowledged.pop(p, None)
-        self.acknowledged_seq.pop(p, None)
+        if floor is None:
+            floor = max(int(self.sequence), 0)
+        floor = int(floor)
+        self.acknowledged_seq[p] = max(int(self.acknowledged_seq.get(p, 0)), floor)
 
     def _ack_write(self, p, block, seq):
         """Write acknowledged material when batch seq is strictly newer than stored floor."""
@@ -1352,14 +1363,64 @@ class Engine:
         self.acknowledged_seq[p] = seq
         return True
 
+    def _ack_release(self, p, seq):
+        """Clear ownership when RELEASE seq is strictly newer than stored floor; keep floor."""
+        seq = int(seq or 0)
+        if seq <= int(self.acknowledged_seq.get(p, 0)):
+            return False
+        self.acknowledged.pop(p, None)
+        self.acknowledged_seq[p] = seq
+        return True
+
     def _ack_bind_owned(self, states):
-        """Replace acknowledged from MC Owned and raise seq floors so older late ACKs cannot win."""
+        """Replace acknowledged from MC Owned; raise floors for Owned and dropped cells."""
+        previous = set(self.acknowledged)
+        old_seq = dict(self.acknowledged_seq)
         self.acknowledged = dict(states)
         floor = max(int(self.sequence), 0)
-        self.acknowledged_seq = {
-            pos: max(int(self.acknowledged_seq.get(pos, 0)), floor)
+        new_seq = {
+            pos: max(int(old_seq.get(pos, 0)), floor)
             for pos in self.acknowledged
         }
+        # Positions MC no longer claims: tombstone floor so pre-bind ACKs cannot re-own.
+        for pos in previous - set(states):
+            new_seq[pos] = max(int(old_seq.get(pos, 0)), floor)
+        # Preserve unrelated existing tombstones (do not lower).
+        for pos, seq in old_seq.items():
+            if pos not in new_seq:
+                new_seq[pos] = int(seq)
+        self.acknowledged_seq = new_seq
+
+    def _referenced_ack_positions(self):
+        refs = set()
+        batches = list(self.retired.values())
+        if self.inflight is not None:
+            batches.append(self.inflight)
+        for batch in batches:
+            for op in batch.get("operations") or []:
+                pos = op.get("pos") if isinstance(op, dict) else None
+                if isinstance(pos, (list, tuple)) and len(pos) == 3:
+                    refs.add(tuple(pos))
+        return refs
+
+    def _prune_ack_seq_tombstones(self):
+        """Bound ownership-seq tombstones; never drop floors solely because a batch left retired.
+
+        Late SET/RELEASE may arrive after the releasing batch is gone. Prefer hard-cap
+        eviction of the oldest unreferenced tombstones (then oldest remaining).
+        """
+        tombs = [p for p in self.acknowledged_seq if p not in self.acknowledged]
+        overflow = len(tombs) - MAX_ACK_SEQ_TOMBSTONES
+        if overflow <= 0:
+            return
+        refs = self._referenced_ack_positions()
+        unreferenced = [p for p in tombs if p not in refs]
+        referenced = [p for p in tombs if p in refs]
+        unreferenced.sort(key=lambda p: int(self.acknowledged_seq.get(p, 0)))
+        referenced.sort(key=lambda p: int(self.acknowledged_seq.get(p, 0)))
+        victims = (unreferenced + referenced)[:overflow]
+        for pos in victims:
+            self.acknowledged_seq.pop(pos, None)
 
     def _apply_ack_transaction(self, txn):
         """Apply a validated batch_ack to memory (no WAL). Used by ack() and restore replay."""
@@ -1407,11 +1468,11 @@ class Engine:
                             # is newer than the last acknowledged write for the cell.
                             self._ack_write(p, op.get("block"), seq)
                     elif op.get("op") == "release":
-                        self._ack_clear(p)
+                        self._ack_release(p, seq)
                 continue
             if result == "ok":
                 if op["op"] == "release":
-                    self._ack_clear(p)
+                    self._ack_release(p, seq)
                 else:
                     # Fresh SET always refreshes material + seq floor.
                     block = op["block"]
@@ -1435,6 +1496,7 @@ class Engine:
             self._trim_retired()
         else:
             self.inflight = None
+        self._prune_ack_seq_tombstones()
         self.update_positions(touched)
 
     @staticmethod
@@ -1508,6 +1570,7 @@ class Engine:
             batch_id = next(iter(self.retired_acks))
             self.retired_acks.pop(batch_id)
             logging.warning("Evicted retired ACK %s beyond retention limit", batch_id)
+        self._prune_ack_seq_tombstones()
 
     @staticmethod
     def _coerce_build_height(min_y, max_y):
@@ -1660,6 +1723,10 @@ class Engine:
                 # D06: checkpoint failure enters recovery-required (no half-applied bind).
                 previous_generation = self.bind_generation
                 self.bind_generation = previous_generation + 1
+                # E30-D-R03: drop pre-rebind retired identity; inflight kept until requeue/retire.
+                self.retired.clear()
+                self.retired_acks.clear()
+                self._prune_ack_seq_tombstones()
                 self.requeue()
                 if recovering:
                     self._reset_runtime_after_recovery()
@@ -2272,6 +2339,7 @@ class Engine:
                     return self.status()
             # Intent (revoked tombstones) is epoch-gated. Physical deletes still
             # reconcile ownership so Core cannot stay "converged" while MC is air.
+            undo_floor = max(int(self.sequence), 0)
             if epoch >= self.revoke_epoch:
                 self.revoked.update(coords)
                 for item in coords:
@@ -2279,13 +2347,13 @@ class Engine:
                     self.scene_target.pop(item, None)
                     self.scene_target_units.pop(item, None)
                     self.desired_units.pop(item, None)
-                    self._ack_clear(item)
+                    self._ack_clear(item, floor=undo_floor)
                     self.conflicts.pop(item, None)
                     self.blocked.discard(item)
             else:
                 for item in coords:
                     if item in self.desired and item in self.acknowledged:
-                        self._ack_clear(item)
+                        self._ack_clear(item, floor=undo_floor)
                         self.conflicts.pop(item, None)
                         self.blocked.discard(item)
             self._invalidate_ownership_stats()

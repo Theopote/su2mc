@@ -266,8 +266,9 @@ class EngineTests(unittest.TestCase):
         self.initial()
         self.drain()
         # Legacy in-flight release (older builds); still accepted, must not poison force-set.
+        # RELEASE must be strictly newer than SET floor (E30-D-R01).
         self.engine.inflight = {
-            "type": "batch", "batch_id": "legacy-release", "sequence": self.engine.sequence,
+            "type": "batch", "batch_id": "legacy-release", "sequence": self.engine.sequence + 1,
             "session_id": "session", "revision": self.engine.revision,
             "bind_generation": self.engine.bind_generation,
             "operations": [{"pos": [0, 80, -1], "op": "release"}],
@@ -288,7 +289,7 @@ class EngineTests(unittest.TestCase):
         self.initial()
         self.drain()
         self.engine.inflight = {
-            "type": "batch", "batch_id": "legacy-release-empty", "sequence": self.engine.sequence,
+            "type": "batch", "batch_id": "legacy-release-empty", "sequence": self.engine.sequence + 1,
             "session_id": "session", "revision": self.engine.revision,
             "bind_generation": self.engine.bind_generation,
             "operations": [{"pos": [0, 80, -1], "op": "release"}],

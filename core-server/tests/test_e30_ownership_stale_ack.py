@@ -443,7 +443,76 @@ class OwnershipConflictMatrixTests(unittest.TestCase):
             "results": ["ok"],
         })
         self.assertNotIn(pos, self.engine.acknowledged)
-        self.assertNotIn(pos, self.engine.acknowledged_seq)
+        # Tombstone floor retained so older SET cannot resurrect ownership.
+        self.assertEqual(self.engine.acknowledged_seq.get(pos), seq + 1)
+
+    def test_old_release_does_not_clear_newer_set(self):
+        """E30-D-R01: late RELEASE with lower seq must not clear newer SET."""
+        self._scene("init", {"a": self.instance}, meshes=self.meshes, replace=True)
+        batch = self.engine.batch(self.session)
+        self._ack_all(batch)
+        pos = next(iter(self.engine.acknowledged))
+        # Recolor to red (newer SET).
+        mesh = copy.deepcopy(self.meshes["cube"])
+        mesh["colors"] = [[200, 40, 40]] * len(mesh["triangles"])
+        self.meshes = {"cube": mesh}
+        self._scene("red", {"a": self.instance}, meshes={"cube": mesh})
+        batch_red = self.engine.batch(self.session)
+        self._ack_all(batch_red)
+        red = self.engine.acknowledged[pos]
+        red_seq = self.engine.acknowledged_seq[pos]
+        self.assertIn("red", red)
+        older_id = "old-release"
+        self.engine.retired[older_id] = {
+            "batch_id": older_id,
+            "sequence": red_seq - 1 if red_seq > 0 else 0,
+            "operations": [{"op": "release", "pos": list(pos)}],
+        }
+        self.engine.ack({
+            "session_id": self.session,
+            "batch_id": older_id,
+            "results": ["ok"],
+        })
+        self.assertEqual(self.engine.acknowledged.get(pos), red)
+        self.assertEqual(self.engine.acknowledged_seq.get(pos), red_seq)
+
+    def test_release_then_older_set_does_not_resurrect(self):
+        """E30-D-R02: after RELEASE floor, older SET ACK must not re-own."""
+        self._scene("init", {"a": self.instance}, meshes=self.meshes, replace=True)
+        batch = self.engine.batch(self.session)
+        self._ack_all(batch)
+        pos = next(iter(self.engine.acknowledged))
+        seq = self.engine.acknowledged_seq[pos]
+        release_id = "release-newer"
+        self.engine.retired[release_id] = {
+            "batch_id": release_id,
+            "sequence": seq + 1,
+            "operations": [{"op": "release", "pos": list(pos)}],
+        }
+        self.engine.ack({
+            "session_id": self.session,
+            "batch_id": release_id,
+            "results": ["ok"],
+        })
+        self.assertNotIn(pos, self.engine.acknowledged)
+        self.assertEqual(self.engine.acknowledged_seq.get(pos), seq + 1)
+        older_set = "older-set"
+        self.engine.retired[older_set] = {
+            "batch_id": older_set,
+            "sequence": seq,
+            "operations": [{
+                "op": "set",
+                "pos": list(pos),
+                "block": "minecraft:white_concrete",
+            }],
+        }
+        self.engine.ack({
+            "session_id": self.session,
+            "batch_id": older_set,
+            "results": ["ok"],
+        })
+        self.assertNotIn(pos, self.engine.acknowledged)
+        self.assertEqual(self.engine.acknowledged_seq.get(pos), seq + 1)
 
     def test_multi_material_seq_monotonic(self):
         self._scene("init", {"a": self.instance}, meshes=self.meshes, replace=True)
@@ -491,7 +560,7 @@ class OwnershipConflictMatrixTests(unittest.TestCase):
         })
         self.assertIn(pos, self.engine.revoked)
         self.assertNotIn(pos, self.engine.acknowledged)
-        self.assertNotIn(pos, self.engine.acknowledged_seq)
+        self.assertGreaterEqual(self.engine.acknowledged_seq.get(pos, 0), batch["sequence"])
         late_id = "late-after-undo"
         self.engine.retired[late_id] = {
             "batch_id": late_id,

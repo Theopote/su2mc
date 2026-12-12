@@ -13,7 +13,7 @@ require_relative 'scene_upload_recovery'
 module SU2MC
   METERS = 0.0254
   IDENTITY = Geom::Transformation.new
-  VERSION = '0.10.43'
+  VERSION = '0.10.44'
 
   class Changes < Sketchup::ModelObserver
     def onTransactionCommit(_model); SU2MC.changed; end
@@ -914,14 +914,14 @@ module SU2MC
         @candidate_count = data['candidate_count']
         # E30-C/D2: fault cleared with retained Pending — validate identity + staging.
         if previous_fault && !@storage_fault && @pending
-          staging_hint = data['staging_status'] ||
-                         (data['scene_upload'].is_a?(Hash) ? data['scene_upload']['status'] : nil)
           decision = SceneUploadRecovery.pending_safe_after_recovery?(
             pending: @pending,
             session_id: (data['binding'] && data['binding']['session_id']) || @session,
             core_revision: data.key?('revision') ? data['revision'] : @revision,
-            staging_status: staging_hint,
-            scene_job: data['scene_job']
+            scene_upload: data['scene_upload'].is_a?(Hash) ? data['scene_upload'] : nil,
+            staging_status: data['staging_status'],
+            scene_job: data['scene_job'],
+            client_upload_index: @upload_index
           )
           apply_pending_recovery_decision!(decision)
         end
@@ -1049,6 +1049,29 @@ module SU2MC
         after.call if after
     end
 
+    # Shared terminal cleanup for Commit success and recovery idempotent_complete (E30-D-R06).
+    def finalize_upload_terminal!(mode:, revision: nil, hashes: nil)
+      @upload_id = nil
+      @upload_text = nil
+      @upload_index = 0
+      @pending = nil
+      apply_recovery_budget_reset!
+      if mode == :commit_success && hashes.is_a?(Array) && hashes.length >= 3
+        @mesh_hashes = hashes[0]
+        @instance_hashes = hashes[1]
+        @color_hashes = hashes[2]
+        @replace = false
+        @revision = revision unless revision.nil?
+      else
+        # Recovery complete without reliable baseline → force full re-export next.
+        @mesh_hashes = {}
+        @instance_hashes = {}
+        @color_hashes = {}
+        @replace = true
+        @revision = revision unless revision.nil?
+      end
+    end
+
     def apply_pending_recovery_decision!(decision)
       return if decision.nil?
       notice = SceneUploadRecovery.storage_recovered_notice(reason: decision[:reason])
@@ -1058,8 +1081,7 @@ module SU2MC
         # Identity + staging ok — keep @pending and @upload_index.
         nil
       when :idempotent_complete
-        @pending = nil
-        @upload_index = 0
+        finalize_upload_terminal!(mode: :idempotent_complete)
         report('存储已恢复；先前请求已完成，无需重传。', sticky_seconds: sticky)
       when :restart_from_zero
         # Staging lost/expired: never blind-continue mid-upload index.
@@ -1074,21 +1096,11 @@ module SU2MC
         handle_scene_staging_corrupt("staging recovery (#{decision[:reason]})")
         report(notice, sticky_seconds: sticky)
       when :clear_and_reexport, :clear_pending
-        @pending = nil
-        @upload_index = 0
-        @color_hashes = {}
-        @mesh_hashes = {}
-        @instance_hashes = {}
-        @replace = true
+        finalize_upload_terminal!(mode: :clear_pending)
         report(notice, sticky_seconds: sticky)
       else
         unless decision[:safe]
-          @pending = nil
-          @upload_index = 0
-          @color_hashes = {}
-          @mesh_hashes = {}
-          @instance_hashes = {}
-          @replace = true
+          finalize_upload_terminal!(mode: :clear_pending)
           report(notice, sticky_seconds: sticky)
         end
       end
@@ -1632,7 +1644,6 @@ module SU2MC
       note_sync_progress("upload:commit/#{parts}")
       request('/v1/scene/commit', { 'session_id' => @session, 'request_id' => @upload_id, 'parts' => parts }) do |data|
         next if @sync_abort || !@pending.equal?(pending) || @storage_fault
-        @mesh_hashes = pending[1]; @instance_hashes = pending[2]; @color_hashes = pending[3]
         # Keep connection semantics; do not clear storage_fault from commit alone.
         @core_connected = true
         @core_ready = !@storage_fault
@@ -1642,13 +1653,14 @@ module SU2MC
         enter_sync_stage('compute')
         set_progress('正在后台计算体素')
         @processing_job = @upload_id
-        @upload_text = nil; @upload_id = nil
-        @revision = data['revision']; @pending = nil; @replace = false
         @color_matches = data['color_matches'] || []
         @palette_categories = data['palette_categories'] || []
         @candidate_count = data['candidate_count']
-        # E27-R09/P2-01: successful Commit ends the logical upload — reset budgets.
-        apply_recovery_budget_reset!
+        finalize_upload_terminal!(
+          mode: :commit_success,
+          revision: data['revision'],
+          hashes: [pending[1], pending[2], pending[3]]
+        )
         report('模型上传完成，正在后台计算体素，可继续建模。')
       end
     end

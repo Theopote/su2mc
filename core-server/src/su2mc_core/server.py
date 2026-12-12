@@ -119,7 +119,11 @@ def handler_factory(engine, token):
                         return
                     result = routes[route.path](data)
                 elif route.path in ("/v1/health", "/v1/status"):
+                    # Separate locks: never nest uploads.lock inside engine.lock (commit order).
                     result = engine.status()
+                    upload = self.uploads.summary()
+                    result["scene_upload"] = upload
+                    result["staging_status"] = upload.get("status")
                 elif route.path == "/v1/batch":
                     result = engine.batch(parse_qs(route.query).get("session", [""])[0])
                 elif route.path == '/v1/reverse':

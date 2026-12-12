@@ -217,6 +217,82 @@ class RestartWindowTests(unittest.TestCase):
                 engine.sequence,
             )
 
+    def test_empty_owned_rebind_rejects_prebind_retired_ack(self):
+        """E30-D-R03: empty Owned rebind must not be reversed by pre-bind retired SET."""
+        engine = _bind(self.path, self.session)
+        world = SimWorld()
+        _scene(engine, self.session, "init", {"a": self.instances["a"]}, self.meshes, replace=True)
+        batch = engine.batch(self.session)
+        ops = list(batch["operations"])
+        results = world.execute(ops)
+        engine.ack({
+            "session_id": self.session,
+            "batch_id": batch["batch_id"],
+            "results": results,
+        })
+        pos = next(iter(engine.acknowledged))
+        # Craft a retired SET that would re-claim after empty Owned if floors were dropped.
+        pre_gen = engine.bind_generation
+        late_id = "prebind-set"
+        engine.retired[late_id] = {
+            "batch_id": late_id,
+            "sequence": engine.sequence + 10,
+            "bind_generation": pre_gen,
+            "operations": [{
+                "op": "set",
+                "pos": list(pos),
+                "block": "minecraft:orange_concrete",
+            }],
+        }
+        engine.bind({
+            "session_id": self.session,
+            "world_id": "w",
+            "dimension": "minecraft:overworld",
+            "anchor": [0, 80, 0],
+            "build_min_y": -64,
+            "build_max_y": 319,
+            "owned": [],
+        })
+        self.assertEqual(engine.acknowledged, {})
+        self.assertGreater(engine.bind_generation, pre_gen)
+        # Same-session Owned rebind clears retired; reinject with stale generation.
+        engine.retired[late_id] = {
+            "batch_id": late_id,
+            "sequence": engine.sequence + 10,
+            "bind_generation": pre_gen,
+            "operations": [{
+                "op": "set",
+                "pos": list(pos),
+                "block": "minecraft:orange_concrete",
+            }],
+        }
+        from su2mc_core.engine import Conflict
+        with self.assertRaises(Conflict):
+            engine.ack({
+                "session_id": self.session,
+                "batch_id": late_id,
+                "results": ["ok"],
+            })
+        self.assertNotIn(pos, engine.acknowledged)
+        # Tombstone floor from bind drop still blocks older synthetic SET without gen.
+        older_id = "older-no-gen"
+        floor = engine.acknowledged_seq.get(pos, 0)
+        engine.retired[older_id] = {
+            "batch_id": older_id,
+            "sequence": max(floor - 1, 0),
+            "operations": [{
+                "op": "set",
+                "pos": list(pos),
+                "block": "minecraft:orange_concrete",
+            }],
+        }
+        engine.ack({
+            "session_id": self.session,
+            "batch_id": older_id,
+            "results": ["ok"],
+        })
+        self.assertNotIn(pos, engine.acknowledged)
+
     def test_computing_wal_demotes_on_restore(self):
         engine = _bind(self.path, self.session)
         _scene(engine, self.session, "init", self.instances, self.meshes, replace=True)
@@ -396,7 +472,7 @@ class AuthorityIdentityTests(unittest.TestCase):
             self.assertEqual(restored.sequence, seq)
             self.assertEqual(restored.revision, rev)
             self.assertNotIn(pos, restored.acknowledged)
-            self.assertNotIn(pos, restored.acknowledged_seq)
+            self.assertGreaterEqual(restored.acknowledged_seq.get(pos, 0), seq)
         finally:
             tmp.cleanup()
 

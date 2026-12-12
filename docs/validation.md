@@ -1,3 +1,11 @@
+## 最新状态（2026-12-12 · Phase 2.3e E30-D1/D2 Final Closeout · 0.10.44）
+
+- E30-D-R01/R02/R03：RELEASE 序 + 所有权 tombstone 地板 + Owned rebind 代际；旧 ACK 不得逆转 Owned。
+- E30-D-R04：`/v1/status` 返回 `scene_upload`；缺字段 fail-closed。
+- E30-D-R05/R06：同身份 complete 先于 base_revision；`finalize_upload_terminal!`。
+- **E30-D1/D2 正式关闭**；下一站 **E30-D3**；E28 **NOT RUN**。
+- 报告：`docs/phase23e-e30d-closeout-0.10.44-acceptance.md`。
+
 ## 最新状态（2026-12-12 · Phase 2.3e E30-D1/D2 Ownership & Restart Lifecycle · 0.10.43）
 
 - E30-D1-01：`acknowledged_seq`（batch sequence）定材料序；红迟到 orphan 胜；旧白不回写。

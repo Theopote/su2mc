@@ -119,33 +119,23 @@ module SU2MC
     end
 
     # After storage_fault clears: decide whether kept Pending is still safe to resume.
-    # Identity must pass first; then staging/job state may force restart-from-zero
-    # (never blind-continue @upload_index into a missing/expired/corrupt staging).
+    # Order (E30-D-R05): Session → Request → same-identity scene_job complete →
+    # base_revision → staging. Never treat nil/unknown staging as safe resume.
     #
-    # staging_status: nil/:ok, :missing/:lost/:expired, :corrupt, :complete
+    # scene_upload: Hash from Core /v1/status (preferred). staging_status: legacy alias.
+    # client_upload_index: optional SketchUp @upload_index for segment alignment.
     def pending_safe_after_recovery?(pending:, session_id:, core_revision:,
-                                     staging_status: nil, scene_job: nil)
+                                     staging_status: nil, scene_job: nil,
+                                     scene_upload: nil, client_upload_index: nil)
       payload = pending.is_a?(Array) ? pending[0] : pending
       return { safe: false, action: :clear_pending, reason: 'no_pending' } if payload.nil?
       return { safe: false, action: :clear_pending, reason: 'pending_not_hash' } unless payload.is_a?(Hash)
       sid = payload['session_id'].to_s
       return { safe: false, action: :clear_pending, reason: 'session_mismatch' } if sid.empty? || sid != session_id.to_s
-      base = payload['base_revision']
-      return { safe: false, action: :clear_pending, reason: 'base_revision_missing' } if base.nil?
-      begin
-        base_i = Integer(base)
-        core_i = Integer(core_revision)
-      rescue ArgumentError, TypeError
-        return { safe: false, action: :clear_pending, reason: 'revision_not_integer' }
-      end
-      # Exact base match required for incremental resume; otherwise re-export.
-      if base_i != core_i
-        return { safe: false, action: :clear_and_reexport, reason: 'base_revision_stale' }
-      end
       rid = payload['request_id'].to_s
       return { safe: false, action: :clear_pending, reason: 'request_id_missing' } if rid.empty?
 
-      # Request already complete on Core → idempotent (drop pending, do not re-upload).
+      # Same-identity reliable completion first (revision may already have advanced).
       if scene_job.is_a?(Hash)
         job_rid = (scene_job['request_id'] || scene_job[:request_id]).to_s
         job_state = (scene_job['state'] || scene_job[:state]).to_s
@@ -154,20 +144,67 @@ module SU2MC
         end
       end
 
-      status = staging_status.nil? ? nil : staging_status.to_s.downcase
-      case status
-      when nil, '', 'ok', 'ready', 'present'
+      base = payload['base_revision']
+      return { safe: false, action: :clear_pending, reason: 'base_revision_missing' } if base.nil?
+      begin
+        base_i = Integer(base)
+        core_i = Integer(core_revision)
+      rescue ArgumentError, TypeError
+        return { safe: false, action: :clear_pending, reason: 'revision_not_integer' }
+      end
+      if base_i != core_i
+        return { safe: false, action: :clear_and_reexport, reason: 'base_revision_stale' }
+      end
+
+      upload = scene_upload.is_a?(Hash) ? scene_upload : nil
+      status = if upload
+                 upload['status'] || upload[:status]
+               else
+                 staging_status
+               end
+      # Missing Core field after recovery → fail closed (do not blind-resume).
+      if upload.nil? && (staging_status.nil? || staging_status.to_s.empty?)
+        return { safe: false, action: :clear_and_reexport, reason: 'staging_status_missing' }
+      end
+
+      if upload
+        up_sid = (upload['session_id'] || upload[:session_id]).to_s
+        up_rid = (upload['request_id'] || upload[:request_id]).to_s
+        if status.nil? || status.to_s.empty?
+          return { safe: false, action: :restart_from_zero, reason: 'staging_missing' }
+        end
+        if !up_sid.empty? && up_sid != sid
+          return { safe: false, action: :clear_pending, reason: 'staging_session_mismatch' }
+        end
+        if !up_rid.empty? && up_rid != rid
+          return { safe: false, action: :restart_from_zero, reason: 'staging_request_mismatch' }
+        end
+        next_index = upload['next_index'] || upload[:next_index]
+        unless client_upload_index.nil? || next_index.nil?
+          begin
+            if Integer(client_upload_index) != Integer(next_index)
+              return {
+                safe: false,
+                action: :restart_from_zero,
+                reason: 'staging_index_mismatch'
+              }
+            end
+          rescue ArgumentError, TypeError
+            return { safe: false, action: :restart_from_zero, reason: 'staging_index_invalid' }
+          end
+        end
+      end
+
+      status_s = status.nil? ? nil : status.to_s.downcase
+      case status_s
+      when 'ok', 'ready', 'present'
         { safe: true, action: :resume_pending, reason: 'ok' }
       when 'missing', 'lost', 'expired'
-        # Staging gone: restart from segment zero (cancel/remint path), keep pending body.
-        { safe: false, action: :restart_from_zero, reason: "staging_#{status}" }
+        { safe: false, action: :restart_from_zero, reason: "staging_#{status_s}" }
       when 'corrupt', 'corrupted'
         { safe: false, action: :cancel_then_remint, reason: 'staging_corrupt' }
-      when 'complete'
-        { safe: true, action: :idempotent_complete, reason: 'staging_complete' }
       else
-        # Unknown staging hint — fail closed to re-export rather than blind resume.
-        { safe: false, action: :clear_and_reexport, reason: "staging_unknown:#{status}" }
+        { safe: false, action: :clear_and_reexport, reason: "staging_unknown:#{status_s}" }
       end
     end
 

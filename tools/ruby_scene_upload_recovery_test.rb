@@ -271,30 +271,46 @@ rec = R.on_recovery_required
 check(rec[:action] == :storage_fault && rec[:pause_auto] && rec[:keep_pending], 'recovery decision')
 check(!rec[:remint] && !rec[:cancel], 'recovery does not remint/cancel')
 
-# E30-C pending resume after recovery.
-ok_p = R.pending_safe_after_recovery?(
+# E30-D closeout: missing staging → fail-closed (not blind resume).
+missing = R.pending_safe_after_recovery?(
   pending: { 'session_id' => 's1', 'request_id' => 'r1', 'base_revision' => 3 },
   session_id: 's1', core_revision: 3
 )
-check(ok_p[:safe] && ok_p[:action] == :resume_pending, 'matching pending resumes')
+check(!missing[:safe] && missing[:reason] == 'staging_status_missing', 'nil staging fail-closed')
+
 stale = R.pending_safe_after_recovery?(
   pending: { 'session_id' => 's1', 'request_id' => 'r1', 'base_revision' => 2 },
-  session_id: 's1', core_revision: 5
+  session_id: 's1', core_revision: 5, staging_status: 'present'
 )
 check(!stale[:safe] && stale[:action] == :clear_and_reexport && stale[:reason] == 'base_revision_stale',
       'stale base re-exports')
 sess = R.pending_safe_after_recovery?(
   pending: { 'session_id' => 'other', 'request_id' => 'r1', 'base_revision' => 3 },
-  session_id: 's1', core_revision: 3
+  session_id: 's1', core_revision: 3, staging_status: 'present'
 )
 check(!sess[:safe] && sess[:reason] == 'session_mismatch', 'session mismatch clears')
 
-# E30-D2-03: Pending + staging combination matrix.
+# Pending + staging combination matrix.
 pending_ok = { 'session_id' => 's1', 'request_id' => 'r1', 'base_revision' => 3 }
 resume = R.pending_safe_after_recovery?(
   pending: pending_ok, session_id: 's1', core_revision: 3, staging_status: 'ok'
 )
 check(resume[:safe] && resume[:action] == :resume_pending, 'staging ok resumes')
+
+upload_present = {
+  'session_id' => 's1', 'request_id' => 'r1', 'status' => 'present', 'next_index' => 2, 'started' => false
+}
+resume_u = R.pending_safe_after_recovery?(
+  pending: pending_ok, session_id: 's1', core_revision: 3,
+  scene_upload: upload_present, client_upload_index: 2
+)
+check(resume_u[:safe] && resume_u[:action] == :resume_pending, 'scene_upload present resumes')
+
+mismatch = R.pending_safe_after_recovery?(
+  pending: pending_ok, session_id: 's1', core_revision: 3,
+  scene_upload: upload_present, client_upload_index: 5
+)
+check(!mismatch[:safe] && mismatch[:reason] == 'staging_index_mismatch', 'index mismatch from-zero')
 
 lost = R.pending_safe_after_recovery?(
   pending: pending_ok, session_id: 's1', core_revision: 3, staging_status: 'lost'
@@ -312,18 +328,29 @@ corrupt = R.pending_safe_after_recovery?(
 )
 check(!corrupt[:safe] && corrupt[:action] == :cancel_then_remint, 'staging corrupt → remint')
 
+# E30-D-R05: complete before base_revision — even when revision advanced.
 complete = R.pending_safe_after_recovery?(
-  pending: pending_ok, session_id: 's1', core_revision: 3,
+  pending: { 'session_id' => 's1', 'request_id' => 'r1', 'base_revision' => 30 },
+  session_id: 's1', core_revision: 31,
   scene_job: { 'request_id' => 'r1', 'state' => 'complete' }
 )
 check(complete[:safe] && complete[:action] == :idempotent_complete,
-      'request complete → idempotent')
+      'same-identity complete wins over stale base')
 
+other_complete = R.pending_safe_after_recovery?(
+  pending: pending_ok, session_id: 's1', core_revision: 3,
+  scene_job: { 'request_id' => 'other', 'state' => 'complete' },
+  staging_status: 'present'
+)
+check(other_complete[:safe] && other_complete[:action] == :resume_pending,
+      'other request complete does not finalize')
+
+# Staging-only "complete" is NOT scene committed proof.
 staging_done = R.pending_safe_after_recovery?(
   pending: pending_ok, session_id: 's1', core_revision: 3, staging_status: 'complete'
 )
-check(staging_done[:safe] && staging_done[:action] == :idempotent_complete,
-      'staging complete → idempotent')
+check(!staging_done[:safe] && staging_done[:action] == :clear_and_reexport,
+      'staging complete alone is not scene commit')
 
 notice = R.storage_recovered_notice(reason: 'staging_lost')
 check(notice.include?('存储已恢复') && notice.include?('staging_lost'), 'sticky notice text')

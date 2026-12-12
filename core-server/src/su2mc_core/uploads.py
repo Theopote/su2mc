@@ -351,6 +351,39 @@ class SceneUploads:
     def _sync_staging_flag(self):
         self.staging_corrupt = self._staging.corrupt
 
+    def summary(self):
+        """Lightweight staging identity for /v1/status (memory only; no file scan/hash)."""
+        with self.lock:
+            self._sync_staging_flag()
+            if self.identity is None:
+                return {
+                    "session_id": None,
+                    "request_id": None,
+                    "status": None,
+                    "next_index": 0,
+                    "started": False,
+                }
+            session_id, request_id = self.identity
+            next_index = len(self.hashes)
+            started = bool(self.started)
+            if self.staging_corrupt:
+                status = "corrupt"
+            elif self.last_activity and (time.monotonic() - self.last_activity) > UPLOAD_TTL_SECONDS:
+                # Mirror part/commit TTL: idle receiving staging is expired.
+                if not self._scene_computing():
+                    status = "expired"
+                else:
+                    status = "present"
+            else:
+                status = "present"
+            return {
+                "session_id": session_id,
+                "request_id": request_id,
+                "status": status,
+                "next_index": next_index,
+                "started": started,
+            }
+
     def _wipe_receiving(self):
         """Wipe receiving-stage file; never call while compute holds the staging file."""
         try:
