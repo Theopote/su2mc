@@ -1404,22 +1404,19 @@ class Engine:
         return refs
 
     def _prune_ack_seq_tombstones(self):
-        """Bound ownership-seq tombstones; never drop floors solely because a batch left retired.
+        """Bound unreferenced ownership-seq tombstones; never evict live batch refs.
 
-        Late SET/RELEASE may arrive after the releasing batch is gone. Prefer hard-cap
-        eviction of the oldest unreferenced tombstones (then oldest remaining).
+        Soft cap applies only to tombstones not referenced by inflight/retired ops.
+        Positions still needed for a legal late ACK keep their floors even above the cap.
         """
         tombs = [p for p in self.acknowledged_seq if p not in self.acknowledged]
-        overflow = len(tombs) - MAX_ACK_SEQ_TOMBSTONES
-        if overflow <= 0:
-            return
         refs = self._referenced_ack_positions()
         unreferenced = [p for p in tombs if p not in refs]
-        referenced = [p for p in tombs if p in refs]
+        overflow = len(unreferenced) - MAX_ACK_SEQ_TOMBSTONES
+        if overflow <= 0:
+            return
         unreferenced.sort(key=lambda p: int(self.acknowledged_seq.get(p, 0)))
-        referenced.sort(key=lambda p: int(self.acknowledged_seq.get(p, 0)))
-        victims = (unreferenced + referenced)[:overflow]
-        for pos in victims:
+        for pos in unreferenced[:overflow]:
             self.acknowledged_seq.pop(pos, None)
 
     def _apply_ack_transaction(self, txn):
@@ -1474,11 +1471,9 @@ class Engine:
                 if op["op"] == "release":
                     self._ack_release(p, seq)
                 else:
-                    # Fresh SET always refreshes material + seq floor.
-                    block = op["block"]
-                    if isinstance(block, str):
-                        self.acknowledged[p] = block
-                        self.acknowledged_seq[p] = seq
+                    # E30-D-R09: Fresh SET uses same ownership constraints as stale.
+                    if p not in self.revoked:
+                        self._ack_write(p, op.get("block"), seq)
                 self.metrics["applied"] += 1
                 self.blocked.discard(p)
                 self.forced.discard(p)
@@ -1723,7 +1718,9 @@ class Engine:
                 # D06: checkpoint failure enters recovery-required (no half-applied bind).
                 previous_generation = self.bind_generation
                 self.bind_generation = previous_generation + 1
-                # E30-D-R03: drop pre-rebind retired identity; inflight kept until requeue/retire.
+                # E30-D-R07: drop retired and clear inflight before requeue so old gen
+                # batches are never re-dispatched while ACK rejects them.
+                self.inflight = None
                 self.retired.clear()
                 self.retired_acks.clear()
                 self._prune_ack_seq_tombstones()
@@ -2360,6 +2357,8 @@ class Engine:
             if undo_id is not None:
                 self._remember_undo(undo_id, fingerprint)
             self.update_positions(coords)
+            # E30-D-R08: undo creates seq floors; prune unreferenced overflow immediately.
+            self._prune_ack_seq_tombstones()
             self.last_mc_seen = self.clock()
             # Promote bak so primary loss cannot revive pre-undo desired/ack.
             self._durable_checkpoint(promote_bak=True)

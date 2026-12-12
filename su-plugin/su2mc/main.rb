@@ -13,7 +13,7 @@ require_relative 'scene_upload_recovery'
 module SU2MC
   METERS = 0.0254
   IDENTITY = Geom::Transformation.new
-  VERSION = '0.10.44'
+  VERSION = '0.10.45'
 
   class Changes < Sketchup::ModelObserver
     def onTransactionCommit(_model); SU2MC.changed; end
@@ -1049,7 +1049,9 @@ module SU2MC
         after.call if after
     end
 
-    # Shared terminal cleanup for Commit success and recovery idempotent_complete (E30-D-R06).
+    # Shared terminal cleanup (E30-D-R06/R11).
+    # :commit_success = Upload Accepted (keep construction tracking set by caller).
+    # :idempotent_complete = Scene Complete; :clear_pending = Upload Abandoned.
     def finalize_upload_terminal!(mode:, revision: nil, hashes: nil)
       @upload_id = nil
       @upload_text = nil
@@ -1063,12 +1065,16 @@ module SU2MC
         @replace = false
         @revision = revision unless revision.nil?
       else
-        # Recovery complete without reliable baseline → force full re-export next.
+        # Recovery complete / abandoned — clear upload temps and stale sync UI.
         @mesh_hashes = {}
         @instance_hashes = {}
         @color_hashes = {}
         @replace = true
         @revision = revision unless revision.nil?
+        @processing_job = nil
+        @tracking_import = false
+        @progress = nil
+        clear_sync_stage
       end
     end
 
@@ -1078,8 +1084,11 @@ module SU2MC
       sticky = SceneUploadRecovery::STORAGE_RECOVERED_STICKY_SECONDS
       case decision[:action]
       when :resume_pending
-        # Identity + staging ok — keep @pending and @upload_index.
-        nil
+        # E30-D-R10: keep Pending; do not re-enable Auto Sync or start a timer.
+        report(
+          SceneUploadRecovery.resume_pending_notice(reason: decision[:reason]),
+          sticky_seconds: sticky
+        )
       when :idempotent_complete
         finalize_upload_terminal!(mode: :idempotent_complete)
         report('存储已恢复；先前请求已完成，无需重传。', sticky_seconds: sticky)

@@ -1,3 +1,13 @@
+## 最新状态（2026-12-12 · Phase 2.3e E30-D Ownership Contract Final Hardening · 0.10.45）
+
+- E30-D-R07：Owned rebind 清除 inflight 后再 requeue；禁止旧 Generation 批次再下发。
+- E30-D-R08：tombstone 仅回收无合法 Batch 引用的地板；Undo 后立即 prune。
+- E30-D-R09：Fresh SET 走 `_ack_write` + Revoked；Inflight Undo→ACK 不得复活所有权。
+- E30-D-R10：`:resume_pending` sticky CTA；保持 Auto Sync 关闭，手动「立即同步」续传。
+- E30-D-R11：Complete 校验 job session；staging 缺 sid/rid/next_index fail-closed；recovery finalize 清 sync UI。
+- **E30-D1/D2 收尾完成**；下一站 **E30-D3 行为矩阵**；E28 **NOT RUN**。
+- 报告：`docs/phase23e-e30d-hardening-0.10.45-acceptance.md`。
+
 ## 最新状态（2026-12-12 · Phase 2.3e E30-D1/D2 Final Closeout · 0.10.44）
 
 - E30-D-R01/R02/R03：RELEASE 序 + 所有权 tombstone 地板 + Owned rebind 代际；旧 ACK 不得逆转 Owned。

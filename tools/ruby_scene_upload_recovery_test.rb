@@ -332,7 +332,7 @@ check(!corrupt[:safe] && corrupt[:action] == :cancel_then_remint, 'staging corru
 complete = R.pending_safe_after_recovery?(
   pending: { 'session_id' => 's1', 'request_id' => 'r1', 'base_revision' => 30 },
   session_id: 's1', core_revision: 31,
-  scene_job: { 'request_id' => 'r1', 'state' => 'complete' }
+  scene_job: { 'request_id' => 'r1', 'session_id' => 's1', 'state' => 'complete' }
 )
 check(complete[:safe] && complete[:action] == :idempotent_complete,
       'same-identity complete wins over stale base')
@@ -355,5 +355,48 @@ check(!staging_done[:safe] && staging_done[:action] == :clear_and_reexport,
 notice = R.storage_recovered_notice(reason: 'staging_lost')
 check(notice.include?('存储已恢复') && notice.include?('staging_lost'), 'sticky notice text')
 check(R::STORAGE_RECOVERED_STICKY_SECONDS >= 5, 'sticky seconds')
+
+
+# E30-D-R11: Complete requires session_id; empty staging fields fail closed.
+missing_job_sid = R.pending_safe_after_recovery?(
+  pending: { 'session_id' => 's1', 'request_id' => 'r1', 'base_revision' => 30 },
+  session_id: 's1', core_revision: 31,
+  scene_job: { 'request_id' => 'r1', 'state' => 'complete' }
+)
+check(!missing_job_sid[:safe] && missing_job_sid[:reason] == 'complete_session_missing',
+      'complete without session fails closed')
+
+bad_job_sid = R.pending_safe_after_recovery?(
+  pending: { 'session_id' => 's1', 'request_id' => 'r1', 'base_revision' => 30 },
+  session_id: 's1', core_revision: 31,
+  scene_job: { 'request_id' => 'r1', 'session_id' => 'other', 'state' => 'complete' }
+)
+check(!bad_job_sid[:safe] && bad_job_sid[:reason] == 'complete_session_mismatch',
+      'complete session mismatch fails closed')
+
+empty_up_sid = R.pending_safe_after_recovery?(
+  pending: pending_ok, session_id: 's1', core_revision: 3,
+  scene_upload: { 'session_id' => '', 'request_id' => 'r1', 'status' => 'present', 'next_index' => 0 }
+)
+check(!empty_up_sid[:safe] && empty_up_sid[:reason] == 'staging_session_missing',
+      'empty staging session fails closed')
+
+empty_up_rid = R.pending_safe_after_recovery?(
+  pending: pending_ok, session_id: 's1', core_revision: 3,
+  scene_upload: { 'session_id' => 's1', 'request_id' => '', 'status' => 'present', 'next_index' => 0 }
+)
+check(!empty_up_rid[:safe] && empty_up_rid[:reason] == 'staging_request_missing',
+      'empty staging request fails closed')
+
+missing_idx = R.pending_safe_after_recovery?(
+  pending: pending_ok, session_id: 's1', core_revision: 3,
+  scene_upload: { 'session_id' => 's1', 'request_id' => 'r1', 'status' => 'present' }
+)
+check(!missing_idx[:safe] && missing_idx[:reason] == 'staging_index_missing',
+      'missing next_index fails closed')
+
+resume_notice = R.resume_pending_notice(reason: 'ok')
+check(resume_notice.include?('自动同步仍关闭') && resume_notice.include?('立即同步'),
+      'resume pending sticky CTA')
 
 puts 'ruby_scene_upload_recovery_test: ok'

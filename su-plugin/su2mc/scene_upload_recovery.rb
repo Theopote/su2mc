@@ -111,11 +111,19 @@ module SU2MC
     # Sticky notice after storage recovery so ordinary "已连接" polls do not wipe it.
     STORAGE_RECOVERED_STICKY_SECONDS = 8
     STORAGE_RECOVERED_NOTICE = '存储已恢复，请重新导出 / 立即同步。'
+    # E30-D-R10: Pending still valid — Auto Sync stays off until the user clicks sync.
+    RESUME_PENDING_NOTICE = '存储已恢复；自动同步仍关闭，请点击立即同步继续上传。'
 
     def storage_recovered_notice(reason: nil)
       reason = reason.to_s
       return STORAGE_RECOVERED_NOTICE if reason.empty?
       "#{STORAGE_RECOVERED_NOTICE}（#{reason}）"
+    end
+
+    def resume_pending_notice(reason: nil)
+      reason = reason.to_s
+      return RESUME_PENDING_NOTICE if reason.empty?
+      "#{RESUME_PENDING_NOTICE}（#{reason}）"
     end
 
     # After storage_fault clears: decide whether kept Pending is still safe to resume.
@@ -138,8 +146,16 @@ module SU2MC
       # Same-identity reliable completion first (revision may already have advanced).
       if scene_job.is_a?(Hash)
         job_rid = (scene_job['request_id'] || scene_job[:request_id]).to_s
+        job_sid = (scene_job['session_id'] || scene_job[:session_id]).to_s
         job_state = (scene_job['state'] || scene_job[:state]).to_s
         if job_rid == rid && job_state == 'complete'
+          # E30-D-R11: Complete must match Session as well as Request.
+          if job_sid.empty?
+            return { safe: false, action: :clear_pending, reason: 'complete_session_missing' }
+          end
+          if job_sid != sid
+            return { safe: false, action: :clear_pending, reason: 'complete_session_mismatch' }
+          end
           return { safe: true, action: :idempotent_complete, reason: 'request_already_complete' }
         end
       end
@@ -173,14 +189,24 @@ module SU2MC
         if status.nil? || status.to_s.empty?
           return { safe: false, action: :restart_from_zero, reason: 'staging_missing' }
         end
-        if !up_sid.empty? && up_sid != sid
+        # E30-D-R11: empty staging identity / index is not safe resume.
+        if up_sid.empty?
+          return { safe: false, action: :restart_from_zero, reason: 'staging_session_missing' }
+        end
+        if up_sid != sid
           return { safe: false, action: :clear_pending, reason: 'staging_session_mismatch' }
         end
-        if !up_rid.empty? && up_rid != rid
+        if up_rid.empty?
+          return { safe: false, action: :restart_from_zero, reason: 'staging_request_missing' }
+        end
+        if up_rid != rid
           return { safe: false, action: :restart_from_zero, reason: 'staging_request_mismatch' }
         end
         next_index = upload['next_index'] || upload[:next_index]
-        unless client_upload_index.nil? || next_index.nil?
+        if next_index.nil?
+          return { safe: false, action: :restart_from_zero, reason: 'staging_index_missing' }
+        end
+        unless client_upload_index.nil?
           begin
             if Integer(client_upload_index) != Integer(next_index)
               return {

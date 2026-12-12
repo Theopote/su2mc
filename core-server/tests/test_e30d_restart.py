@@ -477,5 +477,159 @@ class AuthorityIdentityTests(unittest.TestCase):
             tmp.cleanup()
 
 
+
+
+class OwnedRebindInflightTests(unittest.TestCase):
+    """E30-D-R07: Owned rebind must clear inflight and never re-dispatch old gen."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
+        self.path = Path(self.tmp.name) / "core-state.json"
+        self.session = "rst"
+        self.meshes = {"cube": unit_cube_mesh()}
+        self.instances = {
+            "a": translated(0, 0, 0, "cube"),
+            "b": translated(3, 0, 0, "cube"),
+        }
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def _drain(self, engine, world, limit=20):
+        for _ in range(limit):
+            batch = engine.batch(self.session)
+            if batch.get("type") != "batch":
+                return
+            ops = list(batch["operations"])
+            results = world.execute(ops)
+            engine.ack({
+                "session_id": self.session,
+                "batch_id": batch["batch_id"],
+                "results": results,
+            })
+
+    def test_owned_rebind_clears_inflight_empty_owned(self):
+        engine = _bind(self.path, self.session)
+        world = SimWorld()
+        _scene(engine, self.session, "init", self.instances, self.meshes, replace=True)
+        batch = engine.batch(self.session)
+        self.assertEqual(batch.get("type"), "batch")
+        old_id = batch["batch_id"]
+        old_gen = batch.get("bind_generation", engine.bind_generation)
+        self.assertIsNotNone(engine.inflight)
+        engine.bind({
+            "session_id": self.session,
+            "world_id": "w",
+            "dimension": "minecraft:overworld",
+            "anchor": [0, 80, 0],
+            "build_min_y": -64,
+            "build_max_y": 319,
+            "owned": [],
+        })
+        self.assertIsNone(engine.inflight)
+        self.assertGreater(engine.bind_generation, old_gen)
+        nxt = engine.batch(self.session)
+        self.assertEqual(nxt.get("type"), "batch")
+        self.assertNotEqual(nxt["batch_id"], old_id)
+        self.assertEqual(nxt.get("bind_generation"), engine.bind_generation)
+        self._drain(engine, world)
+        self.assertTrue(engine.acknowledged)
+
+    def test_owned_rebind_partial_owned_rebuilds_queue(self):
+        engine = _bind(self.path, self.session)
+        world = SimWorld()
+        _scene(engine, self.session, "init", {"a": self.instances["a"]}, self.meshes, replace=True)
+        batch = engine.batch(self.session)
+        ops = list(batch["operations"])
+        results = world.execute(ops)
+        engine.ack({
+            "session_id": self.session,
+            "batch_id": batch["batch_id"],
+            "results": results,
+        })
+        # Expand scene so a new inflight exists.
+        _scene(engine, self.session, "add-b", self.instances, self.meshes, replace=False)
+        batch2 = engine.batch(self.session)
+        self.assertEqual(batch2.get("type"), "batch")
+        old_id = batch2["batch_id"]
+        # Partial owned: keep only what world built so far.
+        engine.bind({
+            "session_id": self.session,
+            "world_id": "w",
+            "dimension": "minecraft:overworld",
+            "anchor": [0, 80, 0],
+            "build_min_y": -64,
+            "build_max_y": 319,
+            "owned": world.owned_payload(),
+        })
+        self.assertIsNone(engine.inflight)
+        self.assertEqual(dict(engine.acknowledged), dict(world.owned))
+        nxt = engine.batch(self.session)
+        self.assertEqual(nxt.get("type"), "batch")
+        self.assertNotEqual(nxt["batch_id"], old_id)
+        self.assertEqual(nxt.get("bind_generation"), engine.bind_generation)
+        self._drain(engine, world)
+        for pos in engine.desired:
+            self.assertIn(pos, engine.acknowledged)
+
+    def test_owned_rebind_full_owned_idle(self):
+        engine = _bind(self.path, self.session)
+        world = SimWorld()
+        _scene(engine, self.session, "init", {"a": self.instances["a"]}, self.meshes, replace=True)
+        self._drain(engine, world)
+        # Force a spurious inflight by issuing batch after convergence should be idle...
+        # Re-issue scene identical then batch may be idle; craft inflight via second instance then rebind full.
+        _scene(engine, self.session, "add-b", self.instances, self.meshes, replace=False)
+        batch = engine.batch(self.session)
+        self.assertEqual(batch.get("type"), "batch")
+        # Execute + prepare full owned including new cells after execute, but rebind before ACK.
+        ops = list(batch["operations"])
+        results = world.execute(ops)
+        # Owned snapshot includes newly placed blocks even though Core has not ACKed.
+        engine.bind({
+            "session_id": self.session,
+            "world_id": "w",
+            "dimension": "minecraft:overworld",
+            "anchor": [0, 80, 0],
+            "build_min_y": -64,
+            "build_max_y": 319,
+            "owned": world.owned_payload(),
+        })
+        self.assertIsNone(engine.inflight)
+        self.assertEqual(dict(engine.acknowledged), dict(world.owned))
+        nxt = engine.batch(self.session)
+        # Fully owned relative to desired → idle (or empty remaining).
+        if nxt.get("type") == "batch":
+            self._drain(engine, world)
+        status = engine.status()
+        self.assertEqual(status.get("remaining", status.get("pending", 0)), 0)
+
+    def test_owned_rebind_survives_core_restart(self):
+        engine = _bind(self.path, self.session)
+        world = SimWorld()
+        _scene(engine, self.session, "init", self.instances, self.meshes, replace=True)
+        batch = engine.batch(self.session)
+        old_id = batch["batch_id"]
+        engine.bind({
+            "session_id": self.session,
+            "world_id": "w",
+            "dimension": "minecraft:overworld",
+            "anchor": [0, 80, 0],
+            "build_min_y": -64,
+            "build_max_y": 319,
+            "owned": [],
+        })
+        gen = engine.bind_generation
+        self.assertIsNone(engine.inflight)
+        restored = Engine(state_path=self.path)
+        self.assertIsNone(restored.inflight)
+        self.assertEqual(restored.bind_generation, gen)
+        nxt = restored.batch(self.session)
+        self.assertEqual(nxt.get("type"), "batch")
+        self.assertNotEqual(nxt["batch_id"], old_id)
+        self.assertEqual(nxt.get("bind_generation"), gen)
+        self._drain(restored, world)
+
+
 if __name__ == "__main__":
     unittest.main()

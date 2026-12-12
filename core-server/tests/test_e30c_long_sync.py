@@ -1070,7 +1070,7 @@ class E30CLongHarness(unittest.TestCase):
                 # Flush partial samples on failure
                 write_artifact(
                     f"e30c-mode-a-{tag}-FAILED",
-                    {"ship": "0.10.44", "samples": samples, "sha": git_sha_short()},
+                    {"ship": "0.10.45", "samples": samples, "sha": git_sha_short()},
                     profile=profile,
                 )
                 raise
@@ -1080,7 +1080,7 @@ class E30CLongHarness(unittest.TestCase):
             ).strip() != ""
             valid_times = [t for t in scene_times if t > 0]
             report = {
-                "ship": "0.10.44",
+                "ship": "0.10.45",
                 "mode": "A",
                 "tag": tag,
                 "sha": git_sha_short(),
@@ -1214,7 +1214,7 @@ class E30CLongHarness(unittest.TestCase):
             self.assertEqual(status.get("inflight"), 0)
             samples.append(sample_resources(engine, path, "converged", n, mem_profile=mem))
             report = {
-                "ship": "0.10.44",
+                "ship": "0.10.45",
                 "mode": "B",
                 "tag": tag,
                 "ops": n,

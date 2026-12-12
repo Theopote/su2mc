@@ -672,5 +672,86 @@ class OwnershipConflictMatrixTests(unittest.TestCase):
         self.assertEqual(restored.acknowledged.get(pos), before)
 
 
+
+    def test_inflight_set_undo_then_fresh_ack_ignored(self):
+        """E30-D-R09: Inflight SET → Undo → Fresh ACK must not resurrect ownership."""
+        self._scene("init", {"a": self.instance}, meshes=self.meshes, replace=True)
+        batch = self.engine.batch(self.session)
+        self.assertEqual(batch.get("type"), "batch")
+        ops = list(batch["operations"])
+        results = self.world.execute(ops)
+        pos = tuple(ops[0]["pos"])
+        block = ops[0]["block"]
+        # Undo while batch still inflight (no ACK yet).
+        self.engine.undo({
+            "session_id": self.session,
+            "positions": [list(pos)],
+            "undo_id": "inflight-undo",
+        })
+        self.assertIn(pos, self.engine.revoked)
+        self.assertNotIn(pos, self.engine.acknowledged)
+        floor = self.engine.acknowledged_seq.get(pos, 0)
+        self.assertGreaterEqual(floor, batch["sequence"])
+        # Fresh ACK of the original inflight batch.
+        self.engine.ack({
+            "session_id": self.session,
+            "batch_id": batch["batch_id"],
+            "results": results,
+        })
+        self.assertNotIn(pos, self.engine.acknowledged)
+        self.assertIn(pos, self.engine.revoked)
+        self.assertGreaterEqual(self.engine.acknowledged_seq.get(pos, 0), floor)
+
+    def test_tombstone_never_evicts_referenced_floors(self):
+        """E30-D-R08: referenced seq floors survive prune even above soft cap."""
+        from su2mc_core.engine import MAX_ACK_SEQ_TOMBSTONES
+        # Seed many unreferenced tombstones plus one referenced by a retired batch.
+        protected = (0, 80, 0)
+        self.engine.acknowledged_seq[protected] = 100
+        for i in range(MAX_ACK_SEQ_TOMBSTONES + 20):
+            self.engine.acknowledged_seq[(i + 1, 80, 0)] = i + 1
+        retired_id = "ref-batch"
+        self.engine.retired[retired_id] = {
+            "batch_id": retired_id,
+            "sequence": 100,
+            "operations": [{"op": "set", "pos": list(protected), "block": "minecraft:white_concrete"}],
+        }
+        self.engine._prune_ack_seq_tombstones()
+        self.assertIn(protected, self.engine.acknowledged_seq)
+        tombs = [p for p in self.engine.acknowledged_seq if p not in self.engine.acknowledged]
+        refs = self.engine._referenced_ack_positions()
+        unreferenced = [p for p in tombs if p not in refs]
+        self.assertLessEqual(len(unreferenced), MAX_ACK_SEQ_TOMBSTONES)
+        # Late ACK of referenced retired still respects floor / cannot lower.
+        self.engine.ack({
+            "session_id": self.session,
+            "batch_id": retired_id,
+            "results": ["ok"],
+        })
+        # With no Desired and not revoked, orphan SET may write if seq > floor.
+        # Floor was 100 and batch seq 100 → _ack_write rejects (seq <= floor).
+        self.assertNotIn(protected, self.engine.acknowledged)
+
+    def test_undo_prunes_unreferenced_tombstone_overflow(self):
+        """E30-D-R08: undo path invokes prune for unreferenced overflow."""
+        from su2mc_core.engine import MAX_ACK_SEQ_TOMBSTONES
+        self._scene("init", {"a": self.instance}, meshes=self.meshes, replace=True)
+        batch = self.engine.batch(self.session)
+        self._ack_all(batch)
+        # Pre-seed unreferenced floors near the cap.
+        for i in range(MAX_ACK_SEQ_TOMBSTONES):
+            self.engine.acknowledged_seq[(1000 + i, 0, 0)] = i + 1
+        pos = next(iter(self.engine.acknowledged))
+        self.engine.undo({
+            "session_id": self.session,
+            "positions": [list(pos)],
+            "undo_id": "prune-undo",
+        })
+        tombs = [p for p in self.engine.acknowledged_seq if p not in self.engine.acknowledged]
+        refs = self.engine._referenced_ack_positions()
+        unreferenced = [p for p in tombs if p not in refs]
+        self.assertLessEqual(len(unreferenced), MAX_ACK_SEQ_TOMBSTONES)
+
+
 if __name__ == "__main__":
     unittest.main()
