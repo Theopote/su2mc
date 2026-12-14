@@ -861,6 +861,31 @@ public final class SyncBridge {
         return detail.contains("RECOVERY_REQUIRED") || detail.contains("Core recovery failed");
     }
 
+    /** D5-R06: undo-scoped Core persist failure — same undo_id may retry without full recovery fault. */
+    public static boolean isUndoCheckpointRecovery(String detail) {
+        return isCoreRecoveryFailure(detail)
+                && detail != null
+                && detail.contains("Undo checkpoint failed");
+    }
+
+    /**
+     * D5-R06: keep undo notice for identical-id retry; do not set {@link #coreRecoveryFaulted}.
+     * Other Recovery Required faults still use {@link #handleCoreRecoveryFailure}.
+     */
+    private boolean handleUndoCheckpointRecovery(String detail) {
+        if (!isUndoCheckpointRecovery(detail)) return false;
+        if (payloadUndoNotice != null) {
+            undo.undoNotice = payloadUndoNotice;
+            payloadUndoNotice = null;
+        }
+        clearPayloadContext();
+        // Stay connected so tick can re-POST the same undo_id once Core durable flush succeeds.
+        reachable = true;
+        nextPoll = System.currentTimeMillis() + 2000;
+        status = "撤销落盘恢复中，将重试同一 undo_id: " + detail;
+        return true;
+    }
+
     private boolean handleCoreRecoveryFailure(String detail) {
         if (!isCoreRecoveryFailure(detail)) return false;
         // D3-R16/R21: Core fault ≠ local txn fault — keep world/Owned/pending; allow drain; no auto-reconnect.
@@ -1457,7 +1482,8 @@ public final class SyncBridge {
 
     /**
      * D3-R12 / D5-R03: publish confirmed pairing at the safe boundary.
-     * {@link #continueConnectAfterDiskIdle} must consume this snapshot — not re-read a newer file.
+     * {@link #continueConnectAfterDiskIdle} must cancel with the old identity first, then call this
+     * (or set port/token after {@link #clearConfirmedPairingSnapshot()}).
      */
     void applyConfirmedPairingSwitch() {
         if (!pairingSwitchPending) return;
@@ -1465,6 +1491,11 @@ public final class SyncBridge {
             port = confirmedPairingPort;
             token = confirmedPairingToken;
         }
+        clearConfirmedPairingSnapshot();
+    }
+
+    /** D5-R07: drop confirmed snapshot without publishing credentials. */
+    void clearConfirmedPairingSnapshot() {
         pairingSwitchPending = false;
         confirmedPairingPort = 0;
         confirmedPairingToken = null;
@@ -1590,6 +1621,11 @@ public final class SyncBridge {
         }
         // G03: disk handoff after drain — ordinary !connected early-return still later.
         if (reconnectPhase == ReconnectPhase.WAIT_OLD_DISK_TASK && server != null && reconnectPlayerId != null) {
+            // D5-R07: accumulate pairingRedirected votes while disconnected (not only when connected).
+            if (!busy && System.currentTimeMillis() >= nextPairingCheck) {
+                nextPairingCheck = System.currentTimeMillis() + 3000;
+                pairingRedirected("核心服务已更新，正在自动重新连接…");
+            }
             // D3-R09: Soft Hold blocks connect continuation; keep waiting for disk + admission.
             if (lifecycleHold != LifecycleHoldReason.NONE || creativeParked) {
                 keepAlive();
@@ -2909,6 +2945,9 @@ public final class SyncBridge {
                 String detail=httpErrorDetail(error);
                 SU2MC.LOGGER.warn("SU2MC request {} failed: {}",path,concise(error));
                 // Prefer recovery handling before path-specific 409/retry branches.
+                // D5-R06: undo checkpoint RECOVERY_REQUIRED is retryable for the same undo_id.
+                if ((path.equals("/v1/undo") || path.equals("/v1/undo/commit"))
+                        && handleUndoCheckpointRecovery(detail)) return;
                 if (handleCoreRecoveryFailure(detail)) return;
                 if (path.equals("/v1/ack-next") && (detail.startsWith("HTTP 409") || detail.startsWith("HTTP 401"))) {
                     ack=null; batch=null; ackFailures=0;

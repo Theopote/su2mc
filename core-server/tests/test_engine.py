@@ -913,13 +913,13 @@ class EngineTests(unittest.TestCase):
         self.assertEqual(self.engine.revoke_epoch, 1)
         self.assertEqual(self.engine.desired.get((0, 80, -1)), "minecraft:white_concrete")
         self.assertEqual(self.engine.acknowledged.get((0, 80, -1)), "minecraft:white_concrete")
-        # Late physical undo from before clear_revoked: do not re-suppress, but force redispatch.
+        # D5-R11: late stale-epoch undo must not clear a completed newer SET ack.
         self.engine.undo({"session_id": "session", "positions": [[0, 80, -1]], "epoch": 0, "undo_id": "late-1"})
         self.assertNotIn((0, 80, -1), self.engine.revoked)
         self.assertEqual(self.engine.desired.get((0, 80, -1)), "minecraft:white_concrete")
-        self.assertNotIn((0, 80, -1), self.engine.acknowledged)
-        ops = self.drain()
-        self.assertIn({"pos": [0, 80, -1], "op": "set", "block": "minecraft:white_concrete"}, ops)
+        self.assertEqual(self.engine.acknowledged.get((0, 80, -1)), "minecraft:white_concrete")
+        self.assertEqual(self.drain(), [])
+        # Idempotent same undo_id: still no revoke / no redispatch.
         self.engine.undo({"session_id": "session", "positions": [[0, 80, -1]], "epoch": 0, "undo_id": "late-1"})
         self.assertEqual(self.drain(), [])
 

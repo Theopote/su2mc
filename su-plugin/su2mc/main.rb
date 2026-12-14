@@ -16,7 +16,7 @@ require_relative 'document_lifecycle'
 module SU2MC
   METERS = 0.0254
   IDENTITY = Geom::Transformation.new
-  VERSION = '0.10.54'
+  VERSION = '0.10.55'
 
   class Changes < Sketchup::ModelObserver
     def onTransactionCommit(model); SU2MC.observe_model_event(model) { SU2MC.changed }; end
@@ -136,6 +136,7 @@ module SU2MC
       @app_observer = AppLifecycle.new
       @document_token = nil
       @pending_document_token = nil
+      @pending_mode = nil # D5-R10: :ready_to_resume / :wait_reconcile / :wait_computing / :manual_resume_required
       @paused_auto_for_document = false
       @pairing_path = File.join(ENV.fetch('USERPROFILE', Dir.home), '.su2mc', 'connection.json')
       begin
@@ -258,6 +259,7 @@ module SU2MC
 
     def pending_continuation_ok?
       return false if @pending.nil?
+      refresh_pending_mode_from_pauses!
       active_token = DocumentLifecycle.document_token(Sketchup.active_model)
       pending_token = @pending_document_token ||
                       (@pending[0].is_a?(Hash) ? @pending[0]['document_token'] : nil)
@@ -268,8 +270,19 @@ module SU2MC
         user_cancel: !!@sync_abort,
         document_pause: !!@document_paused,
         storage_fault: !!@storage_fault,
-        pause_reasons: auto_pause_reasons
+        pause_reasons: auto_pause_reasons,
+        pending_mode: @pending_mode
       )
+    end
+
+    def refresh_pending_mode_from_pauses!
+      return unless @pending
+      if DocumentLifecycle.pending_manual_resume_blocking?(auto_pause_reasons)
+        @pending_mode = :manual_resume_required
+      elsif @pending_mode == :manual_resume_required
+        # Manual gate lifted — allow authorized continuation until next reconcile.
+        @pending_mode = :ready_to_resume
+      end
     end
 
     def recompute_auto_effective!
@@ -346,6 +359,7 @@ module SU2MC
         abort_export_timer!(reason: document_pause ? :document_pause : :user_cancel)
         @pending = nil
         @pending_document_token = nil
+        @pending_mode = nil
         @pending_generation = 0
         @upload_id = nil
         @upload_text = nil
@@ -541,8 +555,13 @@ module SU2MC
     end
 
     def manual_update(kind)
-      return report('正在处理当前模型，请稍候。') if @busy || @exporting || @starting || @processing_job || @handoff_in_progress
+      return report('正在处理当前模型，请稍候。') if @busy || @exporting || @starting || @handoff_in_progress
       model = Sketchup.active_model
+      switching = @model && !@model.equal?(model)
+      # D5-R09: same-doc computing still blocks; cross-doc may enter handoff while computing.
+      if @processing_job && !switching
+        return report('正在处理当前模型，请稍候。')
+      end
       if kind == :selection
         return report('请退出组/组件编辑后，选择顶层组或组件。') unless model.active_path.nil?
         return report('请先选择至少一个组或组件。') unless model.selection.any? { |entity| entity.is_a?(Sketchup::Group) || entity.is_a?(Sketchup::ComponentInstance) }
@@ -675,12 +694,13 @@ module SU2MC
       report(message) if message
     end
 
-    def settle_cancel_wait!(job:, session_id:)
+    def settle_cancel_wait!(job:, session_id:, scene_upload: nil)
       decision = SceneUploadRecovery.resolve_cancel_wait(
         @awaiting_cancel_exit,
         job: job,
         session_id: session_id,
-        connection_generation: @connection_generation || 0
+        connection_generation: @connection_generation || 0,
+        scene_upload: scene_upload
       )
       return decision if decision[:action] != :clear
       if @handoff_in_progress
@@ -1005,7 +1025,7 @@ module SU2MC
     end
 
     def set_scope(scope)
-      return if @busy || @exporting || @starting
+      return if @busy || @exporting || @starting || @handoff_in_progress
       return unless %w[model selection].include?(scope)
       if scope == 'selection'
         manual_update(:selection)
@@ -1453,6 +1473,7 @@ module SU2MC
         end
         # D4-R16/R27: reconcile pending on any status poll (not only after storage fault).
         if @pending && !@handoff_in_progress
+          refresh_pending_mode_from_pauses!
           decision = SceneUploadRecovery.pending_safe_after_recovery?(
             pending: @pending,
             session_id: (data['binding'] && data['binding']['session_id']) || @session,
@@ -1463,6 +1484,13 @@ module SU2MC
             client_upload_index: @upload_index,
             storage_fault: !!@storage_fault
           )
+          # D5-R10: manual_resume_required → status read-only (no remint / budget burn).
+          if DocumentLifecycle.pending_mode_status_readonly?(@pending_mode)
+            action = decision && decision[:action]
+            if %i[restart_from_zero cancel_then_remint clear_and_reexport clear_pending].include?(action)
+              decision = { safe: false, action: :hold_storage_fault, reason: 'manual_resume_required' }
+            end
+          end
           apply_pending_recovery_decision!(decision)
         end
         binding = data['binding']
@@ -1505,7 +1533,11 @@ module SU2MC
           return
         end
         job = data['scene_job']
-        wait_decision = settle_cancel_wait!(job: job, session_id: @session) if @awaiting_cancel_exit
+        wait_decision = settle_cancel_wait!(
+          job: job,
+          session_id: @session,
+          scene_upload: data['scene_upload'].is_a?(Hash) ? data['scene_upload'] : nil
+        ) if @awaiting_cancel_exit
         if job && job['session_id'] == @session
           if job['state'] == 'computing'
             waiting = wait_decision && wait_decision[:outcome] == :still_computing
@@ -1603,6 +1635,8 @@ module SU2MC
       @upload_text = nil
       @upload_index = 0
       @pending = nil
+      @pending_document_token = nil
+      @pending_mode = nil
       @pending_generation = 0
       apply_recovery_budget_reset!
       if mode == :commit_success && hashes.is_a?(Array) && hashes.length >= 3
@@ -1630,6 +1664,11 @@ module SU2MC
       return if decision.nil?
       notice = SceneUploadRecovery.storage_recovered_notice(reason: decision[:reason])
       sticky = SceneUploadRecovery::STORAGE_RECOVERED_STICKY_SECONDS
+      # D5-R10: update admission mode before acting (requery blocks send_pending).
+      @pending_mode = DocumentLifecycle.pending_mode_from_decision(
+        decision[:action],
+        pause_reasons: auto_pause_reasons
+      )
       case decision[:action]
       when :resume_pending
         # E30-D-R10: keep Pending; do not re-enable Auto Sync or start a timer.
@@ -1641,11 +1680,12 @@ module SU2MC
         @processing_job = (@pending && @pending[0].is_a?(Hash)) ? @pending[0]['request_id'] : @processing_job
         enter_sync_stage('compute') unless @sync_stage == 'compute'
       when :align_upload_index
+        # Same staging identity only — align next_index without reminting request_id.
         align = decision[:align_index]
         @upload_index = Integer(align) unless align.nil?
         report("已对齐核心分段进度（#{@upload_index}）。", sticky_seconds: sticky)
       when :hold_storage_fault, :requery
-        # Keep pending identity; do not burn recovery budget.
+        # Keep pending identity; do not burn recovery budget / remint.
         nil
       when :idempotent_complete
         finalize_upload_terminal!(mode: :idempotent_complete)
@@ -1689,7 +1729,7 @@ module SU2MC
     end
 
     def select_roots
-      return report('正在处理，请稍候。') if @busy || @exporting
+      return report('正在处理，请稍候。') if @busy || @exporting || @handoff_in_progress
       model = Sketchup.active_model
       return report('请退出组/组件编辑模式，再选择顶层组或组件。') unless model.active_path.nil?
       roots = model.selection.select { |e| e.is_a?(Sketchup::Group) || e.is_a?(Sketchup::ComponentInstance) }

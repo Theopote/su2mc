@@ -257,6 +257,19 @@ stale = R.resolve_cancel_wait(
 check(stale[:action] == :clear && stale[:outcome] == :stale_connection, 'stale connection')
 gone = R.resolve_cancel_wait(wait, job: nil, session_id: 's1', connection_generation: 3)
 check(gone[:action] == :clear && gone[:outcome] == :job_gone, 'job gone')
+# D5-R09: job=nil but matching scene_upload still receiving → keep wait
+receiving = R.resolve_cancel_wait(
+  wait, job: nil, session_id: 's1', connection_generation: 3,
+  scene_upload: { 'session_id' => 's1', 'request_id' => 'r1', 'status' => 'present', 'next_index' => 0 }
+)
+check(receiving[:action] == :keep && receiving[:outcome] == :still_receiving,
+      'D5-R09 receiving staging keeps wait when job nil')
+cleared_upload = R.resolve_cancel_wait(
+  wait, job: nil, session_id: 's1', connection_generation: 3,
+  scene_upload: { 'session_id' => 's1', 'request_id' => 'r1', 'status' => 'cleared' }
+)
+check(cleared_upload[:action] == :clear && cleared_upload[:outcome] == :job_gone,
+      'D5-R09 cleared scene_upload allows settle')
 sess = R.resolve_cancel_wait(
   wait, job: { 'session_id' => 's2', 'request_id' => 'r1', 'state' => 'computing' },
   session_id: 's2', connection_generation: 3

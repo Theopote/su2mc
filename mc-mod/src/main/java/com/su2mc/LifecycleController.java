@@ -57,15 +57,21 @@ final class LifecycleController {
                     return;
                 }
             }
+            // D5-R08: after prepareWorld, re-admit before session/generation/bind.
+            if (!bridge.bindAdmissionOk(target, playerId) || !diskIdleForReconnect()) {
+                bridge.reconnectPhase = SyncBridge.ReconnectPhase.WAIT_OLD_DISK_TASK;
+                bridge.status = "最终准入未通过，已暂停连接";
+                return;
+            }
             String newToken;
             int newPort;
-            if (bridge.pairingSwitchPending()
+            boolean fromConfirmed = bridge.pairingSwitchPending()
                     && bridge.confirmedPairingPort() > 0
-                    && bridge.confirmedPairingToken() != null) {
-                // D5-R03: consume confirmed snapshot — do not re-read a newer Core C file.
+                    && bridge.confirmedPairingToken() != null;
+            if (fromConfirmed) {
+                // D5-R03: capture confirmed snapshot — do not re-read a newer Core C file.
                 newPort = bridge.confirmedPairingPort();
                 newToken = bridge.confirmedPairingToken();
-                bridge.applyConfirmedPairingSwitch();
             } else {
                 bridge.pairingFile = SyncBridge.findPairingFile();
                 if (bridge.pairingFile == null)
@@ -84,8 +90,10 @@ final class LifecycleController {
                     return;
                 }
             }
-            // ED-00C: cancel with OLD connection snapshot before publishing new pairing.
+            // D5-R07 / ED-00C: cancel with OLD identity before publishing new port/token.
             bridge.cancelActivePayload("reconnect");
+            if (fromConfirmed)
+                bridge.clearConfirmedPairingSnapshot();
             bridge.token = newToken;
             bridge.port = newPort;
             SU2MC.LOGGER.info("Connecting SU2MC core using {} on 127.0.0.1:{}", bridge.pairingFile, bridge.port);

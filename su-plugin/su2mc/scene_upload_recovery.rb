@@ -419,14 +419,40 @@ module SU2MC
       }
     end
 
+    # D5-R09: matching scene_upload still receiving for wait request_id.
+    def scene_upload_receiving_for_wait?(scene_upload, wait_request:, wait_session:)
+      return false unless scene_upload.is_a?(Hash)
+      up_rid = (scene_upload['request_id'] || scene_upload[:request_id]).to_s
+      up_sid = (scene_upload['session_id'] || scene_upload[:session_id]).to_s
+      return false if up_rid.empty? || up_rid != wait_request.to_s
+      return false if !up_sid.empty? && up_sid != wait_session.to_s
+      status = (scene_upload['status'] || scene_upload[:status]).to_s.downcase
+      return false if status.empty?
+      return false if %w[cleared cancelled absent none].include?(status)
+      # present / receiving / partial / expired-but-not-cleared: staging still held.
+      true
+    end
+
+    def scene_upload_cleared_for_wait?(scene_upload, wait_request:)
+      return true if scene_upload.nil?
+      return false unless scene_upload.is_a?(Hash)
+      up_rid = (scene_upload['request_id'] || scene_upload[:request_id]).to_s
+      # Different / empty request_id ⇒ our staging identity is gone.
+      return true if up_rid.empty? || up_rid != wait_request.to_s
+      status = (scene_upload['status'] || scene_upload[:status]).to_s.downcase
+      %w[cleared cancelled absent none].include?(status)
+    end
+
     # Resolve whether an awaiting cancel-wait should keep blocking sync.
     # Outcomes:
-    #   :still_computing — keep wait
+    #   :still_computing / :still_receiving — keep wait
     #   :cancelled — job failed with cancel error (true cancel)
     #   :already_complete — job finished before cancel took effect
     #   :failed — job failed for another reason
     #   :other_job / :job_gone / :session_changed / :stale_connection — clear stale wait
-    def resolve_cancel_wait(wait, job:, session_id:, connection_generation:)
+    # D5-R09: handoff terminal needs scene_job terminal OR matching scene_upload cleared;
+    # receiving + job=nil alone is not enough.
+    def resolve_cancel_wait(wait, job:, session_id:, connection_generation:, scene_upload: nil)
       return { action: :none, outcome: :none } if wait.nil?
       wait_gen = Integer(wait[:connection_generation] || wait['connection_generation'])
       wait_session = (wait[:session_id] || wait['session_id']).to_s
@@ -438,7 +464,11 @@ module SU2MC
       if session_id.nil? || session_id.to_s.empty? || wait_session != session_id.to_s
         return { action: :clear, outcome: :session_changed }
       end
+      receiving = scene_upload_receiving_for_wait?(
+        scene_upload, wait_request: wait_request, wait_session: wait_session
+      )
       if job.nil?
+        return { action: :keep, outcome: :still_receiving } if receiving
         return { action: :clear, outcome: :job_gone }
       end
       job_session = job['session_id'] || job[:session_id]
@@ -446,9 +476,12 @@ module SU2MC
       job_state = (job['state'] || job[:state]).to_s
       job_error = job['error'] || job[:error]
       if job_session.to_s != session_id.to_s
+        # Foreign session job: still keep if our staging upload is receiving.
+        return { action: :keep, outcome: :still_receiving } if receiving
         return { action: :clear, outcome: :job_gone }
       end
       if job_request.to_s != wait_request
+        return { action: :keep, outcome: :still_receiving } if receiving
         return { action: :clear, outcome: :other_job }
       end
       return { action: :keep, outcome: :still_computing } if job_state == 'computing'

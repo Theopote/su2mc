@@ -88,7 +88,13 @@ class StaleUndoOwnershipTests(unittest.TestCase):
         self.assertNotIn(pos, self.engine.acknowledged)
         self.assertNotIn(pos, self.engine.revoked)
 
-    def test_d5_17_stale_undo_keeps_new_set_ownership(self):
+    def test_d5_17_stale_undo_preserves_completed_new_set_ack(self):
+        """D5-R11: late stale-epoch undo must not clear ack for a completed newer SET.
+
+        MC UndoOutstanding blocks applyTick until undo is ACKed, but Core can still
+        see cross-order HTTP (SET ack'd, then delayed stale undo). Contract: keep
+        converged ownership; do not claim 'keeps ownership' while clearing ack.
+        """
         self._scene("s1")
         self._drain_all()
         pos = (0, 80, -1)
@@ -97,6 +103,7 @@ class StaleUndoOwnershipTests(unittest.TestCase):
         self._drain_all()
         self.assertEqual(self.engine.desired.get(pos), "minecraft:orange_concrete")
         self.assertEqual(self.engine.acknowledged.get(pos), "minecraft:orange_concrete")
+        ack_seq_before = int(self.engine.acknowledged_seq.get(pos, 0))
         self.engine.undo({
             "session_id": "session",
             "positions": [[0, 80, -1]],
@@ -104,19 +111,9 @@ class StaleUndoOwnershipTests(unittest.TestCase):
             "undo_id": "late-new-set",
         })
         self.assertEqual(self.engine.desired.get(pos), "minecraft:orange_concrete")
-        self.assertNotIn(pos, self.engine.acknowledged)
-        batch = self.engine.batch("session")
-        ops = batch.get("operations", []) if batch else []
-        if ops:
-            self.engine.ack_next({
-                "session_id": "session",
-                "batch_id": batch["batch_id"],
-                "results": ["ok"] * len(ops),
-            })
-        self.assertTrue(
-            any(o.get("pos") == [0, 80, -1] and o.get("block") == "minecraft:orange_concrete" for o in ops)
-            or self.engine.acknowledged.get(pos) == "minecraft:orange_concrete"
-        )
+        self.assertEqual(self.engine.acknowledged.get(pos), "minecraft:orange_concrete")
+        self.assertGreaterEqual(int(self.engine.acknowledged_seq.get(pos, 0)), ack_seq_before)
+        self.assertNotIn(pos, self.engine.revoked)
 
     def test_d5_17_restart_after_orphan_clear(self):
         self._scene("s1")

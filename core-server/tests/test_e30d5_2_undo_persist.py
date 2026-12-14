@@ -114,6 +114,8 @@ class UndoPersistFailureTests(unittest.TestCase):
                     "undo_id": "u-lost",
                 })
         self.assertIsNotNone(self.engine.recovery_error)
+        self.assertEqual(self.engine.undo_recovery["undo_id"], "u-lost")
+        self.assertFalse(self.engine.ready)
         # Lost HTTP → client retries same undo_id; durable flush must succeed and clear gate.
         status = self.engine.undo({
             "session_id": "session",
@@ -122,7 +124,36 @@ class UndoPersistFailureTests(unittest.TestCase):
             "undo_id": "u-lost",
         })
         self.assertIsNone(self.engine.recovery_error)
+        self.assertIsNone(self.engine.undo_recovery)
+        self.assertTrue(self.engine.ready)
         self.assertIn("pending", status)
+        # D5-R06: construction must be able to continue (or idle with empty desired delta).
+        batch = self.engine.batch("session")
+        self.assertIn("type", batch)
+
+    def test_d5_r06_other_undo_id_cannot_clear_gate(self):
+        with patch.object(self.engine, "_durable_checkpoint", side_effect=OSError("disk full")):
+            with self.assertRaises(Conflict):
+                self.engine.undo({
+                    "session_id": "session",
+                    "positions": [[0, 80, -1]],
+                    "epoch": 0,
+                    "undo_id": "u-fail",
+                })
+        # Pre-seed a different processed undo without matching undo_recovery.
+        self.engine.processed_undo_ids["u-other"] = self.engine._undo_fingerprint(
+            {"session_id": "session", "positions": [[1, 80, 0]], "epoch": 0},
+            {(1, 80, 0)},
+        )
+        with self.assertRaises(Conflict) as raised:
+            self.engine.undo({
+                "session_id": "session",
+                "positions": [[1, 80, 0]],
+                "epoch": 0,
+                "undo_id": "u-other",
+            })
+        self.assertEqual(raised.exception.code, RECOVERY_REQUIRED)
+        self.assertIsNotNone(self.engine.recovery_error)
 
     def test_d5_19_restart_after_durable_undo(self):
         self.engine.undo({

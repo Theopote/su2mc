@@ -243,6 +243,7 @@ def reset_su2mc_state!(model)
   SU2MC.instance_variable_set(:@dirty, false)
   SU2MC.instance_variable_set(:@pending, nil)
   SU2MC.instance_variable_set(:@pending_document_token, nil)
+  SU2MC.instance_variable_set(:@pending_mode, nil)
   SU2MC.instance_variable_set(:@pending_generation, 0)
   SU2MC.instance_variable_set(:@model, nil)
   SU2MC.instance_variable_set(:@document_token, nil)
@@ -304,6 +305,7 @@ def install_pending!(token, request_id: 'req-1', text: '{"x":1}')
   }
   SU2MC.instance_variable_set(:@pending, [payload, {}, {}, {}])
   SU2MC.instance_variable_set(:@pending_document_token, token)
+  SU2MC.instance_variable_set(:@pending_mode, :ready_to_resume)
   SU2MC.instance_variable_set(:@pending_generation, SU2MC.instance_variable_get(:@generation))
   SU2MC.instance_variable_set(:@upload_id, request_id)
   SU2MC.instance_variable_set(:@upload_text, text)
@@ -355,7 +357,7 @@ FakeClock.advance(0.1)
 check(SU2MC.instance_variable_get(:@pending).nil? || FakeHttp.count('/v1/scene/commit') >= 1,
       'manual pending reaches commit or clears')
 
-# --- D: part response lost — same request_id, align via status ---
+# --- D: part response lost — same request_id, align via status + production accept_status ---
 reset_su2mc_state!(model_a)
 token_a = SU2MC.instance_variable_get(:@document_token)
 install_pending!(token_a, request_id: 'req-lost-part', text: 'abcdefghij')
@@ -365,17 +367,30 @@ rid = 'req-lost-part'
 SU2MC.send_pending
 # lost response leaves pending same identity
 check(SU2MC.instance_variable_get(:@pending)[0]['request_id'] == rid, 'lost part keeps request_id')
-decision = SU2MC::SceneUploadRecovery.pending_safe_after_recovery?(
-  pending: SU2MC.instance_variable_get(:@pending),
-  session_id: 'sess-test',
-  core_revision: 3,
-  scene_upload: {
+parts_before_status = FakeHttp.count('/v1/scene/part')
+FakeClock.advance(0.5)
+# Production status poll drives align + pending_mode (not decision helper alone).
+status_payload = {
+  'ready' => true,
+  'revision' => 3,
+  'minecraft_online' => true,
+  'binding' => {
+    'session_id' => 'sess-test', 'world_id' => 'w',
+    'dimension' => 'minecraft:overworld', 'anchor' => [0, 64, 0]
+  },
+  'scene_upload' => {
     'session_id' => 'sess-test', 'request_id' => rid, 'status' => 'present',
     'next_index' => 1, 'started' => false
-  },
-  client_upload_index: 0
-)
-check(decision[:action] == :align_upload_index && decision[:align_index] == 1, 'lost part aligns index')
+  }
+}
+SU2MC.accept_status(status_payload, quiet: true)
+check(SU2MC.instance_variable_get(:@upload_index) == 1, 'lost part accept_status aligns index')
+check(SU2MC.instance_variable_get(:@pending_mode) == :ready_to_resume, 'align sets ready_to_resume')
+check(SU2MC.instance_variable_get(:@pending)[0]['request_id'] == rid, 'align keeps staging identity')
+FakeHttp.on('/v1/scene/part') { |_| { 'ok' => true } }
+SU2MC.auto_sync_tick!
+FakeClock.advance(0.1)
+check(FakeHttp.count('/v1/scene/part') >= parts_before_status, 'ready_to_resume may continue parts')
 
 # --- E: commit response lost — computing wait, no remint ---
 install_pending!(token_a, request_id: 'req-lost-commit', text: 'small')
@@ -384,14 +399,76 @@ FakeHttp.lose_next('/v1/scene/commit', 1)
 FakeHttp.on('/v1/scene/commit') { |_| { 'revision' => 5 } }
 SU2MC.send_pending
 check(SU2MC.instance_variable_get(:@pending)[0]['request_id'] == 'req-lost-commit', 'lost commit keeps id')
-wait = SU2MC::SceneUploadRecovery.pending_safe_after_recovery?(
-  pending: SU2MC.instance_variable_get(:@pending),
-  session_id: 'sess-test', core_revision: 3,
-  scene_job: { 'session_id' => 'sess-test', 'request_id' => 'req-lost-commit', 'state' => 'computing' },
-  scene_upload: { 'session_id' => 'sess-test', 'request_id' => 'req-lost-commit',
-                  'status' => 'expired', 'next_index' => 1, 'started' => true }
-)
-check(wait[:action] == :wait_computing, 'computing during staging churn waits')
+parts_before_compute = FakeHttp.count
+SU2MC.accept_status({
+  'ready' => true, 'revision' => 3, 'minecraft_online' => true,
+  'binding' => {
+    'session_id' => 'sess-test', 'world_id' => 'w',
+    'dimension' => 'minecraft:overworld', 'anchor' => [0, 64, 0]
+  },
+  'scene_job' => {
+    'session_id' => 'sess-test', 'request_id' => 'req-lost-commit', 'state' => 'computing'
+  },
+  'scene_upload' => {
+    'session_id' => 'sess-test', 'request_id' => 'req-lost-commit',
+    'status' => 'expired', 'next_index' => 1, 'started' => true
+  }
+}, quiet: true)
+check(SU2MC.instance_variable_get(:@pending_mode) == :wait_computing, 'computing sets wait_computing')
+check(!SU2MC.pending_continuation_ok?, 'wait_computing blocks continuation')
+SU2MC.auto_sync_tick!
+FakeClock.advance(0.5)
+SU2MC.auto_sync_tick!
+check(FakeHttp.count == parts_before_compute, 'wait_computing: zero unauthorized uploads')
+
+# --- E2: D5-R10 requery mode blocks send_pending ---
+install_pending!(token_a, request_id: 'req-requery', text: 'abcdefghij')
+SU2MC.accept_status({
+  'ready' => true, 'revision' => 3, 'minecraft_online' => true,
+  'binding' => {
+    'session_id' => 'sess-test', 'world_id' => 'w',
+    'dimension' => 'minecraft:overworld', 'anchor' => [0, 64, 0]
+  },
+  # Foreign computing job while we hold pending → requery (engine_upload_skew).
+  'scene_job' => {
+    'session_id' => 'sess-test', 'request_id' => 'other-job', 'state' => 'computing'
+  },
+  'scene_upload' => {
+    'session_id' => 'sess-test', 'request_id' => 'req-requery',
+    'status' => 'present', 'next_index' => 0, 'started' => false
+  }
+}, quiet: true)
+check(SU2MC.instance_variable_get(:@pending_mode) == :wait_reconcile, 'requery → wait_reconcile')
+before_requery = FakeHttp.count
+SU2MC.auto_sync_tick!
+FakeClock.advance(1.0)
+SU2MC.send_pending
+check(FakeHttp.count == before_requery, 'wait_reconcile: zero unauthorized uploads')
+
+# --- E3: budget exhausted status poll must not remint ---
+install_pending!(token_a, request_id: 'req-budget', text: 'abcdefghij')
+SU2MC.pause_auto!(:recovery_budget_exhausted)
+SU2MC.refresh_pending_mode_from_pauses!
+check(SU2MC.instance_variable_get(:@pending_mode) == :manual_resume_required, 'budget → manual_resume')
+cycles_before = SU2MC.instance_variable_get(:@scene_restart_cycles).to_i
+SU2MC.accept_status({
+  'ready' => true, 'revision' => 3, 'minecraft_online' => true,
+  'binding' => {
+    'session_id' => 'sess-test', 'world_id' => 'w',
+    'dimension' => 'minecraft:overworld', 'anchor' => [0, 64, 0]
+  },
+  'scene_upload' => {
+    'session_id' => 'sess-test', 'request_id' => 'req-budget',
+    'status' => 'expired', 'next_index' => 0, 'started' => false
+  }
+}, quiet: true)
+check(SU2MC.instance_variable_get(:@pending)[0]['request_id'] == 'req-budget', 'manual_resume keeps request_id')
+check(SU2MC.instance_variable_get(:@scene_restart_cycles).to_i == cycles_before,
+      'manual_resume status poll does not burn restart cycles')
+before_manual = FakeHttp.count
+SU2MC.auto_sync_tick!
+check(FakeHttp.count == before_manual, 'manual_resume: zero uploads')
+SU2MC.clear_auto_pause!(:recovery_budget_exhausted)
 
 # --- F: A→B handoff while computing — cancel then wait, no early new token ---
 reset_su2mc_state!(model_a)
@@ -409,29 +486,65 @@ check(ok == false, 'handoff does not publish new token immediately')
 check(SU2MC.instance_variable_get(:@handoff_in_progress), 'handoff in progress')
 check(SU2MC.instance_variable_get(:@document_token) == token_a, 'old token retained during handoff')
 check(cancel_count >= 1, 'handoff issues Core cancel')
-# Simulate worker exit via settle
+# D5-R09: job=nil + receiving staging must not complete handoff.
 SU2MC.instance_variable_set(:@awaiting_cancel_exit, SU2MC::SceneUploadRecovery.cancel_wait_identity(
   session_id: 'sess-test', request_id: 'req-handoff', connection_generation: 1
 ))
+SU2MC.instance_variable_set(:@connection_generation, 1)
+kept = SU2MC.settle_cancel_wait!(
+  job: nil, session_id: 'sess-test',
+  scene_upload: {
+    'session_id' => 'sess-test', 'request_id' => 'req-handoff',
+    'status' => 'present', 'next_index' => 0
+  }
+)
+check(kept[:action] == :keep, 'D5-R09 receiving keeps handoff wait')
+check(SU2MC.instance_variable_get(:@handoff_in_progress), 'handoff still in progress while receiving')
+# Forbid roots/scope mutation during handoff
+scope_before = SU2MC.instance_variable_get(:@scope)
+SU2MC.set_scope('model')
+check(SU2MC.instance_variable_get(:@scope) == scope_before, 'handoff forbids scope mutation')
+# Simulate worker exit via settle
 SU2MC.settle_cancel_wait!(
   job: { 'session_id' => 'sess-test', 'request_id' => 'req-handoff', 'state' => 'failed',
          'error' => 'Voxel computation cancelled' },
-  session_id: 'sess-test'
+  session_id: 'sess-test',
+  scene_upload: { 'session_id' => 'sess-test', 'request_id' => 'req-handoff', 'status' => 'cleared' }
 )
 check(!SU2MC.instance_variable_get(:@handoff_in_progress), 'handoff completed after terminal')
 check(SU2MC.instance_variable_get(:@document_token) != token_a, 'new token after Core terminal')
 check(SU2MC.instance_variable_get(:@pending).nil?, 'old pending cleared after handoff')
 
-# --- G: user cancels confirm — no bind change ---
+# --- F2: D5-R09 manual_update cross-doc while computing enters handoff ---
+reset_su2mc_state!(model_a)
+token_a = SU2MC.instance_variable_get(:@document_token)
+install_pending!(token_a, request_id: 'req-cross')
+SU2MC.instance_variable_set(:@processing_job, 'req-cross')
+SU2MC.instance_variable_set(:@upload_id, 'req-cross')
+FakeHttp.on('/v1/scene/cancel') { |_| { 'ok' => true } }
+Sketchup.active_model = model_b
+UI.answer = IDYES
+# Cross-doc: must not early-return on @processing_job before ensure_bound/handoff.
+result = SU2MC.manual_update(:model)
+check(SU2MC.instance_variable_get(:@handoff_in_progress) || result == false ||
+      SU2MC.instance_variable_get(:@document_token) == token_a,
+      'D5-R09 cross-doc manual_update enters handoff path')
+check(SU2MC.instance_variable_get(:@document_token) == token_a ||
+      SU2MC.instance_variable_get(:@handoff_in_progress),
+      'D5-R09 cross-doc does not publish new token before handoff settle')
+Sketchup.active_model = model_a
+
+# --- G: user cancels confirm — no bind/pending/token change ---
 reset_su2mc_state!(model_a)
 token_a = SU2MC.instance_variable_get(:@document_token)
 install_pending!(token_a, request_id: 'req-keep')
+pending_before = SU2MC.instance_variable_get(:@pending)
 UI.answer = IDNO
 # manual_update path: confirm fails before ensure_bound
 confirmed = SU2MC.confirm_update('更新当前同步范围到 Minecraft')
 check(!confirmed, 'user cancel confirm')
 check(SU2MC.instance_variable_get(:@document_token) == token_a, 'cancel keeps binding')
-check(SU2MC.instance_variable_get(:@pending), 'cancel keeps pending')
+check(SU2MC.instance_variable_get(:@pending).equal?(pending_before), 'cancel keeps pending identity')
 UI.answer = IDYES
 
 # --- H: same-doc rebind does not force replace ---

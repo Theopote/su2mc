@@ -137,6 +137,15 @@ public final class PanelGameTest implements FabricClientGameTest {
                     check(!com.su2mc.SyncBridge.isCoreRecoveryFailure(
                             "HTTP 409: {\"error\":\"Minecraft binding changed; reconnect and synchronize selection\"}"),
                             "ordinary binding 409 was misclassified as recovery failure");
+                    // D5-R06: undo checkpoint recovery is retryable; must not be treated as permanent fault only.
+                    String undoCk = "HTTP 409: {\"error\":\"Core recovery failed; rebind and synchronize selection "
+                            + "(Undo checkpoint failed after partial in-memory update: disk full)\","
+                            + "\"code\":\"RECOVERY_REQUIRED\"}";
+                    check(com.su2mc.SyncBridge.isUndoCheckpointRecovery(undoCk),
+                            "D5-R06: Undo checkpoint RECOVERY_REQUIRED must be classified for retry");
+                    check(!com.su2mc.SyncBridge.isUndoCheckpointRecovery(
+                            "HTTP 409: {\"error\":\"Core recovery failed; rebind\",\"code\":\"RECOVERY_REQUIRED\"}"),
+                            "D5-R06: non-undo RECOVERY_REQUIRED must not be undo-checkpoint recovery");
                     var level=server.getOverworld();
                     var bridge=new com.su2mc.SyncBridge();
                     var field=com.su2mc.SyncBridge.class.getDeclaredField("level"); field.setAccessible(true); field.set(bridge,level);

@@ -26,6 +26,14 @@ module SU2MC
       compute_failed
     ].freeze
 
+    # D5-R10: lightweight pending admission after status reconcile.
+    PENDING_MODES = %i[
+      ready_to_resume
+      wait_reconcile
+      wait_computing
+      manual_resume_required
+    ].freeze
+
     # Runtime document identity: object_id (unsaved-safe, process-local only).
     def document_token(model)
       return nil if model.nil?
@@ -110,13 +118,45 @@ module SU2MC
     # Authorized pending continuation: identity + recovery gates; ignores auto_wanted.
     def pending_continuation_ok?(bound_token:, pending_token:, active_token:,
                                  user_cancel:, document_pause:, storage_fault:,
-                                 pause_reasons:)
+                                 pause_reasons:, pending_mode: nil)
       return false unless upload_continuation_allowed?(
         bound_token, pending_token, active_token,
         user_cancel: user_cancel, document_pause: document_pause, storage_fault: storage_fault
       )
       return false if pending_manual_resume_blocking?(pause_reasons)
+      return false unless pending_mode_allows_send?(pending_mode)
       true
+    end
+
+    # Map recovery decision (+ pause reasons) onto @pending_mode.
+    def pending_mode_from_decision(action, pause_reasons: nil)
+      return :manual_resume_required if pending_manual_resume_blocking?(pause_reasons)
+      case action
+      when :resume_pending, :align_upload_index
+        :ready_to_resume
+      when :requery, :hold_storage_fault
+        :wait_reconcile
+      when :wait_computing
+        :wait_computing
+      when :idempotent_complete, :restart_from_zero, :cancel_then_remint,
+           :clear_and_reexport, :clear_pending
+        nil
+      else
+        nil
+      end
+    end
+
+    def pending_mode_allows_send?(mode)
+      mode.nil? || mode == :ready_to_resume
+    end
+
+    # Status-poll under manual_resume: do not remint / restart / burn cycles.
+    def pending_mode_status_readonly?(mode)
+      mode == :manual_resume_required
+    end
+
+    def pending_mode_blocks_send?(mode)
+      mode == :wait_reconcile || mode == :wait_computing || mode == :manual_resume_required
     end
 
     DOCUMENT_LOCAL_KEYS = %i[
