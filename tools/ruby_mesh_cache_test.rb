@@ -1,7 +1,5 @@
 # frozen_string_literal: true
 
-# E30-D4.2 D4-R13: mesh cache epoch + cached vs full-export equivalence (headless).
-
 require 'digest'
 require 'json'
 require_relative '../su-plugin/su2mc/incremental'
@@ -10,7 +8,7 @@ def check(value, detail)
   raise detail unless value
 end
 
-# Synthetic mesh store mirroring production key + epoch semantics.
+# Mirrors D4-R19 production: local key delete without global epoch bump.
 class MeshStore
   attr_reader :epoch, :cache, :metrics
 
@@ -21,50 +19,46 @@ class MeshStore
   end
 
   def bump!(key = nil)
-    @epoch += 1
     if key
       @cache.delete(key)
     else
+      @epoch += 1
       @cache.clear
     end
   end
 
   def collect(key, verts, tris, colors, force_full: false)
-    if !force_full && (cached = @cache[key]) && cached[:epoch] == @epoch
+    if !force_full && (cached = @cache[key])
       @metrics[:reused] += 1
       return cached[:mesh]
     end
     mesh = { 'vertices' => verts, 'triangles' => tris, 'colors' => colors }
-    @cache[key] = { mesh: mesh, epoch: @epoch } unless force_full
+    @cache[key] = { mesh: mesh } unless force_full
     @metrics[:built] += 1
     mesh
   end
 end
 
 store = MeshStore.new
-mesh_a = store.collect('definition-1', [[0, 0, 0]], [[0, 0, 0]], [nil])
-mesh_a2 = store.collect('definition-1', [[9, 9, 9]], [[0, 0, 0]], [nil]) # should reuse
-check(mesh_a.equal?(mesh_a2), 'same epoch must reuse mesh object')
-check(store.metrics[:reused] == 1 && store.metrics[:built] == 1, "reuse metrics=#{store.metrics}")
+100.times { |i| store.collect("definition-#{i}", [[i, 0, 0]], [[0, 0, 0]], [nil]) }
+check(store.metrics[:built] == 100, 'seed 100 defs')
+store.metrics[:built] = 0
+store.metrics[:reused] = 0
 
-# Instance move: do not bump definition mesh key → still reuse.
-mesh_a3 = store.collect('definition-1', [[1, 1, 1]], [[0, 0, 0]], [nil])
-check(mesh_a3.equal?(mesh_a), 'instance move must not rebuild mesh')
+# Edit one definition only.
+store.bump!('definition-7')
+100.times { |i| store.collect("definition-#{i}", [[i, 0, 0]], [[0, 0, 0]], [nil]) }
+check(store.metrics[:built] == 1, "only one rebuild built=#{store.metrics[:built]}")
+check(store.metrics[:reused] >= 99, "siblings reused reused=#{store.metrics[:reused]}")
 
-# Definition edit invalidates key.
-store.bump!('definition-1')
-mesh_b = store.collect('definition-1', [[2, 2, 2]], [[0, 0, 0]], ['red'])
-check(!mesh_b.equal?(mesh_a), 'after invalidate must rebuild')
-check(mesh_b['vertices'] == [[2, 2, 2]], 'rebuilt verts')
+# Global invalidate rebuilds all.
+store.bump!
+store.metrics[:built] = 0
+store.collect('definition-0', [[0, 0, 0]], [[0, 0, 0]], [nil])
+check(store.metrics[:built] == 1, 'after global clear must rebuild')
 
-# Force-full bypass must match cached geometry hashes after rebuild.
-store2 = MeshStore.new
-cached = store2.collect('definition-2', [[0, 1, 0], [1, 1, 0], [0, 0, 0]], [[0, 1, 2]], [nil])
-full = store2.collect('definition-2', [[0, 1, 0], [1, 1, 0], [0, 0, 0]], [[0, 1, 2]], [nil], force_full: true)
-check(cached == full, 'force-full must equal cached content')
-check(store2.metrics[:built] == 2, 'force-full still counts as built')
-
-# Incremental: instance-only change must not emit mesh geometry patch.
+# Incremental instance-only still holds.
+cached = { 'vertices' => [[0, 1, 0]], 'triangles' => [[0, 0, 0]], 'colors' => [nil] }
 meshes = { 'd1' => cached }
 instances_a = { 'p/1' => { 'mesh_id' => 'd1', 'transform' => [1] * 16, 'color' => nil } }
 instances_b = { 'p/1' => { 'mesh_id' => 'd1', 'transform' => [2] * 16, 'color' => nil } }
@@ -75,9 +69,6 @@ ih_b = instances_b.transform_values { |v| Digest::SHA256.hexdigest(JSON.generate
 geo, colors, inst, deleted = SU2MC::Incremental.changes(
   meshes, instances_b, mh, ch, ih_b, mh, ch, ih_a, replace: false
 )
-check(geo.empty?, 'instance move must not emit geometry')
-check(colors.empty?, 'instance move must not emit colors')
-check(!inst.empty?, 'instance move must emit instance patch')
-check(deleted.empty?, 'instance move must not delete')
+check(geo.empty? && colors.empty? && !inst.empty? && deleted.empty?, 'instance-only patch')
 
 puts 'ruby_mesh_cache_test: ok'

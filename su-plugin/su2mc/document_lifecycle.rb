@@ -1,9 +1,21 @@
 # frozen_string_literal: true
 
-# E30-D4.2: document admission, auto auth, pause/resume, reverse durable identity.
+require 'set'
+
+# E30-D4.3: document admission, auto pause reasons, pending handoff helpers.
 module SU2MC
   module DocumentLifecycle
     module_function
+
+    AUTO_PAUSE_REASONS = %i[
+      document_inactive
+      storage_fault
+      storage_resume_required
+      recovery_budget_exhausted
+      invalid_payload
+      export_failed
+      compute_failed
+    ].freeze
 
     # Runtime document identity: object_id (unsaved-safe, process-local only).
     def document_token(model)
@@ -16,49 +28,71 @@ module SU2MC
       bound_token == document_token(model)
     end
 
-    # Save As keeps the same Ruby model object → same token; path alone must not rebind.
     def save_as_new_document?(bound_token, model, _new_path)
       !same_document?(bound_token, model)
     end
 
-    # Effective auto = user wanted AND bound doc active AND not storage-fault paused away.
-    def auto_effective?(auto_wanted:, document_active:, storage_fault:, paused_auto_for_document:)
-      !!auto_wanted && !!document_active && !storage_fault && !paused_auto_for_document
+    def normalize_pause_reasons(reasons)
+      set = reasons.is_a?(Set) ? reasons.dup : Set.new(Array(reasons))
+      set.select! { |r| AUTO_PAUSE_REASONS.include?(r) }
+      set
     end
 
-    # Leaving bound doc: keep auto_wanted + dirty; pause effective only when user wanted auto.
+    # Admission for automatic sync: wanted + active + no pause reasons + not storage_fault flag.
+    def auto_admission_ok?(auto_wanted:, document_active:, storage_fault:, pause_reasons:)
+      return false unless !!auto_wanted
+      return false unless !!document_active
+      return false if storage_fault
+      reasons = normalize_pause_reasons(pause_reasons)
+      reasons.empty?
+    end
+
+    # Back-compat wrapper used by older helpers/tests.
+    def auto_effective?(auto_wanted:, document_active:, storage_fault:, paused_auto_for_document:,
+                        pause_reasons: nil)
+      reasons = pause_reasons
+      reasons = Set.new([:document_inactive]) if reasons.nil? && paused_auto_for_document
+      auto_admission_ok?(
+        auto_wanted: auto_wanted,
+        document_active: document_active,
+        storage_fault: storage_fault,
+        pause_reasons: reasons
+      )
+    end
+
     def on_leave_bound_document(state)
       state = state.dup
       wanted = !!state[:auto_wanted]
       state[:auto_wanted] = wanted
       state[:paused_auto_for_document] = wanted
+      reasons = normalize_pause_reasons(state[:auto_pause_reasons])
+      reasons.add(:document_inactive)
+      state[:auto_pause_reasons] = reasons
       state[:auto] = false
-      # Dirty preserved for resume (D4-R08).
       state[:dirty] = !!state[:dirty]
       state
     end
 
-    # Returning: restore effective only from auto_wanted (never from connection_wanted alone).
     def on_return_bound_document(state, connection_wanted:, storage_fault: false, document_active: true)
       state = state.dup
       wanted = !!state[:auto_wanted]
       state[:paused_auto_for_document] = false
-      state[:auto] = auto_effective?(
+      reasons = normalize_pause_reasons(state[:auto_pause_reasons])
+      reasons.delete(:document_inactive)
+      state[:auto_pause_reasons] = reasons
+      state[:auto] = auto_admission_ok?(
         auto_wanted: wanted,
         document_active: document_active && !!connection_wanted,
         storage_fault: storage_fault,
-        paused_auto_for_document: false
+        pause_reasons: reasons
       )
       state
     end
 
-    # Upload/export pause reasons — do not overload a single sync_abort bit.
-    # :user_cancel sticky; :document_pause cleared on resume to bound+active.
     def upload_blocked?(user_cancel:, document_pause:, storage_fault:)
       !!user_cancel || !!document_pause || !!storage_fault
     end
 
-    # Document switch reset table (process prefs excluded).
     DOCUMENT_LOCAL_KEYS = %i[
       mesh_cache mesh_hashes instance_hashes color_hashes roots sync_job
       export_model export_timer upload_id upload_text upload_index
@@ -88,7 +122,6 @@ module SU2MC
         sync_stall_warned: false,
         replace: true,
         mesh_cache_epoch: 0,
-        # New document does not inherit prior auto authorization.
         auto_wanted: false,
         auto: false,
         dirty: false,
@@ -97,8 +130,10 @@ module SU2MC
       }
     end
 
-    # Pending ownership: keep committed/computing identity; isolate export-only pending.
-    def pending_action_on_document_switch(pending_stage)
+    # Leave-bound: may keep uploading identity for same-doc resume.
+    # Cross-doc handoff (R17): always terminate pending before new identity.
+    def pending_action_on_document_switch(pending_stage, handoff: false)
+      return :cancel_local if handoff
       case pending_stage
       when :exporting, :building_pending then :cancel_local
       when :uploading then :stop_segments_keep_identity
@@ -118,12 +153,10 @@ module SU2MC
       true
     end
 
-    # Lightweight status poll allowed while pending is kept for reconcile (not user-cancel).
     def health_poll_allowed?(pending:, user_cancel:, storage_fault:, exporting:, busy:, starting:)
       return false if busy || exporting || starting
       return true if pending.nil?
       return false if user_cancel
-      # Pending kept: allow status (and storage-fault recovery status).
       true
     end
 
@@ -132,7 +165,6 @@ module SU2MC
       bound_token == active_token
     end
 
-    # Durable reverse receipt: session + job (not runtime object_id).
     def reverse_duplicate?(groups, job_id, session_id)
       return false if job_id.nil? || session_id.nil? || session_id.to_s.empty?
       groups.any? do |g|
@@ -142,7 +174,6 @@ module SU2MC
       end
     end
 
-    # Materials: never mutate existing same-named material.
     def material_install_plan(existing_names, block_ids)
       create = []
       skip = []
@@ -156,7 +187,6 @@ module SU2MC
       { create: create, skip: skip }
     end
 
-    # Library stamp independent of plugin patch VERSION.
     def materials_library_stamp(palette_version, block_count)
       "palette=#{palette_version}|blocks=#{block_count}"
     end
@@ -164,6 +194,13 @@ module SU2MC
     def observer_event_allowed?(bound_token, event_model_token)
       return false if bound_token.nil? || event_model_token.nil?
       bound_token == event_model_token
+    end
+
+    # Adaptive quiet window after export abort streaks (seconds).
+    def sync_quiet_seconds(abort_streak:, base: 0.35, max: 2.5)
+      streak = [Integer(abort_streak || 0), 0].max
+      quiet = base * (1.0 + [streak, 6].min * 0.35)
+      [[quiet, base].max, max].min
     end
   end
 end

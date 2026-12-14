@@ -131,6 +131,7 @@ Sketchup.active_model = model_a
 
 SU2MC.instance_variable_set(:@auto_wanted, false)
 SU2MC.instance_variable_set(:@auto, false)
+SU2MC.instance_variable_set(:@auto_pause_reasons, Set.new)
 SU2MC.instance_variable_set(:@document_paused, false)
 SU2MC.instance_variable_set(:@sync_abort, false)
 SU2MC.instance_variable_set(:@paused_auto_for_document, false)
@@ -220,9 +221,9 @@ check(!SU2MC.instance_variable_get(:@dirty), 'unknown entities must not dirty')
 # --- SyncJob document binding ---
 job = SU2MC.begin_sync_job(:manual_full)
 check(job[:document_token] == token_a, 'manual job stamps document_token')
-check(SU2MC::SyncJob.prepare_clear_revoked?(job, document_token: token_a, job_id: job[:job_id]),
+check(SU2MC::SyncJob.prepare_clear_revoked?(job, document_token: token_a, current_job_id: job[:job_id]),
       'matching clear_revoked ok')
-check(!SU2MC::SyncJob.prepare_clear_revoked?(job, document_token: token_a + 1, job_id: job[:job_id]),
+check(!SU2MC::SyncJob.prepare_clear_revoked?(job, document_token: token_a + 1, current_job_id: job[:job_id]),
       'cross-doc clear_revoked denied')
 
 # --- Storage fault does not clear auto_wanted ---
