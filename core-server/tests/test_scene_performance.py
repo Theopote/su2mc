@@ -1004,10 +1004,11 @@ class AckBaselineGuardTests(unittest.TestCase):
     def test_syncbridge_lsn_ordered_ownership_replay(self):
         root = Path(__file__).resolve().parents[2]
         bridge = (root / "mc-mod/src/main/java/com/su2mc/SyncBridge.java").read_text(encoding="utf-8")
+        batch = (root / "mc-mod/src/main/java/com/su2mc/BatchEngine.java").read_text(encoding="utf-8")
         recovery = (root / "mc-mod/src/main/java/com/su2mc/BatchRecovery.java").read_text(encoding="utf-8")
         compact = (root / "mc-mod/src/main/java/com/su2mc/persistence/WalCompactCompute.java").read_text(encoding="utf-8")
         self.assertIn("collectOwnedDeltasInWalOrder", recovery)
-        self.assertIn("collectOwnedDeltasInWalOrder(rows,", bridge)
+        self.assertIn("collectOwnedDeltasInWalOrder(rows,", batch)
         self.assertIn("sortRowsByLsnStable", recovery)
         # C03: compact keeps original WAL order via IdentityHashMap — no production re-sort.
         self.assertIn("IdentityHashMap", compact)
@@ -1021,9 +1022,12 @@ class AckBaselineGuardTests(unittest.TestCase):
         """C01/C04/C12 source guards for async persistence foundation."""
         root = Path(__file__).resolve().parents[2]
         bridge = (root / "mc-mod/src/main/java/com/su2mc/SyncBridge.java").read_text(encoding="utf-8")
-        method_marker = "private boolean isAckWaitingBatch(JsonObject pending)"
-        self.assertIn(method_marker, bridge)
-        ack_fn = bridge[bridge.index(method_marker) : bridge.index(method_marker) + 1200]
+        batch = (root / "mc-mod/src/main/java/com/su2mc/BatchEngine.java").read_text(encoding="utf-8")
+        # Implementation lives on BatchEngine after SyncBridge split; facade keeps a thin delegate.
+        method_marker = "boolean isAckWaitingBatch(JsonObject pending)"
+        self.assertIn(method_marker, batch)
+        self.assertIn("isAckWaitingBatch", bridge)
+        ack_fn = batch[batch.index(method_marker) : batch.index(method_marker) + 1200]
         self.assertIn("CommitWalPhase.APPENDED", ack_fn)
         self.assertIn("return false", ack_fn)
         # APPENDED must not be treated as ACK-ready (C01).
@@ -1051,6 +1055,10 @@ class AckBaselineGuardTests(unittest.TestCase):
         """D01/D05/D07–D11 source guards for Batch hot-path async."""
         root = Path(__file__).resolve().parents[2]
         bridge = (root / "mc-mod/src/main/java/com/su2mc/SyncBridge.java").read_text(encoding="utf-8")
+        batch = (root / "mc-mod/src/main/java/com/su2mc/BatchEngine.java").read_text(encoding="utf-8")
+        life = (root / "mc-mod/src/main/java/com/su2mc/LifecycleController.java").read_text(
+            encoding="utf-8"
+        )
         worker = (root / "mc-mod/src/main/java/com/su2mc/persistence/PersistenceWorker.java").read_text(
             encoding="utf-8"
         )
@@ -1064,15 +1072,15 @@ class AckBaselineGuardTests(unittest.TestCase):
         engine = (root / "core-server/src/su2mc_core/engine.py").read_text(encoding="utf-8")
         self.assertIn("ActivePersistenceTask", active)
         self.assertIn("BatchPersistPhase", bridge)
-        self.assertIn("WORLD_APPLY_READY", bridge)
-        self.assertIn("ACK_READY", bridge)
+        self.assertIn("WORLD_APPLY_READY", batch)
+        self.assertIn("ACK_READY", batch)
         self.assertIn("applyPreparedGroupWithRecheck", bridge)
         self.assertIn("drainPersistenceForTest", bridge)
-        self.assertIn("finishBatchMetadataAndAck", bridge)
+        self.assertIn("finishBatchMetadataAndAck", batch)
         # D05: APPENDED force-fail must return before replay/recover/bind.
-        self.assertIn("D05: do not continue replay/recover/bind until disk recovers.", bridge)
-        connect_idx = bridge.index("D05: do not continue replay/recover/bind until disk recovers.")
-        self.assertIn("return;", bridge[connect_idx : connect_idx + 200])
+        self.assertIn("D05: do not continue replay/recover/bind until disk recovers.", life)
+        connect_idx = life.index("D05: do not continue replay/recover/bind until disk recovers.")
+        self.assertIn("return;", life[connect_idx : connect_idx + 200])
         self.assertIn("shutdownGracefully", worker)
         self.assertIn("completeExceptionally", worker)
         self.assertIn("truncate", wal_disk)

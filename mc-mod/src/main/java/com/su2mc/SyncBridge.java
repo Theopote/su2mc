@@ -30,7 +30,6 @@ import java.io.BufferedReader;
 import java.io.InputStream;
 import java.io.InputStreamReader;
 import java.net.URI;
-import java.net.http.*;
 import java.nio.channels.Channels;
 import java.nio.channels.FileChannel;
 import java.nio.charset.StandardCharsets;
@@ -1359,18 +1358,6 @@ public final class SyncBridge {
         return level != null && player.getEntityWorld() == level;
     }
 
-
-    /**
-     * E30-D3.1 soft hold: pause mutation + soft-pause network; keep persistence context.
-     * Does not bump generation or invalidate active WAL handles.
-     */
-
-    /** Leave creative: soft hold without wiping world/owned/anchor or persistence context. */
-
-    /** Test / direct resume path — clears soft hold; does not clear {@link #userPaused}. */
-
-    /** Resume soft hold only when player is creative in the bound dimension. */
-
     /**
      * Require two consecutive mismatched pairing reads before abandoning the session.
      * SketchUp/core port flaps otherwise interrupt bind/batch mid-flight.
@@ -1765,7 +1752,7 @@ public final class SyncBridge {
         if (walRecoveryBlocked) return true;
         return batch == null
                 && pendingBatch != null
-                && batchEngine.hasModernJournal(pendingBatch)
+                && BatchEngine.hasModernJournal(pendingBatch)
                 && !pendingRecovered;
     }
 
@@ -2317,7 +2304,7 @@ public final class SyncBridge {
                 batchEngine.abandonUnexecutedOps(pendingBatch);
                 if (!pendingRecovered) pendingRecovered = batchEngine.recover(pendingBatch);
                 if (recoveryProgressed) batchEngine.checkpointBatch(pendingBatch);
-                if (!batchEngine.hasModernJournal(pendingBatch) || pendingRecovered) {
+                if (!BatchEngine.hasModernJournal(pendingBatch) || pendingRecovered) {
                     if (pendingRecovered) batchEngine.sealRecoveredBatch(pendingBatch);
                     batchEngine.clearCommittedBatch();
                     pendingBatch = null;
@@ -2666,53 +2653,6 @@ public final class SyncBridge {
                 walBytesSinceCheckpoint = Files.isRegularFile(journal) ? Files.size(journal) : 0;
             } catch (IOException ignored) { walBytesSinceCheckpoint = 0; }
             perf.addBatchWalCompactBytes(walBytesSinceCheckpoint);
-            if (onSuccess != null) onSuccess.run();
-        }, command -> dispatchPersistenceCallback(target, handle, command));
-    }
-
-    /** F06: compact rewrite without {@code join}; sync fallback when Worker unavailable. */
-    private void submitCompactRewrite(
-            Path journal,
-            byte[] bytes,
-            Runnable onSuccess,
-            Consumer<IOException> onFailure
-    ) {
-        if (persistenceWorker == null || persistenceWorker.isShutdown() || stateFile == null) {
-            try {
-                rewriteWalFileSync(journal, bytes);
-                walBytesSinceCheckpoint = bytes.length;
-                perf.addBatchWalCompactBytes(bytes.length);
-                if (onSuccess != null) onSuccess.run();
-            } catch (IOException e) {
-                if (onFailure != null) onFailure.accept(e);
-            }
-            return;
-        }
-        PersistenceContext ctx = currentPersistenceContext();
-        PersistenceWorker worker = persistenceWorker;
-        long taskId = nextPersistenceTaskId++;
-        ActivePersistenceTask handle = new ActivePersistenceTask(taskId, ctx, walAppendEpoch);
-        activePersistence = handle;
-        MinecraftServer target = server;
-        CompletableFuture<PersistenceResult> submitted =
-                worker.submit(PersistenceTask.compactRewrite(ctx, journal, bytes, "wal-compact"));
-        activePersistenceFuture = submitted;
-        submitted.whenCompleteAsync((result, error) -> {
-            if (activePersistence != null && activePersistence.matches(handle))
-                activePersistence = null;
-            if (activePersistenceFuture == submitted) activePersistenceFuture = null;
-            if (target == null || target != server || !handle.context().matches(currentPersistenceContext()))
-                return;
-            if (error != null || result == null || !result.success()) {
-                IOException fail = error instanceof IOException io ? io
-                        : (result != null && result.error() != null ? result.error()
-                        : new IOException("WAL compact worker failed", error));
-                if (onFailure != null) onFailure.accept(fail);
-                return;
-            }
-            recordPersistenceTiming(result, 0);
-            walBytesSinceCheckpoint = bytes.length;
-            perf.addBatchWalCompactBytes(bytes.length);
             if (onSuccess != null) onSuccess.run();
         }, command -> dispatchPersistenceCallback(target, handle, command));
     }
