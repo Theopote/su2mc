@@ -40,9 +40,11 @@ final class E30D3ArchiveLifecycleChecks {
         try {
             bindIdentity(bridge, level, playerId);
             commitTerminalNoDuplicate(bridge, server, level, origin, cleanup, dirA);
+            ackRejectsNonDurableCommit(bridge);
             sameBridgeAToBToA(bridge, server, level, origin, cleanup, dirA, dirB, playerId);
             checkpointContinuationIsolated(bridge, server, level, origin, dirA, dirB, playerId);
             coreFaultBlocksBindAfterRecovery(bridge, server, playerId);
+            foreignServerFlushDoesNotRunBusiness(bridge, server);
         } finally {
             try {
                 if (bridge != null) bridge.stop(server);
@@ -123,7 +125,41 @@ final class E30D3ArchiveLifecycleChecks {
                 "R17: Owned/world block lost after ACK isolation drain");
     }
 
-    /** D3-R18/T03: same Bridge A WAIT → stop → B work → stop → re-enter A. */
+    /** D3-R23: publishBatchAck must not promote APPENDED/NOT_WRITTEN to DURABLE. */
+    private static void ackRejectsNonDurableCommit(SyncBridge bridge) throws Exception {
+        Method publish = SyncBridge.class.getDeclaredMethod("publishBatchAck");
+        publish.setAccessible(true);
+        for (String phase : new String[]{"NOT_WRITTEN", "APPENDED"}) {
+            JsonObject batch = syntheticBatch(bridge, "d34-r23-" + phase,
+                    List.of(new BlockPos(0, 80, 0)), "minecraft:stone", 1);
+            setField(bridge, "batch", batch);
+            setField(bridge, "results", resultsOk(1));
+            setField(bridge, "ack", null);
+            setField(bridge, "batchCommitMetaDurable", true);
+            setField(bridge, "commitWalPhase",
+                    Enum.valueOf(classFor(bridge, "commitWalPhase").asSubclass(Enum.class), phase));
+            setField(bridge, "persistenceBlocked", false);
+            publish.invoke(bridge);
+            check(field(bridge, "ack") == null,
+                    "R23: ACK published while commitWalPhase=" + phase);
+            check(phase.equals(String.valueOf(field(bridge, "commitWalPhase"))),
+                    "R23: publishBatchAck promoted phase from " + phase + " to "
+                            + field(bridge, "commitWalPhase"));
+            check((boolean) field(bridge, "persistenceBlocked"),
+                    "R23: non-durable ACK did not fail-closed phase=" + phase);
+        }
+        // Restore durable facts for later scenarios on the same bridge.
+        setField(bridge, "batch", null);
+        setField(bridge, "results", null);
+        setField(bridge, "ack", null);
+        setField(bridge, "persistenceBlocked", false);
+        setField(bridge, "persistenceBlockReason", SyncBridge.PersistenceBlockReason.NONE);
+        setField(bridge, "commitWalPhase",
+                Enum.valueOf(classFor(bridge, "commitWalPhase").asSubclass(Enum.class), "NOT_WRITTEN"));
+        setField(bridge, "batchCommitMetaDurable", false);
+    }
+
+    /** D3-R18/T03/T04: same Bridge A WAIT → stop → B work → stop → re-enter A. */
     private static void sameBridgeAToBToA(
             SyncBridge bridge, MinecraftServer server, ServerWorld level, BlockPos origin,
             Set<BlockPos> cleanup, Path dirA, Path dirB, UUID playerId) throws Exception {
@@ -132,15 +168,22 @@ final class E30D3ArchiveLifecycleChecks {
                         "WAIT_OLD_DISK_TASK"));
         setField(bridge, "reconnectPlayerId", playerId);
         setField(bridge, "pendingAckAfterCheckpoint", dummyContinuation(bridge, "leak-a"));
+        setField(bridge, "ack", new JsonObject());
+        setField(bridge, "batch", syntheticBatch(bridge, "leak-batch",
+                List.of(origin.add(170, 0, 0)), "minecraft:stone", 1));
 
         bridge.stop(server);
+        // T04: production stop() alone must clear reconnect / continuation / batch identity.
         check("IDLE".equals(String.valueOf(field(bridge, "reconnectPhase"))),
                 "R18: stop left reconnectPhase=" + field(bridge, "reconnectPhase"));
         check(field(bridge, "reconnectPlayerId") == null, "R18: stop left reconnectPlayerId");
         check(field(bridge, "pendingAckAfterCheckpoint") == null,
                 "R19: stop left pendingAckAfterCheckpoint");
+        check(field(bridge, "batch") == null, "T04: stop left batch");
+        check(field(bridge, "ack") == null, "T04: stop left ack");
+        check(field(bridge, "server") == null, "T04: stop left server");
 
-        // Re-attach same bridge to archive B (simulate prepareWorld field attach used in GameTest).
+        // Re-enter archive B via attach helpers only — do not wipe stop()-owned fields again.
         reattach(bridge, server, level, origin.add(32, 0, 0), dirB, "d34-session-b", "d34-world-b");
         bindIdentity(bridge, level, playerId);
         check("IDLE".equals(String.valueOf(field(bridge, "reconnectPhase"))),
@@ -165,6 +208,40 @@ final class E30D3ArchiveLifecycleChecks {
         check(field(bridge, "reconnectPlayerId") == null, "R18: A re-entry left reconnectPlayerId");
         check(field(bridge, "pendingAckAfterCheckpoint") == null,
                 "R19: A re-entry left checkpoint continuation");
+    }
+
+    /** D3-R24: flush with a foreign expected server must not run queued business hops. */
+    private static void foreignServerFlushDoesNotRunBusiness(
+            SyncBridge bridge, MinecraftServer server) throws Exception {
+        AtomicInteger ran = new AtomicInteger();
+        @SuppressWarnings("unchecked")
+        java.util.Queue<Object> hops =
+                (java.util.Queue<Object>) field(bridge, "pendingPersistenceHops");
+        Class<?> hopClass = null;
+        for (Class<?> c : SyncBridge.class.getDeclaredClasses()) {
+            if (c.getSimpleName().equals("PersistenceHop")) hopClass = c;
+        }
+        check(hopClass != null, "R24: PersistenceHop missing");
+        PersistenceContext ctx = new PersistenceContext(
+                String.valueOf(field(bridge, "worldId")),
+                String.valueOf(field(bridge, "session")),
+                ((Number) field(bridge, "generation")).intValue(),
+                (Path) field(bridge, "stateFile"));
+        var ctor = hopClass.getDeclaredConstructor(
+                MinecraftServer.class, PersistenceContext.class, long.class, Runnable.class);
+        ctor.setAccessible(true);
+        // Queue a hop owned by the live server, then flush with a null expected (foreign/mismatched entry).
+        hops.offer(ctor.newInstance(server, ctx, 0L, (Runnable) ran::incrementAndGet));
+        Method flush = SyncBridge.class.getDeclaredMethod(
+                "flushPendingPersistenceCallback", MinecraftServer.class);
+        flush.setAccessible(true);
+        flush.invoke(bridge, new Object[]{null});
+        check(ran.get() == 0, "R24: null expected flush ran business hop");
+        check(!hops.isEmpty(), "R24: null expected flush drained queue");
+        // Live server+thread flush must still consume.
+        flush.invoke(bridge, server);
+        check(ran.get() == 1, "R24: live server flush did not run hop");
+        check(hops.isEmpty(), "R24: live server flush left hops");
     }
 
     /** D3-R19: A continuation must not publish B ACK after stop/reattach. */
@@ -262,10 +339,20 @@ final class E30D3ArchiveLifecycleChecks {
         return ctor.newInstance(ctx, String.valueOf(field(bridge, "session")), batchId, (Runnable) () -> {});
     }
 
+    /**
+     * T04: attach next archive after production {@code stop()} — do not manually clear
+     * reconnect/ACK/continuation fields under test (those must already be idle from stop).
+     */
     private static void reattach(
             SyncBridge bridge, MinecraftServer server, ServerWorld level, BlockPos anchor,
             Path dir, String session, String worldId) throws Exception {
         Path state = dir.resolve("su2mc-state.json");
+        check("IDLE".equals(String.valueOf(field(bridge, "reconnectPhase"))),
+                "T04: reattach while reconnectPhase=" + field(bridge, "reconnectPhase"));
+        check(field(bridge, "pendingAckAfterCheckpoint") == null,
+                "T04: reattach while pendingAckAfterCheckpoint still set");
+        check(field(bridge, "batch") == null && field(bridge, "ack") == null,
+                "T04: reattach while batch/ack still set");
         // Release any prior Worker/gate before acquiring the next archive (same Bridge reuse).
         Object prevWorker = field(bridge, "persistenceWorker");
         Path prevState = (Path) field(bridge, "stateFile");
@@ -274,7 +361,6 @@ final class E30D3ArchiveLifecycleChecks {
             if (prevState != null) ArchiveDiskGate.release(prevState, pw);
         }
         setField(bridge, "persistenceWorker", null);
-        clearArchiveFields(bridge);
         setField(bridge, "server", server);
         setField(bridge, "level", level);
         setField(bridge, "anchor", anchor);
@@ -284,6 +370,11 @@ final class E30D3ArchiveLifecycleChecks {
         setField(bridge, "worldLoaded", true);
         setField(bridge, "connected", false);
         setField(bridge, "archiveWriteBlocked", false);
+        setField(bridge, "pendingBatch", null);
+        setField(bridge, "coreRecoveryFaulted", false);
+        setField(bridge, "pairingSwitchPending", false);
+        setField(bridge, "bindAfterRecovery", false);
+        setField(bridge, "automaticConnect", false);
         Field cp = SyncBridge.class.getDeclaredField("ownedCheckpoint");
         cp.setAccessible(true);
         cp.set(bridge, new com.su2mc.OwnedCheckpoint(state));
@@ -295,20 +386,6 @@ final class E30D3ArchiveLifecycleChecks {
         @SuppressWarnings("unchecked")
         java.util.Map<?, ?> owned = (java.util.Map<?, ?>) field(bridge, "owned");
         owned.clear();
-    }
-
-    private static void clearArchiveFields(SyncBridge bridge) throws Exception {
-        setField(bridge, "reconnectPhase",
-                Enum.valueOf(classFor(bridge, "reconnectPhase").asSubclass(Enum.class), "IDLE"));
-        setField(bridge, "reconnectPlayerId", null);
-        setField(bridge, "pendingAckAfterCheckpoint", null);
-        setField(bridge, "batch", null);
-        setField(bridge, "ack", null);
-        setField(bridge, "pendingBatch", null);
-        setField(bridge, "coreRecoveryFaulted", false);
-        setField(bridge, "pairingSwitchPending", false);
-        setField(bridge, "bindAfterRecovery", false);
-        setField(bridge, "automaticConnect", false);
     }
 
     private static void bindIdentity(SyncBridge bridge, ServerWorld level, UUID playerId)

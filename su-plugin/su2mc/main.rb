@@ -9,18 +9,19 @@ require_relative 'reverse'
 require_relative 'incremental'
 require_relative 'sync_job'
 require_relative 'scene_upload_recovery'
+require_relative 'document_lifecycle'
 
 module SU2MC
   METERS = 0.0254
   IDENTITY = Geom::Transformation.new
-  VERSION = '0.10.49'
+  VERSION = '0.10.50'
 
   class Changes < Sketchup::ModelObserver
-    def onTransactionCommit(_model); SU2MC.changed; end
-    def onTransactionUndo(_model); SU2MC.changed(invalidate: true); end
-    def onTransactionRedo(_model); SU2MC.changed(invalidate: true); end
-    def onActivePathChanged(_model); SU2MC.changed(invalidate: true); end
-    def onEraseAll(_model); SU2MC.changed(invalidate: true); end
+    def onTransactionCommit(model); SU2MC.observe_model_event(model) { SU2MC.changed }; end
+    def onTransactionUndo(model); SU2MC.observe_model_event(model) { SU2MC.changed(invalidate: true) }; end
+    def onTransactionRedo(model); SU2MC.observe_model_event(model) { SU2MC.changed(invalidate: true) }; end
+    def onActivePathChanged(model); SU2MC.observe_model_event(model) { SU2MC.changed(invalidate: true) }; end
+    def onEraseAll(model); SU2MC.observe_model_event(model) { SU2MC.changed(invalidate: true) }; end
   end
 
   PALETTES = %w[all full_cube stable concrete wool glazed_terracotta stone wood earth terracotta glass metal].to_h { |id| [id, [id]] }.freeze
@@ -29,19 +30,19 @@ module SU2MC
   SWATCHES_PATH = File.join(__dir__, 'materials', 'stable_swatches.json').freeze
 
   class MaterialChanges < Sketchup::MaterialsObserver
-    def onMaterialChange(_materials, _material); SU2MC.material_changed; end
-    def onMaterialUndoRedo(_materials, _material); SU2MC.changed(invalidate: true); end
-    def onMaterialRemove(_materials, _material); SU2MC.changed(invalidate: true); end
+    def onMaterialChange(materials, _material); SU2MC.observe_materials_event(materials) { SU2MC.material_changed }; end
+    def onMaterialUndoRedo(materials, _material); SU2MC.observe_materials_event(materials) { SU2MC.changed(invalidate: true) }; end
+    def onMaterialRemove(materials, _material); SU2MC.observe_materials_event(materials) { SU2MC.changed(invalidate: true) }; end
   end
 
   class LayerChanges < Sketchup::LayersObserver
-    def onLayerChanged(_layers, _layer); SU2MC.changed(invalidate: true); end
-    def onLayerFolderChanged(_layers, _folder); SU2MC.changed(invalidate: true); end
-    def onLayerFolderRemoved(_layers, _folder); SU2MC.changed(invalidate: true); end
-    def onLayerFolderAdded(_layers, _folder); SU2MC.changed(invalidate: true); end
-    def onParentFolderChanged(_layers, _layer); SU2MC.changed(invalidate: true); end
-    def onRemoveAllLayers(_layers); SU2MC.changed(invalidate: true); end
-    def onLayerRemoved(_layers, _layer); SU2MC.changed(invalidate: true); end
+    def onLayerChanged(layers, _layer); SU2MC.observe_layers_event(layers) { SU2MC.changed(invalidate: true) }; end
+    def onLayerFolderChanged(layers, _folder); SU2MC.observe_layers_event(layers) { SU2MC.changed(invalidate: true) }; end
+    def onLayerFolderRemoved(layers, _folder); SU2MC.observe_layers_event(layers) { SU2MC.changed(invalidate: true) }; end
+    def onLayerFolderAdded(layers, _folder); SU2MC.observe_layers_event(layers) { SU2MC.changed(invalidate: true) }; end
+    def onParentFolderChanged(layers, _layer); SU2MC.observe_layers_event(layers) { SU2MC.changed(invalidate: true) }; end
+    def onRemoveAllLayers(layers); SU2MC.observe_layers_event(layers) { SU2MC.changed(invalidate: true) }; end
+    def onLayerRemoved(layers, _layer); SU2MC.observe_layers_event(layers) { SU2MC.changed(invalidate: true) }; end
   end
 
   class GeometryChanges < Sketchup::EntitiesObserver
@@ -49,6 +50,13 @@ module SU2MC
     def onElementModified(entities, entity); SU2MC.geometry_changed(entities, entity); end
     def onElementRemoved(entities, _id); SU2MC.geometry_changed(entities); end
     def onEraseEntities(entities); SU2MC.geometry_changed(entities); end
+  end
+
+  # D4-R01: lightweight app-level document lifecycle (single bound sync source).
+  class AppLifecycle < Sketchup::AppObserver
+    def onNewModel(model); SU2MC.handle_app_document_event(:new, model); end
+    def onOpenModel(model); SU2MC.handle_app_document_event(:open, model); end
+    def onActivateModel(model); SU2MC.handle_app_document_event(:activate, model); end
   end
 
   class << self
@@ -109,7 +117,16 @@ module SU2MC
       @watched_entities = []
       @geometry_observer = GeometryChanges.new
       @observer = Changes.new
+      @app_observer = AppLifecycle.new
+      @document_token = nil
+      @pending_document_token = nil
+      @paused_auto_for_document = false
       @pairing_path = File.join(ENV.fetch('USERPROFILE', Dir.home), '.su2mc', 'connection.json')
+      begin
+        Sketchup.add_observer(@app_observer)
+      rescue StandardError
+        # Older SketchUp builds without AppObserver registration — active_model checks remain.
+      end
       commands = [
         ['设置与连接', 'panel', proc { show_panel }],
         ['启动并连接', 'connect', proc { start_service }],
@@ -162,6 +179,15 @@ module SU2MC
     end
 
     def geometry_changed(entities, entity = nil)
+      begin
+        parent = entities&.parent
+        model = parent.is_a?(Sketchup::Model) ? parent : parent&.model
+      rescue StandardError
+        model = nil
+      end
+      return unless DocumentLifecycle.observer_event_allowed?(
+        @document_token, DocumentLifecycle.document_token(model || @model)
+      )
       # Moving/adding an instance does not change its parent's direct face mesh.
       unless entity.is_a?(Sketchup::Group) || entity.is_a?(Sketchup::ComponentInstance)
         @mesh_cache.delete(mesh_cache_key(entities)) if @mesh_cache
@@ -174,6 +200,91 @@ module SU2MC
       @generation += 1
       @dirty = true
       @last_change = Time.now
+    end
+
+    def observe_model_event(model)
+      return unless DocumentLifecycle.observer_event_allowed?(@document_token, DocumentLifecycle.document_token(model))
+      yield
+    end
+
+    def observe_materials_event(materials)
+      model = @model
+      return unless model && materials.equal?(model.materials)
+      return unless DocumentLifecycle.observer_event_allowed?(@document_token, DocumentLifecycle.document_token(model))
+      yield
+    end
+
+    def observe_layers_event(layers)
+      model = @model
+      return unless model && layers.equal?(model.layers)
+      return unless DocumentLifecycle.observer_event_allowed?(@document_token, DocumentLifecycle.document_token(model))
+      yield
+    end
+
+    def handle_app_document_event(_kind, model)
+      return if model.nil?
+      token = DocumentLifecycle.document_token(model)
+      if @document_token && token != @document_token
+        leave_bound_document!(model)
+      elsif @document_token && token == @document_token
+        resume_bound_document_if_active!
+      end
+      refresh if @dialog && @dialog.visible?
+    end
+
+    def leave_bound_document!(active_model)
+      stage = if @exporting then :exporting
+              elsif @upload_id && @pending then :uploading
+              elsif @processing_job then :computing
+              elsif @pending then :building_pending
+              else :idle
+              end
+      action = DocumentLifecycle.pending_action_on_document_switch(stage)
+      case action
+      when :cancel_local
+        abort_export_timer!
+        @pending = nil
+        @pending_document_token = nil
+        @upload_id = nil
+        @upload_text = nil
+        @upload_index = 0
+      when :stop_segments_keep_identity
+        # Keep @pending / request id for Core reconcile; stop further segment sends via token mismatch.
+        abort_export_timer!
+      when :keep_for_reconcile
+        abort_export_timer!
+      end
+      state = DocumentLifecycle.on_leave_bound_document(
+        { auto: @auto, dirty: @dirty, paused_auto_for_document: @paused_auto_for_document }
+      )
+      @auto = state[:auto]
+      @dirty = state[:dirty]
+      @paused_auto_for_document = state[:paused_auto_for_document]
+      update_auto_command if respond_to?(:update_auto_command, true)
+      report('同步已暂停：请切回已绑定的 SketchUp 文档。') unless active_model.equal?(@model)
+    end
+
+    def resume_bound_document_if_active!
+      return unless @model && Sketchup.active_model.equal?(@model)
+      state = DocumentLifecycle.on_return_bound_document(
+        { auto: @auto, paused_auto_for_document: @paused_auto_for_document },
+        connection_wanted: !!@connection_wanted
+      )
+      @auto = state[:auto]
+      @paused_auto_for_document = state[:paused_auto_for_document]
+      update_auto_command if respond_to?(:update_auto_command, true)
+    end
+
+    def abort_export_timer!
+      was_exporting = !!@exporting
+      if @export_timer
+        UI.stop_timer(@export_timer) rescue nil
+        @export_timer = nil
+      end
+      @exporting = false
+      @export_model = nil
+      @sync_abort = true if was_exporting || @pending
+      clear_sync_stage if respond_to?(:clear_sync_stage, true)
     end
 
     def read_bool_default(key, default)
@@ -458,29 +569,115 @@ module SU2MC
     end
 
     def bind_model(model)
-      if @model && @model != model
-        @model.remove_observer(@observer)
-        @model.materials.remove_observer(@material_observer)
-        @model.layers.remove_observer(@layer_observer)
-        @watched_entities.each { |entities| entities.remove_observer(@geometry_observer) rescue nil }
-        @watched_entities = []
+      return unless model
+      switching = @model && !@model.equal?(model)
+      if switching
+        unbind_model_observers(@model)
+        reset_document_local_state!
       end
-      if @model != model
-        model.add_observer(@observer)
-        model.materials.add_observer(@material_observer)
-        model.layers.add_observer(@layer_observer)
-        @mesh_cache = {}
+      if @model.nil? || switching
+        begin
+          model.add_observer(@observer) unless observer_already_on?(model, @observer)
+          model.materials.add_observer(@material_observer)
+          model.layers.add_observer(@layer_observer)
+        rescue StandardError
+          # Partial attach must not leave half-bound observers untracked.
+        end
       end
       @model = model
+      @document_token = DocumentLifecycle.document_token(model)
       watch_geometry
     end
 
-    def watch_geometry
-      ([@model.entities] + @model.definitions.map(&:entities)).each do |entities|
-        next if @watched_entities.include?(entities)
-        entities.add_observer(@geometry_observer)
-        @watched_entities << entities
+    def unbind_model_observers(model)
+      return unless model
+      begin
+        model.remove_observer(@observer)
+      rescue StandardError
       end
+      begin
+        model.materials.remove_observer(@material_observer)
+      rescue StandardError
+      end
+      begin
+        model.layers.remove_observer(@layer_observer)
+      rescue StandardError
+      end
+      Array(@watched_entities).each do |entities|
+        begin
+          entities.remove_observer(@geometry_observer)
+        rescue StandardError
+        end
+      end
+      @watched_entities = []
+    end
+
+    def observer_already_on?(_model, _observer)
+      # SketchUp has no query API; track via @model identity instead.
+      false
+    end
+
+    def reset_document_local_state!
+      reset = DocumentLifecycle.document_local_reset
+      @mesh_cache = reset[:mesh_cache]
+      @mesh_hashes = reset[:mesh_hashes]
+      @instance_hashes = reset[:instance_hashes]
+      @color_hashes = reset[:color_hashes]
+      @roots = reset[:roots]
+      @sync_job = reset[:sync_job]
+      @export_model = reset[:export_model]
+      abort_export_timer!
+      @export_timer = reset[:export_timer]
+      # D4-R04: do not blindly drop committed/computing pending — isolate by token only.
+      stage = if @processing_job then :computing
+              elsif @upload_id && @pending then :uploading
+              elsif @pending then :building_pending
+              else :idle
+              end
+      case DocumentLifecycle.pending_action_on_document_switch(stage)
+      when :cancel_local
+        @pending = nil
+        @pending_document_token = nil
+        @upload_id = nil
+        @upload_text = nil
+        @upload_index = 0
+      else
+        # Keep pending identity; upload/export continuations check @pending_document_token.
+      end
+      @tracking_import = reset[:tracking_import]
+      @progress = reset[:progress]
+      @sync_stage = reset[:sync_stage]
+      @sync_stage_started_at = reset[:sync_stage_started_at]
+      @sync_last_progress_at = reset[:sync_last_progress_at]
+      @sync_progress_token = reset[:sync_progress_token]
+      @sync_stall_warned = reset[:sync_stall_warned]
+      @auto = reset[:auto]
+      @dirty = reset[:dirty]
+      @paused_auto_for_document = true
+      update_auto_command if respond_to?(:update_auto_command, true)
+    end
+
+    def watch_geometry
+      return unless @model
+      live = []
+      ([@model.entities] + @model.definitions.map(&:entities)).each do |entities|
+        next unless entities
+        begin
+          valid = entities.respond_to?(:valid?) ? entities.valid? : true
+        rescue StandardError
+          valid = false
+        end
+        next unless valid
+        live << entities
+        next if @watched_entities.include?(entities)
+        begin
+          entities.add_observer(@geometry_observer)
+          @watched_entities << entities
+        rescue StandardError
+        end
+      end
+      # Prune stale Entities references after long modeling sessions.
+      @watched_entities.select! { |entities| live.include?(entities) }
     end
 
     def set_scope(scope)
@@ -1157,7 +1354,8 @@ module SU2MC
       job = SyncJob.resolve_job(@sync_job, job)
       @sync_job = job
       bind_model(Sketchup.active_model) unless @model
-      unless @model == Sketchup.active_model
+      unless @model.equal?(Sketchup.active_model) &&
+             DocumentLifecycle.same_document?(@document_token, Sketchup.active_model)
         clear_sync_job
         return report('同步暂停：请切回已绑定的 SketchUp 文档。')
       end
@@ -1171,6 +1369,7 @@ module SU2MC
       @sync_abort = false
       @dirty = false
       generation = @generation
+      export_document_token = @document_token
       active_path = (@model.active_path || []).map(&:persistent_id)
       @export_model = @model
       @edit_inverse = @model.edit_transform.inverse
@@ -1200,7 +1399,9 @@ module SU2MC
             clear_sync_stage
             next
           end
-          if generation != @generation || @model != Sketchup.active_model || active_path != (@model.active_path || []).map(&:persistent_id)
+          if generation != @generation || !@model.equal?(Sketchup.active_model) ||
+             !DocumentLifecycle.same_document?(export_document_token, Sketchup.active_model) ||
+             active_path != (@model.active_path || []).map(&:persistent_id)
             UI.stop_timer(@export_timer) if @export_timer
             @export_timer = nil
             @exporting = false; @dirty = true
@@ -1374,7 +1575,8 @@ module SU2MC
         return
       end
       target = File.join(root, 'SU2MC', 'Stable')
-      stamp = "#{VERSION}|#{@stable_swatches['palette_version']}|#{blocks.size}"
+      # D4-R06: library stamp follows palette version, not plugin patch VERSION.
+      stamp = DocumentLifecycle.materials_library_stamp(@stable_swatches['palette_version'], blocks.size)
       marker = File.join(target, '.su2mc-version')
       if File.file?(marker) && File.read(marker, encoding: 'UTF-8').to_s.strip == stamp
         @materials_library_status = "材质库已就绪：SU2MC / Stable（#{blocks.size}）"
@@ -1384,26 +1586,30 @@ module SU2MC
       model = Sketchup.active_model
       return (@materials_library_status = '无活动模型，稍后再装色板。') unless model
       materials = model.materials
+      existing_names = blocks.keys.select { |block| materials[block] }
+      plan = DocumentLifecycle.material_install_plan(existing_names, blocks.keys)
       created = []
-      blocks.each do |block, rgb|
-        existed = materials[block]
-        material = existed
-        unless material
+      begin
+        plan[:create].each do |block|
+          rgb = blocks[block]
           material = materials.add(block)
           created << material
+          next unless material && (material.name == block || material.display_name == block)
+          material.color = Sketchup::Color.new(rgb[0], rgb[1], rgb[2])
+          material.save_as(File.join(target, "#{block.sub(/\Aminecraft:/, '')}.skm"))
         end
-        next unless material && (material.name == block || material.display_name == block)
-        material.color = Sketchup::Color.new(rgb[0], rgb[1], rgb[2])
-        material.save_as(File.join(target, "#{block.sub(/\Aminecraft:/, '')}.skm"))
-      end
-      created.each do |material|
-        begin
-          materials.remove(material) if material.valid?
-        rescue StandardError
+        # Existing same-named materials are skipped — never overwrite color/texture/alpha.
+        File.write(marker, stamp, encoding: 'UTF-8')
+        skipped = plan[:skip].size
+        @materials_library_status = "已安装材质库到 SU2MC / Stable（新建 #{plan[:create].size}，保留用户材质 #{skipped}）"
+      ensure
+        created.each do |material|
+          begin
+            materials.remove(material) if material.valid?
+          rescue StandardError
+          end
         end
       end
-      File.write(marker, stamp, encoding: 'UTF-8')
-      @materials_library_status = "已安装材质库到 SU2MC / Stable（#{blocks.size} 种纯色）"
     rescue StandardError => error
       @materials_library_status = "材质库安装失败：#{error.message}"
     end
@@ -1507,7 +1713,9 @@ module SU2MC
                   'mode' => @mode || 'single', 'palette' => PALETTES.fetch(@palette || 'stable'),
                   'exclude' => exclude_flags,
                   'meshes' => changed_meshes, 'mesh_colors' => changed_colors,
-                  'instances' => changed_instances, 'deleted' => deleted }
+                  'instances' => changed_instances, 'deleted' => deleted,
+                  'document_token' => @document_token }
+      @pending_document_token = @document_token
       @pending = [payload, mesh_hashes, instance_hashes, color_hashes]
       send_pending
     end
@@ -1628,6 +1836,14 @@ module SU2MC
       return if @busy || @pending.nil? || @sync_abort
       return report('正在取消后台计算，请稍候。') if cancel_blocking?
       return if sync_blocked_by_storage?
+      active_token = DocumentLifecycle.document_token(Sketchup.active_model)
+      pending_token = @pending_document_token || (@pending[0].is_a?(Hash) ? @pending[0]['document_token'] : nil)
+      unless DocumentLifecycle.upload_continuation_allowed?(
+        @document_token, pending_token, active_token,
+        sync_abort: @sync_abort, storage_fault: @storage_fault
+      )
+        return report('上传已暂停：请切回已绑定的 SketchUp 文档后继续。')
+      end
       pending = @pending
       if @upload_id != pending[0]['request_id']
         @upload_id = pending[0]['request_id']; @upload_text = JSON.generate(pending[0]); @upload_index = 0
@@ -1642,6 +1858,11 @@ module SU2MC
         request('/v1/scene/part', { 'session_id' => @session, 'request_id' => @upload_id,
                 'index' => @upload_index, 'text' => @upload_text[@upload_index * chunk_size, chunk_size] }) do |_data|
           next if @sync_abort || !@pending.equal?(pending) || @storage_fault
+          next unless DocumentLifecycle.upload_continuation_allowed?(
+            @document_token, pending_token,
+            DocumentLifecycle.document_token(Sketchup.active_model),
+            sync_abort: @sync_abort, storage_fault: @storage_fault
+          )
           @upload_index += 1
           note_sync_progress("upload:#{@upload_index}/#{parts}")
           UI.start_timer(0.001, false) {
@@ -1653,6 +1874,11 @@ module SU2MC
       note_sync_progress("upload:commit/#{parts}")
       request('/v1/scene/commit', { 'session_id' => @session, 'request_id' => @upload_id, 'parts' => parts }) do |data|
         next if @sync_abort || !@pending.equal?(pending) || @storage_fault
+        next unless DocumentLifecycle.upload_continuation_allowed?(
+          @document_token, pending_token,
+          DocumentLifecycle.document_token(Sketchup.active_model),
+          sync_abort: false, storage_fault: @storage_fault
+        )
         # Keep connection semantics; do not clear storage_fault from commit alone.
         @core_connected = true
         @core_ready = !@storage_fault

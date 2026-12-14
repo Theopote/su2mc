@@ -3,17 +3,35 @@ module SU2MC
   class << self
     def receive_reverse(job_id)
       return if @busy || @exporting || @starting || @importing
-      model = Sketchup.active_model
+      unless @model && @document_token
+        report('Minecraft 导入待接收：请先绑定并激活同步文档。')
+        return
+      end
+      active = Sketchup.active_model
+      active_token = DocumentLifecycle.document_token(active)
+      unless DocumentLifecycle.reverse_import_allowed?(@document_token, active_token)
+        report('Minecraft 模型已准备好，请切回绑定文档后接收。')
+        return
+      end
+      model = @model
       if model.active_path
         report('Minecraft 导入待接收：请先退出组 / 组件编辑。')
         return
       end
       request("/v1/reverse?session=#{@session}") do |data|
         next unless data['job_id'] == job_id
-        next report('Minecraft 导入待接收：模型已切换，请稍后重试。') unless Sketchup.active_model == model && model.active_path.nil?
+        unless DocumentLifecycle.reverse_import_allowed?(
+          @document_token, DocumentLifecycle.document_token(Sketchup.active_model)
+        ) && Sketchup.active_model.equal?(@model) && model.active_path.nil?
+          next report('Minecraft 模型已准备好，请切回绑定文档后接收。')
+        end
         begin
           import_reverse_mesh(model, data)
-          request('/v1/reverse/ack', { 'session_id' => @session, 'job_id' => job_id }) do |_reply|
+          request('/v1/reverse/ack', {
+            'session_id' => @session,
+            'job_id' => job_id,
+            'document_token' => @document_token
+          }) do |_reply|
             report("Minecraft 导入完成：#{data['stats']['blocks']} 方块 → #{data['faces'].length} 个合并面。")
           end
         rescue StandardError => error
@@ -23,8 +41,12 @@ module SU2MC
     end
 
     def import_reverse_mesh(model, data)
-      # Receipt retries must not create duplicate groups when an ACK was lost.
-      existing = model.entities.grep(Sketchup::Group).find { |g| g.get_attribute('SU2MC', 'reverse_job') == data['job_id'] }
+      # Receipt retries must not create duplicate groups when an ACK was lost (bound-doc scoped).
+      existing = model.entities.grep(Sketchup::Group).find do |g|
+        g.get_attribute('SU2MC', 'reverse_job') == data['job_id'] &&
+          (g.get_attribute('SU2MC', 'document_token').nil? ||
+           g.get_attribute('SU2MC', 'document_token') == @document_token)
+      end
       return existing if existing
       raise '导入数据超过 12,000 面限制' unless data['faces'].is_a?(Array) && data['faces'].length <= 12_000
       raise '请退出组 / 组件编辑后接收' if model.active_path
@@ -34,6 +56,8 @@ module SU2MC
       group = model.entities.add_group
       group.name = "Minecraft · 半径 #{data['radius']} 格"
       group.set_attribute('SU2MC', 'reverse_job', data['job_id'])
+      group.set_attribute('SU2MC', 'document_token', @document_token)
+      group.set_attribute('SU2MC', 'reverse_session', @session)
       group.set_attribute('SU2MC', 'reverse_import', true)
       group.set_attribute('SU2MC', 'minecraft_anchor', data['anchor'])
       group.set_attribute('SU2MC', 'dimension', data['dimension'])

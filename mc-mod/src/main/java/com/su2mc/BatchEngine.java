@@ -1108,6 +1108,16 @@ public final class BatchEngine {
             bridge.batchPersistPhase = BatchPersistPhase.IDLE;
             return;
         }
+        // D3-R23: ACK publication validates durable COMMIT/metadata — never promotes phase to DURABLE.
+        if (bridge.commitWalPhase != CommitWalPhase.DURABLE || !bridge.batchCommitMetaDurable
+                || bridge.session == null || bridge.session.isEmpty()
+                || !bridge.batch.has("batch_id")) {
+            bridge.batchPersistPhase = BatchPersistPhase.IDLE;
+            bridge.blockPersistence(SyncBridge.PersistenceBlockReason.OTHER,
+                    "批次 ACK 被拒绝：COMMIT/元数据尚未可靠落盘（phase=" + bridge.commitWalPhase
+                            + ", meta=" + bridge.batchCommitMetaDurable + "）");
+            return;
+        }
         bridge.batchPersistPhase = BatchPersistPhase.ACK_READY;
         bridge.ack = new JsonObject();
         bridge.ack.addProperty("session_id", bridge.session);
@@ -1118,11 +1128,7 @@ public final class BatchEngine {
         else
             bridge.status = "批次已执行 · 等待确认";
         bridge.nextPoll = 0;
-        // D3-R17: local Durable COMMIT / Metadata facts must survive network ACK isolation.
-        // Reset only when the bridge.batch identity is retired (acceptBatch/prepareBatch/stop/abandon).
-        if (bridge.commitWalPhase == CommitWalPhase.APPENDED || bridge.commitWalPhase == CommitWalPhase.NOT_WRITTEN)
-            bridge.commitWalPhase = CommitWalPhase.DURABLE;
-        bridge.batchCommitMetaDurable = true;
+        // D3-R17: keep durable facts; do not reset on ACK publish.
         bridge.batchBeginDurable = true;
         if (bridge.pendingBatch != null) {
             bridge.pendingBatch.addProperty("commit_durable", true);

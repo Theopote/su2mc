@@ -1,3 +1,10 @@
+## 最新状态（2026-12-14 · Phase 2.3e E30-D4.1 SketchUp Document Isolation · 0.10.50）
+
+- E30-D4.1：D3-R23/R24/T04 Minecraft 收尾 + D4-R01～R06 SketchUp 单文档归属、Observer/上传/反向导入隔离、材质非破坏安装。
+- Ruby：`tools/ruby_document_lifecycle_test.rb`；GameTest：ArchiveLifecycle R23/R24/T04 加固。
+- **Minecraft 架构冻结保留**；下一站 **E30-D4.2**；真机 SketchUp / E28 **NOT RUN**。
+- 报告：docs/phase23e-e30d4-1-0.10.50-acceptance.md。
+
 ## 最新状态（2026-12-14 · Phase 2.3e E30-D3.4 Minecraft Lifecycle Closeout · 0.10.49）
 
 - E30-D3.4：D3-R17～R22 — ACK 隔离不重复 COMMIT；stop 清 reconnect；Checkpoint 延续身份隔离；Hop 仅 Server 消费；Core Fault 统一阻断自动 Bind；存档初始化门禁。

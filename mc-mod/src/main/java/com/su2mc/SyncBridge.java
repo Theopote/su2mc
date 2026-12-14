@@ -338,9 +338,9 @@ public final class SyncBridge {
     ActivePersistenceTask activePersistence;
     /** Latest Worker future — GameTest drain joins this before pumping server tasks (D11). */
     volatile CompletableFuture<?> activePersistenceFuture;
-    /**
-     * D3-R04/R10: bounded server-bound hop queue — never a single shared Runnable slot.
-     * Each hop captures server + PersistenceContext + taskId; overflow drops only stale hops.
+    /*
+      D3-R04/R10: bounded server-bound hop queue — never a single shared Runnable slot.
+      Each hop captures server + PersistenceContext + taskId; overflow drops only stale hops.
      */
     /** D3-R06: monotonic compact wait budget (production 5s; GameTest may shorten). */
     private long compactWaitBudgetNanos = TimeUnit.MILLISECONDS.toNanos(5_000L);
@@ -1944,13 +1944,16 @@ public final class SyncBridge {
     }
 
     private void flushPendingPersistenceCallback(MinecraftServer expected) {
+        // D3-R24: only the live archive's server thread may consume the shared hop queue.
+        if (expected == null || expected != server) return;
+        if (!expected.isOnThread()) return;
         if (pendingPersistenceHops.isEmpty()) return;
         List<PersistenceHop> deferred = new ArrayList<>();
         PersistenceHop hop;
         while ((hop = pendingPersistenceHops.poll()) != null) {
             MinecraftServer hopServer = hop.target();
             // D3-R20: foreign server — discard without business side effects; clear matching Active Handle only.
-            if (hopServer != null && server != null && hopServer != server) {
+            if (hopServer != null && hopServer != server) {
                 clearActivePersistenceIfTask(hop.taskId());
                 continue;
             }
@@ -1960,7 +1963,7 @@ public final class SyncBridge {
                 continue;
             }
             // Only run hops scheduled for the execute() target; keep others for later.
-            if (expected != null && hopServer != null && hopServer != expected) {
+            if (hopServer != null && hopServer != expected) {
                 deferred.add(hop);
                 continue;
             }
