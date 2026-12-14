@@ -1,3 +1,10 @@
+## 最新状态（2026-12-14 · Phase 2.3e E30-D3.4 Minecraft Lifecycle Closeout · 0.10.49）
+
+- E30-D3.4：D3-R17～R22 — ACK 隔离不重复 COMMIT；stop 清 reconnect；Checkpoint 延续身份隔离；Hop 仅 Server 消费；Core Fault 统一阻断自动 Bind；存档初始化门禁。
+- GameTest：E30D3ArchiveLifecycleChecks（同一 Bridge A→B→A）+ Reconnect/Persistence/Lifecycle 回归。
+- **E30-D3.3 保留**；下一站 **E30-D4 SketchUp**；E28 / 真机维度传送 / 真机跨存档 **NOT RUN**。
+- 报告：docs/phase23e-e30d3-4-0.10.49-acceptance.md。
+
 ## 最新状态（2026-12-14 · Phase 2.3e E30-D3.3 Core Disconnect / Reconnect / Pairing Redirect · 0.10.48）
 
 - E30-D3.3：D3-R10～R16 — 有效 Callback 不可丢弃；完整 Persistence Drain；Pairing 两阶段切换；重连门禁等业务回调；WAIT 不阻断 Drain；显式连接意图；Core 故障 ≠ 本地事务清空。

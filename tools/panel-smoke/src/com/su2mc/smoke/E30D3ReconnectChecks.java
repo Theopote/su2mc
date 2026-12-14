@@ -225,16 +225,19 @@ final class E30D3ReconnectChecks {
                 MinecraftServer.class, PersistenceContext.class, long.class, Runnable.class);
         ctor.setAccessible(true);
         AtomicInteger staleRan = new AtomicInteger();
-        for (int i = 0; i < 63; i++) {
+        for (int i = 0; i < 64; i++) {
             queue.offer(ctor.newInstance(server, staleCtx, 1000L + i,
                     (Runnable) staleRan::incrementAndGet));
         }
         AtomicInteger liveRan = new AtomicInteger();
-        // Overflow evicts stale hops by running them; live completion must still execute.
+        // D3-R20: at capacity retain live; stale discarded without business run on flush.
+        // (server.execute may flush synchronously — do not assert transient persistBackpressured.)
+        int before = queue.size();
         dispatch.invoke(bridge, server, (Runnable) liveRan::incrementAndGet);
+        check(before >= 64, "R20: setup did not fill hop queue to capacity before=" + before);
         flush.invoke(bridge);
-        check(liveRan.get() == 1, "R10: live hop lost under overflow liveRan=" + liveRan.get());
-        check(staleRan.get() >= 1, "R10: expected stale overflow eviction to run");
+        check(liveRan.get() == 1, "R20: live hop lost under overflow liveRan=" + liveRan.get());
+        check(staleRan.get() == 0, "R20: stale hop business callback must not run");
     }
 
     /** D3-R12: confirmed pairing enters WAIT without generation++/invalidate. */
@@ -325,7 +328,7 @@ final class E30D3ReconnectChecks {
         }
     }
 
-    /** D3-R16: RECOVERY_REQUIRED keeps batch for drain; stops auto-reconnect. */
+    /** D3-R16/R17/R21: RECOVERY_REQUIRED keeps batch; durable COMMIT not re-appended; no auto-bind. */
     private static void coreRecoveryKeepsBatch(
             SyncBridge bridge, ServerWorld level, BlockPos origin, Set<BlockPos> cleanup)
             throws Exception {
@@ -339,10 +342,15 @@ final class E30D3ReconnectChecks {
         states.add("APPLIED");
         batch.add("op_states", states);
         setField(bridge, "batch", batch);
+        setField(bridge, "results", emptyResults(1));
         setField(bridge, "connected", true);
         setField(bridge, "automaticConnect", true);
         setField(bridge, "userConnectWanted", true);
+        setField(bridge, "bindAfterRecovery", true);
         setField(bridge, "coreRecoveryFaulted", false);
+        setField(bridge, "commitWalPhase",
+                Enum.valueOf(classFor(bridge, "commitWalPhase").asSubclass(Enum.class), "DURABLE"));
+        setField(bridge, "batchCommitMetaDurable", true);
         setField(bridge, "ack", new JsonObject());
 
         Method handle = SyncBridge.class.getDeclaredMethod("handleCoreRecoveryFailure", String.class);
@@ -350,6 +358,7 @@ final class E30D3ReconnectChecks {
         check((boolean) handle.invoke(bridge, "RECOVERY_REQUIRED: injected"),
                 "R16: recovery handler rejected");
         check(!(boolean) field(bridge, "automaticConnect"), "R16: auto-reconnect still on");
+        check(!(boolean) field(bridge, "bindAfterRecovery"), "R21: bindAfterRecovery still set");
         check(!(boolean) field(bridge, "userConnectWanted"), "R16: userConnectWanted not cleared");
         check((boolean) field(bridge, "coreRecoveryFaulted"), "R16: fault flag missing");
         check(field(bridge, "batch") != null, "R16: live batch wiped");
@@ -359,6 +368,18 @@ final class E30D3ReconnectChecks {
         check(level.getBlockState(cell).isOf(Blocks.CYAN_CONCRETE),
                 "R16: world block wiped on Core fault");
         check(bridge.allowsPersistenceDrain(), "R16: drain blocked after Core fault");
+
+        Method drain = SyncBridge.class.getDeclaredMethod("drainPendingBatchPersistence");
+        drain.setAccessible(true);
+        for (int i = 0; i < 4; i++) drain.invoke(bridge);
+        check("DURABLE".equals(String.valueOf(field(bridge, "commitWalPhase"))),
+                "R17: Core fault + drain reset durable COMMIT phase");
+    }
+
+    private static JsonArray emptyResults(int n) {
+        JsonArray a = new JsonArray();
+        for (int i = 0; i < n; i++) a.add("ok");
+        return a;
     }
 
     private static void bindIdentity(SyncBridge bridge, ServerWorld level, UUID playerId)
