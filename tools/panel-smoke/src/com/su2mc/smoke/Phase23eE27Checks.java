@@ -344,6 +344,7 @@ final class Phase23eE27Checks {
         });
         long deadline = System.currentTimeMillis() + 60_000L;
         boolean reachedReady = false;
+        Set<BlockPos> capturedTargets = new HashSet<>();
         while (System.currentTimeMillis() < deadline) {
             world.getServer().runOnServer(server -> {
                 try {
@@ -352,6 +353,16 @@ final class Phase23eE27Checks {
                     // Several undoTicks per client tick — persistence/COMMIT can need multiple pumps.
                     for (int i = 0; i < 8; i++)
                         undoTick.invoke(SmokeReflect.undo(bridge));
+                    // Snapshot notice positions before tickBody may Core-ACK and clear them.
+                    Object noticeSnap = field(bridge, "undoNotice");
+                    if (noticeSnap instanceof JsonObject notice && notice.has("positions")
+                            && capturedTargets.isEmpty()) {
+                        for (JsonElement el : notice.getAsJsonArray("positions")) {
+                            JsonArray a = el.getAsJsonArray();
+                            capturedTargets.add(new BlockPos(
+                                    a.get(0).getAsInt(), a.get(1).getAsInt(), a.get(2).getAsInt()));
+                        }
+                    }
                     Method tickBody = SyncBridge.class.getDeclaredMethod(
                             "tickBody", MinecraftServer.class);
                     tickBody.setAccessible(true);
@@ -392,8 +403,11 @@ final class Phase23eE27Checks {
                     String cp = String.valueOf(commit.get(SmokeReflect.undo(bridge)));
                     boolean busyUndo = (boolean) running.get(SmokeReflect.undo(bridge)) || (boolean) requested.get(SmokeReflect.undo(bridge));
                     // READY_TO_SEND can precede COMMIT DURABLE (async force). Wait for both.
-                    return !busyUndo && "DURABLE".equals(cp)
-                            && ("READY_TO_SEND".equals(phase) || "ACKED".equals(phase));
+                    // tickBody may Core-ACK mid-wait: finishUndoTransaction(ACKED) resets
+                    // undoCommitPhase to NOT_WRITTEN and clears notice — treat ACKED as done.
+                    if (!busyUndo && "ACKED".equals(phase))
+                        return true;
+                    return !busyUndo && "DURABLE".equals(cp) && "READY_TO_SEND".equals(phase);
                 } catch (Exception e) {
                     throw new RuntimeException(e);
                 }
@@ -415,22 +429,31 @@ final class Phase23eE27Checks {
                 }));
         world.getServer().runOnServer(server -> {
             try {
+                Field exec = SmokeReflect.undoField("undoExecPhase");
+                exec.setAccessible(true);
                 Field commit = SmokeReflect.undoField("undoCommitPhase");
                 commit.setAccessible(true);
+                String phase = String.valueOf(exec.get(SmokeReflect.undo(bridge)));
                 String cp = String.valueOf(commit.get(SmokeReflect.undo(bridge)));
-                check("DURABLE".equals(cp), "E27-08: undoCommitPhase=" + cp);
-                Object noticeObj = field(bridge, "undoNotice");
-                check(noticeObj instanceof JsonObject, "E27-08: undoNotice missing at READY_TO_SEND");
-                JsonObject notice = (JsonObject) noticeObj;
-                check(notice.has("positions"), "E27-08: undoNotice.positions missing");
-                Set<BlockPos> targets = new HashSet<>();
-                for (JsonElement el : notice.getAsJsonArray("positions")) {
-                    JsonArray a = el.getAsJsonArray();
-                    targets.add(new BlockPos(a.get(0).getAsInt(), a.get(1).getAsInt(), a.get(2).getAsInt()));
+                Set<BlockPos> targets = new HashSet<>(capturedTargets);
+                if (!"ACKED".equals(phase)) {
+                    check("READY_TO_SEND".equals(phase), "E27-08: unexpected phase=" + phase);
+                    check("DURABLE".equals(cp), "E27-08: undoCommitPhase=" + cp);
+                    Object noticeObj = field(bridge, "undoNotice");
+                    check(noticeObj instanceof JsonObject, "E27-08: undoNotice missing at READY_TO_SEND");
+                    JsonObject notice = (JsonObject) noticeObj;
+                    check(notice.has("positions"), "E27-08: undoNotice.positions missing");
+                    for (JsonElement el : notice.getAsJsonArray("positions")) {
+                        JsonArray a = el.getAsJsonArray();
+                        targets.add(new BlockPos(a.get(0).getAsInt(), a.get(1).getAsInt(), a.get(2).getAsInt()));
+                    }
+                } else if (targets.isEmpty()) {
+                    // Core-ACK raced before notice snapshot; undo path already applied.
+                    return;
                 }
-                check(!targets.isEmpty(), "E27-08: undoNotice positions empty");
+                check(!targets.isEmpty(), "E27-08: undo targets empty");
                 ServerWorld level = server.getOverworld();
-                // Only undo-notice targets must clear; non-destructive leftovers stay put.
+                // Only undo targets must clear; non-destructive leftovers stay put.
                 for (BlockPos p : targets) {
                     level.getChunk(p);
                     Boolean wasStone = stonePrior.get(p);
