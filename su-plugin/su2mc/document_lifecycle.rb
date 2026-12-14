@@ -1,11 +1,11 @@
 # frozen_string_literal: true
 
-# E30-D4.1: single-document admission / identity helpers (no SketchUp dependency).
+# E30-D4.2: document admission, auto auth, pause/resume, reverse durable identity.
 module SU2MC
   module DocumentLifecycle
     module_function
 
-    # Runtime document identity: object_id (unsaved-safe). Path is metadata only.
+    # Runtime document identity: object_id (unsaved-safe, process-local only).
     def document_token(model)
       return nil if model.nil?
       model.object_id
@@ -21,23 +21,41 @@ module SU2MC
       !same_document?(bound_token, model)
     end
 
-    # Switching away: pause auto sync; do not inherit authorization onto the new active model.
+    # Effective auto = user wanted AND bound doc active AND not storage-fault paused away.
+    def auto_effective?(auto_wanted:, document_active:, storage_fault:, paused_auto_for_document:)
+      !!auto_wanted && !!document_active && !storage_fault && !paused_auto_for_document
+    end
+
+    # Leaving bound doc: keep auto_wanted + dirty; pause effective only when user wanted auto.
     def on_leave_bound_document(state)
       state = state.dup
+      wanted = !!state[:auto_wanted]
+      state[:auto_wanted] = wanted
+      state[:paused_auto_for_document] = wanted
       state[:auto] = false
-      state[:dirty] = false
-      state[:paused_auto_for_document] = true
+      # Dirty preserved for resume (D4-R08).
+      state[:dirty] = !!state[:dirty]
       state
     end
 
-    # Returning to bound doc: restore auto only when user still wants connection and previously paused for leave.
-    def on_return_bound_document(state, connection_wanted:)
+    # Returning: restore effective only from auto_wanted (never from connection_wanted alone).
+    def on_return_bound_document(state, connection_wanted:, storage_fault: false, document_active: true)
       state = state.dup
-      if connection_wanted && state[:paused_auto_for_document]
-        state[:auto] = true
-      end
+      wanted = !!state[:auto_wanted]
       state[:paused_auto_for_document] = false
+      state[:auto] = auto_effective?(
+        auto_wanted: wanted,
+        document_active: document_active && !!connection_wanted,
+        storage_fault: storage_fault,
+        paused_auto_for_document: false
+      )
       state
+    end
+
+    # Upload/export pause reasons — do not overload a single sync_abort bit.
+    # :user_cancel sticky; :document_pause cleared on resume to bound+active.
+    def upload_blocked?(user_cancel:, document_pause:, storage_fault:)
+      !!user_cancel || !!document_pause || !!storage_fault
     end
 
     # Document switch reset table (process prefs excluded).
@@ -45,7 +63,7 @@ module SU2MC
       mesh_cache mesh_hashes instance_hashes color_hashes roots sync_job
       export_model export_timer upload_id upload_text upload_index
       tracking_import progress sync_stage sync_stage_started_at sync_last_progress_at
-      sync_progress_token sync_stall_warned
+      sync_progress_token sync_stall_warned replace mesh_cache_epoch
     ].freeze
 
     def document_local_reset
@@ -68,9 +86,14 @@ module SU2MC
         sync_last_progress_at: nil,
         sync_progress_token: nil,
         sync_stall_warned: false,
+        replace: true,
+        mesh_cache_epoch: 0,
+        # New document does not inherit prior auto authorization.
+        auto_wanted: false,
         auto: false,
         dirty: false,
-        paused_auto_for_document: false
+        paused_auto_for_document: false,
+        document_paused: false
       }
     end
 
@@ -84,11 +107,23 @@ module SU2MC
       end
     end
 
-    def upload_continuation_allowed?(bound_token, pending_token, active_token, sync_abort:, storage_fault:)
-      return false if sync_abort || storage_fault
+    def upload_continuation_allowed?(bound_token, pending_token, active_token,
+                                     user_cancel:, document_pause:, storage_fault:)
+      return false if upload_blocked?(
+        user_cancel: user_cancel, document_pause: document_pause, storage_fault: storage_fault
+      )
       return false if bound_token.nil? || pending_token.nil?
       return false unless bound_token == pending_token
       return false unless active_token.nil? || active_token == bound_token
+      true
+    end
+
+    # Lightweight status poll allowed while pending is kept for reconcile (not user-cancel).
+    def health_poll_allowed?(pending:, user_cancel:, storage_fault:, exporting:, busy:, starting:)
+      return false if busy || exporting || starting
+      return true if pending.nil?
+      return false if user_cancel
+      # Pending kept: allow status (and storage-fault recovery status).
       true
     end
 
@@ -97,9 +132,13 @@ module SU2MC
       bound_token == active_token
     end
 
-    def reverse_duplicate?(groups, job_id, document_token)
+    # Durable reverse receipt: session + job (not runtime object_id).
+    def reverse_duplicate?(groups, job_id, session_id)
+      return false if job_id.nil? || session_id.nil? || session_id.to_s.empty?
       groups.any? do |g|
-        g[:reverse_job] == job_id && (g[:document_token].nil? || g[:document_token] == document_token)
+        g[:reverse_job] == job_id &&
+          (g[:reverse_session].nil? || g[:reverse_session].to_s.empty? ||
+           g[:reverse_session].to_s == session_id.to_s)
       end
     end
 

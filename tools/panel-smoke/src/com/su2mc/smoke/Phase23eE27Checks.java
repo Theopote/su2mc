@@ -332,16 +332,26 @@ final class Phase23eE27Checks {
         check(Boolean.TRUE.equals(can), "E27-08: canUndo() false — undo precondition failed");
         Map<BlockPos, String> before = ownedSnapshot(world, bridge);
         Map<BlockPos, Boolean> stonePrior = new HashMap<>();
+        // D3-T05: snapshot expected undo targets before undoImport (ACK may clear notice).
+        Set<BlockPos> expectedTargets = new HashSet<>();
         world.getServer().runOnServer(server -> {
             ServerWorld level = server.getOverworld();
             for (BlockPos p : before.keySet())
                 stonePrior.put(p, level.getBlockState(p).isOf(Blocks.STONE));
             try {
+                @SuppressWarnings("unchecked")
+                Map<BlockPos, String> undoBlocks =
+                        (Map<BlockPos, String>) field(bridge, "undoBlocks");
+                if (undoBlocks != null && !undoBlocks.isEmpty())
+                    expectedTargets.addAll(undoBlocks.keySet());
+                else
+                    expectedTargets.addAll(before.keySet());
                 bridge.undoImport(server, playerId);
             } catch (Exception e) {
                 throw new RuntimeException(e);
             }
         });
+        check(!expectedTargets.isEmpty(), "E27-08: expected undo targets empty before undo");
         long deadline = System.currentTimeMillis() + 60_000L;
         boolean reachedReady = false;
         Set<BlockPos> capturedTargets = new HashSet<>();
@@ -435,7 +445,9 @@ final class Phase23eE27Checks {
                 commit.setAccessible(true);
                 String phase = String.valueOf(exec.get(SmokeReflect.undo(bridge)));
                 String cp = String.valueOf(commit.get(SmokeReflect.undo(bridge)));
-                Set<BlockPos> targets = new HashSet<>(capturedTargets);
+                Set<BlockPos> targets = new HashSet<>(expectedTargets);
+                if (!capturedTargets.isEmpty())
+                    targets.addAll(capturedTargets);
                 if (!"ACKED".equals(phase)) {
                     check("READY_TO_SEND".equals(phase), "E27-08: unexpected phase=" + phase);
                     check("DURABLE".equals(cp), "E27-08: undoCommitPhase=" + cp);
@@ -447,9 +459,6 @@ final class Phase23eE27Checks {
                         JsonArray a = el.getAsJsonArray();
                         targets.add(new BlockPos(a.get(0).getAsInt(), a.get(1).getAsInt(), a.get(2).getAsInt()));
                     }
-                } else if (targets.isEmpty()) {
-                    // Core-ACK raced before notice snapshot; undo path already applied.
-                    return;
                 }
                 check(!targets.isEmpty(), "E27-08: undo targets empty");
                 ServerWorld level = server.getOverworld();

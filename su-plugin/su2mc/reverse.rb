@@ -29,8 +29,7 @@ module SU2MC
           import_reverse_mesh(model, data)
           request('/v1/reverse/ack', {
             'session_id' => @session,
-            'job_id' => job_id,
-            'document_token' => @document_token
+            'job_id' => job_id
           }) do |_reply|
             report("Minecraft 导入完成：#{data['stats']['blocks']} 方块 → #{data['faces'].length} 个合并面。")
           end
@@ -41,11 +40,18 @@ module SU2MC
     end
 
     def import_reverse_mesh(model, data)
-      # Receipt retries must not create duplicate groups when an ACK was lost (bound-doc scoped).
+      # Durable receipt: reverse_session + reverse_job (not runtime object_id).
+      session_id = @session.to_s
+      job_id = data['job_id']
       existing = model.entities.grep(Sketchup::Group).find do |g|
-        g.get_attribute('SU2MC', 'reverse_job') == data['job_id'] &&
-          (g.get_attribute('SU2MC', 'document_token').nil? ||
-           g.get_attribute('SU2MC', 'document_token') == @document_token)
+        DocumentLifecycle.reverse_duplicate?(
+          [{
+            reverse_job: g.get_attribute('SU2MC', 'reverse_job'),
+            reverse_session: g.get_attribute('SU2MC', 'reverse_session')
+          }],
+          job_id,
+          session_id
+        )
       end
       return existing if existing
       raise '导入数据超过 12,000 面限制' unless data['faces'].is_a?(Array) && data['faces'].length <= 12_000
@@ -55,9 +61,8 @@ module SU2MC
       operation = true
       group = model.entities.add_group
       group.name = "Minecraft · 半径 #{data['radius']} 格"
-      group.set_attribute('SU2MC', 'reverse_job', data['job_id'])
-      group.set_attribute('SU2MC', 'document_token', @document_token)
-      group.set_attribute('SU2MC', 'reverse_session', @session)
+      group.set_attribute('SU2MC', 'reverse_job', job_id)
+      group.set_attribute('SU2MC', 'reverse_session', session_id)
       group.set_attribute('SU2MC', 'reverse_import', true)
       group.set_attribute('SU2MC', 'minecraft_anchor', data['anchor'])
       group.set_attribute('SU2MC', 'dimension', data['dimension'])

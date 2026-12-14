@@ -28,6 +28,14 @@ jobs:
         run: ruby tools/ruby_sync_job_test.rb
       - name: Test Ruby scene upload recovery
         run: ruby tools/ruby_scene_upload_recovery_test.rb
+      - name: Test Ruby document lifecycle
+        run: ruby tools/ruby_document_lifecycle_test.rb
+      - name: Test Ruby document recovery harness
+        run: ruby tools/ruby_document_recovery_harness.rb
+      - name: Test Ruby mesh cache contract
+        run: ruby tools/ruby_mesh_cache_test.rb
+      - name: Test Ruby edit-context transform
+        run: ruby tools/ruby_edit_transform_test.rb
 
   package:
     runs-on: windows-latest
