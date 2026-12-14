@@ -126,15 +126,17 @@ module SU2MC
       "#{RESUME_PENDING_NOTICE}（#{reason}）"
     end
 
-    # After storage_fault clears: decide whether kept Pending is still safe to resume.
-    # Order (E30-D-R05): Session → Request → same-identity scene_job complete →
-    # base_revision → staging. Never treat nil/unknown staging as safe resume.
+    # Status reconciliation (D4-R27 / E30-D5.1).
+    # Order: Session → Request → same-identity scene_job (complete/computing/failed)
+    # → storage_fault read-only → base_revision → staging receive/align.
+    # Never remint solely on transient index or engine/upload snapshot skew.
     #
     # scene_upload: Hash from Core /v1/status (preferred). staging_status: legacy alias.
     # client_upload_index: optional SketchUp @upload_index for segment alignment.
     def pending_safe_after_recovery?(pending:, session_id:, core_revision:,
                                      staging_status: nil, scene_job: nil,
-                                     scene_upload: nil, client_upload_index: nil)
+                                     scene_upload: nil, client_upload_index: nil,
+                                     storage_fault: false)
       payload = pending.is_a?(Array) ? pending[0] : pending
       return { safe: false, action: :clear_pending, reason: 'no_pending' } if payload.nil?
       return { safe: false, action: :clear_pending, reason: 'pending_not_hash' } unless payload.is_a?(Hash)
@@ -143,13 +145,12 @@ module SU2MC
       rid = payload['request_id'].to_s
       return { safe: false, action: :clear_pending, reason: 'request_id_missing' } if rid.empty?
 
-      # Same-identity reliable completion first (revision may already have advanced).
       if scene_job.is_a?(Hash)
         job_rid = (scene_job['request_id'] || scene_job[:request_id]).to_s
         job_sid = (scene_job['session_id'] || scene_job[:session_id]).to_s
-        job_state = (scene_job['state'] || scene_job[:state]).to_s
-        if job_rid == rid && job_state == 'complete'
-          # E30-D-R11: Complete must match Session as well as Request.
+        job_state = (scene_job['state'] || scene_job[:state]).to_s.downcase
+        same_job = job_rid == rid && !job_rid.empty?
+        if same_job && job_state == 'complete'
           if job_sid.empty?
             return { safe: false, action: :clear_pending, reason: 'complete_session_missing' }
           end
@@ -158,6 +159,25 @@ module SU2MC
           end
           return { safe: true, action: :idempotent_complete, reason: 'request_already_complete' }
         end
+        # Computing wins over staging TTL/expiry — wait terminal; never remint.
+        if same_job && (job_state == 'computing' || job_state == 'cancelling')
+          if !job_sid.empty? && job_sid != sid
+            return { safe: false, action: :requery, reason: 'computing_session_mismatch' }
+          end
+          return { safe: true, action: :wait_computing, reason: 'request_computing' }
+        end
+        if same_job && (job_state == 'failed' || job_state == 'cancelled')
+          return { safe: false, action: :clear_pending, reason: "job_#{job_state}" }
+        end
+        # Foreign computing job while we still hold pending — non-atomic skew; requery.
+        if !job_rid.empty? && job_rid != rid && job_state == 'computing'
+          return { safe: false, action: :requery, reason: 'engine_upload_skew' }
+        end
+      end
+
+      # Storage fault: retain pending; read-only; do not burn recovery budget.
+      if storage_fault
+        return { safe: true, action: :hold_storage_fault, reason: 'storage_fault_hold' }
       end
 
       base = payload['base_revision']
@@ -186,10 +206,10 @@ module SU2MC
       if upload
         up_sid = (upload['session_id'] || upload[:session_id]).to_s
         up_rid = (upload['request_id'] || upload[:request_id]).to_s
+        started = upload.key?('started') ? !!upload['started'] : !!upload[:started]
         if status.nil? || status.to_s.empty?
           return { safe: false, action: :restart_from_zero, reason: 'staging_missing' }
         end
-        # E30-D-R11: empty staging identity / index is not safe resume.
         if up_sid.empty?
           return { safe: false, action: :restart_from_zero, reason: 'staging_session_missing' }
         end
@@ -202,21 +222,29 @@ module SU2MC
         if up_rid != rid
           return { safe: false, action: :restart_from_zero, reason: 'staging_request_mismatch' }
         end
+        # Commit accepted / worker started: wait computing even if staging looks expired.
+        if started
+          return { safe: true, action: :wait_computing, reason: 'upload_started_computing' }
+        end
         next_index = upload['next_index'] || upload[:next_index]
         if next_index.nil?
           return { safe: false, action: :restart_from_zero, reason: 'staging_index_missing' }
         end
         unless client_upload_index.nil?
           begin
-            if Integer(client_upload_index) != Integer(next_index)
+            client_i = Integer(client_upload_index)
+            next_i = Integer(next_index)
+            if client_i != next_i
+              # Align to Core next_index; keep same request identity (lost part response).
               return {
-                safe: false,
-                action: :restart_from_zero,
-                reason: 'staging_index_mismatch'
+                safe: true,
+                action: :align_upload_index,
+                align_index: next_i,
+                reason: 'staging_index_align'
               }
             end
           rescue ArgumentError, TypeError
-            return { safe: false, action: :restart_from_zero, reason: 'staging_index_invalid' }
+            return { safe: false, action: :requery, reason: 'staging_index_invalid' }
           end
         end
       end
@@ -230,7 +258,7 @@ module SU2MC
       when 'corrupt', 'corrupted'
         { safe: false, action: :cancel_then_remint, reason: 'staging_corrupt' }
       else
-        { safe: false, action: :clear_and_reexport, reason: "staging_unknown:#{status_s}" }
+        { safe: false, action: :requery, reason: "staging_unknown:#{status_s}" }
       end
     end
 

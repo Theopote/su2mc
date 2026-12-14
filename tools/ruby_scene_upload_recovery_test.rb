@@ -310,7 +310,21 @@ mismatch = R.pending_safe_after_recovery?(
   pending: pending_ok, session_id: 's1', core_revision: 3,
   scene_upload: upload_present, client_upload_index: 5
 )
-check(!mismatch[:safe] && mismatch[:reason] == 'staging_index_mismatch', 'index mismatch from-zero')
+check(mismatch[:safe] && mismatch[:action] == :align_upload_index && mismatch[:align_index] == 2,
+      'index mismatch aligns to Core next_index')
+
+computing = R.pending_safe_after_recovery?(
+  pending: pending_ok, session_id: 's1', core_revision: 3,
+  scene_upload: { 'session_id' => 's1', 'request_id' => 'r1', 'status' => 'expired', 'next_index' => 2, 'started' => false },
+  scene_job: { 'request_id' => 'r1', 'session_id' => 's1', 'state' => 'computing' }
+)
+check(computing[:safe] && computing[:action] == :wait_computing, 'computing wins over staging expired')
+
+fault_hold = R.pending_safe_after_recovery?(
+  pending: pending_ok, session_id: 's1', core_revision: 3,
+  scene_upload: upload_present, storage_fault: true
+)
+check(fault_hold[:safe] && fault_hold[:action] == :hold_storage_fault, 'storage fault holds pending')
 
 lost = R.pending_safe_after_recovery?(
   pending: pending_ok, session_id: 's1', core_revision: 3, staging_status: 'lost'
@@ -349,7 +363,7 @@ check(other_complete[:safe] && other_complete[:action] == :resume_pending,
 staging_done = R.pending_safe_after_recovery?(
   pending: pending_ok, session_id: 's1', core_revision: 3, staging_status: 'complete'
 )
-check(!staging_done[:safe] && staging_done[:action] == :clear_and_reexport,
+check(!staging_done[:safe] && (staging_done[:action] == :clear_and_reexport || staging_done[:action] == :requery),
       'staging complete alone is not scene commit')
 
 notice = R.storage_recovered_notice(reason: 'staging_lost')

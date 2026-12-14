@@ -48,17 +48,47 @@ final class LifecycleController {
                 bridge.status = "请先用同步工具右键方块设置模型参考点";
                 return;
             }
-            bridge.pairingFile=bridge.findPairingFile();
-            if (bridge.pairingFile==null) throw new IOException("未找到配对文件，请在 SketchUp 点击启动并连接；预期路径："+bridge.pairingPathHint());
-            JsonObject pairing = JsonParser.parseString(Files.readString(bridge.pairingFile)).getAsJsonObject();
-            String newToken = pairing.get("token").getAsString();
-            int newPort = pairing.get("port").getAsInt();
-            if (newPort < 1 || newPort > 65535 || newToken.length() < 16) throw new IOException("配对配置无效");
+            // D5-R02: ArchiveDiskGate idle ≠ world initialized — re-prepare before bind.
+            if (!bridge.worldLoaded || bridge.archiveWriteBlocked || !bridge.bindAdmissionOk(target, playerId)) {
+                bridge.prepareWorld(target, playerId);
+                if (!bridge.worldLoaded || bridge.archiveWriteBlocked) {
+                    bridge.reconnectPhase = SyncBridge.ReconnectPhase.WAIT_OLD_DISK_TASK;
+                    bridge.status = "存档尚未完成初始化，已暂停连接";
+                    return;
+                }
+            }
+            String newToken;
+            int newPort;
+            if (bridge.pairingSwitchPending()
+                    && bridge.confirmedPairingPort() > 0
+                    && bridge.confirmedPairingToken() != null) {
+                // D5-R03: consume confirmed snapshot — do not re-read a newer Core C file.
+                newPort = bridge.confirmedPairingPort();
+                newToken = bridge.confirmedPairingToken();
+                bridge.applyConfirmedPairingSwitch();
+            } else {
+                bridge.pairingFile = SyncBridge.findPairingFile();
+                if (bridge.pairingFile == null)
+                    throw new IOException("未找到配对文件，请在 SketchUp 点击启动并连接；预期路径：" + bridge.pairingPathHint());
+                JsonObject pairing = JsonParser.parseString(Files.readString(bridge.pairingFile)).getAsJsonObject();
+                newToken = pairing.get("token").getAsString();
+                newPort = pairing.get("port").getAsInt();
+                if (newPort < 1 || newPort > 65535 || newToken.length() < 16)
+                    throw new IOException("配对配置无效");
+                // Mid-WAIT file drift vs live connection: require two-vote confirm (do not bind C after confirming B).
+                if (bridge.port > 0 && bridge.token != null
+                        && (newPort != bridge.port || !newToken.equals(bridge.token))) {
+                    bridge.reconnectPhase = SyncBridge.ReconnectPhase.WAIT_OLD_DISK_TASK;
+                    bridge.status = "配对配置已变化，请等待确认后再连接…";
+                    // Drive pairingRedirected on next tick via mismatched read votes.
+                    return;
+                }
+            }
             // ED-00C: cancel with OLD connection snapshot before publishing new pairing.
             bridge.cancelActivePayload("reconnect");
             bridge.token = newToken;
             bridge.port = newPort;
-            SU2MC.LOGGER.info("Connecting SU2MC core using {} on 127.0.0.1:{}",bridge.pairingFile,bridge.port);
+            SU2MC.LOGGER.info("Connecting SU2MC core using {} on 127.0.0.1:{}", bridge.pairingFile, bridge.port);
             bridge.session = UUID.randomUUID().toString();
             bridge.generation++;
             bridge.invalidateActivePersistence();

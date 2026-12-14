@@ -2,7 +2,7 @@
 
 require 'set'
 
-# E30-D4.3: document admission, auto pause reasons, pending handoff helpers.
+# E30-D5.1: document admission, pending continuation, Core-confirmed handoff.
 module SU2MC
   module DocumentLifecycle
     module_function
@@ -10,6 +10,15 @@ module SU2MC
     AUTO_PAUSE_REASONS = %i[
       document_inactive
       storage_fault
+      storage_resume_required
+      recovery_budget_exhausted
+      invalid_payload
+      export_failed
+      compute_failed
+    ].freeze
+
+    # Manual-resume gates that block authorized pending continuation (not auto_wanted).
+    PENDING_MANUAL_RESUME_REASONS = %i[
       storage_resume_required
       recovery_budget_exhausted
       invalid_payload
@@ -93,6 +102,23 @@ module SU2MC
       !!user_cancel || !!document_pause || !!storage_fault
     end
 
+    def pending_manual_resume_blocking?(pause_reasons)
+      reasons = normalize_pause_reasons(pause_reasons)
+      PENDING_MANUAL_RESUME_REASONS.any? { |r| reasons.include?(r) }
+    end
+
+    # Authorized pending continuation: identity + recovery gates; ignores auto_wanted.
+    def pending_continuation_ok?(bound_token:, pending_token:, active_token:,
+                                 user_cancel:, document_pause:, storage_fault:,
+                                 pause_reasons:)
+      return false unless upload_continuation_allowed?(
+        bound_token, pending_token, active_token,
+        user_cancel: user_cancel, document_pause: document_pause, storage_fault: storage_fault
+      )
+      return false if pending_manual_resume_blocking?(pause_reasons)
+      true
+    end
+
     DOCUMENT_LOCAL_KEYS = %i[
       mesh_cache mesh_hashes instance_hashes color_hashes roots sync_job
       export_model export_timer upload_id upload_text upload_index
@@ -131,14 +157,24 @@ module SU2MC
     end
 
     # Leave-bound: may keep uploading identity for same-doc resume.
-    # Cross-doc handoff (R17): always terminate pending before new identity.
+    # Cross-doc handoff (R26): Core-cancel+wait for in-flight upload/compute;
+    # local cancel only for pre-upload stages.
     def pending_action_on_document_switch(pending_stage, handoff: false)
-      return :cancel_local if handoff
-      case pending_stage
-      when :exporting, :building_pending then :cancel_local
-      when :uploading then :stop_segments_keep_identity
-      when :commit_inflight, :computing, :minecraft_building then :keep_for_reconcile
-      else :cancel_local
+      if handoff
+        case pending_stage
+        when :exporting, :building_pending, :idle then :cancel_local
+        when :uploading, :commit_inflight, :computing, :minecraft_building
+          :core_cancel_then_wait
+        else
+          :cancel_local
+        end
+      else
+        case pending_stage
+        when :exporting, :building_pending then :cancel_local
+        when :uploading then :stop_segments_keep_identity
+        when :commit_inflight, :computing, :minecraft_building then :keep_for_reconcile
+        else :cancel_local
+        end
       end
     end
 

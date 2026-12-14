@@ -16,7 +16,7 @@ require_relative 'document_lifecycle'
 module SU2MC
   METERS = 0.0254
   IDENTITY = Geom::Transformation.new
-  VERSION = '0.10.52'
+  VERSION = '0.10.54'
 
   class Changes < Sketchup::ModelObserver
     def onTransactionCommit(model); SU2MC.observe_model_event(model) { SU2MC.changed }; end
@@ -76,7 +76,10 @@ module SU2MC
       @export_abort_streak = 0
       @timer_generation = 0
       @accepted_generation = 0
+      @pending_generation = 0
       @dirty = false
+      @handoff_in_progress = false
+      @handoff_target_model = nil
       @scene_corrupt_cycles = 0
       @scene_write_fail_cycles = 0
       @scene_restart_cycles = 0
@@ -170,20 +173,7 @@ module SU2MC
         check_sync_stall!
         poll_health
       end
-      @timer = UI.start_timer(0.35, true) do
-        next if @processing_job || @busy || @exporting || @starting
-        next unless @model && @model.equal?(Sketchup.active_model)
-        next if Time.now < (@retry_at || Time.at(0))
-        # D4-R16: pending resume independent of dirty.
-        if @pending && !@document_paused && !@sync_abort && !@storage_fault
-          next send_pending
-        end
-        quiet = @sync_quiet_s || 0.35
-        if auto_admission_ok? && @dirty && !@pending &&
-            Time.now - (@last_change || Time.at(0)) >= quiet
-          sync_now(job: begin_sync_job(:automatic))
-        end
-      end
+      @timer = UI.start_timer(0.35, true) { auto_sync_tick! }
       load_stable_swatches
       install_stable_materials
     end
@@ -249,6 +239,38 @@ module SU2MC
       )
     end
     alias auto_effective_now? auto_admission_ok?
+
+    # D4-R25: production timer + harness share this body.
+    def auto_sync_tick!
+      return if @handoff_in_progress
+      return if @processing_job || @busy || @exporting || @starting
+      return unless @model && @model.equal?(Sketchup.active_model)
+      return if Time.now < (@retry_at || Time.at(0))
+      if @pending && pending_continuation_ok?
+        return send_pending
+      end
+      quiet = @sync_quiet_s || 0.35
+      if auto_admission_ok? && @dirty && !@pending &&
+          Time.now - (@last_change || Time.at(0)) >= quiet
+        sync_now(job: begin_sync_job(:automatic))
+      end
+    end
+
+    def pending_continuation_ok?
+      return false if @pending.nil?
+      active_token = DocumentLifecycle.document_token(Sketchup.active_model)
+      pending_token = @pending_document_token ||
+                      (@pending[0].is_a?(Hash) ? @pending[0]['document_token'] : nil)
+      DocumentLifecycle.pending_continuation_ok?(
+        bound_token: @document_token,
+        pending_token: pending_token,
+        active_token: active_token,
+        user_cancel: !!@sync_abort,
+        document_pause: !!@document_paused,
+        storage_fault: !!@storage_fault,
+        pause_reasons: auto_pause_reasons
+      )
+    end
 
     def recompute_auto_effective!
       @auto = auto_admission_ok?
@@ -324,11 +346,15 @@ module SU2MC
         abort_export_timer!(reason: document_pause ? :document_pause : :user_cancel)
         @pending = nil
         @pending_document_token = nil
+        @pending_generation = 0
         @upload_id = nil
         @upload_text = nil
         @upload_index = 0
       when :stop_segments_keep_identity, :keep_for_reconcile
         abort_export_timer!(reason: :document_pause)
+      when :core_cancel_then_wait
+        abort_export_timer!(reason: :document_pause)
+        # Keep session/request identity; Core cancel + status poll finish handoff.
       end
     end
 
@@ -401,9 +427,9 @@ module SU2MC
       @auto_pause_reasons = DocumentLifecycle.normalize_pause_reasons(state[:auto_pause_reasons])
       @document_paused = false
       recompute_auto_effective!
-      # D4-R16: resume kept pending without requiring dirty.
-      if @pending && !@sync_abort && !@storage_fault
-        schedule_continuation(0.01) { send_pending if @pending }
+      # D4-R16/R25: resume kept pending only when continuation admission allows.
+      if @pending && pending_continuation_ok?
+        schedule_continuation(0.01) { send_pending if @pending && pending_continuation_ok? }
       end
     end
 
@@ -515,18 +541,18 @@ module SU2MC
     end
 
     def manual_update(kind)
-      return report('正在处理当前模型，请稍候。') if @busy || @exporting || @starting || @processing_job
+      return report('正在处理当前模型，请稍候。') if @busy || @exporting || @starting || @processing_job || @handoff_in_progress
       model = Sketchup.active_model
       if kind == :selection
         return report('请退出组/组件编辑后，选择顶层组或组件。') unless model.active_path.nil?
         return report('请先选择至少一个组或组件。') unless model.selection.any? { |entity| entity.is_a?(Sketchup::Group) || entity.is_a?(Sketchup::ComponentInstance) }
       end
-      # D4-R18: bind target document before creating one-shot authorization.
-      bind_model(model)
+      # D4-R26: confirm before bind/handoff so cancel leaves old binding intact.
       return unless confirm_update(
         kind == :selection ? '同步所选组 / 组件' : '更新当前同步范围到 Minecraft',
         selection: kind == :selection
       )
+      return unless ensure_bound_document!(model, reason: :bind)
       # Manual continue clears recovery / storage-resume gates (not auto inheritance).
       apply_recovery_budget_reset!
       clear_auto_pause!(:recovery_budget_exhausted)
@@ -657,7 +683,12 @@ module SU2MC
         connection_generation: @connection_generation || 0
       )
       return decision if decision[:action] != :clear
-      clear_cancel_wait!(outcome: decision[:outcome])
+      if @handoff_in_progress
+        clear_cancel_wait!(outcome: decision[:outcome])
+        complete_document_handoff!
+      else
+        clear_cancel_wait!(outcome: decision[:outcome])
+      end
       decision
     end
 
@@ -721,23 +752,110 @@ module SU2MC
       refresh
     end
 
-    # D4-R09/R17: unified document switch — finish handoff before publishing new token.
+    # D4-R26/R28: same-doc rebind preserves replace; cross-doc waits Core terminal.
     def switch_or_rebind_document!(model, reason: :bind)
-      return unless model
+      return false unless model
+      return false if @handoff_in_progress
       switching = @model && !@model.equal?(model)
+      first_bind = @model.nil?
       if switching
+        action = DocumentLifecycle.pending_action_on_document_switch(pending_stage_now, handoff: true)
+        if action == :core_cancel_then_wait && needs_core_handoff_wait?
+          return begin_document_handoff!(model, reason: reason)
+        end
         unbind_model_observers(@model)
-        # Cross-doc handoff always terminates pending before new identity.
         reset_document_local_state!(reason: reason, handoff: true)
-      elsif @model.nil?
+      elsif first_bind
         reset_document_local_state!(reason: reason, handoff: false) if reason == :scope || reason == :roots
       end
-      attach_model_observers!(model) if @model.nil? || switching
+      attach_model_observers!(model) if first_bind || switching
       @model = model
       @document_token = DocumentLifecycle.document_token(model)
       watch_geometry
       ensure_observers!
+      # D4-R28: only first bind, true switch, or scope/roots force full replace.
+      if first_bind || switching || reason == :scope || reason == :roots
+        @replace = true
+      end
+      true
+    end
+
+    def needs_core_handoff_wait?
+      return false if @pending.nil? && @processing_job.nil?
+      rid = SceneUploadRecovery.resolve_cancel_request_id(
+        upload_id: @upload_id, processing_job: @processing_job, pending: @pending
+      )
+      !!(@session && rid)
+    end
+
+    # Confirm already obtained by caller. Parks old identity until Core terminal.
+    def begin_document_handoff!(new_model, reason: :bind)
+      return false unless new_model
+      return false if @handoff_in_progress
+      session = @session
+      request_id = SceneUploadRecovery.resolve_cancel_request_id(
+        upload_id: @upload_id, processing_job: @processing_job, pending: @pending
+      )
+      @handoff_in_progress = true
+      @handoff_target_model = new_model
+      @handoff_reason = reason
+      @timer_generation = (@timer_generation || 0) + 1
+      abort_export_timer!(reason: :document_pause)
+      finish = proc do
+        complete_document_handoff!
+      end
+      if session && request_id
+        @awaiting_cancel_exit = SceneUploadRecovery.cancel_wait_identity(
+          session_id: session,
+          request_id: request_id,
+          connection_generation: @connection_generation || 0
+        )
+        body = SceneUploadRecovery.cancel_body(session_id: session, request_id: request_id)
+        request('/v1/scene/cancel', body, failure: proc { |_error|
+          # Still wait status / force-complete after cancel transport failure.
+          report('文档交接：取消请求未确认，等待核心终态…')
+          schedule_continuation(0.2) { poll_health }
+        }) do |_data|
+          report('文档交接：已请求取消旧事务，等待核心终态…')
+          schedule_continuation(0.05) { poll_health }
+        end
+      else
+        finish.call
+      end
+      false
+    end
+
+    def complete_document_handoff!
+      return unless @handoff_in_progress
+      target = @handoff_target_model
+      reason = @handoff_reason || :bind
+      @handoff_in_progress = false
+      @handoff_target_model = nil
+      @handoff_reason = nil
+      @awaiting_cancel_exit = nil
+      return unless target
+      old = @model
+      unbind_model_observers(old) if old
+      reset_document_local_state!(reason: reason, handoff: true)
+      attach_model_observers!(target)
+      @model = target
+      @document_token = DocumentLifecycle.document_token(target)
+      watch_geometry
+      ensure_observers!
       @replace = true
+      report('文档绑定已切换；旧事务已安全终止。')
+      true
+    end
+
+    def ensure_bound_document!(model, reason: :bind)
+      return false unless model
+      switching = @model && !@model.equal?(model)
+      if switching && needs_core_handoff_wait?
+        begin_document_handoff!(model, reason: reason)
+        report('正在安全结束旧文档同步，请稍候再同步。')
+        return false
+      end
+      switch_or_rebind_document!(model, reason: reason)
     end
 
     def bind_model(model)
@@ -779,11 +897,14 @@ module SU2MC
     def ensure_observers!
       return unless @model
       attach_model_observers!(@model)
-      watch_geometry
-      unless @observer_attach[:model] && @observer_attach[:materials] && @observer_attach[:layers]
+      coverage = watch_geometry
+      ok = @observer_attach[:model] && @observer_attach[:materials] && @observer_attach[:layers]
+      ok &&= coverage[:complete]
+      unless ok
         # Incomplete listeners → do not trust mesh cache.
         bump_mesh_cache!
       end
+      ok
     end
 
     def unbind_model_observers(model)
@@ -853,7 +974,7 @@ module SU2MC
     end
 
     def watch_geometry
-      return unless @model
+      return { live: 0, watched: 0, complete: false } unless @model
       live = []
       ([@model.entities] + @model.definitions.map(&:entities)).each do |entities|
         next unless entities
@@ -866,16 +987,21 @@ module SU2MC
         live << entities
         next if @watched_entities.include?(entities)
         begin
-          entities.add_observer(@geometry_observer)
-          @watched_entities << entities
-          @observer_attach[:entities] = true
+          ok = observer_attach_ok?(entities.add_observer(@geometry_observer))
+          if ok
+            @watched_entities << entities
+          else
+            @observer_attach[:entities] = false
+          end
         rescue StandardError
-          @observer_attach[:entities] = false unless @watched_entities.any?
+          @observer_attach[:entities] = false
         end
       end
       # Prune stale Entities references after long modeling sessions.
       @watched_entities.select! { |entities| live.include?(entities) }
-      @observer_attach[:entities] = @watched_entities.any?
+      complete = !live.empty? && live.all? { |e| @watched_entities.include?(e) }
+      @observer_attach[:entities] = complete
+      { live: live.length, watched: @watched_entities.length, complete: complete }
     end
 
     def set_scope(scope)
@@ -1325,8 +1451,8 @@ module SU2MC
           auto_pause_reasons.delete(:storage_fault)
           pause_auto!(:storage_resume_required)
         end
-        # D4-R16: reconcile pending on any status poll (not only after storage fault).
-        if @pending
+        # D4-R16/R27: reconcile pending on any status poll (not only after storage fault).
+        if @pending && !@handoff_in_progress
           decision = SceneUploadRecovery.pending_safe_after_recovery?(
             pending: @pending,
             session_id: (data['binding'] && data['binding']['session_id']) || @session,
@@ -1334,7 +1460,8 @@ module SU2MC
             scene_upload: data['scene_upload'].is_a?(Hash) ? data['scene_upload'] : nil,
             staging_status: data['staging_status'],
             scene_job: data['scene_job'],
-            client_upload_index: @upload_index
+            client_upload_index: @upload_index,
+            storage_fault: !!@storage_fault
           )
           apply_pending_recovery_decision!(decision)
         end
@@ -1466,10 +1593,17 @@ module SU2MC
     # :commit_success = Upload Accepted (keep construction tracking set by caller).
     # :idempotent_complete = Scene Complete; :clear_pending = Upload Abandoned.
     def finalize_upload_terminal!(mode:, revision: nil, hashes: nil)
+      accepted = mode == :commit_success || mode == :idempotent_complete
+      if accepted
+        gen = @pending_generation.to_i
+        gen = @generation.to_i if gen <= 0
+        @accepted_generation = gen
+      end
       @upload_id = nil
       @upload_text = nil
       @upload_index = 0
       @pending = nil
+      @pending_generation = 0
       apply_recovery_budget_reset!
       if mode == :commit_success && hashes.is_a?(Array) && hashes.length >= 3
         @mesh_hashes = hashes[0]
@@ -1489,6 +1623,7 @@ module SU2MC
         @progress = nil
         clear_sync_stage
       end
+      @dirty = true if !accepted && @generation.to_i != @accepted_generation.to_i
     end
 
     def apply_pending_recovery_decision!(decision)
@@ -1502,6 +1637,16 @@ module SU2MC
           SceneUploadRecovery.resume_pending_notice(reason: decision[:reason]),
           sticky_seconds: sticky
         )
+      when :wait_computing
+        @processing_job = (@pending && @pending[0].is_a?(Hash)) ? @pending[0]['request_id'] : @processing_job
+        enter_sync_stage('compute') unless @sync_stage == 'compute'
+      when :align_upload_index
+        align = decision[:align_index]
+        @upload_index = Integer(align) unless align.nil?
+        report("已对齐核心分段进度（#{@upload_index}）。", sticky_seconds: sticky)
+      when :hold_storage_fault, :requery
+        # Keep pending identity; do not burn recovery budget.
+        nil
       when :idempotent_complete
         finalize_upload_terminal!(mode: :idempotent_complete)
         report('存储已恢复；先前请求已完成，无需重传。', sticky_seconds: sticky)
@@ -1948,7 +2093,8 @@ module SU2MC
         current_job_id: live_job_id
       )
       clear_sync_job
-      @accepted_generation = @generation
+      # D4-R30: pending generation at payload create; accepted only after Core accept.
+      @pending_generation = @generation
       changed_meshes, changed_colors, changed_instances, deleted = Incremental.changes(
         meshes, instances, mesh_hashes, color_hashes, instance_hashes,
         @mesh_hashes, @color_hashes, @instance_hashes, replace: replace
@@ -2006,7 +2152,9 @@ module SU2MC
       else
         report("场景上传需从第零段重传 (#{labeled})；已保留待同步数据（#{@scene_restart_cycles}/#{SceneUploadRecovery::MAX_CYCLES}）。")
         delay = decision[:retry_seconds]
-        schedule_continuation(delay) { send_pending if @pending && Time.now >= (@retry_at || Time.at(0)) }
+        schedule_continuation(delay) {
+          send_pending if @pending && pending_continuation_ok? && Time.now >= (@retry_at || Time.at(0))
+        }
       end
     end
 
@@ -2022,7 +2170,9 @@ module SU2MC
       else
         report("场景写入失败 (#{labeled})；保留分段并稍后重试（#{@scene_write_fail_cycles}/#{SceneUploadRecovery::MAX_CYCLES}）。")
         delay = decision[:retry_seconds]
-        schedule_continuation(delay) { send_pending if @pending && Time.now >= (@retry_at || Time.at(0)) }
+        schedule_continuation(delay) {
+          send_pending if @pending && pending_continuation_ok? && Time.now >= (@retry_at || Time.at(0))
+        }
       end
     end
 
@@ -2076,26 +2226,22 @@ module SU2MC
         report("场景暂存已换新身份，但恢复预算已用尽 (#{labeled})。点击立即同步继续。")
       else
         report("场景暂存已清理并换新请求；从第零段重传（#{@scene_corrupt_cycles}/#{SceneUploadRecovery::MAX_CYCLES}）。")
-        schedule_continuation(0.05) { send_pending if @pending }
+        schedule_continuation(0.05) { send_pending if @pending && pending_continuation_ok? }
       end
     end
 
     def send_pending
-      return if @busy || @pending.nil?
-      return if DocumentLifecycle.upload_blocked?(
-        user_cancel: !!@sync_abort, document_pause: !!@document_paused, storage_fault: false
-      )
+      return if @busy || @pending.nil? || @handoff_in_progress
       return report('正在取消后台计算，请稍候。') if cancel_blocking?
       return if sync_blocked_by_storage?
-      active_token = DocumentLifecycle.document_token(Sketchup.active_model)
-      pending_token = @pending_document_token || (@pending[0].is_a?(Hash) ? @pending[0]['document_token'] : nil)
-      unless DocumentLifecycle.upload_continuation_allowed?(
-        @document_token, pending_token, active_token,
-        user_cancel: !!@sync_abort, document_pause: !!@document_paused, storage_fault: !!@storage_fault
-      )
+      unless pending_continuation_ok?
+        if DocumentLifecycle.pending_manual_resume_blocking?(auto_pause_reasons)
+          return report('上传已暂停：请点击立即同步以继续已授权事务。')
+        end
         return report('上传已暂停：请切回已绑定的 SketchUp 文档后继续。')
       end
       pending = @pending
+      pending_token = @pending_document_token || (@pending[0].is_a?(Hash) ? @pending[0]['document_token'] : nil)
       if @upload_id != pending[0]['request_id'] || @upload_text.nil?
         @upload_id = pending[0]['request_id']
         @upload_text = JSON.generate(pending[0])
@@ -2110,28 +2256,20 @@ module SU2MC
         report("正在上传模型：第 #{@upload_index + 1} / #{parts} 段…")
         request('/v1/scene/part', { 'session_id' => @session, 'request_id' => @upload_id,
                 'index' => @upload_index, 'text' => @upload_text[@upload_index * chunk_size, chunk_size] }) do |_data|
-          next if @sync_abort || @document_paused || !@pending.equal?(pending) || @storage_fault
-          next unless DocumentLifecycle.upload_continuation_allowed?(
-            @document_token, pending_token,
-            DocumentLifecycle.document_token(Sketchup.active_model),
-            user_cancel: !!@sync_abort, document_pause: !!@document_paused, storage_fault: !!@storage_fault
-          )
+          next if @sync_abort || @document_paused || !@pending.equal?(pending) || @storage_fault || @handoff_in_progress
+          next unless pending_continuation_ok?
           @upload_index += 1
           note_sync_progress("upload:#{@upload_index}/#{parts}")
-          UI.start_timer(0.001, false) {
-            send_pending if @pending.equal?(pending) && !@sync_abort && !@document_paused && !@storage_fault
+          schedule_continuation(0.001) {
+            send_pending if @pending.equal?(pending) && pending_continuation_ok?
           }
         end
         return
       end
       note_sync_progress("upload:commit/#{parts}")
       request('/v1/scene/commit', { 'session_id' => @session, 'request_id' => @upload_id, 'parts' => parts }) do |data|
-        next if @sync_abort || @document_paused || !@pending.equal?(pending) || @storage_fault
-        next unless DocumentLifecycle.upload_continuation_allowed?(
-          @document_token, pending_token,
-          DocumentLifecycle.document_token(Sketchup.active_model),
-          user_cancel: false, document_pause: !!@document_paused, storage_fault: !!@storage_fault
-        )
+        next if @sync_abort || @document_paused || !@pending.equal?(pending) || @storage_fault || @handoff_in_progress
+        next unless pending_continuation_ok?
         # Keep connection semantics; do not clear storage_fault from commit alone.
         @core_connected = true
         @core_ready = !@storage_fault

@@ -2304,10 +2304,22 @@ class Engine:
 
     def undo(self, data):
         with self.lock:
-            self.check(data["session_id"])
             positions = data.get("positions")
             if not isinstance(positions, list) or not positions:
                 raise ValueError("Undo positions must be a non-empty list")
+            undo_id = data.get("undo_id")
+            # D5-R01: idempotent undo_id may finish durable flush even if prior
+            # undo checkpoint entered recovery_required (evidence already in memory).
+            idempotent_flush = (
+                isinstance(undo_id, str)
+                and bool(undo_id)
+                and undo_id in self.processed_undo_ids
+            )
+            if idempotent_flush:
+                if not self.binding or data["session_id"] != self.binding["session_id"]:
+                    raise Conflict("Minecraft binding changed; reconnect and synchronize selection")
+            else:
+                self.check(data["session_id"])
             epoch = data.get("epoch", self.revoke_epoch)
             if type(epoch) is not int:
                 raise ValueError("undo epoch must be an integer")
@@ -2321,7 +2333,6 @@ class Engine:
                 if dimension is not None and dimension != self.binding.get("dimension"):
                     raise Conflict("Undo dimension does not match binding")
             coords = {position(item) for item in positions}
-            undo_id = data.get("undo_id")
             fingerprint = self._undo_fingerprint(data, coords)
             if undo_id is not None:
                 if type(undo_id) is not str or not undo_id:
@@ -2332,7 +2343,19 @@ class Engine:
                         raise Conflict("Undo ID reused with different content")
                     self.last_mc_seen = self.clock()
                     # Prior apply may have updated memory but failed to flush; never ACK without durable state.
-                    self._durable_checkpoint(promote_bak=True)
+                    try:
+                        self._durable_checkpoint(promote_bak=True)
+                    except Exception as persist_error:
+                        self._enter_recovery_failure(
+                            f"Undo checkpoint failed on idempotent retry: {persist_error}"
+                        )
+                        raise Conflict(
+                            f"Core recovery failed; rebind and synchronize selection ({self.recovery_error})",
+                            code=RECOVERY_REQUIRED,
+                        ) from persist_error
+                    # Durable flush succeeded — clear undo-persist recovery gate.
+                    if self.recovery_error and "Undo checkpoint failed" in self.recovery_error:
+                        self.recovery_error = None
                     return self.status()
             # Intent (revoked tombstones) is epoch-gated. Physical deletes still
             # reconcile ownership so Core cannot stay "converged" while MC is air.
@@ -2348,8 +2371,10 @@ class Engine:
                     self.conflicts.pop(item, None)
                     self.blocked.discard(item)
             else:
+                # D5-R04: stale-epoch physical deletes clear ack for orphans
+                # (ack without desired) and for positions still desired.
                 for item in coords:
-                    if item in self.desired and item in self.acknowledged:
+                    if item in self.acknowledged:
                         self._ack_clear(item, floor=undo_floor)
                         self.conflicts.pop(item, None)
                         self.blocked.discard(item)
@@ -2361,7 +2386,17 @@ class Engine:
             self._prune_ack_seq_tombstones()
             self.last_mc_seen = self.clock()
             # Promote bak so primary loss cannot revive pre-undo desired/ack.
-            self._durable_checkpoint(promote_bak=True)
+            # D5-R01: checkpoint failure enters recovery-required (keep delete evidence).
+            try:
+                self._durable_checkpoint(promote_bak=True)
+            except Exception as persist_error:
+                self._enter_recovery_failure(
+                    f"Undo checkpoint failed after partial in-memory update: {persist_error}"
+                )
+                raise Conflict(
+                    f"Core recovery failed; rebind and synchronize selection ({self.recovery_error})",
+                    code=RECOVERY_REQUIRED,
+                ) from persist_error
             return self.status()
 
     def batch(self, session):

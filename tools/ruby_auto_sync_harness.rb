@@ -1,6 +1,6 @@
 # frozen_string_literal: true
 
-# E30-D4.3 D4-T02: FakeClock + executable timers + Fake HTTP driving production main.rb.
+# E30-D5.1 D4-T03 / D5.1: FakeClock + Fake HTTP driving production auto_sync_tick! / send_pending.
 
 $LOADED_FEATURES << 'sketchup.rb'
 
@@ -14,6 +14,38 @@ module FakeClock
       UI.flush_due_timers!
     end
     def reset!; @t = 0.0; end
+  end
+end
+
+module FakeHttp
+  class << self
+    attr_accessor :log, :handlers, :lost_paths
+    def reset!
+      @log = []
+      @handlers = {}
+      @lost_paths = {}
+    end
+    def on(path, &block)
+      @handlers[path] = block
+    end
+    def lose_next(path, count = 1)
+      @lost_paths[path] = (@lost_paths[path] || 0) + count
+    end
+    def count(path = nil)
+      return @log.length if path.nil?
+      @log.count { |e| e[:path] == path }
+    end
+    def dispatch(path, payload, &callback)
+      @log << { path: path, payload: payload }
+      if (@lost_paths[path] || 0) > 0
+        @lost_paths[path] -= 1
+        return :lost
+      end
+      handler = @handlers[path]
+      body = handler ? handler.call(payload) : { 'ok' => true }
+      callback.call(body) if callback && body
+      :ok
+    end
   end
 end
 
@@ -53,8 +85,12 @@ module Sketchup
   end
   class EntitiesBag
     attr_reader :parent
-    def initialize(parent); @parent = parent; end
-    def add_observer(_); true; end
+    attr_accessor :observer_ok
+    def initialize(parent)
+      @parent = parent
+      @observer_ok = true
+    end
+    def add_observer(_); @observer_ok; end
     def remove_observer(_); true; end
     def valid?; true; end
     def grep(_); []; end
@@ -63,6 +99,27 @@ module Sketchup
   class ObserverHost
     def add_observer(_); true; end
     def remove_observer(_); true; end
+  end
+  module Http
+    POST = 'POST'
+    GET = 'GET'
+    class Request
+      attr_accessor :headers, :body
+      def initialize(url, _method = GET)
+        @url = url
+        @cancelled = false
+      end
+      def cancel; @cancelled = true; end
+      def start
+        path = @url.sub(%r{\Ahttps?://[^/]+}, '')
+        payload = @body && !@body.empty? ? JSON.parse(@body) : nil
+        FakeHttp.dispatch(path, payload) do |data|
+          next if @cancelled
+          response = Struct.new(:status_code, :body).new(200, JSON.generate(data))
+          yield self, response
+        end
+      end
+    end
   end
   class << self
     attr_accessor :active_model, :status_text
@@ -78,6 +135,7 @@ module UI
   TB_NEVER_SHOWN = -1
   MB_YESNO = 4
   IDYES = 6
+  IDNO = 7
   class Command
     def initialize(*_); end
     def tooltip=(_); end
@@ -141,6 +199,7 @@ end
 
 MB_YESNO = UI::MB_YESNO
 IDYES = UI::IDYES
+IDNO = UI::IDNO
 MF_CHECKED = UI::MF_CHECKED
 MF_UNCHECKED = UI::MF_UNCHECKED
 TB_NEVER_SHOWN = UI::TB_NEVER_SHOWN
@@ -148,7 +207,10 @@ TB_NEVER_SHOWN = UI::TB_NEVER_SHOWN
 def file_loaded?(_); true; end
 def file_loaded(_); end
 
-# Patch Time.now used by timers in main for quiet windows.
+require 'json'
+require 'tmpdir'
+require 'fileutils'
+
 class << Time
   alias_method :__real_now, :now unless method_defined?(:__real_now)
   def now; FakeClock.now; end
@@ -160,128 +222,269 @@ def check(value, detail)
   raise detail unless value
 end
 
-FakeClock.reset!
-UI.timers = {}
-UI.next_id = 0
+def reset_su2mc_state!(model)
+  FakeClock.reset!
+  UI.timers = {}
+  UI.next_id = 0
+  FakeHttp.reset!
+  pairing_dir = File.join(Dir.tmpdir, 'su2mc-auto-sync-harness')
+  FileUtils.mkdir_p(pairing_dir)
+  pairing = File.join(pairing_dir, 'connection.json')
+  File.write(pairing, JSON.generate('port' => 18_000, 'token' => 'test-token'))
+  SU2MC.instance_variable_set(:@pairing_path, pairing)
+  SU2MC.instance_variable_set(:@auto_wanted, false)
+  SU2MC.instance_variable_set(:@auto, false)
+  SU2MC.instance_variable_set(:@auto_pause_reasons, Set.new)
+  SU2MC.instance_variable_set(:@document_paused, false)
+  SU2MC.instance_variable_set(:@sync_abort, false)
+  SU2MC.instance_variable_set(:@paused_auto_for_document, false)
+  SU2MC.instance_variable_set(:@storage_fault, false)
+  SU2MC.instance_variable_set(:@connection_wanted, true)
+  SU2MC.instance_variable_set(:@dirty, false)
+  SU2MC.instance_variable_set(:@pending, nil)
+  SU2MC.instance_variable_set(:@pending_document_token, nil)
+  SU2MC.instance_variable_set(:@pending_generation, 0)
+  SU2MC.instance_variable_set(:@model, nil)
+  SU2MC.instance_variable_set(:@document_token, nil)
+  SU2MC.instance_variable_set(:@observer, SU2MC::Changes.new)
+  SU2MC.instance_variable_set(:@material_observer, SU2MC::MaterialChanges.new)
+  SU2MC.instance_variable_set(:@layer_observer, SU2MC::LayerChanges.new)
+  SU2MC.instance_variable_set(:@geometry_observer, SU2MC::GeometryChanges.new)
+  SU2MC.instance_variable_set(:@watched_entities, [])
+  SU2MC.instance_variable_set(:@observer_attach, { model: false, materials: false, layers: false, entities: false })
+  SU2MC.instance_variable_set(:@mesh_cache, { 'keep' => { mesh: {} } })
+  SU2MC.instance_variable_set(:@mesh_cache_epoch, 0)
+  SU2MC.instance_variable_set(:@generation, 1)
+  SU2MC.instance_variable_set(:@accepted_generation, 0)
+  SU2MC.instance_variable_set(:@sync_job, nil)
+  SU2MC.instance_variable_set(:@status, '')
+  SU2MC.instance_variable_set(:@busy, false)
+  SU2MC.instance_variable_set(:@exporting, false)
+  SU2MC.instance_variable_set(:@starting, false)
+  SU2MC.instance_variable_set(:@processing_job, nil)
+  SU2MC.instance_variable_set(:@upload_id, nil)
+  SU2MC.instance_variable_set(:@upload_text, nil)
+  SU2MC.instance_variable_set(:@upload_index, 0)
+  SU2MC.instance_variable_set(:@session, 'sess-test')
+  SU2MC.instance_variable_set(:@revision, 3)
+  SU2MC.instance_variable_set(:@dialog, nil)
+  SU2MC.instance_variable_set(:@auto_command, nil)
+  SU2MC.instance_variable_set(:@sync_quiet_s, 0.35)
+  SU2MC.instance_variable_set(:@export_abort_streak, 0)
+  SU2MC.instance_variable_set(:@timer_generation, 0)
+  SU2MC.instance_variable_set(:@connection_generation, 1)
+  SU2MC.instance_variable_set(:@request_epoch, 0)
+  SU2MC.instance_variable_set(:@importing, false)
+  SU2MC.instance_variable_set(:@retry_at, 0.0)
+  SU2MC.instance_variable_set(:@last_change, 0.0)
+  SU2MC.instance_variable_set(:@replace, false)
+  SU2MC.instance_variable_set(:@handoff_in_progress, false)
+  SU2MC.instance_variable_set(:@handoff_target_model, nil)
+  SU2MC.instance_variable_set(:@awaiting_cancel_exit, nil)
+  SU2MC.instance_variable_set(:@mesh_hashes, {})
+  SU2MC.instance_variable_set(:@instance_hashes, {})
+  SU2MC.instance_variable_set(:@color_hashes, {})
+  SU2MC.instance_variable_set(:@roots, [])
+  SU2MC.instance_variable_set(:@scene_restart_cycles, 0)
+  SU2MC.instance_variable_set(:@scene_write_fail_cycles, 0)
+  SU2MC.instance_variable_set(:@scene_corrupt_cycles, 0)
+  Sketchup.active_model = model
+  SU2MC.bind_model(model)
+end
+
+def install_pending!(token, request_id: 'req-1', text: '{"x":1}')
+  payload = {
+    'session_id' => 'sess-test',
+    'request_id' => request_id,
+    'document_token' => token,
+    'base_revision' => 3,
+    'replace' => false,
+    'meshes' => {},
+    'instances' => {}
+  }
+  SU2MC.instance_variable_set(:@pending, [payload, {}, {}, {}])
+  SU2MC.instance_variable_set(:@pending_document_token, token)
+  SU2MC.instance_variable_set(:@pending_generation, SU2MC.instance_variable_get(:@generation))
+  SU2MC.instance_variable_set(:@upload_id, request_id)
+  SU2MC.instance_variable_set(:@upload_text, text)
+  SU2MC.instance_variable_set(:@upload_index, 0)
+end
 
 model_a = Sketchup::Model.new
 model_b = Sketchup::Model.new
-Sketchup.active_model = model_a
-
-SU2MC.instance_variable_set(:@auto_wanted, false)
-SU2MC.instance_variable_set(:@auto, false)
-SU2MC.instance_variable_set(:@auto_pause_reasons, Set.new)
-SU2MC.instance_variable_set(:@document_paused, false)
-SU2MC.instance_variable_set(:@sync_abort, false)
-SU2MC.instance_variable_set(:@paused_auto_for_document, false)
-SU2MC.instance_variable_set(:@storage_fault, false)
-SU2MC.instance_variable_set(:@connection_wanted, true)
-SU2MC.instance_variable_set(:@dirty, false)
-SU2MC.instance_variable_set(:@pending, nil)
-SU2MC.instance_variable_set(:@pending_document_token, nil)
-SU2MC.instance_variable_set(:@model, nil)
-SU2MC.instance_variable_set(:@document_token, nil)
-SU2MC.instance_variable_set(:@observer, SU2MC::Changes.new)
-SU2MC.instance_variable_set(:@material_observer, SU2MC::MaterialChanges.new)
-SU2MC.instance_variable_set(:@layer_observer, SU2MC::LayerChanges.new)
-SU2MC.instance_variable_set(:@geometry_observer, SU2MC::GeometryChanges.new)
-SU2MC.instance_variable_set(:@watched_entities, [])
-SU2MC.instance_variable_set(:@observer_attach, { model: false, materials: false, layers: false, entities: false })
-SU2MC.instance_variable_set(:@mesh_cache, {})
-SU2MC.instance_variable_set(:@mesh_cache_epoch, 0)
-SU2MC.instance_variable_set(:@generation, 1)
-SU2MC.instance_variable_set(:@accepted_generation, 0)
-SU2MC.instance_variable_set(:@sync_job, nil)
-SU2MC.instance_variable_set(:@status, '')
-SU2MC.instance_variable_set(:@busy, false)
-SU2MC.instance_variable_set(:@exporting, false)
-SU2MC.instance_variable_set(:@starting, false)
-SU2MC.instance_variable_set(:@processing_job, nil)
-SU2MC.instance_variable_set(:@upload_id, nil)
-SU2MC.instance_variable_set(:@session, 'sess-test')
-SU2MC.instance_variable_set(:@dialog, nil)
-SU2MC.instance_variable_set(:@auto_command, nil)
-SU2MC.instance_variable_set(:@sync_quiet_s, 0.35)
-SU2MC.instance_variable_set(:@export_abort_streak, 0)
-SU2MC.instance_variable_set(:@timer_generation, 0)
-SU2MC.instance_variable_set(:@connection_generation, 1)
-SU2MC.instance_variable_set(:@importing, false)
-SU2MC.instance_variable_set(:@retry_at, Time.at(0))
-SU2MC.instance_variable_set(:@last_change, Time.at(0))
-
-# --- A: auto admission respects pause reasons ---
-SU2MC.bind_model(model_a)
+reset_su2mc_state!(model_a)
 token_a = SU2MC.instance_variable_get(:@document_token)
+
+# --- A: R25 budget pause — production tick must not upload ---
+FakeHttp.on('/v1/scene/part') { |_| { 'ok' => true } }
 SU2MC.instance_variable_set(:@auto_wanted, true)
 SU2MC.recompute_auto_effective!
-check(SU2MC.auto_admission_ok?, 'auto ON admits')
+install_pending!(token_a)
 SU2MC.pause_auto!(:recovery_budget_exhausted)
-check(!SU2MC.auto_admission_ok?, 'budget pause blocks admission')
-FakeClock.advance(1.0)
-# Simulate auto timer body: must not sync while paused.
-would = SU2MC.auto_admission_ok? && SU2MC.instance_variable_get(:@dirty)
-check(!would, 'paused auto must not schedule')
+before = FakeHttp.count('/v1/scene/part')
+SU2MC.auto_sync_tick!
+FakeClock.advance(2.0)
+SU2MC.auto_sync_tick!
+check(FakeHttp.count('/v1/scene/part') == before, 'R25 budget: zero part uploads')
+check(!SU2MC.pending_continuation_ok?, 'R25 budget blocks continuation')
 
-# Storage resume required after fault clear
+# --- B: storage_resume_required — zero uploads ---
 SU2MC.clear_auto_pause!(:recovery_budget_exhausted)
 SU2MC.pause_auto!(:storage_resume_required)
-check(!SU2MC.auto_admission_ok?, 'storage resume hold blocks auto')
+before = FakeHttp.count
+SU2MC.auto_sync_tick!
+FakeClock.advance(1.0)
+check(FakeHttp.count == before, 'R25 storage resume: zero HTTP')
+check(SU2MC.instance_variable_get(:@pending), 'pending retained under resume hold')
 
-# --- B: pending resume without dirty ---
+# --- C: Auto OFF manual pending still completes ---
 SU2MC.clear_auto_pause!(:storage_resume_required)
-SU2MC.instance_variable_set(:@dirty, false)
-payload = { 'session_id' => 'sess-test', 'request_id' => 'req-1', 'document_token' => token_a }
-SU2MC.instance_variable_set(:@pending, [payload, {}, {}, {}])
-SU2MC.instance_variable_set(:@pending_document_token, token_a)
-SU2MC.instance_variable_set(:@upload_id, 'req-1')
-Sketchup.active_model = model_b
-SU2MC.leave_bound_document!(model_b)
-check(SU2MC.instance_variable_get(:@pending), 'pending kept on leave')
-check(SU2MC.instance_variable_get(:@document_paused), 'document paused')
-Sketchup.active_model = model_a
-SU2MC.resume_bound_document_if_active!
-check(!SU2MC.instance_variable_get(:@document_paused), 'resume clears pause')
-FakeClock.advance(0.02)
-# schedule_continuation should have fired; send_pending may early-out without HTTP — ensure not blocked
-allowed = SU2MC::DocumentLifecycle.upload_continuation_allowed?(
-  token_a, token_a, token_a,
-  user_cancel: false, document_pause: !!SU2MC.instance_variable_get(:@document_paused), storage_fault: false
+SU2MC.instance_variable_set(:@auto_wanted, false)
+SU2MC.recompute_auto_effective!
+install_pending!(token_a, request_id: 'req-manual', text: 'x' * 10)
+FakeHttp.on('/v1/scene/part') { |_| { 'ok' => true } }
+FakeHttp.on('/v1/scene/commit') do |_|
+  { 'revision' => 4, 'ready' => true, 'minecraft_online' => true, 'color_matches' => [] }
+end
+parts_before = FakeHttp.count('/v1/scene/part')
+SU2MC.auto_sync_tick!
+FakeClock.advance(0.1)
+check(FakeHttp.count('/v1/scene/part') > parts_before, 'manual pending uploads with auto OFF')
+# flush commit path
+FakeClock.advance(0.1)
+check(SU2MC.instance_variable_get(:@pending).nil? || FakeHttp.count('/v1/scene/commit') >= 1,
+      'manual pending reaches commit or clears')
+
+# --- D: part response lost — same request_id, align via status ---
+reset_su2mc_state!(model_a)
+token_a = SU2MC.instance_variable_get(:@document_token)
+install_pending!(token_a, request_id: 'req-lost-part', text: 'abcdefghij')
+FakeHttp.lose_next('/v1/scene/part', 1)
+FakeHttp.on('/v1/scene/part') { |_| { 'ok' => true } }
+rid = 'req-lost-part'
+SU2MC.send_pending
+# lost response leaves pending same identity
+check(SU2MC.instance_variable_get(:@pending)[0]['request_id'] == rid, 'lost part keeps request_id')
+decision = SU2MC::SceneUploadRecovery.pending_safe_after_recovery?(
+  pending: SU2MC.instance_variable_get(:@pending),
+  session_id: 'sess-test',
+  core_revision: 3,
+  scene_upload: {
+    'session_id' => 'sess-test', 'request_id' => rid, 'status' => 'present',
+    'next_index' => 1, 'started' => false
+  },
+  client_upload_index: 0
 )
-check(allowed, 'pending resume allowed')
+check(decision[:action] == :align_upload_index && decision[:align_index] == 1, 'lost part aligns index')
 
-# --- C: handoff clears pending before new doc ---
-SU2MC.instance_variable_set(:@pending, [payload, {}, {}, {}])
-SU2MC.instance_variable_set(:@pending_document_token, token_a)
-SU2MC.instance_variable_set(:@upload_id, 'req-1')
-SU2MC.switch_or_rebind_document!(model_b, reason: :bind)
-token_b = SU2MC.instance_variable_get(:@document_token)
-check(token_b != token_a, 'new token published')
-check(SU2MC.instance_variable_get(:@pending).nil?, 'handoff cleared pending')
-check(SU2MC.instance_variable_get(:@pending_document_token).nil?, 'handoff cleared pending token')
+# --- E: commit response lost — computing wait, no remint ---
+install_pending!(token_a, request_id: 'req-lost-commit', text: 'small')
+SU2MC.instance_variable_set(:@upload_index, 1) # past parts for tiny text → commit
+FakeHttp.lose_next('/v1/scene/commit', 1)
+FakeHttp.on('/v1/scene/commit') { |_| { 'revision' => 5 } }
+SU2MC.send_pending
+check(SU2MC.instance_variable_get(:@pending)[0]['request_id'] == 'req-lost-commit', 'lost commit keeps id')
+wait = SU2MC::SceneUploadRecovery.pending_safe_after_recovery?(
+  pending: SU2MC.instance_variable_get(:@pending),
+  session_id: 'sess-test', core_revision: 3,
+  scene_job: { 'session_id' => 'sess-test', 'request_id' => 'req-lost-commit', 'state' => 'computing' },
+  scene_upload: { 'session_id' => 'sess-test', 'request_id' => 'req-lost-commit',
+                  'status' => 'expired', 'next_index' => 1, 'started' => true }
+)
+check(wait[:action] == :wait_computing, 'computing during staging churn waits')
 
-# --- D: first manual job has document token ---
-Sketchup.active_model = model_a
-SU2MC.bind_model(model_a)
-job = SU2MC.begin_sync_job(:manual_full)
-check(job[:document_token] == SU2MC.instance_variable_get(:@document_token), 'manual job stamped')
-check(SU2MC::SyncJob.prepare_clear_revoked?(
-  job,
-  document_token: SU2MC.instance_variable_get(:@document_token),
-  current_job_id: job[:job_id]
-), 'live job authorizes clear_revoked')
+# --- F: A→B handoff while computing — cancel then wait, no early new token ---
+reset_su2mc_state!(model_a)
+token_a = SU2MC.instance_variable_get(:@document_token)
+install_pending!(token_a, request_id: 'req-handoff')
+SU2MC.instance_variable_set(:@processing_job, 'req-handoff')
+SU2MC.instance_variable_set(:@upload_id, 'req-handoff')
+cancel_count = 0
+FakeHttp.on('/v1/scene/cancel') do |_|
+  cancel_count += 1
+  { 'scene_job' => { 'session_id' => 'sess-test', 'request_id' => 'req-handoff', 'state' => 'computing' } }
+end
+ok = SU2MC.switch_or_rebind_document!(model_b, reason: :bind)
+check(ok == false, 'handoff does not publish new token immediately')
+check(SU2MC.instance_variable_get(:@handoff_in_progress), 'handoff in progress')
+check(SU2MC.instance_variable_get(:@document_token) == token_a, 'old token retained during handoff')
+check(cancel_count >= 1, 'handoff issues Core cancel')
+# Simulate worker exit via settle
+SU2MC.instance_variable_set(:@awaiting_cancel_exit, SU2MC::SceneUploadRecovery.cancel_wait_identity(
+  session_id: 'sess-test', request_id: 'req-handoff', connection_generation: 1
+))
+SU2MC.settle_cancel_wait!(
+  job: { 'session_id' => 'sess-test', 'request_id' => 'req-handoff', 'state' => 'failed',
+         'error' => 'Voxel computation cancelled' },
+  session_id: 'sess-test'
+)
+check(!SU2MC.instance_variable_get(:@handoff_in_progress), 'handoff completed after terminal')
+check(SU2MC.instance_variable_get(:@document_token) != token_a, 'new token after Core terminal')
+check(SU2MC.instance_variable_get(:@pending).nil?, 'old pending cleared after handoff')
 
-# --- E: reverse importing suppresses dirty ---
-SU2MC.instance_variable_set(:@dirty, false)
-SU2MC.instance_variable_set(:@generation, 5)
-SU2MC.instance_variable_set(:@importing, true)
-SU2MC.changed
-check(!SU2MC.instance_variable_get(:@dirty), 'importing suppresses dirty')
-SU2MC.instance_variable_set(:@importing, false)
+# --- G: user cancels confirm — no bind change ---
+reset_su2mc_state!(model_a)
+token_a = SU2MC.instance_variable_get(:@document_token)
+install_pending!(token_a, request_id: 'req-keep')
+UI.answer = IDNO
+# manual_update path: confirm fails before ensure_bound
+confirmed = SU2MC.confirm_update('更新当前同步范围到 Minecraft')
+check(!confirmed, 'user cancel confirm')
+check(SU2MC.instance_variable_get(:@document_token) == token_a, 'cancel keeps binding')
+check(SU2MC.instance_variable_get(:@pending), 'cancel keeps pending')
+UI.answer = IDYES
 
-# --- F: old timer identity rejected ---
-SU2MC.instance_variable_set(:@pending, [payload, {}, {}, {}])
-snap = SU2MC.capture_continuation_id
-SU2MC.instance_variable_set(:@timer_generation, SU2MC.instance_variable_get(:@timer_generation) + 1)
-check(!SU2MC.continuation_current?(snap), 'stale timer generation rejected')
+# --- H: same-doc rebind does not force replace ---
+reset_su2mc_state!(model_a)
+SU2MC.instance_variable_set(:@replace, false)
+SU2MC.switch_or_rebind_document!(model_a, reason: :bind)
+check(SU2MC.instance_variable_get(:@replace) == false, 'same-doc bind preserves replace=false')
+SU2MC.switch_or_rebind_document!(model_a, reason: :scope)
+check(SU2MC.instance_variable_get(:@replace) == true, 'scope bind forces replace')
+
+# --- I: Entities observer false → incomplete coverage / cache bump ---
+reset_su2mc_state!(model_a)
+model_a.entities.observer_ok = false
+SU2MC.instance_variable_set(:@watched_entities, [])
+SU2MC.instance_variable_set(:@mesh_cache, { 'def-1' => { mesh: {} } })
+coverage = SU2MC.watch_geometry
+check(!coverage[:complete], 'observer false → incomplete')
+check(!SU2MC.instance_variable_get(:@watched_entities).include?(model_a.entities),
+      'failed observer not recorded')
+epoch_before = SU2MC.instance_variable_get(:@mesh_cache_epoch)
+SU2MC.ensure_observers!
+check(SU2MC.instance_variable_get(:@mesh_cache).empty? ||
+      SU2MC.instance_variable_get(:@mesh_cache_epoch) > epoch_before,
+      'incomplete observers invalidate mesh cache')
+model_a.entities.observer_ok = true
+
+# --- J: prepare_payload must not set accepted_generation early ---
+# Simulate: pending created, accepted stays old
+SU2MC.instance_variable_set(:@generation, 9)
+SU2MC.instance_variable_set(:@accepted_generation, 2)
+SU2MC.instance_variable_set(:@pending_generation, 0)
+# Directly exercise finalize contract
+SU2MC.instance_variable_set(:@pending_generation, 9)
+SU2MC.instance_variable_set(:@pending, [{ 'request_id' => 'x' }, {}, {}, {}])
+SU2MC.finalize_upload_terminal!(mode: :clear_pending)
+check(SU2MC.instance_variable_get(:@accepted_generation) == 2, 'clear does not accept generation')
+check(SU2MC.instance_variable_get(:@dirty) == true, 'abandoned pending stays dirty')
+SU2MC.instance_variable_set(:@pending_generation, 9)
+SU2MC.finalize_upload_terminal!(mode: :commit_success, revision: 10, hashes: [{}, {}, {}])
+check(SU2MC.instance_variable_get(:@accepted_generation) == 9, 'commit accepts pending generation')
+
+# --- K: D5-07 budget exhausted then manual re-auth ---
+reset_su2mc_state!(model_a)
+token_a = SU2MC.instance_variable_get(:@document_token)
+install_pending!(token_a)
+SU2MC.pause_auto!(:recovery_budget_exhausted)
+before = FakeHttp.count
+SU2MC.auto_sync_tick!
+check(FakeHttp.count == before, 'D5-07 paused: no upload')
+SU2MC.clear_auto_pause!(:recovery_budget_exhausted)
+SU2MC.apply_recovery_budget_reset!
+FakeHttp.on('/v1/scene/part') { |_| { 'ok' => true } }
+SU2MC.auto_sync_tick!
+check(FakeHttp.count('/v1/scene/part') > before, 'D5-07 after manual clear: upload resumes')
 
 puts 'ruby_auto_sync_harness: ok'

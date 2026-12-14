@@ -44,9 +44,28 @@ returned_on = D.on_return_bound_document(left_on, connection_wanted: true)
 check(returned_on[:auto] == false, 'return must not clear recovery pause')
 check(returned_on[:auto_wanted] == true, 'wanted preserved')
 
-# Handoff cancels uploading
-check(D.pending_action_on_document_switch(:uploading, handoff: true) == :cancel_local, 'handoff cancel upload')
+# Handoff uses Core cancel+wait for in-flight upload/compute
+check(D.pending_action_on_document_switch(:uploading, handoff: true) == :core_cancel_then_wait, 'handoff core cancel upload')
+check(D.pending_action_on_document_switch(:computing, handoff: true) == :core_cancel_then_wait, 'handoff core cancel compute')
+check(D.pending_action_on_document_switch(:building_pending, handoff: true) == :cancel_local, 'handoff local pre-upload')
 check(D.pending_action_on_document_switch(:uploading, handoff: false) == :stop_segments_keep_identity, 'same-doc keep')
+
+# Pending continuation ignores auto_wanted but honors manual resume gates
+check(D.pending_continuation_ok?(
+  bound_token: token_a, pending_token: token_a, active_token: token_a,
+  user_cancel: false, document_pause: false, storage_fault: false,
+  pause_reasons: Set.new
+), 'pending ok without auto')
+check(!D.pending_continuation_ok?(
+  bound_token: token_a, pending_token: token_a, active_token: token_a,
+  user_cancel: false, document_pause: false, storage_fault: false,
+  pause_reasons: Set[:storage_resume_required]
+), 'storage resume blocks pending')
+check(!D.pending_continuation_ok?(
+  bound_token: token_a, pending_token: token_a, active_token: token_a,
+  user_cancel: false, document_pause: false, storage_fault: false,
+  pause_reasons: Set[:recovery_budget_exhausted]
+), 'budget blocks pending')
 
 # Quiet window grows with abort streak
 q0 = D.sync_quiet_seconds(abort_streak: 0)

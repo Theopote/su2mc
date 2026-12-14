@@ -955,6 +955,7 @@ class EngineTests(unittest.TestCase):
             self.engine.undo({"session_id": "session", "positions": [[0, 80, -1]], "epoch": 9, "undo_id": "future"})
 
     def test_undo_duplicate_retries_persist_after_flush_failure(self):
+        from su2mc_core.engine import RECOVERY_REQUIRED
         self.initial()
         self.drain()
         failures = {"n": 0}
@@ -967,14 +968,16 @@ class EngineTests(unittest.TestCase):
             return real_checkpoint(**kwargs)
 
         with patch.object(self.engine, "_durable_checkpoint", side_effect=flaky_checkpoint):
-            with self.assertRaises(OSError):
+            with self.assertRaises(Conflict) as raised:
                 self.engine.undo({
                     "session_id": "session",
                     "positions": [[0, 80, -1]],
                     "epoch": 0,
                     "undo_id": "persist-retry",
                 })
+            self.assertEqual(raised.exception.code, RECOVERY_REQUIRED)
         self.assertIn("persist-retry", self.engine.processed_undo_ids)
+        self.assertIsNotNone(self.engine.recovery_error)
         # Duplicate must durable-checkpoint again before returning success.
         persisted = {"n": 0}
         real2 = self.engine._durable_checkpoint
@@ -991,6 +994,7 @@ class EngineTests(unittest.TestCase):
                 "undo_id": "persist-retry",
             })
         self.assertEqual(persisted["n"], 1)
+        self.assertIsNone(self.engine.recovery_error)
         self.assertIn("pending", status)
 
     def test_incremental_matches_fresh_for_rotation_scaling_and_delete(self):

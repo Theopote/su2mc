@@ -632,6 +632,38 @@ public final class SyncBridge {
     public boolean allowsPersistenceDrain() {
         return worldLoaded && level != null && server != null && !archiveWriteBlocked;
     }
+
+    /**
+     * D5-R02: formal Core bind admission — ArchiveDiskGate idle is not enough.
+     * Gate early-return from {@link #prepareWorld} must re-run init before bind.
+     * WAL / owned-checkpoint structural blocks stay on existing persistence paths
+     * (do not permanently stall connect WAIT here).
+     */
+    boolean bindAdmissionOk(MinecraftServer target, UUID playerId) {
+        if (target == null || playerId == null) return false;
+        if (!worldLoaded || level == null || server == null) return false;
+        if (server != target) return false;
+        if (stateFile == null) return false;
+        Path expected = target.getSavePath(WorldSavePath.ROOT).resolve("su2mc-state.json");
+        if (!Objects.equals(stateFile, expected)) return false;
+        if (archiveWriteBlocked || !tryRefreshArchiveGate()) return false;
+        if (ownedCheckpoint == null || persistenceWorker == null || persistenceWorker.isShutdown()) return false;
+        if (activePersistence != null) return false;
+        if (hasPendingPersistenceHopsForServer(target)) return false;
+        if (commitWalPhase == BatchEngine.CommitWalPhase.APPENDED) return false;
+        if (batchPersistPhase == BatchEngine.BatchPersistPhase.BEGIN_PENDING
+                || batchPersistPhase == BatchEngine.BatchPersistPhase.RESULT_PENDING
+                || batchPersistPhase == BatchEngine.BatchPersistPhase.COMMIT_PENDING
+                || batchPersistPhase == BatchEngine.BatchPersistPhase.METADATA_PENDING
+                || batchPersistPhase == BatchEngine.BatchPersistPhase.FORCE_RETRY_PENDING)
+            return false;
+        if (!pendingResultWal.isEmpty()) return false;
+        if (undo != null && undo.undoDiskBusy()) return false;
+        ServerPlayerEntity player = target.getPlayerManager().getPlayer(playerId);
+        if (player == null || player.isSpectator() || !player.isInCreativeMode()) return false;
+        if (player.getEntityWorld() != level) return false;
+        return true;
+    }
     /** Production mutation gate for new SET batches — includes player/dimension/creative soft holds. */
     public boolean canGenerate() { return allowsWorldMutation(); }
     public PersistenceBlockReason persistenceBlockReason() { return persistenceBlockReason; }
@@ -700,10 +732,16 @@ public final class SyncBridge {
             reconnectPlayerId = playerId;
             prepareWorld(target, playerId);
             referencePlayer=playerId;
-            // F03: warm prepareWorld may skip await — never bind until prior disk work is idle.
+            // F03: never bind until prior disk work is idle.
             if (!diskIdleForReconnect()) {
                 reconnectPhase = ReconnectPhase.WAIT_OLD_DISK_TASK;
                 status = "等待上一存档磁盘任务结束后再连接…";
+                return;
+            }
+            // D5-R02: prepareWorld may return early while gate is held — world not initialized.
+            if (!worldLoaded || archiveWriteBlocked) {
+                reconnectPhase = ReconnectPhase.WAIT_OLD_DISK_TASK;
+                status = "存档尚未完成初始化，等待磁盘门后重试…";
                 return;
             }
             continueConnectAfterDiskIdle(target, playerId);
@@ -1418,10 +1456,10 @@ public final class SyncBridge {
     }
 
     /**
-     * D3-R12: publish confirmed pairing at the safe boundary.
-     * {@link #continueConnectAfterDiskIdle} still bumps generation and invalidates.
+     * D3-R12 / D5-R03: publish confirmed pairing at the safe boundary.
+     * {@link #continueConnectAfterDiskIdle} must consume this snapshot — not re-read a newer file.
      */
-    private void applyConfirmedPairingSwitch() {
+    void applyConfirmedPairingSwitch() {
         if (!pairingSwitchPending) return;
         if (confirmedPairingPort > 0 && confirmedPairingToken != null) {
             port = confirmedPairingPort;
@@ -1431,6 +1469,11 @@ public final class SyncBridge {
         confirmedPairingPort = 0;
         confirmedPairingToken = null;
     }
+
+    /** D5-R03: confirmed pairing identity for bind (0/null if none). */
+    int confirmedPairingPort() { return confirmedPairingPort; }
+    String confirmedPairingToken() { return confirmedPairingToken; }
+    boolean pairingSwitchPending() { return pairingSwitchPending; }
 
     /**
      * K04/L26: GameTest wait-tick stamp for chunk-wait accounting.
@@ -1559,7 +1602,7 @@ public final class SyncBridge {
             }
             if (diskIdleForReconnect()) {
                 try {
-                    // H01: archive may have been skipped while the old Worker held the disk gate.
+                    // H01 / D5-R02: archive may have been skipped while the old Worker held the disk gate.
                     if (!worldLoaded || archiveWriteBlocked) {
                         prepareWorld(server, reconnectPlayerId);
                         if (!worldLoaded || archiveWriteBlocked) {
@@ -1567,9 +1610,7 @@ public final class SyncBridge {
                             return;
                         }
                     }
-                    // D3-R12: publish confirmed pairing only at the persistence safe boundary.
-                    if (pairingSwitchPending)
-                        applyConfirmedPairingSwitch();
+                    // D5-R03: continueConnect consumes confirmed pairing snapshot (do not clear here).
                     continueConnectAfterDiskIdle(server, reconnectPlayerId);
                 } catch (Exception e) {
                     reconnectPhase = ReconnectPhase.IDLE;
