@@ -349,9 +349,7 @@ final class E30D3LifecycleChecks {
     }
 
     private static Object field(SyncBridge bridge, String name) throws Exception {
-        Field f = SyncBridge.class.getDeclaredField(name);
-        f.setAccessible(true);
-        return f.get(bridge);
+        return SmokeReflect.getField(bridge, name);
     }
 
     private static void deleteDir(Path dir) {

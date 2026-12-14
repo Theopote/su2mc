@@ -91,9 +91,9 @@ final class Phase23eEaChecks {
             SyncBridge bridge, MinecraftServer server, UUID playerId, BlockPos anchor)
             throws Exception {
         // Clear undo gates that would block reference moves.
-        Field notice = SyncBridge.class.getDeclaredField("undoNotice");
+        Field notice = SmokeReflect.undoField("undoNotice");
         notice.setAccessible(true);
-        notice.set(bridge, null);
+        notice.set(SmokeReflect.undo(bridge), null);
         Field busy = SyncBridge.class.getDeclaredField("busy");
         busy.setAccessible(true);
         busy.set(bridge, false);
@@ -408,9 +408,7 @@ final class Phase23eEaChecks {
     }
 
     private static Object field(SyncBridge bridge, String name) throws Exception {
-        Field f = SyncBridge.class.getDeclaredField(name);
-        f.setAccessible(true);
-        return f.get(bridge);
+        return SmokeReflect.getField(bridge, name);
     }
 
     private static void check(boolean ok, String detail) {

@@ -190,23 +190,22 @@ final class Phase23eEbChecks {
         Object noticeObj = field(bridge, "undoNotice");
         if (noticeObj == null) {
             // Already idle / ACKED — ensure phase allows next undo.
-            Field execPhase = SyncBridge.class.getDeclaredField("undoExecPhase");
+            Field execPhase = SmokeReflect.undoField("undoExecPhase");
             execPhase.setAccessible(true);
-            String phase = String.valueOf(execPhase.get(bridge));
+            String phase = String.valueOf(execPhase.get(SmokeReflect.undo(bridge)));
             if ("READY_TO_SEND".equals(phase))
                 throw new AssertionError(label + " READY_TO_SEND but notice null");
             return;
         }
         JsonObject notice = (JsonObject) noticeObj;
-        Method confirm = SyncBridge.class.getDeclaredMethod(
-                "confirmUndoFromCore", JsonObject.class, JsonObject.class);
+        Method confirm = SmokeReflect.undoMethod("confirmUndoFromCore", JsonObject.class, JsonObject.class);
         confirm.setAccessible(true);
         JsonObject reply = new JsonObject();
         reply.addProperty("pending", 0);
         reply.addProperty("conflicts", 0);
         reply.addProperty("skipped", 0);
         reply.addProperty("revoke_epoch", 0);
-        confirm.invoke(bridge, reply, notice);
+        confirm.invoke(SmokeReflect.undo(bridge), reply, notice);
         check(field(bridge, "undoNotice") == null, label + " EB-R01: notice remained after confirm");
         check("ACKED".equals(String.valueOf(field(bridge, "undoExecPhase"))),
                 label + " EB-R01: expected ACKED got=" + field(bridge, "undoExecPhase"));
@@ -294,18 +293,18 @@ final class Phase23eEbChecks {
                     + " undoStatus=" + bridge.undoStatus()
                     + " phase=" + field(bridge, "undoExecPhase"));
         bridge.undoImport(server, playerId);
-        Method undoTick = SyncBridge.class.getDeclaredMethod("undoTick");
+        Method undoTick = SmokeReflect.undoMethod("undoTick");
         undoTick.setAccessible(true);
-        Field undoRunning = SyncBridge.class.getDeclaredField("undoRunning");
+        Field undoRunning = SmokeReflect.undoField("undoRunning");
         undoRunning.setAccessible(true);
-        Field undoRequested = SyncBridge.class.getDeclaredField("undoRequested");
+        Field undoRequested = SmokeReflect.undoField("undoRequested");
         undoRequested.setAccessible(true);
-        Field execPhase = SyncBridge.class.getDeclaredField("undoExecPhase");
+        Field execPhase = SmokeReflect.undoField("undoExecPhase");
         execPhase.setAccessible(true);
         ServerWorld level = server.getOverworld();
         for (int i = 0; i < 80_000; i++) {
             busy.set(bridge, false);
-            undoTick.invoke(bridge);
+            undoTick.invoke(SmokeReflect.undo(bridge));
             bridge.drainPersistenceForTest(server);
             Object ticket = field(bridge, "importChunk");
             if (ticket instanceof net.minecraft.util.math.ChunkPos chunk)
@@ -317,23 +316,23 @@ final class Phase23eEbChecks {
                 for (Map.Entry<BlockPos, String> e : active)
                     level.getChunk(e.getKey());
             }
-            boolean running = (boolean) undoRunning.get(bridge) || (boolean) undoRequested.get(bridge);
-            String phase = String.valueOf(execPhase.get(bridge));
+            boolean running = (boolean) undoRunning.get(SmokeReflect.undo(bridge)) || (boolean) undoRequested.get(SmokeReflect.undo(bridge));
+            String phase = String.valueOf(execPhase.get(SmokeReflect.undo(bridge)));
             if (!running && !"PREPARE_PENDING".equals(phase) && !"WORLD_REMOVE_READY".equals(phase)
                     && !"RESULT_PENDING".equals(phase) && !"BEGIN_PENDING".equals(phase)
                     && !"COMMIT_PENDING".equals(phase))
                 break;
             level.getChunkManager().tick(() -> true, true);
         }
-        if ((boolean) undoRunning.get(bridge) || (boolean) undoRequested.get(bridge))
+        if ((boolean) undoRunning.get(SmokeReflect.undo(bridge)) || (boolean) undoRequested.get(SmokeReflect.undo(bridge)))
             throw new AssertionError(label + " undo timed out; status=" + bridge.status()
                     + " undoStatus=" + bridge.undoStatus()
-                    + " phase=" + execPhase.get(bridge)
+                    + " phase=" + execPhase.get(SmokeReflect.undo(bridge))
                     + " force=" + forceInFlight.invoke(bridge)
                     + " busy=" + busy.get(bridge));
 
         // EB-R02 pre-ACK node
-        String phase = String.valueOf(execPhase.get(bridge));
+        String phase = String.valueOf(execPhase.get(SmokeReflect.undo(bridge)));
         String commit = String.valueOf(field(bridge, "undoCommitPhase"));
         check("READY_TO_SEND".equals(phase),
                 label + " EB-R02 pre-ACK expected READY_TO_SEND got=" + phase);
@@ -467,9 +466,7 @@ final class Phase23eEbChecks {
     }
 
     private static Object field(SyncBridge bridge, String name) throws Exception {
-        Field f = SyncBridge.class.getDeclaredField(name);
-        f.setAccessible(true);
-        return f.get(bridge);
+        return SmokeReflect.getField(bridge, name);
     }
 
     private static void check(boolean ok, String detail) {

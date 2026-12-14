@@ -451,15 +451,15 @@ final class McPerfBaseline {
         SyncBridge bridge = bridgeHolder[0];
         SyncBridge.setPerfProbe(bridge);
         try {
-        Method undoTick = SyncBridge.class.getDeclaredMethod("undoTick");
+        Method undoTick = SmokeReflect.undoMethod("undoTick");
         undoTick.setAccessible(true);
-        Field undoRunning = SyncBridge.class.getDeclaredField("undoRunning");
+        Field undoRunning = SmokeReflect.undoField("undoRunning");
         undoRunning.setAccessible(true);
-        Field undoRequested = SyncBridge.class.getDeclaredField("undoRequested");
+        Field undoRequested = SmokeReflect.undoField("undoRequested");
         undoRequested.setAccessible(true);
-        Field execPhase = SyncBridge.class.getDeclaredField("undoExecPhase");
+        Field execPhase = SmokeReflect.undoField("undoExecPhase");
         execPhase.setAccessible(true);
-        Field commitPhase = SyncBridge.class.getDeclaredField("undoCommitPhase");
+        Field commitPhase = SmokeReflect.undoField("undoCommitPhase");
         commitPhase.setAccessible(true);
         world.getServer().runOnServer(server -> bridge.undoImport(server, playerHolder[0]));
         int[] ticks = {0};
@@ -469,10 +469,10 @@ final class McPerfBaseline {
             world.getServer().runOnServer(server -> {
                 try {
                     bridge.notePerfTick();
-                    undoTick.invoke(bridge);
+                    undoTick.invoke(SmokeReflect.undo(bridge));
                     bridge.perfStats().noteRealTickSample();
                     // L32: COMMIT is reset to NOT_WRITTEN after ACK — observe DURABLE while in flight.
-                    if ("DURABLE".equals(String.valueOf(commitPhase.get(bridge))))
+                    if ("DURABLE".equals(String.valueOf(commitPhase.get(SmokeReflect.undo(bridge)))))
                         sawCommitDurable[0] = true;
                 } catch (Exception e) { throw new RuntimeException(e); }
             });
@@ -481,8 +481,8 @@ final class McPerfBaseline {
             boolean[] done = {false};
             world.getServer().runOnServer(server -> {
                 try {
-                    boolean running = (boolean) undoRunning.get(bridge) || (boolean) undoRequested.get(bridge);
-                    String phase = String.valueOf(execPhase.get(bridge));
+                    boolean running = (boolean) undoRunning.get(SmokeReflect.undo(bridge)) || (boolean) undoRequested.get(SmokeReflect.undo(bridge));
+                    String phase = String.valueOf(execPhase.get(SmokeReflect.undo(bridge)));
                     done[0] = !running && !"PREPARE_PENDING".equals(phase) && !"WORLD_REMOVE_READY".equals(phase)
                             && !"RESULT_PENDING".equals(phase) && !"BEGIN_PENDING".equals(phase)
                             && !"COMMIT_PENDING".equals(phase);
@@ -495,16 +495,16 @@ final class McPerfBaseline {
             try {
                 // Optional end-of-run drain so a late Worker callback can finish before assert.
                 bridge.drainPersistenceForTest(server);
-                if ((boolean) undoRunning.get(bridge) || (boolean) undoRequested.get(bridge))
+                if ((boolean) undoRunning.get(SmokeReflect.undo(bridge)) || (boolean) undoRequested.get(SmokeReflect.undo(bridge)))
                     throw new AssertionError(scenarioId + " real-tick undo timed out; status=" + bridge.status());
                 // L32: stronger completion — phase past world work, tickets cleared, targets drained.
-                String phase = String.valueOf(execPhase.get(bridge));
+                String phase = String.valueOf(execPhase.get(SmokeReflect.undo(bridge)));
                 if ("PREPARE_PENDING".equals(phase) || "WORLD_REMOVE_READY".equals(phase)
                         || "RESULT_PENDING".equals(phase) || "BEGIN_PENDING".equals(phase)
                         || "COMMIT_PENDING".equals(phase))
                     throw new AssertionError(scenarioId + " undo left mid-phase=" + phase
                             + " status=" + bridge.status());
-                String commit = String.valueOf(commitPhase.get(bridge));
+                String commit = String.valueOf(commitPhase.get(SmokeReflect.undo(bridge)));
                 if ("READY_TO_SEND".equals(phase) && !"DURABLE".equals(commit))
                     throw new AssertionError(scenarioId + " READY_TO_SEND without DURABLE commit=" + commit);
                 if (("ACKED".equals(phase) || "IDLE".equals(phase)) && !sawCommitDurable[0] && count > 0)
@@ -899,20 +899,20 @@ final class McPerfBaseline {
         if (slowDisk) com.su2mc.persistence.PersistenceIoFault.delayNextForces(1, 40L);
         try {
             bridge.undoImport(server, playerId);
-            Method undoTick = SyncBridge.class.getDeclaredMethod("undoTick");
+            Method undoTick = SmokeReflect.undoMethod("undoTick");
             undoTick.setAccessible(true);
-            Field undoRunning = SyncBridge.class.getDeclaredField("undoRunning");
+            Field undoRunning = SmokeReflect.undoField("undoRunning");
             undoRunning.setAccessible(true);
-            Field undoRequested = SyncBridge.class.getDeclaredField("undoRequested");
+            Field undoRequested = SmokeReflect.undoField("undoRequested");
             undoRequested.setAccessible(true);
-            Field execPhase = SyncBridge.class.getDeclaredField("undoExecPhase");
+            Field execPhase = SmokeReflect.undoField("undoExecPhase");
             execPhase.setAccessible(true);
             for (int i = 0; i < 80_000; i++) {
                 bridge.noteSimPerfTick();
-                undoTick.invoke(bridge);
+                undoTick.invoke(SmokeReflect.undo(bridge));
                 bridge.drainPersistenceForTest(server);
-                boolean running = (boolean) undoRunning.get(bridge) || (boolean) undoRequested.get(bridge);
-                String phase = String.valueOf(execPhase.get(bridge));
+                boolean running = (boolean) undoRunning.get(SmokeReflect.undo(bridge)) || (boolean) undoRequested.get(SmokeReflect.undo(bridge));
+                String phase = String.valueOf(execPhase.get(SmokeReflect.undo(bridge)));
                 if (!running && !"PREPARE_PENDING".equals(phase) && !"WORLD_REMOVE_READY".equals(phase)
                         && !"RESULT_PENDING".equals(phase) && !"BEGIN_PENDING".equals(phase)
                         && !"COMMIT_PENDING".equals(phase))
@@ -927,7 +927,7 @@ final class McPerfBaseline {
                     level.getChunkManager().tick(() -> true, true);
                 }
             }
-            if ((boolean) undoRunning.get(bridge) || (boolean) undoRequested.get(bridge))
+            if ((boolean) undoRunning.get(SmokeReflect.undo(bridge)) || (boolean) undoRequested.get(SmokeReflect.undo(bridge)))
                 throw new AssertionError(label + " undo timed out; status=" + bridge.status());
         } finally {
             if (slowDisk) com.su2mc.persistence.PersistenceIoFault.clear();
@@ -1077,9 +1077,7 @@ final class McPerfBaseline {
     }
 
     private static Object field(SyncBridge bridge, String name) throws Exception {
-        Field f = SyncBridge.class.getDeclaredField(name);
-        f.setAccessible(true);
-        return f.get(bridge);
+        return SmokeReflect.getField(bridge, name);
     }
 
     /**

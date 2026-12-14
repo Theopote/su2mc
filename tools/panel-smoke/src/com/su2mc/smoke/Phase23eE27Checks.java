@@ -347,11 +347,11 @@ final class Phase23eE27Checks {
         while (System.currentTimeMillis() < deadline) {
             world.getServer().runOnServer(server -> {
                 try {
-                    Method undoTick = SyncBridge.class.getDeclaredMethod("undoTick");
+                    Method undoTick = SmokeReflect.undoMethod("undoTick");
                     undoTick.setAccessible(true);
                     // Several undoTicks per client tick — persistence/COMMIT can need multiple pumps.
                     for (int i = 0; i < 8; i++)
-                        undoTick.invoke(bridge);
+                        undoTick.invoke(SmokeReflect.undo(bridge));
                     Method tickBody = SyncBridge.class.getDeclaredMethod(
                             "tickBody", MinecraftServer.class);
                     tickBody.setAccessible(true);
@@ -380,17 +380,17 @@ final class Phase23eE27Checks {
             c.waitTick();
             Boolean done = world.getServer().computeOnServer(s -> {
                 try {
-                    Field exec = SyncBridge.class.getDeclaredField("undoExecPhase");
+                    Field exec = SmokeReflect.undoField("undoExecPhase");
                     exec.setAccessible(true);
-                    Field commit = SyncBridge.class.getDeclaredField("undoCommitPhase");
+                    Field commit = SmokeReflect.undoField("undoCommitPhase");
                     commit.setAccessible(true);
-                    Field running = SyncBridge.class.getDeclaredField("undoRunning");
+                    Field running = SmokeReflect.undoField("undoRunning");
                     running.setAccessible(true);
-                    Field requested = SyncBridge.class.getDeclaredField("undoRequested");
+                    Field requested = SmokeReflect.undoField("undoRequested");
                     requested.setAccessible(true);
-                    String phase = String.valueOf(exec.get(bridge));
-                    String cp = String.valueOf(commit.get(bridge));
-                    boolean busyUndo = (boolean) running.get(bridge) || (boolean) requested.get(bridge);
+                    String phase = String.valueOf(exec.get(SmokeReflect.undo(bridge)));
+                    String cp = String.valueOf(commit.get(SmokeReflect.undo(bridge)));
+                    boolean busyUndo = (boolean) running.get(SmokeReflect.undo(bridge)) || (boolean) requested.get(SmokeReflect.undo(bridge));
                     // READY_TO_SEND can precede COMMIT DURABLE (async force). Wait for both.
                     return !busyUndo && "DURABLE".equals(cp)
                             && ("READY_TO_SEND".equals(phase) || "ACKED".equals(phase));
@@ -415,9 +415,9 @@ final class Phase23eE27Checks {
                 }));
         world.getServer().runOnServer(server -> {
             try {
-                Field commit = SyncBridge.class.getDeclaredField("undoCommitPhase");
+                Field commit = SmokeReflect.undoField("undoCommitPhase");
                 commit.setAccessible(true);
-                String cp = String.valueOf(commit.get(bridge));
+                String cp = String.valueOf(commit.get(SmokeReflect.undo(bridge)));
                 check("DURABLE".equals(cp), "E27-08: undoCommitPhase=" + cp);
                 Object noticeObj = field(bridge, "undoNotice");
                 check(noticeObj instanceof JsonObject, "E27-08: undoNotice missing at READY_TO_SEND");
@@ -846,9 +846,7 @@ final class Phase23eE27Checks {
     }
 
     private static Object field(SyncBridge bridge, String name) throws Exception {
-        Field f = SyncBridge.class.getDeclaredField(name);
-        f.setAccessible(true);
-        return f.get(bridge);
+        return SmokeReflect.getField(bridge, name);
     }
 
     private static void check(boolean ok, String detail) {

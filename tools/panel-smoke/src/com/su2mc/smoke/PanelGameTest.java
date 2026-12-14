@@ -172,24 +172,24 @@ public final class PanelGameTest implements FabricClientGameTest {
                         f.set(bridge,switch(name) { case "server" -> server; case "anchor" -> pos; case "stateFile" -> undoState; case "worldId" -> "undo-test"; default -> true; });
                     }
                     bridge.undoImport(server,server.getPlayerManager().getPlayerList().getFirst().getUuid());
-                    var undoTick=com.su2mc.SyncBridge.class.getDeclaredMethod("undoTick"); undoTick.setAccessible(true); undoTick.invoke(bridge);
+                    var undoTick=SmokeReflect.undoMethod("undoTick"); undoTick.setAccessible(true); undoTick.invoke(SmokeReflect.undo(bridge));
                     // U04 async checkpoint after undo — drain before further undo/WAL writes on this bridge.
                     bridge.drainPersistenceForTest(server);
                     Path undoNoticeJournal = undoDir.resolve("su2mc-undo-notice.jsonl");
-                    var advanceUndo = com.su2mc.SyncBridge.class.getDeclaredMethod("advanceUndoPersist");
+                    var advanceUndo = SmokeReflect.undoMethod("advanceUndoPersist");
                     advanceUndo.setAccessible(true);
-                    var persistNoticeEarly = com.su2mc.SyncBridge.class.getDeclaredMethod("persistUndoNoticeDelta");
+                    var persistNoticeEarly = SmokeReflect.undoMethod("persistUndoNoticeDelta");
                     persistNoticeEarly.setAccessible(true);
-                    var flushUndoLog = com.su2mc.SyncBridge.class.getDeclaredMethod("flushUndoLog");
+                    var flushUndoLog = SmokeReflect.undoMethod("flushUndoLog");
                     flushUndoLog.setAccessible(true);
                     Path undoHistoryJournal = undoDir.resolve("su2mc-undo.jsonl");
                     for (int uDrain = 0; uDrain < 32; uDrain++) {
-                        undoTick.invoke(bridge);
+                        undoTick.invoke(SmokeReflect.undo(bridge));
                         bridge.drainPersistenceForTest(server);
-                        advanceUndo.invoke(bridge);
+                        advanceUndo.invoke(SmokeReflect.undo(bridge));
                         if (level.getBlockState(pos).isAir()) {
-                            try { flushUndoLog.invoke(bridge); } catch (Exception ignored) { /* retry */ }
-                            try { persistNoticeEarly.invoke(bridge); } catch (Exception ignored) { /* retry */ }
+                            try { flushUndoLog.invoke(SmokeReflect.undo(bridge)); } catch (Exception ignored) { /* retry */ }
+                            try { persistNoticeEarly.invoke(SmokeReflect.undo(bridge)); } catch (Exception ignored) { /* retry */ }
                         }
                         if (level.getBlockState(pos).isAir()
                                 && Files.isRegularFile(undoNoticeJournal)
@@ -216,25 +216,25 @@ public final class PanelGameTest implements FabricClientGameTest {
                     Files.writeString(journal,"{\"pos\":[1,2,3]}\n{\"pos\":[1,2,3]}\n");
                     var mergeBridge=new com.su2mc.SyncBridge();
                     var stateField=com.su2mc.SyncBridge.class.getDeclaredField("stateFile"); stateField.setAccessible(true); stateField.set(mergeBridge,undoState);
-                    var noticeField=com.su2mc.SyncBridge.class.getDeclaredField("undoNotice"); noticeField.setAccessible(true);
+                    var noticeField=SmokeReflect.undoField("undoNotice"); noticeField.setAccessible(true);
                     var legacy=new com.google.gson.JsonObject();
                     var legacyPositions=new com.google.gson.JsonArray(); legacyPositions.add(com.google.gson.JsonParser.parseString("[4,5,6]")); legacy.add("positions",legacyPositions);
-                    noticeField.set(mergeBridge,legacy);
-                    var loadNotice=com.su2mc.SyncBridge.class.getDeclaredMethod("loadUndoNotice",boolean.class); loadNotice.setAccessible(true); loadNotice.invoke(mergeBridge,true);
-                    var merged=((com.google.gson.JsonObject)noticeField.get(mergeBridge)).getAsJsonArray("positions");
+                    noticeField.set(SmokeReflect.undo(mergeBridge),legacy);
+                    var loadNotice=SmokeReflect.undoMethod("loadUndoNotice",boolean.class); loadNotice.setAccessible(true); loadNotice.invoke(SmokeReflect.undo(mergeBridge),true);
+                    var merged=((com.google.gson.JsonObject)noticeField.get(SmokeReflect.undo(mergeBridge))).getAsJsonArray("positions");
                     check(merged.size()==2 && merged.get(0).toString().equals("[1,2,3]") && merged.get(1).toString().equals("[4,5,6]"),"notice merge lost or reordered unpersisted entries");
                     merged.add(com.google.gson.JsonParser.parseString("[7,8,9]"));
-                    var persistNotice=com.su2mc.SyncBridge.class.getDeclaredMethod("persistUndoNoticeDelta"); persistNotice.setAccessible(true); persistNotice.invoke(mergeBridge);
+                    var persistNotice=SmokeReflect.undoMethod("persistUndoNoticeDelta"); persistNotice.setAccessible(true); persistNotice.invoke(SmokeReflect.undo(mergeBridge));
                     var journalLines=Files.readAllLines(journal);
                     check(journalLines.size()==1 && journalLines.get(0).contains("[1,2,3]") && journalLines.get(0).contains("[4,5,6]") && journalLines.get(0).contains("[7,8,9]") && journalLines.get(0).contains("\"epoch\""),"notice migration lost positions or epoch");
                     var reloadedNotice=new com.su2mc.SyncBridge(); stateField.set(reloadedNotice,undoState);
-                    loadNotice.invoke(reloadedNotice,true); persistNotice.invoke(reloadedNotice);
+                    loadNotice.invoke(SmokeReflect.undo(reloadedNotice),true); persistNotice.invoke(SmokeReflect.undo(reloadedNotice));
                     check(Files.readAllLines(journal).size()==1 && Files.readString(journal).contains("[7,8,9]"),"notice reload duplicated or lost journal entries");
                     // E4: corrupt notice lines are skipped; valid prefix still loads; original file retained.
                     for(String broken:new String[]{"{\"pos\":","{}","{\"pos\":[1,2,30000001]}"}) {
                         String corrupt="{\"pos\":[1,2,3]}\n"+broken+"\n";
                         Files.writeString(journal,corrupt);
-                        loadNotice.invoke(reloadedNotice,true);
+                        loadNotice.invoke(SmokeReflect.undo(reloadedNotice),true);
                         check(Files.readString(journal).equals(corrupt),"corrupt journal was changed");
                     }
                     Files.delete(journal);
@@ -247,32 +247,32 @@ public final class PanelGameTest implements FabricClientGameTest {
                     stateField.set(bridge,invalidTarget); cleanup.invoke(bridge);
                     check((boolean)cleanupPending.get(bridge) && pending.get(bridge)!=null,"failed bind cleanup discarded pending recovery");
                     check(com.google.gson.JsonParser.parseString(Files.readString(undoState)).getAsJsonObject().has("pending"),"failed bind cleanup cleared the journal");
-                    var record=com.su2mc.SyncBridge.class.getDeclaredMethod("recordUndo",net.minecraft.util.math.BlockPos.class,String.class,com.google.gson.JsonObject.class); record.setAccessible(true);
+                    var record=SmokeReflect.undoMethod("recordUndo",net.minecraft.util.math.BlockPos.class,String.class,com.google.gson.JsonObject.class); record.setAccessible(true);
                     var undoDuringRetry=pos.add(2,0,0);
                     level.setBlockState(undoDuringRetry,net.minecraft.block.Blocks.STONE.getDefaultState(),3);
                     var ownedDuringRetry=com.su2mc.SyncBridge.class.getDeclaredField("owned"); ownedDuringRetry.setAccessible(true);
                     @SuppressWarnings("unchecked")
                     var ownedRetryMap=(java.util.Map<net.minecraft.util.math.BlockPos,String>)ownedDuringRetry.get(bridge);
                     ownedRetryMap.put(undoDuringRetry,"minecraft:stone");
-                    record.invoke(bridge,undoDuringRetry,"minecraft:stone",null);
+                    record.invoke(SmokeReflect.undo(bridge),undoDuringRetry,"minecraft:stone",null);
                     // Simulate Core ACK of the prior undo notice so a new undo transaction may start.
-                    noticeField.set(bridge,null);
+                    noticeField.set(SmokeReflect.undo(bridge),null);
                     Files.deleteIfExists(undoDir.resolve("su2mc-undo-notice.jsonl"));
                     Files.deleteIfExists(undoDir.resolve("su2mc-batch.jsonl"));
                     bridge.drainPersistenceForTest(server);
-                    var undoPhaseRetry=com.su2mc.SyncBridge.class.getDeclaredField("undoPersistPhase"); undoPhaseRetry.setAccessible(true);
-                    for(Object ph:undoPhaseRetry.getType().getEnumConstants()) if(ph.toString().equals("IDLE")) undoPhaseRetry.set(bridge,ph);
-                    var undoExecRetry=com.su2mc.SyncBridge.class.getDeclaredField("undoExecPhase"); undoExecRetry.setAccessible(true);
-                    for(Object ep:undoExecRetry.getType().getEnumConstants()) if(ep.toString().equals("IDLE")) undoExecRetry.set(bridge,ep);
-                    var undoCommitRetry=com.su2mc.SyncBridge.class.getDeclaredField("undoCommitPhase"); undoCommitRetry.setAccessible(true);
-                    for(Object cp:undoCommitRetry.getType().getEnumConstants()) if(cp.toString().equals("NOT_WRITTEN")) undoCommitRetry.set(bridge,cp);
-                    var requestedUndo=com.su2mc.SyncBridge.class.getDeclaredField("undoRequested"); requestedUndo.setAccessible(true); requestedUndo.set(bridge,true);
+                    var undoPhaseRetry=SmokeReflect.undoField("undoPersistPhase"); undoPhaseRetry.setAccessible(true);
+                    for(Object ph:undoPhaseRetry.getType().getEnumConstants()) if(ph.toString().equals("IDLE")) undoPhaseRetry.set(SmokeReflect.undo(bridge),ph);
+                    var undoExecRetry=SmokeReflect.undoField("undoExecPhase"); undoExecRetry.setAccessible(true);
+                    for(Object ep:undoExecRetry.getType().getEnumConstants()) if(ep.toString().equals("IDLE")) undoExecRetry.set(SmokeReflect.undo(bridge),ep);
+                    var undoCommitRetry=SmokeReflect.undoField("undoCommitPhase"); undoCommitRetry.setAccessible(true);
+                    for(Object cp:undoCommitRetry.getType().getEnumConstants()) if(cp.toString().equals("NOT_WRITTEN")) undoCommitRetry.set(SmokeReflect.undo(bridge),cp);
+                    var requestedUndo=SmokeReflect.undoField("undoRequested"); requestedUndo.setAccessible(true); requestedUndo.set(SmokeReflect.undo(bridge),true);
                     var connectedField=com.su2mc.SyncBridge.class.getDeclaredField("connected"); connectedField.setAccessible(true); connectedField.set(bridge,true);
                     var nextHeartbeat=com.su2mc.SyncBridge.class.getDeclaredField("nextHeartbeat"); nextHeartbeat.setAccessible(true); nextHeartbeat.set(bridge,Long.MAX_VALUE);
                     bridge.tick(server);
                     bridge.drainPersistenceForTest(server);
                     for(int uDrain=0;uDrain<8 && !level.getBlockState(undoDuringRetry).isAir();uDrain++) {
-                        undoTick.invoke(bridge);
+                        undoTick.invoke(SmokeReflect.undo(bridge));
                         bridge.drainPersistenceForTest(server);
                     }
                     check(level.getBlockState(undoDuringRetry).isAir(),"failed bind cleanup blocked running undo");
@@ -286,7 +286,7 @@ public final class PanelGameTest implements FabricClientGameTest {
                     var batchAfterCleanup=com.su2mc.SyncBridge.class.getDeclaredField("batch"); batchAfterCleanup.setAccessible(true);
                     check(batchAfterCleanup.get(bridge)==null,"bind cleanup resumed an old batch under the new session");
                     var recordSource=new com.google.gson.JsonObject(); recordSource.addProperty("session_id","rebuild"); recordSource.addProperty("revision",1);
-                    record.invoke(bridge,pos,"minecraft:stone",recordSource);
+                    record.invoke(SmokeReflect.undo(bridge),pos,"minecraft:stone",recordSource);
                     bridge.drainPersistenceForTest(server);
                     saveMeta(bridge);
                     var missingLog=undoDir.resolve("su2mc-undo.jsonl");
@@ -297,7 +297,7 @@ public final class PanelGameTest implements FabricClientGameTest {
                     check(rebuilt.size()==2 && rebuilt.get(0).contains("rebuild:1") && rebuilt.get(1).contains("minecraft:stone"),"missing undo journal did not restore in-memory history");
                     check(com.google.gson.JsonParser.parseString(Files.readString(undoState)).getAsJsonObject().getAsJsonObject("undo").get("checkpoint").getAsLong()==Files.size(missingLog),"rebuilt journal checkpoint is invalid");
                     Files.delete(missingLog);
-                    record.invoke(bridge,edited,"minecraft:dirt",recordSource);
+                    record.invoke(SmokeReflect.undo(bridge),edited,"minecraft:dirt",recordSource);
                     saveMeta(bridge);
                     rebuilt=Files.readAllLines(missingLog);
                     check(rebuilt.get(0).contains("rebuild:1") && rebuilt.stream().anyMatch(row->row.contains("minecraft:dirt")),"missing journal with pending entries was rebuilt without history");
@@ -336,21 +336,21 @@ public final class PanelGameTest implements FabricClientGameTest {
                     var prepare=com.su2mc.SyncBridge.class.getDeclaredMethod("prepareWorld",net.minecraft.server.MinecraftServer.class,java.util.UUID.class); prepare.setAccessible(true);
                     var playerId=server.getPlayerManager().getPlayerList().getFirst().getUuid();
                     // Simulate Core ACK of undo notice so reference moves are allowed again.
-                    noticeField.set(bridge,null);
+                    noticeField.set(SmokeReflect.undo(bridge),null);
                     Files.deleteIfExists(metadata.resolveSibling("su2mc-undo-notice.jsonl"));
                     Files.deleteIfExists(metadata.resolveSibling("su2mc-batch.jsonl"));
-                    var undoExecAck = com.su2mc.SyncBridge.class.getDeclaredField("undoExecPhase"); undoExecAck.setAccessible(true);
+                    var undoExecAck = SmokeReflect.undoField("undoExecPhase"); undoExecAck.setAccessible(true);
                     for (Object ep : undoExecAck.getType().getEnumConstants())
-                        if (ep.toString().equals("IDLE")) undoExecAck.set(bridge, ep);
-                    var undoReconcile = com.su2mc.SyncBridge.class.getDeclaredField("undoReconcilePending"); undoReconcile.setAccessible(true);
-                    undoReconcile.set(bridge, false);
-                    var undoCommitAck = com.su2mc.SyncBridge.class.getDeclaredField("undoCommitPhase"); undoCommitAck.setAccessible(true);
+                        if (ep.toString().equals("IDLE")) undoExecAck.set(SmokeReflect.undo(bridge), ep);
+                    var undoReconcile = SmokeReflect.undoField("undoReconcilePending"); undoReconcile.setAccessible(true);
+                    undoReconcile.set(SmokeReflect.undo(bridge), false);
+                    var undoCommitAck = SmokeReflect.undoField("undoCommitPhase"); undoCommitAck.setAccessible(true);
                     for (Object cp : undoCommitAck.getType().getEnumConstants())
-                        if (cp.toString().equals("NOT_WRITTEN")) undoCommitAck.set(bridge, cp);
-                    var undoRunningAck = com.su2mc.SyncBridge.class.getDeclaredField("undoRunning"); undoRunningAck.setAccessible(true);
-                    undoRunningAck.set(bridge, false);
-                    var undoRequestedAck = com.su2mc.SyncBridge.class.getDeclaredField("undoRequested"); undoRequestedAck.setAccessible(true);
-                    undoRequestedAck.set(bridge, false);
+                        if (cp.toString().equals("NOT_WRITTEN")) undoCommitAck.set(SmokeReflect.undo(bridge), cp);
+                    var undoRunningAck = SmokeReflect.undoField("undoRunning"); undoRunningAck.setAccessible(true);
+                    undoRunningAck.set(SmokeReflect.undo(bridge), false);
+                    var undoRequestedAck = SmokeReflect.undoField("undoRequested"); undoRequestedAck.setAccessible(true);
+                    undoRequestedAck.set(SmokeReflect.undo(bridge), false);
                     var busyAck = com.su2mc.SyncBridge.class.getDeclaredField("busy"); busyAck.setAccessible(true);
                     busyAck.set(bridge, false);
                     // Phase 2.3e E02 (also covered by Phase23eEaChecks): reference lock / persist / reload.
@@ -420,13 +420,13 @@ public final class PanelGameTest implements FabricClientGameTest {
                     com.su2mc.persistence.ArchiveDiskGate.clearAllForTest();
                     var secondRecovery=new com.su2mc.SyncBridge(); prepare.invoke(secondRecovery,server,playerId);
                     check(((java.util.Map<?,?>)ownedField.get(secondRecovery)).containsKey(recoveredPos),"checkpointed recovery lost ownership");
-                    var undoPending=com.su2mc.SyncBridge.class.getDeclaredField("undoLogPending"); undoPending.setAccessible(true);
-                    check(((java.util.List<?>)undoPending.get(secondRecovery)).isEmpty() && Files.readString(undoLog).equals(checkpointLog),"checkpointed pending recovery was repeated");
+                    var undoPending=SmokeReflect.undoField("undoLogPending"); undoPending.setAccessible(true);
+                    check(((java.util.List<?>)undoPending.get(SmokeReflect.undo(secondRecovery))).isEmpty() && Files.readString(undoLog).equals(checkpointLog),"checkpointed pending recovery was repeated");
                     checkpointState.remove("pending_recovered");
                     Files.writeString(metadata,checkpointState.toString());
                     com.su2mc.persistence.ArchiveDiskGate.clearAllForTest();
                     var replayRecovery=new com.su2mc.SyncBridge(); prepare.invoke(replayRecovery,server,playerId);
-                    check(((java.util.List<?>)undoPending.get(replayRecovery)).isEmpty(),"recovery duplicated an already recorded undo");
+                    check(((java.util.List<?>)undoPending.get(SmokeReflect.undo(replayRecovery))).isEmpty(),"recovery duplicated an already recorded undo");
                     var unloadedOp=recoveredOp.deepCopy();
                     var unloadedCoords=new com.google.gson.JsonArray(); unloadedCoords.add(staleOwned.getX()); unloadedCoords.add(staleOwned.getY()); unloadedCoords.add(staleOwned.getZ());
                     unloadedOp.add("pos",unloadedCoords); recoveredOps.add(unloadedOp); eligible.add(true);
@@ -1112,15 +1112,15 @@ public final class PanelGameTest implements FabricClientGameTest {
                         }
                         var undoCp=com.su2mc.SyncBridge.class.getDeclaredField("ownedCheckpoint"); undoCp.setAccessible(true);
                         undoCp.set(undoPhaseBridge,new com.su2mc.OwnedCheckpoint(worldState));
-                        var fUndoPhase=com.su2mc.SyncBridge.class.getDeclaredField("undoPersistPhase"); fUndoPhase.setAccessible(true);
+                        var fUndoPhase=SmokeReflect.undoField("undoPersistPhase"); fUndoPhase.setAccessible(true);
                         var undoPhaseClass=fUndoPhase.getType();
                         Object ownedPending=java.lang.Enum.valueOf((Class)undoPhaseClass.asSubclass(Enum.class),"OWNED_WAL_PENDING");
                         Object ready=java.lang.Enum.valueOf((Class)undoPhaseClass.asSubclass(Enum.class),"READY_TO_SEND");
-                        fUndoPhase.set(undoPhaseBridge,ownedPending);
-                        var advance=com.su2mc.SyncBridge.class.getDeclaredMethod("advanceUndoPersist");
+                        fUndoPhase.set(SmokeReflect.undo(undoPhaseBridge),ownedPending);
+                        var advance=SmokeReflect.undoMethod("advanceUndoPersist");
                         advance.setAccessible(true);
-                        check((boolean)advance.invoke(undoPhaseBridge),"C02 advanceUndoPersist failed");
-                        check(fUndoPhase.get(undoPhaseBridge)==ready,"C02 did not reach READY_TO_SEND");
+                        check((boolean)advance.invoke(SmokeReflect.undo(undoPhaseBridge)),"C02 advanceUndoPersist failed");
+                        check(fUndoPhase.get(SmokeReflect.undo(undoPhaseBridge))==ready,"C02 did not reach READY_TO_SEND");
                     }
                     // C09/C12: PersistenceWorker order + generation discard + fault injection.
                     {
@@ -1703,9 +1703,9 @@ public final class PanelGameTest implements FabricClientGameTest {
                     var noticeBlock=new com.su2mc.SyncBridge();
                     lifeLevel.set(noticeBlock,level); lifeServer.set(noticeBlock,server); lifeStateField.set(noticeBlock,metadata);
                     lifeAnchor.set(noticeBlock,manualAnchor); lifeWorldId.set(noticeBlock,"undo-test"); lifeLoaded.set(noticeBlock,true);
-                    var noticeFieldLife=com.su2mc.SyncBridge.class.getDeclaredField("undoNotice"); noticeFieldLife.setAccessible(true);
+                    var noticeFieldLife=SmokeReflect.undoField("undoNotice"); noticeFieldLife.setAccessible(true);
                     var blockingNotice=new com.google.gson.JsonObject(); blockingNotice.add("positions",new com.google.gson.JsonArray());
-                    noticeFieldLife.set(noticeBlock,blockingNotice);
+                    noticeFieldLife.set(SmokeReflect.undo(noticeBlock),blockingNotice);
                     noticeBlock.setReferenceCoordinates(server,playerId,Integer.toString(pos.getX()),Integer.toString(pos.getY()),Integer.toString(pos.getZ()));
                     check(noticeBlock.referenceAnchor().equals(manualAnchor),"undo notice did not block reference move");
                     check(noticeBlock.status().contains("撤销"),"undo notice block did not surface status");
@@ -1714,17 +1714,17 @@ public final class PanelGameTest implements FabricClientGameTest {
                     var noticeState=com.su2mc.SyncBridge.class.getDeclaredField("stateFile"); noticeState.setAccessible(true);
                     Path noticeDir=Files.createTempDirectory("su2mc-notice-epoch-");
                     noticeState.set(noticeBridge,noticeDir.resolve("su2mc-state.json"));
-                    var epochNoticeField=com.su2mc.SyncBridge.class.getDeclaredField("undoNotice"); epochNoticeField.setAccessible(true);
+                    var epochNoticeField=SmokeReflect.undoField("undoNotice"); epochNoticeField.setAccessible(true);
                     var notice=new com.google.gson.JsonObject();
                     notice.addProperty("undo_id","notice-1"); notice.addProperty("epoch",3);
                     var noticePos=new com.google.gson.JsonArray(); noticePos.add(com.google.gson.JsonParser.parseString("[1,2,3]"));
-                    notice.add("positions",noticePos); epochNoticeField.set(noticeBridge,notice);
-                    var persistNoticeTxn=com.su2mc.SyncBridge.class.getDeclaredMethod("persistUndoNoticeDelta"); persistNoticeTxn.setAccessible(true);
-                    persistNoticeTxn.invoke(noticeBridge);
-                    epochNoticeField.set(noticeBridge,null);
-                    var loadNoticeTxn=com.su2mc.SyncBridge.class.getDeclaredMethod("loadUndoNotice",boolean.class); loadNoticeTxn.setAccessible(true);
-                    loadNoticeTxn.invoke(noticeBridge,true);
-                    var restoredNotice=(com.google.gson.JsonObject)epochNoticeField.get(noticeBridge);
+                    notice.add("positions",noticePos); epochNoticeField.set(SmokeReflect.undo(noticeBridge),notice);
+                    var persistNoticeTxn=SmokeReflect.undoMethod("persistUndoNoticeDelta"); persistNoticeTxn.setAccessible(true);
+                    persistNoticeTxn.invoke(SmokeReflect.undo(noticeBridge));
+                    epochNoticeField.set(SmokeReflect.undo(noticeBridge),null);
+                    var loadNoticeTxn=SmokeReflect.undoMethod("loadUndoNotice",boolean.class); loadNoticeTxn.setAccessible(true);
+                    loadNoticeTxn.invoke(SmokeReflect.undo(noticeBridge),true);
+                    var restoredNotice=(com.google.gson.JsonObject)epochNoticeField.get(SmokeReflect.undo(noticeBridge));
                     check(restoredNotice!=null && restoredNotice.get("epoch").getAsInt()==3 && restoredNotice.get("undo_id").getAsString().equals("notice-1"),"undo notice lost original epoch");
                     Files.deleteIfExists(noticeDir.resolve("su2mc-undo-notice.jsonl"));
                     Files.delete(noticeDir);
@@ -1737,16 +1737,16 @@ public final class PanelGameTest implements FabricClientGameTest {
                     var undoReload=new com.su2mc.SyncBridge(); prepare.invoke(undoReload,server,playerId);
                     check(undoReload.canUndo(),"undo history did not survive reload");
                     undoReload.undoImport(server,playerId);
-                    undoTick.invoke(undoReload);
+                    undoTick.invoke(SmokeReflect.undo(undoReload));
                     undoReload.drainPersistenceForTest(server);
                     for (int uDrain = 0; uDrain < 16 && !level.getBlockState(edited).isAir(); uDrain++) {
-                        undoTick.invoke(undoReload);
+                        undoTick.invoke(SmokeReflect.undo(undoReload));
                         undoReload.drainPersistenceForTest(server);
                     }
                     check(level.getBlockState(edited).isAir(),"latest import not undone after reload");
                     check(level.getBlockState(pos).isOf(net.minecraft.block.Blocks.STONE),"undo removed an older import");
                     // New undo while prior notice is unacked must be refused (immutable undo_id).
-                    undoReload.undoImport(server,playerId); undoTick.invoke(undoReload);
+                    undoReload.undoImport(server,playerId); undoTick.invoke(SmokeReflect.undo(undoReload));
                     check(level.getBlockState(pos).isOf(net.minecraft.block.Blocks.STONE),"second undo removed older import");
                     check(undoReload.undoStatus().contains("上一份撤销") || !undoReload.canUndo(),"unacked undo notice did not block a new undo transaction");
                     // Round-6: empty undo notice must not block sync; HTTP 400 clears it.
@@ -1756,10 +1756,10 @@ public final class PanelGameTest implements FabricClientGameTest {
                     emptyState.set(emptyNoticeBridge,emptyDir.resolve("su2mc-state.json"));
                     Files.writeString(emptyDir.resolve("su2mc-undo-notice.jsonl"),
                             "{\"undo_id\":\"empty\",\"epoch\":1,\"positions\":[]}\n");
-                    var loadEmpty=com.su2mc.SyncBridge.class.getDeclaredMethod("loadUndoNotice",boolean.class); loadEmpty.setAccessible(true);
-                    loadEmpty.invoke(emptyNoticeBridge,true);
-                    var emptyNoticeField=com.su2mc.SyncBridge.class.getDeclaredField("undoNotice"); emptyNoticeField.setAccessible(true);
-                    check(emptyNoticeField.get(emptyNoticeBridge)==null,"empty undo notice stayed in send queue");
+                    var loadEmpty=SmokeReflect.undoMethod("loadUndoNotice",boolean.class); loadEmpty.setAccessible(true);
+                    loadEmpty.invoke(SmokeReflect.undo(emptyNoticeBridge),true);
+                    var emptyNoticeField=SmokeReflect.undoField("undoNotice"); emptyNoticeField.setAccessible(true);
+                    check(emptyNoticeField.get(SmokeReflect.undo(emptyNoticeBridge))==null,"empty undo notice stayed in send queue");
                     // EXTERNALLY_MODIFIED must drop mismatched owned but keep save-rollback matches.
                     var staleBridge=new com.su2mc.SyncBridge();
                     var staleLevel=com.su2mc.SyncBridge.class.getDeclaredField("level"); staleLevel.setAccessible(true); staleLevel.set(staleBridge,level);
@@ -1892,11 +1892,11 @@ public final class PanelGameTest implements FabricClientGameTest {
                         var u11SchedBind = com.su2mc.SyncBridge.class.getDeclaredField("chunkImports"); u11SchedBind.setAccessible(true);
                         ((com.su2mc.ChunkImportScheduler) u11SchedBind.get(u11)).bindLevel(level);
                         u11.undoImport(server, server.getPlayerManager().getPlayerList().getFirst().getUuid());
-                        var u11UndoTick = com.su2mc.SyncBridge.class.getDeclaredMethod("undoTick"); u11UndoTick.setAccessible(true);
-                        u11UndoTick.invoke(u11);
+                        var u11UndoTick = SmokeReflect.undoMethod("undoTick"); u11UndoTick.setAccessible(true);
+                        u11UndoTick.invoke(SmokeReflect.undo(u11));
                         u11.drainPersistenceForTest(server);
                         for (int uDrain = 0; uDrain < 16 && !level.getBlockState(u11Pos).isAir(); uDrain++) {
-                            u11UndoTick.invoke(u11);
+                            u11UndoTick.invoke(SmokeReflect.undo(u11));
                             u11.drainPersistenceForTest(server);
                         }
                         check(level.getBlockState(u11Pos).isAir(), "U11 undo did not remove owned stone; status="+u11.status());
@@ -1914,13 +1914,13 @@ public final class PanelGameTest implements FabricClientGameTest {
                                 + resumePos.getX() + "," + resumePos.getY() + "," + resumePos.getZ()
                                 + "],\"expected\":\"minecraft:stone\",\"lsn\":9002}\n";
                         Files.writeString(u11Wal, prepareOnly);
-                        var resume = com.su2mc.SyncBridge.class.getDeclaredMethod("resumeIncompleteUndoFromWal");
+                        var resume = SmokeReflect.undoMethod("resumeIncompleteUndoFromWal");
                         resume.setAccessible(true);
-                        var noticeFieldU11 = com.su2mc.SyncBridge.class.getDeclaredField("undoNotice"); noticeFieldU11.setAccessible(true);
-                        noticeFieldU11.set(u11, null);
+                        var noticeFieldU11 = SmokeReflect.undoField("undoNotice"); noticeFieldU11.setAccessible(true);
+                        noticeFieldU11.set(SmokeReflect.undo(u11), null);
                         var nextLsn = com.su2mc.SyncBridge.class.getDeclaredField("nextWalLsn"); nextLsn.setAccessible(true);
                         nextLsn.set(u11, 9003L);
-                        resume.invoke(u11);
+                        resume.invoke(SmokeReflect.undo(u11));
                         u11.drainPersistenceForTest(server);
                         check(level.getBlockState(resumePos).isAir(), "U11 resume did not remove PREPARE target");
                         check(!u11OwnedMap.containsKey(resumePos), "U11 resume left owned claim");
@@ -1929,52 +1929,52 @@ public final class PanelGameTest implements FabricClientGameTest {
                         var forcePos = u11Pos.add(3, 0, 0);
                         level.setBlockState(forcePos, net.minecraft.block.Blocks.STONE.getDefaultState(), 3);
                         u11OwnedMap.put(forcePos, "minecraft:stone");
-                        var recordU11 = com.su2mc.SyncBridge.class.getDeclaredMethod("recordUndo",
+                        var recordU11 = SmokeReflect.undoMethod("recordUndo",
                                 net.minecraft.util.math.BlockPos.class, String.class, com.google.gson.JsonObject.class);
                         recordU11.setAccessible(true);
-                        recordU11.invoke(u11, forcePos, "minecraft:stone", null);
+                        recordU11.invoke(SmokeReflect.undo(u11), forcePos, "minecraft:stone", null);
                         Files.deleteIfExists(u11Dir.resolve("su2mc-undo-notice.jsonl"));
-                        var phaseField = com.su2mc.SyncBridge.class.getDeclaredField("undoPersistPhase"); phaseField.setAccessible(true);
+                        var phaseField = SmokeReflect.undoField("undoPersistPhase"); phaseField.setAccessible(true);
                         for (Object u11Phase : phaseField.getType().getEnumConstants())
-                            if (u11Phase.toString().equals("IDLE")) phaseField.set(u11, u11Phase);
+                            if (u11Phase.toString().equals("IDLE")) phaseField.set(SmokeReflect.undo(u11), u11Phase);
                         // Seed post-BEGIN state so the next tick only attempts PREPARE.
-                        var ensureNotice = com.su2mc.SyncBridge.class.getDeclaredMethod("ensureUndoNoticeTransaction");
-                        ensureNotice.setAccessible(true); ensureNotice.invoke(u11);
-                        var undoId = ((com.google.gson.JsonObject) noticeFieldU11.get(u11)).get("undo_id").getAsString();
+                        var ensureNotice = SmokeReflect.undoMethod("ensureUndoNoticeTransaction");
+                        ensureNotice.setAccessible(true); ensureNotice.invoke(SmokeReflect.undo(u11));
+                        var undoId = ((com.google.gson.JsonObject) noticeFieldU11.get(SmokeReflect.undo(u11))).get("undo_id").getAsString();
                         Files.writeString(u11Wal, "{\"type\":\"undo_begin\",\"undo_id\":\"" + undoId
                                 + "\",\"group_id\":\"prep-force\",\"session_id\":\"u11\",\"lsn\":9050}\n");
-                        var runningField = com.su2mc.SyncBridge.class.getDeclaredField("undoRunning"); runningField.setAccessible(true);
-                        runningField.set(u11, true);
-                        var execPhaseField = com.su2mc.SyncBridge.class.getDeclaredField("undoExecPhase"); execPhaseField.setAccessible(true);
+                        var runningField = SmokeReflect.undoField("undoRunning"); runningField.setAccessible(true);
+                        runningField.set(SmokeReflect.undo(u11), true);
+                        var execPhaseField = SmokeReflect.undoField("undoExecPhase"); execPhaseField.setAccessible(true);
                         for (Object ep : execPhaseField.getType().getEnumConstants())
-                            if (ep.toString().equals("PREPARE_PENDING")) execPhaseField.set(u11, ep);
-                        var groupIdField = com.su2mc.SyncBridge.class.getDeclaredField("undoGroupId"); groupIdField.setAccessible(true);
-                        groupIdField.set(u11, "prep-force");
-                        var workQ = com.su2mc.SyncBridge.class.getDeclaredField("undoWorkQueue"); workQ.setAccessible(true);
+                            if (ep.toString().equals("PREPARE_PENDING")) execPhaseField.set(SmokeReflect.undo(u11), ep);
+                        var groupIdField = SmokeReflect.undoField("undoGroupId"); groupIdField.setAccessible(true);
+                        groupIdField.set(SmokeReflect.undo(u11), "prep-force");
+                        var workQ = SmokeReflect.undoField("undoWorkQueue"); workQ.setAccessible(true);
                         @SuppressWarnings("unchecked")
-                        var q = (java.util.ArrayDeque<java.util.Map.Entry<net.minecraft.util.math.BlockPos, String>>) workQ.get(u11);
+                        var q = (java.util.ArrayDeque<java.util.Map.Entry<net.minecraft.util.math.BlockPos, String>>) workQ.get(SmokeReflect.undo(u11));
                         q.clear();
                         q.add(java.util.Map.entry(forcePos, "minecraft:stone"));
-                        var recoveryQ = com.su2mc.SyncBridge.class.getDeclaredField("undoRecoveryQueue"); recoveryQ.setAccessible(true);
-                        ((java.util.ArrayDeque<?>) recoveryQ.get(u11)).clear();
-                        var u21RecoveryActive = com.su2mc.SyncBridge.class.getDeclaredField("undoRecoveryActive"); u21RecoveryActive.setAccessible(true);
-                        u21RecoveryActive.set(u11, false);
-                        var forceOnly = com.su2mc.SyncBridge.class.getDeclaredField("undoForceOnlyPending"); forceOnly.setAccessible(true);
-                        forceOnly.set(u11, false);
-                        var pendingBytes = com.su2mc.SyncBridge.class.getDeclaredField("pendingUndoWalBytes"); pendingBytes.setAccessible(true);
-                        pendingBytes.set(u11, null);
-                        var activeGroup = com.su2mc.SyncBridge.class.getDeclaredField("undoActiveGroup"); activeGroup.setAccessible(true);
-                        activeGroup.set(u11, new java.util.ArrayList<>());
-                        var pendingRows = com.su2mc.SyncBridge.class.getDeclaredField("pendingUndoResultRows");
+                        var recoveryQ = SmokeReflect.undoField("undoRecoveryQueue"); recoveryQ.setAccessible(true);
+                        ((java.util.ArrayDeque<?>) recoveryQ.get(SmokeReflect.undo(u11))).clear();
+                        var u21RecoveryActive = SmokeReflect.undoField("undoRecoveryActive"); u21RecoveryActive.setAccessible(true);
+                        u21RecoveryActive.set(SmokeReflect.undo(u11), false);
+                        var forceOnly = SmokeReflect.undoField("undoForceOnlyPending"); forceOnly.setAccessible(true);
+                        forceOnly.set(SmokeReflect.undo(u11), false);
+                        var pendingBytes = SmokeReflect.undoField("pendingUndoWalBytes"); pendingBytes.setAccessible(true);
+                        pendingBytes.set(SmokeReflect.undo(u11), null);
+                        var activeGroup = SmokeReflect.undoField("undoActiveGroup"); activeGroup.setAccessible(true);
+                        activeGroup.set(SmokeReflect.undo(u11), new java.util.ArrayList<>());
+                        var pendingRows = SmokeReflect.undoField("pendingUndoResultRows");
                         pendingRows.setAccessible(true);
-                        pendingRows.set(u11, new java.util.ArrayList<>());
+                        pendingRows.set(SmokeReflect.undo(u11), new java.util.ArrayList<>());
                         var blockedField = com.su2mc.SyncBridge.class.getDeclaredField("persistenceBlocked"); blockedField.setAccessible(true);
                         blockedField.set(u11, false);
                         nextLsn.set(u11, 9051L);
                         long u21SubmitsBefore = u11.undoWalSubmitCountForTest();
                         com.su2mc.persistence.PersistenceIoFault.failNextForces(1);
                         try {
-                            u11UndoTick.invoke(u11);
+                            u11UndoTick.invoke(SmokeReflect.undo(u11));
                         } finally {
                             com.su2mc.persistence.PersistenceIoFault.clear();
                         }
@@ -1982,21 +1982,21 @@ public final class PanelGameTest implements FabricClientGameTest {
                                 "U21 PREPARE force-fail mutated world");
                         // Async path: submit parks with pending bytes / in-flight before callback sets forceOnly.
                         check(u11.persistenceBlocked() || u11.status().contains("PREPARE") || u11.status().contains("force")
-                                        || Boolean.TRUE.equals(forceOnly.get(u11))
-                                        || pendingBytes.get(u11) != null
+                                        || Boolean.TRUE.equals(forceOnly.get(SmokeReflect.undo(u11)))
+                                        || pendingBytes.get(SmokeReflect.undo(u11)) != null
                                         || u11.undoWalSubmitCountForTest() > u21SubmitsBefore,
                                 "U21 PREPARE force-fail did not park; status="+u11.status());
                         // U30: after force fault clears, resume to full completion (same undo_id, AIR, RESULT).
                         blockedField.set(u11, false);
                         String forceUndoId = undoId;
                         for (int i = 0; i < 12 && level.getBlockState(forcePos).isOf(net.minecraft.block.Blocks.STONE); i++) {
-                            u11UndoTick.invoke(u11);
+                            u11UndoTick.invoke(SmokeReflect.undo(u11));
                             u11.drainPersistenceForTest(server);
                         }
                         check(level.getBlockState(forcePos).isAir(), "U30 PREPARE force-clear did not complete world remove");
                         check(Files.readString(u11Wal).contains("\"undo_result\""), "U30 PREPARE force-clear missing RESULT");
-                        check(noticeFieldU11.get(u11) != null
-                                        && forceUndoId.equals(((com.google.gson.JsonObject) noticeFieldU11.get(u11)).get("undo_id").getAsString()),
+                        check(noticeFieldU11.get(SmokeReflect.undo(u11)) != null
+                                        && forceUndoId.equals(((com.google.gson.JsonObject) noticeFieldU11.get(SmokeReflect.undo(u11))).get("undo_id").getAsString()),
                                 "U30 PREPARE force-clear changed undo_id");
                         // U13/U26: ownership via WAL reducer; Notice via rebuild (no owned.remove in rebuild).
                         var rebuildPos = u11Pos.add(4, 0, 0);
@@ -2010,7 +2010,7 @@ public final class PanelGameTest implements FabricClientGameTest {
                                 + rebuildPos.getX() + "," + rebuildPos.getY() + "," + rebuildPos.getZ()
                                 + "],\"expected\":\"minecraft:stone\",\"state\":\"REMOVED\",\"owned_remove\":true,\"lsn\":9103}\n";
                         Files.writeString(u11Wal, resultOnly);
-                        noticeFieldU11.set(u11, null);
+                        noticeFieldU11.set(SmokeReflect.undo(u11), null);
                         Files.deleteIfExists(u11Dir.resolve("su2mc-undo-notice.jsonl"));
                         var rows = com.su2mc.BatchRecovery.parseWalLines(Files.readAllLines(u11Wal), 0L);
                         var deltaSets = new java.util.LinkedHashMap<net.minecraft.util.math.BlockPos, String>();
@@ -2018,12 +2018,12 @@ public final class PanelGameTest implements FabricClientGameTest {
                         com.su2mc.BatchRecovery.collectOwnedDeltasInWalOrder(rows, 0L, id -> true, deltaSets, deltaRemoves);
                         for (var rp : deltaRemoves) u11OwnedMap.remove(rp);
                         u11OwnedMap.putAll(deltaSets);
-                        var rebuildMethod = com.su2mc.SyncBridge.class.getDeclaredMethod("rebuildUndoFromDurableResults", java.util.List.class);
+                        var rebuildMethod = SmokeReflect.undoMethod("rebuildUndoFromDurableResults", java.util.List.class);
                         rebuildMethod.setAccessible(true);
-                        rebuildMethod.invoke(u11, rows);
+                        rebuildMethod.invoke(SmokeReflect.undo(u11), rows);
                         check(!u11OwnedMap.containsKey(rebuildPos), "U21 RESULT reducer left owned claim");
-                        check(noticeFieldU11.get(u11) != null
-                                        && ((com.google.gson.JsonObject) noticeFieldU11.get(u11)).getAsJsonArray("positions").size() > 0,
+                        check(noticeFieldU11.get(SmokeReflect.undo(u11)) != null
+                                        && ((com.google.gson.JsonObject) noticeFieldU11.get(SmokeReflect.undo(u11))).getAsJsonArray("positions").size() > 0,
                                 "U21 RESULT rebuild did not restore Notice positions");
                         // U15: incomplete COMMIT must not clear open PREPARE.
                         String incompleteCommit = "{\"type\":\"undo_begin\",\"undo_id\":\"u21-commit\",\"lsn\":9201}\n"
@@ -2045,19 +2045,19 @@ public final class PanelGameTest implements FabricClientGameTest {
                         var u11NoticePos = new com.google.gson.JsonArray();
                         u11NoticePos.add(com.google.gson.JsonParser.parseString("[" + u11Pos.getX() + "," + u11Pos.getY() + "," + u11Pos.getZ() + "]"));
                         noticeRetry.add("positions", u11NoticePos);
-                        noticeFieldU11.set(u11, noticeRetry);
+                        noticeFieldU11.set(SmokeReflect.undo(u11), noticeRetry);
                         for (Object u11Phase : phaseField.getType().getEnumConstants())
-                            if (u11Phase.toString().equals("READY_TO_SEND")) phaseField.set(u11, u11Phase);
-                        var beforeId = ((com.google.gson.JsonObject) noticeFieldU11.get(u11)).get("undo_id").getAsString();
-                        u11UndoTick.invoke(u11);
-                        check(noticeFieldU11.get(u11) != null
-                                        && beforeId.equals(((com.google.gson.JsonObject) noticeFieldU11.get(u11)).get("undo_id").getAsString()),
+                            if (u11Phase.toString().equals("READY_TO_SEND")) phaseField.set(SmokeReflect.undo(u11), u11Phase);
+                        var beforeId = ((com.google.gson.JsonObject) noticeFieldU11.get(SmokeReflect.undo(u11))).get("undo_id").getAsString();
+                        u11UndoTick.invoke(SmokeReflect.undo(u11));
+                        check(noticeFieldU11.get(SmokeReflect.undo(u11)) != null
+                                        && beforeId.equals(((com.google.gson.JsonObject) noticeFieldU11.get(SmokeReflect.undo(u11))).get("undo_id").getAsString()),
                                 "U11 notice retry changed undo_id without Core ACK");
                         // canStartUndo refuses structural / recovery.
-                        var recoveryActive = com.su2mc.SyncBridge.class.getDeclaredField("undoRecoveryActive");
-                        recoveryActive.setAccessible(true); recoveryActive.set(u11, true);
+                        var recoveryActive = SmokeReflect.undoField("undoRecoveryActive");
+                        recoveryActive.setAccessible(true); recoveryActive.set(SmokeReflect.undo(u11), true);
                         check(!u11.canStartUndo(), "U19 canStartUndo allowed during recovery");
-                        recoveryActive.set(u11, false);
+                        recoveryActive.set(SmokeReflect.undo(u11), false);
                         // U41: gate tests while bridge is still live (before stop).
                         {
                             var delayPos = u11Pos.add(7, 0, 0);
@@ -2069,14 +2069,14 @@ public final class PanelGameTest implements FabricClientGameTest {
                             var walBlocked = com.su2mc.SyncBridge.class.getDeclaredField("walRecoveryBlocked");
                             walBlocked.setAccessible(true); walBlocked.set(u11, false);
                             blockedField.set(u11, false);
-                            forceOnly.set(u11, false);
-                            pendingBytes.set(u11, null);
-                            pendingRows.set(u11, new java.util.ArrayList<>());
-                            activeGroup.set(u11, new java.util.ArrayList<>());
-                            ((java.util.ArrayDeque<?>) recoveryQ.get(u11)).clear();
-                            u21RecoveryActive.set(u11, false);
+                            forceOnly.set(SmokeReflect.undo(u11), false);
+                            pendingBytes.set(SmokeReflect.undo(u11), null);
+                            pendingRows.set(SmokeReflect.undo(u11), new java.util.ArrayList<>());
+                            activeGroup.set(SmokeReflect.undo(u11), new java.util.ArrayList<>());
+                            ((java.util.ArrayDeque<?>) recoveryQ.get(SmokeReflect.undo(u11))).clear();
+                            u21RecoveryActive.set(SmokeReflect.undo(u11), false);
                             @SuppressWarnings("unchecked")
-                            var workQueue = (java.util.ArrayDeque<java.util.Map.Entry<net.minecraft.util.math.BlockPos, String>>) workQ.get(u11);
+                            var workQueue = (java.util.ArrayDeque<java.util.Map.Entry<net.minecraft.util.math.BlockPos, String>>) workQ.get(SmokeReflect.undo(u11));
                             workQueue.clear();
                             var ctxField = com.su2mc.SyncBridge.class.getDeclaredMethod("currentPersistenceContext");
                             ctxField.setAccessible(true);
@@ -2087,82 +2087,81 @@ public final class PanelGameTest implements FabricClientGameTest {
                             activePersist.set(u11, new com.su2mc.persistence.ActivePersistenceTask(999L,
                                     (com.su2mc.persistence.PersistenceContext) ctx, epoch));
                             for (Object ep : execPhaseField.getType().getEnumConstants())
-                                if (ep.toString().equals("PREPARE_PENDING")) execPhaseField.set(u11, ep);
-                            runningField.set(u11, true);
+                                if (ep.toString().equals("PREPARE_PENDING")) execPhaseField.set(SmokeReflect.undo(u11), ep);
+                            runningField.set(SmokeReflect.undo(u11), true);
                             workQueue.add(java.util.Map.entry(delayPos, "minecraft:stone"));
                             long gatedBefore = u11.undoWalSubmitCountForTest();
-                            u11UndoTick.invoke(u11);
+                            u11UndoTick.invoke(SmokeReflect.undo(u11));
                             check(u11.undoWalSubmitCountForTest() == gatedBefore,
                                     "U41 submitted Undo WAL while forceInFlight");
                             activePersist.set(u11, null);
-                            var commitPhaseField = com.su2mc.SyncBridge.class.getDeclaredField("undoCommitPhase");
+                            var commitPhaseField = SmokeReflect.undoField("undoCommitPhase");
                             commitPhaseField.setAccessible(true);
                             for (Object cp : commitPhaseField.getType().getEnumConstants())
-                                if (cp.toString().equals("NOT_WRITTEN")) commitPhaseField.set(u11, cp);
+                                if (cp.toString().equals("NOT_WRITTEN")) commitPhaseField.set(SmokeReflect.undo(u11), cp);
                             for (Object ep : execPhaseField.getType().getEnumConstants())
-                                if (ep.toString().equals("COMMIT_PENDING")) execPhaseField.set(u11, ep);
-                            ensureNotice.invoke(u11);
-                            var noticeObj = (com.google.gson.JsonObject) noticeFieldU11.get(u11);
+                                if (ep.toString().equals("COMMIT_PENDING")) execPhaseField.set(SmokeReflect.undo(u11), ep);
+                            ensureNotice.invoke(SmokeReflect.undo(u11));
+                            var noticeObj = (com.google.gson.JsonObject) noticeFieldU11.get(SmokeReflect.undo(u11));
                             noticeObj.addProperty("undo_id", "u41-commit");
                             var positions = new com.google.gson.JsonArray();
                             positions.add(com.google.gson.JsonParser.parseString(
                                     "[" + delayPos.getX() + "," + delayPos.getY() + "," + delayPos.getZ() + "]"));
                             noticeObj.add("positions", positions);
-                            groupIdField.set(u11, "u41-commit");
-                            runningField.set(u11, false);
+                            groupIdField.set(SmokeReflect.undo(u11), "u41-commit");
+                            runningField.set(SmokeReflect.undo(u11), false);
                             workQueue.clear();
                             Files.writeString(u11Wal, "{\"type\":\"undo_begin\",\"undo_id\":\"u41-commit\",\"lsn\":9500}\n"
                                     + "{\"type\":\"undo_result\",\"undo_id\":\"u41-commit\",\"pos\":["
                                     + delayPos.getX() + "," + delayPos.getY() + "," + delayPos.getZ()
                                     + "],\"expected\":\"minecraft:stone\",\"state\":\"REMOVED\",\"lsn\":9501}\n");
                             nextLsn.set(u11, 9502L);
-                            var writeCommit = com.su2mc.SyncBridge.class.getDeclaredMethod("writeUndoCommitIfNeeded");
+                            var writeCommit = SmokeReflect.undoMethod("writeUndoCommitIfNeeded");
                             writeCommit.setAccessible(true);
-                            boolean durableNow = (boolean) writeCommit.invoke(u11);
-                            Object phaseAfterSubmit = commitPhaseField.get(u11);
+                            boolean durableNow = (boolean) writeCommit.invoke(SmokeReflect.undo(u11));
+                            Object phaseAfterSubmit = commitPhaseField.get(SmokeReflect.undo(u11));
                             check(!durableNow || "DURABLE".equals(String.valueOf(phaseAfterSubmit)),
                                     "U41 writeUndoCommit returned true without DURABLE");
-                            if (pendingBytes.get(u11) != null || activePersist.get(u11) != null) {
+                            if (pendingBytes.get(SmokeReflect.undo(u11)) != null || activePersist.get(u11) != null) {
                                 check(!"DURABLE".equals(String.valueOf(phaseAfterSubmit)),
                                         "U41 COMMIT marked DURABLE before Worker finished");
                                 check(!durableNow, "U41 writeUndoCommit returned true while async in flight");
                             }
                             u11.drainPersistenceForTest(server);
-                            check("DURABLE".equals(String.valueOf(commitPhaseField.get(u11))),
+                            check("DURABLE".equals(String.valueOf(commitPhaseField.get(SmokeReflect.undo(u11)))),
                                     "U41 COMMIT not DURABLE after drain");
                             var noticeAck = new com.google.gson.JsonObject();
                             noticeAck.addProperty("undo_id", "u41-ack");
                             noticeAck.addProperty("epoch", 1);
                             noticeAck.add("positions", positions.deepCopy());
-                            noticeFieldU11.set(u11, noticeAck);
+                            noticeFieldU11.set(SmokeReflect.undo(u11), noticeAck);
                             for (Object ep : execPhaseField.getType().getEnumConstants())
-                                if (ep.toString().equals("READY_TO_SEND")) execPhaseField.set(u11, ep);
+                                if (ep.toString().equals("READY_TO_SEND")) execPhaseField.set(SmokeReflect.undo(u11), ep);
                             for (Object u11Phase : phaseField.getType().getEnumConstants())
-                                if (u11Phase.toString().equals("READY_TO_SEND")) phaseField.set(u11, u11Phase);
-                            runningField.set(u11, false);
-                            forceOnly.set(u11, false);
-                            pendingBytes.set(u11, null);
+                                if (u11Phase.toString().equals("READY_TO_SEND")) phaseField.set(SmokeReflect.undo(u11), u11Phase);
+                            runningField.set(SmokeReflect.undo(u11), false);
+                            forceOnly.set(SmokeReflect.undo(u11), false);
+                            pendingBytes.set(SmokeReflect.undo(u11), null);
                             activePersist.set(u11, null);
                             activeFuture.set(u11, null);
-                            var confirm = com.su2mc.SyncBridge.class.getDeclaredMethod(
-                                    "confirmUndoFromCore", com.google.gson.JsonObject.class, com.google.gson.JsonObject.class);
+                            var confirm = SmokeReflect.undoMethod("confirmUndoFromCore", com.google.gson.JsonObject.class, com.google.gson.JsonObject.class);
                             confirm.setAccessible(true);
                             var ackReply = new com.google.gson.JsonObject();
                             ackReply.addProperty("pending", 0);
                             ackReply.addProperty("conflicts", 0);
                             ackReply.addProperty("skipped", 0);
-                            var u11UndoCount = com.su2mc.SyncBridge.class.getDeclaredField("undoCount");
-                            u11UndoCount.setAccessible(true); u11UndoCount.set(u11, 1);
-                            var u11UndoBlocks = com.su2mc.SyncBridge.class.getDeclaredField("undoBlocks");
+                            var u11UndoCount = SmokeReflect.undoField("undoCount");
+                            u11UndoCount.setAccessible(true); u11UndoCount.set(SmokeReflect.undo(u11), 1);
+                            var u11UndoBlocks = SmokeReflect.undoField("undoBlocks");
                             u11UndoBlocks.setAccessible(true);
                             @SuppressWarnings("unchecked")
-                            var undoBlocksMap = (java.util.Map<net.minecraft.util.math.BlockPos, String>) u11UndoBlocks.get(u11);
+                            var undoBlocksMap = (java.util.Map<net.minecraft.util.math.BlockPos, String>) u11UndoBlocks.get(SmokeReflect.undo(u11));
                             undoBlocksMap.put(delayPos, "minecraft:stone");
-                            confirm.invoke(u11, ackReply, noticeAck);
-                            check("ACKED".equals(String.valueOf(execPhaseField.get(u11)))
-                                            || "IDLE".equals(String.valueOf(execPhaseField.get(u11))),
+                            confirm.invoke(SmokeReflect.undo(u11), ackReply, noticeAck);
+                            check("ACKED".equals(String.valueOf(execPhaseField.get(SmokeReflect.undo(u11))))
+                                            || "IDLE".equals(String.valueOf(execPhaseField.get(SmokeReflect.undo(u11)))),
                                     "U41 Core ACK did not enter ACKED/IDLE");
-                            check(noticeFieldU11.get(u11) == null, "U41 Core ACK left notice");
+                            check(noticeFieldU11.get(SmokeReflect.undo(u11)) == null, "U41 Core ACK left notice");
                             check(u11.canStartUndo(), "U41 Core ACK did not reopen canStartUndo");
                         }
                         // U47: real slow-disk multi-tick (delayNextForces) + U43 tickets + U44 compact protect.
@@ -2170,25 +2169,25 @@ public final class PanelGameTest implements FabricClientGameTest {
                             var slowPos = u11Pos.add(8, 0, 0);
                             level.setBlockState(slowPos, net.minecraft.block.Blocks.STONE.getDefaultState(), 3);
                             u11OwnedMap.put(slowPos, "minecraft:stone");
-                            recordU11.invoke(u11, slowPos, "minecraft:stone", null);
+                            recordU11.invoke(SmokeReflect.undo(u11), slowPos, "minecraft:stone", null);
                             Files.deleteIfExists(u11Dir.resolve("su2mc-undo-notice.jsonl"));
                             for (Object u11Phase : phaseField.getType().getEnumConstants())
-                                if (u11Phase.toString().equals("IDLE")) phaseField.set(u11, u11Phase);
+                                if (u11Phase.toString().equals("IDLE")) phaseField.set(SmokeReflect.undo(u11), u11Phase);
                             for (Object ep : execPhaseField.getType().getEnumConstants())
-                                if (ep.toString().equals("IDLE")) execPhaseField.set(u11, ep);
-                            var commitPhaseU47 = com.su2mc.SyncBridge.class.getDeclaredField("undoCommitPhase");
+                                if (ep.toString().equals("IDLE")) execPhaseField.set(SmokeReflect.undo(u11), ep);
+                            var commitPhaseU47 = SmokeReflect.undoField("undoCommitPhase");
                             commitPhaseU47.setAccessible(true);
                             for (Object cp : commitPhaseU47.getType().getEnumConstants())
-                                if (cp.toString().equals("NOT_WRITTEN")) commitPhaseU47.set(u11, cp);
-                            runningField.set(u11, false);
-                            forceOnly.set(u11, false);
-                            pendingBytes.set(u11, null);
-                            pendingRows.set(u11, new java.util.ArrayList<>());
-                            activeGroup.set(u11, new java.util.ArrayList<>());
-                            ((java.util.ArrayDeque<?>) recoveryQ.get(u11)).clear();
-                            u21RecoveryActive.set(u11, false);
+                                if (cp.toString().equals("NOT_WRITTEN")) commitPhaseU47.set(SmokeReflect.undo(u11), cp);
+                            runningField.set(SmokeReflect.undo(u11), false);
+                            forceOnly.set(SmokeReflect.undo(u11), false);
+                            pendingBytes.set(SmokeReflect.undo(u11), null);
+                            pendingRows.set(SmokeReflect.undo(u11), new java.util.ArrayList<>());
+                            activeGroup.set(SmokeReflect.undo(u11), new java.util.ArrayList<>());
+                            ((java.util.ArrayDeque<?>) recoveryQ.get(SmokeReflect.undo(u11))).clear();
+                            u21RecoveryActive.set(SmokeReflect.undo(u11), false);
                             @SuppressWarnings("unchecked")
-                            var slowQ = (java.util.ArrayDeque<java.util.Map.Entry<net.minecraft.util.math.BlockPos, String>>) workQ.get(u11);
+                            var slowQ = (java.util.ArrayDeque<java.util.Map.Entry<net.minecraft.util.math.BlockPos, String>>) workQ.get(SmokeReflect.undo(u11));
                             slowQ.clear();
                             var activePersistU47 = com.su2mc.SyncBridge.class.getDeclaredField("activePersistence");
                             activePersistU47.setAccessible(true); activePersistU47.set(u11, null);
@@ -2197,36 +2196,36 @@ public final class PanelGameTest implements FabricClientGameTest {
                             var walBlockedU47 = com.su2mc.SyncBridge.class.getDeclaredField("walRecoveryBlocked");
                             walBlockedU47.setAccessible(true); walBlockedU47.set(u11, false);
                             blockedField.set(u11, false);
-                            var openKeys = com.su2mc.SyncBridge.class.getDeclaredField("openUndoPrepareKeys");
+                            var openKeys = SmokeReflect.undoField("openUndoPrepareKeys");
                             openKeys.setAccessible(true);
-                            ((java.util.Collection<?>) openKeys.get(u11)).clear();
-                            ensureNotice.invoke(u11);
-                            var slowNotice = (com.google.gson.JsonObject) noticeFieldU11.get(u11);
+                            ((java.util.Collection<?>) openKeys.get(SmokeReflect.undo(u11))).clear();
+                            ensureNotice.invoke(SmokeReflect.undo(u11));
+                            var slowNotice = (com.google.gson.JsonObject) noticeFieldU11.get(SmokeReflect.undo(u11));
                             String slowUndoId = slowNotice.get("undo_id").getAsString();
                             Files.writeString(u11Wal, "{\"type\":\"undo_begin\",\"undo_id\":\"" + slowUndoId
                                     + "\",\"group_id\":\"u47\",\"session_id\":\"u11\",\"lsn\":9600}\n");
                             nextLsn.set(u11, 9601L);
-                            groupIdField.set(u11, "u47");
-                            runningField.set(u11, true);
+                            groupIdField.set(SmokeReflect.undo(u11), "u47");
+                            runningField.set(SmokeReflect.undo(u11), true);
                             for (Object ep : execPhaseField.getType().getEnumConstants())
-                                if (ep.toString().equals("PREPARE_PENDING")) execPhaseField.set(u11, ep);
+                                if (ep.toString().equals("PREPARE_PENDING")) execPhaseField.set(SmokeReflect.undo(u11), ep);
                             slowQ.add(java.util.Map.entry(slowPos, "minecraft:stone"));
                             com.su2mc.persistence.PersistenceIoFault.clear();
                             com.su2mc.persistence.PersistenceIoFault.delayNextForces(1, 250L);
                             long submitsAtDelay;
                             try {
-                                u11UndoTick.invoke(u11);
+                                u11UndoTick.invoke(SmokeReflect.undo(u11));
                                 submitsAtDelay = u11.undoWalSubmitCountForTest();
                                 check(submitsAtDelay > 0, "U47 did not submit PREPARE under delay");
                                 check(level.getBlockState(slowPos).isOf(net.minecraft.block.Blocks.STONE),
                                         "U47 mutated world before PREPARE durable");
                                 for (int t = 0; t < 4; t++) {
-                                    u11UndoTick.invoke(u11);
+                                    u11UndoTick.invoke(SmokeReflect.undo(u11));
                                     check(u11.undoWalSubmitCountForTest() == submitsAtDelay,
                                             "U47 duplicate submit while slow force in flight");
                                     check(level.getBlockState(slowPos).isOf(net.minecraft.block.Blocks.STONE),
                                             "U47 world mutate while force delayed");
-                                    check(!"READY_TO_SEND".equals(String.valueOf(execPhaseField.get(u11))),
+                                    check(!"READY_TO_SEND".equals(String.valueOf(execPhaseField.get(SmokeReflect.undo(u11)))),
                                             "U47 reached READY_TO_SEND before drain");
                                 }
                             } finally {
@@ -2234,7 +2233,7 @@ public final class PanelGameTest implements FabricClientGameTest {
                             }
                             u11.drainPersistenceForTest(server);
                             for (int uDrain = 0; uDrain < 24 && !level.getBlockState(slowPos).isAir(); uDrain++) {
-                                u11UndoTick.invoke(u11);
+                                u11UndoTick.invoke(SmokeReflect.undo(u11));
                                 u11.drainPersistenceForTest(server);
                             }
                             check(level.getBlockState(slowPos).isAir(), "U47 slow-disk undo did not clear block");
@@ -2254,13 +2253,13 @@ public final class PanelGameTest implements FabricClientGameTest {
                             protectPos.add(com.google.gson.JsonParser.parseString(
                                     "[" + slowPos.getX() + "," + slowPos.getY() + "," + slowPos.getZ() + "]"));
                             protectNotice.add("positions", protectPos);
-                            noticeFieldU11.set(u11, protectNotice);
-                            var reconcileU44 = com.su2mc.SyncBridge.class.getDeclaredField("undoReconcilePending");
-                            reconcileU44.setAccessible(true); reconcileU44.set(u11, true);
+                            noticeFieldU11.set(SmokeReflect.undo(u11), protectNotice);
+                            var reconcileU44 = SmokeReflect.undoField("undoReconcilePending");
+                            reconcileU44.setAccessible(true); reconcileU44.set(SmokeReflect.undo(u11), true);
                             for (Object ep : execPhaseField.getType().getEnumConstants())
-                                if (ep.toString().equals("READY_TO_SEND")) execPhaseField.set(u11, ep);
+                                if (ep.toString().equals("READY_TO_SEND")) execPhaseField.set(SmokeReflect.undo(u11), ep);
                             for (Object cp : commitPhaseU47.getType().getEnumConstants())
-                                if (cp.toString().equals("DURABLE")) commitPhaseU47.set(u11, cp);
+                                if (cp.toString().equals("DURABLE")) commitPhaseU47.set(SmokeReflect.undo(u11), cp);
                             nextLsn.set(u11, 9703L);
                             var compactAsync = com.su2mc.SyncBridge.class.getDeclaredMethod(
                                     "compactWalThroughAsync", long.class, Runnable.class, java.util.function.Consumer.class);
@@ -2287,25 +2286,25 @@ public final class PanelGameTest implements FabricClientGameTest {
                             var resultPos = u11Pos.add(9, 0, 0);
                             level.setBlockState(resultPos, net.minecraft.block.Blocks.STONE.getDefaultState(), 3);
                             u11OwnedMap.put(resultPos, "minecraft:stone");
-                            recordU11.invoke(u11, resultPos, "minecraft:stone", null);
+                            recordU11.invoke(SmokeReflect.undo(u11), resultPos, "minecraft:stone", null);
                             Files.deleteIfExists(u11Dir.resolve("su2mc-undo-notice.jsonl"));
                             for (Object u11Phase : phaseField.getType().getEnumConstants())
-                                if (u11Phase.toString().equals("IDLE")) phaseField.set(u11, u11Phase);
+                                if (u11Phase.toString().equals("IDLE")) phaseField.set(SmokeReflect.undo(u11), u11Phase);
                             for (Object ep : execPhaseField.getType().getEnumConstants())
-                                if (ep.toString().equals("IDLE")) execPhaseField.set(u11, ep);
-                            var commitPhaseU52 = com.su2mc.SyncBridge.class.getDeclaredField("undoCommitPhase");
+                                if (ep.toString().equals("IDLE")) execPhaseField.set(SmokeReflect.undo(u11), ep);
+                            var commitPhaseU52 = SmokeReflect.undoField("undoCommitPhase");
                             commitPhaseU52.setAccessible(true);
                             for (Object cp : commitPhaseU52.getType().getEnumConstants())
-                                if (cp.toString().equals("NOT_WRITTEN")) commitPhaseU52.set(u11, cp);
-                            runningField.set(u11, false);
-                            forceOnly.set(u11, false);
-                            pendingBytes.set(u11, null);
-                            pendingRows.set(u11, new java.util.ArrayList<>());
-                            activeGroup.set(u11, new java.util.ArrayList<>());
-                            ((java.util.ArrayDeque<?>) recoveryQ.get(u11)).clear();
-                            u21RecoveryActive.set(u11, false);
+                                if (cp.toString().equals("NOT_WRITTEN")) commitPhaseU52.set(SmokeReflect.undo(u11), cp);
+                            runningField.set(SmokeReflect.undo(u11), false);
+                            forceOnly.set(SmokeReflect.undo(u11), false);
+                            pendingBytes.set(SmokeReflect.undo(u11), null);
+                            pendingRows.set(SmokeReflect.undo(u11), new java.util.ArrayList<>());
+                            activeGroup.set(SmokeReflect.undo(u11), new java.util.ArrayList<>());
+                            ((java.util.ArrayDeque<?>) recoveryQ.get(SmokeReflect.undo(u11))).clear();
+                            u21RecoveryActive.set(SmokeReflect.undo(u11), false);
                             @SuppressWarnings("unchecked")
-                            var resultQ = (java.util.ArrayDeque<java.util.Map.Entry<net.minecraft.util.math.BlockPos, String>>) workQ.get(u11);
+                            var resultQ = (java.util.ArrayDeque<java.util.Map.Entry<net.minecraft.util.math.BlockPos, String>>) workQ.get(SmokeReflect.undo(u11));
                             resultQ.clear();
                             var activePersistU52 = com.su2mc.SyncBridge.class.getDeclaredField("activePersistence");
                             activePersistU52.setAccessible(true); activePersistU52.set(u11, null);
@@ -2314,45 +2313,45 @@ public final class PanelGameTest implements FabricClientGameTest {
                             var walBlockedU52 = com.su2mc.SyncBridge.class.getDeclaredField("walRecoveryBlocked");
                             walBlockedU52.setAccessible(true); walBlockedU52.set(u11, false);
                             blockedField.set(u11, false);
-                            var openKeysU52 = com.su2mc.SyncBridge.class.getDeclaredField("openUndoPrepareKeys");
+                            var openKeysU52 = SmokeReflect.undoField("openUndoPrepareKeys");
                             openKeysU52.setAccessible(true);
-                            ((java.util.Collection<?>) openKeysU52.get(u11)).clear();
-                            var remainingU52 = com.su2mc.SyncBridge.class.getDeclaredField("undoRemainingByChunk");
+                            ((java.util.Collection<?>) openKeysU52.get(SmokeReflect.undo(u11))).clear();
+                            var remainingU52 = SmokeReflect.undoField("undoRemainingByChunk");
                             remainingU52.setAccessible(true);
                             @SuppressWarnings("unchecked")
-                            var remainingMap = (java.util.Map<net.minecraft.util.math.ChunkPos, Integer>) remainingU52.get(u11);
+                            var remainingMap = (java.util.Map<net.minecraft.util.math.ChunkPos, Integer>) remainingU52.get(SmokeReflect.undo(u11));
                             remainingMap.clear();
-                            var chunkOrderU52 = com.su2mc.SyncBridge.class.getDeclaredField("undoChunkOrder");
+                            var chunkOrderU52 = SmokeReflect.undoField("undoChunkOrder");
                             chunkOrderU52.setAccessible(true);
                             @SuppressWarnings("unchecked")
-                            var chunkOrderList = (java.util.List<net.minecraft.util.math.ChunkPos>) chunkOrderU52.get(u11);
+                            var chunkOrderList = (java.util.List<net.minecraft.util.math.ChunkPos>) chunkOrderU52.get(SmokeReflect.undo(u11));
                             chunkOrderList.clear();
                             var resultChunk = new net.minecraft.util.math.ChunkPos(resultPos.getX() >> 4, resultPos.getZ() >> 4);
                             chunkOrderList.add(resultChunk);
                             remainingMap.put(resultChunk, 1);
-                            ensureNotice.invoke(u11);
-                            var resultNotice = (com.google.gson.JsonObject) noticeFieldU11.get(u11);
+                            ensureNotice.invoke(SmokeReflect.undo(u11));
+                            var resultNotice = (com.google.gson.JsonObject) noticeFieldU11.get(SmokeReflect.undo(u11));
                             String resultUndoId = resultNotice.get("undo_id").getAsString();
                             Files.writeString(u11Wal, "{\"type\":\"undo_begin\",\"undo_id\":\"" + resultUndoId
                                     + "\",\"group_id\":\"u52\",\"session_id\":\"u11\",\"lsn\":9800}\n");
                             nextLsn.set(u11, 9801L);
-                            groupIdField.set(u11, "u52");
-                            runningField.set(u11, true);
+                            groupIdField.set(SmokeReflect.undo(u11), "u52");
+                            runningField.set(SmokeReflect.undo(u11), true);
                             for (Object ep : execPhaseField.getType().getEnumConstants())
-                                if (ep.toString().equals("PREPARE_PENDING")) execPhaseField.set(u11, ep);
+                                if (ep.toString().equals("PREPARE_PENDING")) execPhaseField.set(SmokeReflect.undo(u11), ep);
                             resultQ.add(java.util.Map.entry(resultPos, "minecraft:stone"));
                             com.su2mc.persistence.PersistenceIoFault.clear();
                             // Complete PREPARE (append+force) without fault.
-                            u11UndoTick.invoke(u11);
+                            u11UndoTick.invoke(SmokeReflect.undo(u11));
                             u11.drainPersistenceForTest(server);
                             for (int i = 0; i < 8
-                                    && !"WORLD_REMOVE_READY".equals(String.valueOf(execPhaseField.get(u11)))
+                                    && !"WORLD_REMOVE_READY".equals(String.valueOf(execPhaseField.get(SmokeReflect.undo(u11))))
                                     && level.getBlockState(resultPos).isOf(net.minecraft.block.Blocks.STONE); i++) {
-                                u11UndoTick.invoke(u11);
+                                u11UndoTick.invoke(SmokeReflect.undo(u11));
                                 u11.drainPersistenceForTest(server);
                             }
                             @SuppressWarnings("unchecked")
-                            var openAfterPrepare = (java.util.Collection<String>) openKeysU52.get(u11);
+                            var openAfterPrepare = (java.util.Collection<String>) openKeysU52.get(SmokeReflect.undo(u11));
                             check(!openAfterPrepare.isEmpty(), "U52 PREPARE durable left openUndoPrepareKeys empty");
                             String expectedKey = resultUndoId + "|" + resultPos.getX() + "," + resultPos.getY()
                                     + "," + resultPos.getZ();
@@ -2361,9 +2360,9 @@ public final class PanelGameTest implements FabricClientGameTest {
                             // Fail the next force (RESULT), keep PREPARE index until force-only succeeds.
                             com.su2mc.persistence.PersistenceIoFault.failNextForces(1);
                             try {
-                                for (int i = 0; i < 6 && !Boolean.TRUE.equals(forceOnly.get(u11)); i++) {
+                                for (int i = 0; i < 6 && !Boolean.TRUE.equals(forceOnly.get(SmokeReflect.undo(u11))); i++) {
                                     try {
-                                        u11UndoTick.invoke(u11);
+                                        u11UndoTick.invoke(SmokeReflect.undo(u11));
                                     } catch (Exception ignored) {
                                         // Sync path may throw UndoWalException wrapping APPENDED_NOT_DURABLE.
                                     }
@@ -2374,36 +2373,36 @@ public final class PanelGameTest implements FabricClientGameTest {
                             }
                             check(level.getBlockState(resultPos).isAir(),
                                     "U52 RESULT force-fail path did not remove world block");
-                            check(Boolean.TRUE.equals(forceOnly.get(u11))
-                                            || pendingBytes.get(u11) != null
+                            check(Boolean.TRUE.equals(forceOnly.get(SmokeReflect.undo(u11)))
+                                            || pendingBytes.get(SmokeReflect.undo(u11)) != null
                                             || openAfterPrepare.contains(expectedKey),
                                     "U52 RESULT force-fail did not park force-only; status=" + u11.status());
                             @SuppressWarnings("unchecked")
-                            var openAfterResultFail = (java.util.Collection<String>) openKeysU52.get(u11);
+                            var openAfterResultFail = (java.util.Collection<String>) openKeysU52.get(SmokeReflect.undo(u11));
                             check(openAfterResultFail.contains(expectedKey),
                                     "U52 RESULT force-fail cleared open key before force-only success");
                             blockedField.set(u11, false);
                             for (int i = 0; i < 24; i++) {
-                                u11UndoTick.invoke(u11);
+                                u11UndoTick.invoke(SmokeReflect.undo(u11));
                                 u11.drainPersistenceForTest(server);
-                                if ("DURABLE".equals(String.valueOf(commitPhaseU52.get(u11))))
+                                if ("DURABLE".equals(String.valueOf(commitPhaseU52.get(SmokeReflect.undo(u11)))))
                                     break;
-                                if ("READY_TO_SEND".equals(String.valueOf(execPhaseField.get(u11))))
+                                if ("READY_TO_SEND".equals(String.valueOf(execPhaseField.get(SmokeReflect.undo(u11)))))
                                     break;
                             }
                             @SuppressWarnings("unchecked")
-                            var openAfterForceOnly = (java.util.Collection<String>) openKeysU52.get(u11);
+                            var openAfterForceOnly = (java.util.Collection<String>) openKeysU52.get(SmokeReflect.undo(u11));
                             check(!openAfterForceOnly.contains(expectedKey),
                                     "U52 force-only success left PREPARE key in openUndoPrepareKeys");
-                            check("DURABLE".equals(String.valueOf(commitPhaseU52.get(u11)))
-                                            || "READY_TO_SEND".equals(String.valueOf(execPhaseField.get(u11)))
-                                            || "ACKED".equals(String.valueOf(execPhaseField.get(u11))),
+                            check("DURABLE".equals(String.valueOf(commitPhaseU52.get(SmokeReflect.undo(u11))))
+                                            || "READY_TO_SEND".equals(String.valueOf(execPhaseField.get(SmokeReflect.undo(u11))))
+                                            || "ACKED".equals(String.valueOf(execPhaseField.get(SmokeReflect.undo(u11)))),
                                     "U52 did not reach COMMIT DURABLE / READY_TO_SEND; phase="
-                                            + execPhaseField.get(u11) + " commit=" + commitPhaseU52.get(u11)
+                                            + execPhaseField.get(SmokeReflect.undo(u11)) + " commit=" + commitPhaseU52.get(SmokeReflect.undo(u11))
                                             + " status=" + u11.status());
                             // Stale force-only callback must not mutate phase (U51 identity gate).
                             // Submit a real force-only task first, then swap activePersistence identity before drain.
-                            var stalePhase = String.valueOf(execPhaseField.get(u11));
+                            var stalePhase = String.valueOf(execPhaseField.get(SmokeReflect.undo(u11)));
                             var ctxMethod = com.su2mc.SyncBridge.class.getDeclaredMethod("currentPersistenceContext");
                             ctxMethod.setAccessible(true);
                             var ctxU52 = ctxMethod.invoke(u11);
@@ -2411,24 +2410,24 @@ public final class PanelGameTest implements FabricClientGameTest {
                             epochU52.setAccessible(true);
                             activePersistU52.set(u11, null);
                             activeFutureU52.set(u11, null);
-                            forceOnly.set(u11, true);
-                            var retryForce = com.su2mc.SyncBridge.class.getDeclaredMethod("retryUndoForceOnly");
+                            forceOnly.set(SmokeReflect.undo(u11), true);
+                            var retryForce = SmokeReflect.undoMethod("retryUndoForceOnly");
                             retryForce.setAccessible(true);
                             try {
-                                retryForce.invoke(u11);
+                                retryForce.invoke(SmokeReflect.undo(u11));
                             } catch (Exception ignored) { /* sync force path may complete immediately */ }
                             Object submittedHandle = activePersistU52.get(u11);
-                            check(submittedHandle != null || !Boolean.TRUE.equals(forceOnly.get(u11)),
+                            check(submittedHandle != null || !Boolean.TRUE.equals(forceOnly.get(SmokeReflect.undo(u11))),
                                     "U52 stale-callback setup did not submit force-only task");
                             // Replace identity so the in-flight callback fails matches().
                             activePersistU52.set(u11, new com.su2mc.persistence.ActivePersistenceTask(
                                     9999L, (com.su2mc.persistence.PersistenceContext) ctxU52, epochU52.getLong(u11)));
                             u11.drainPersistenceForTest(server);
-                            check(stalePhase.equals(String.valueOf(execPhaseField.get(u11))),
+                            check(stalePhase.equals(String.valueOf(execPhaseField.get(SmokeReflect.undo(u11)))),
                                     "U52 stale force-only callback mutated undo phase from " + stalePhase
-                                            + " to " + execPhaseField.get(u11));
+                                            + " to " + execPhaseField.get(SmokeReflect.undo(u11)));
                             activePersistU52.set(u11, null);
-                            forceOnly.set(u11, false);
+                            forceOnly.set(SmokeReflect.undo(u11), false);
                         }
                         // Exit mid-undo: stop releases tickets (held == 0).
                         var u11SchedField = com.su2mc.SyncBridge.class.getDeclaredField("chunkImports"); u11SchedField.setAccessible(true);
@@ -2470,9 +2469,9 @@ public final class PanelGameTest implements FabricClientGameTest {
                         u22Cp.set(u22, new com.su2mc.OwnedCheckpoint(u22State));
                         var u22SchedField = com.su2mc.SyncBridge.class.getDeclaredField("chunkImports"); u22SchedField.setAccessible(true);
                         ((com.su2mc.ChunkImportScheduler) u22SchedField.get(u22)).bindLevel(level);
-                        var seed = com.su2mc.SyncBridge.class.getDeclaredMethod("seedUndoRecoveryFromWal");
+                        var seed = SmokeReflect.undoMethod("seedUndoRecoveryFromWal");
                         seed.setAccessible(true);
-                        seed.invoke(u22);
+                        seed.invoke(SmokeReflect.undo(u22));
                         for (int i = 0; i < 8 && level.getBlockState(u22Pos).isOf(net.minecraft.block.Blocks.STONE); i++) {
                             u22.tick(server);
                             u22.drainPersistenceForTest(server);
@@ -2504,7 +2503,7 @@ public final class PanelGameTest implements FabricClientGameTest {
                         var u30Sf = com.su2mc.SyncBridge.class.getDeclaredField("stateFile"); u30Sf.setAccessible(true);
                         u30Sf.set(u30, u11State);
                         try {
-                            seed.invoke(u30);
+                            seed.invoke(SmokeReflect.undo(u30));
                         } catch (Exception ignored) { /* may wrap block */ }
                         var u30Blocked = com.su2mc.SyncBridge.class.getDeclaredField("walRecoveryBlocked"); u30Blocked.setAccessible(true);
                         check((boolean) u30Blocked.get(u30), "U30 multi undo_id did not block WAL recovery");
@@ -2517,9 +2516,9 @@ public final class PanelGameTest implements FabricClientGameTest {
                                 + lagPos.getX() + "," + lagPos.getY() + "," + lagPos.getZ()
                                 + "],\"expected\":\"minecraft:stone\",\"state\":\"REMOVED\",\"owned_remove\":true,\"lsn\":9302}\n";
                         Files.writeString(u11Wal, lagWal);
-                        noticeFieldU11.set(u11, null);
+                        noticeFieldU11.set(SmokeReflect.undo(u11), null);
                         var lagRows = com.su2mc.BatchRecovery.parseWalLines(Files.readAllLines(u11Wal), 0L);
-                        rebuildMethod.invoke(u11, lagRows);
+                        rebuildMethod.invoke(SmokeReflect.undo(u11), lagRows);
                         check(level.getBlockState(lagPos).isOf(net.minecraft.block.Blocks.DIRT),
                                 "U30 chunk-lag/player-change blind-deleted unmanaged block");
                         level.setBlockState(u11Pos, net.minecraft.block.Blocks.AIR.getDefaultState(), 3);
@@ -2690,8 +2689,7 @@ public final class PanelGameTest implements FabricClientGameTest {
                 world.getServer().runOnServer(server->{
                     var bridge=distant[0];
                     for(String name:new String[]{"port","token","connected","nextPoll","nextHeartbeat","nextPairingCheck","undoRequested"}) {
-                        var f=com.su2mc.SyncBridge.class.getDeclaredField(name); f.setAccessible(true);
-                        f.set(bridge,switch(name) { case "port" -> peer.getAddress().getPort(); case "token" -> "test"; case "nextPoll","nextHeartbeat" -> 0L; case "nextPairingCheck" -> Long.MAX_VALUE; default -> true; });
+                        SmokeReflect.setField(bridge, name, switch(name) { case "port" -> peer.getAddress().getPort(); case "token" -> "test"; case "nextPoll","nextHeartbeat" -> 0L; case "nextPairingCheck" -> Long.MAX_VALUE; default -> true; });
                     }
                     bridge.tick(server);
                 });
@@ -2710,8 +2708,7 @@ public final class PanelGameTest implements FabricClientGameTest {
                 world.getServer().runOnServer(server->{
                     var bridge=distant[0];
                     for(String name:new String[]{"reverseScanning","bindCleanupPending","nextBindCleanup","nextPoll","nextHeartbeat","undoRequested","pendingCount"}) {
-                        var f=com.su2mc.SyncBridge.class.getDeclaredField(name); f.setAccessible(true);
-                        f.set(bridge,switch(name) {
+                        SmokeReflect.setField(bridge, name, switch(name) {
                             case "reverseScanning" -> false;
                             case "bindCleanupPending","undoRequested" -> true;
                             case "nextBindCleanup" -> Long.MAX_VALUE;
@@ -2720,8 +2717,8 @@ public final class PanelGameTest implements FabricClientGameTest {
                         });
                     }
                     bridge.tick(server);
-                    var requested=com.su2mc.SyncBridge.class.getDeclaredField("undoRequested"); requested.setAccessible(true);
-                    check(!(boolean)requested.get(bridge),"pending cleanup blocked undo tick");
+                    var requested=SmokeReflect.undoField("undoRequested"); requested.setAccessible(true);
+                    check(!(boolean)requested.get(SmokeReflect.undo(bridge)),"pending cleanup blocked undo tick");
                     var pending=com.su2mc.SyncBridge.class.getDeclaredField("bindCleanupPending"); pending.setAccessible(true);
                     check((boolean)pending.get(bridge),"pending cleanup was cleared prematurely");
                 });
@@ -2793,19 +2790,19 @@ public final class PanelGameTest implements FabricClientGameTest {
                     var noticePos=new com.google.gson.JsonArray();
                     var coord=new com.google.gson.JsonArray(); coord.add(1); coord.add(2); coord.add(3); noticePos.add(coord);
                     notice.add("positions",noticePos);
-                    var noticeField=com.su2mc.SyncBridge.class.getDeclaredField("undoNotice"); noticeField.setAccessible(true); noticeField.set(bridge,notice);
+                    var noticeField=SmokeReflect.undoField("undoNotice"); noticeField.setAccessible(true); noticeField.set(SmokeReflect.undo(bridge),notice);
                     bridge.tick(server);
                     distant[0]=bridge;
                 });
                 waitForServer(c,world.getServer(),server->undoHits.get()>=1 && !busy(distant[0]),100);
                 world.getServer().runOnServer(server->{
                     var bridge=distant[0];
-                    var noticeField=com.su2mc.SyncBridge.class.getDeclaredField("undoNotice"); noticeField.setAccessible(true);
-                    var notice=(com.google.gson.JsonObject)noticeField.get(bridge);
-                    var epochResync=com.su2mc.SyncBridge.class.getDeclaredField("undoEpochResync"); epochResync.setAccessible(true);
+                    var noticeField=SmokeReflect.undoField("undoNotice"); noticeField.setAccessible(true);
+                    var notice=(com.google.gson.JsonObject)noticeField.get(SmokeReflect.undo(bridge));
+                    var epochResync=SmokeReflect.undoField("undoEpochResync"); epochResync.setAccessible(true);
                     var connectedField=com.su2mc.SyncBridge.class.getDeclaredField("connected"); connectedField.setAccessible(true);
                     check(notice!=null && notice.get("undo_id").getAsString().equals("epoch-n1"),"epoch-ahead 400 cleared undo notice");
-                    check((boolean)epochResync.get(bridge),"epoch-ahead 400 did not set undoEpochResync");
+                    check((boolean)epochResync.get(SmokeReflect.undo(bridge)),"epoch-ahead 400 did not set undoEpochResync");
                     check(!(boolean)connectedField.get(bridge),"epoch-ahead 400 kept connection");
                 });
                 // Segmented bind upload path against peer.
@@ -2897,11 +2894,11 @@ public final class PanelGameTest implements FabricClientGameTest {
                 });
                 waitForServer(c,world.getServer(),server->undoCommitHits.get()>=1 && !busy(distant[0]),100);
                 world.getServer().runOnServer(server->{
-                    var noticeField=com.su2mc.SyncBridge.class.getDeclaredField("undoNotice"); noticeField.setAccessible(true);
-                    var notice=(com.google.gson.JsonObject)noticeField.get(distant[0]);
-                    var epochResync=com.su2mc.SyncBridge.class.getDeclaredField("undoEpochResync"); epochResync.setAccessible(true);
+                    var noticeField=SmokeReflect.undoField("undoNotice"); noticeField.setAccessible(true);
+                    var notice=(com.google.gson.JsonObject)noticeField.get(SmokeReflect.undo(distant[0]));
+                    var epochResync=SmokeReflect.undoField("undoEpochResync"); epochResync.setAccessible(true);
                     check(notice!=null && notice.get("undo_id").getAsString().equals("seg-epoch"),"segmented undo epoch-ahead cleared notice");
-                    check((boolean)epochResync.get(distant[0]),"segmented undo epoch-ahead did not set undoEpochResync");
+                    check((boolean)epochResync.get(SmokeReflect.undo(distant[0])),"segmented undo epoch-ahead did not set undoEpochResync");
                 });
                 // Unconfirmed journal restored when snapshot lacks undo_notice.
                 world.getServer().runOnServer(server->{
@@ -2915,12 +2912,12 @@ public final class PanelGameTest implements FabricClientGameTest {
                                 "{\"undo_id\":\"fresh-id\",\"epoch\":1,\"positions\":[[1,2,3]]}\n");
                         var stateField=com.su2mc.SyncBridge.class.getDeclaredField("stateFile"); stateField.setAccessible(true);
                         stateField.set(bridge,state);
-                        var confirmed=com.su2mc.SyncBridge.class.getDeclaredField("lastConfirmedUndoId"); confirmed.setAccessible(true);
-                        confirmed.set(bridge,"old-id");
-                        var load=com.su2mc.SyncBridge.class.getDeclaredMethod("loadUndoNotice",boolean.class); load.setAccessible(true);
-                        load.invoke(bridge,false);
-                        var noticeField=com.su2mc.SyncBridge.class.getDeclaredField("undoNotice"); noticeField.setAccessible(true);
-                        var notice=(com.google.gson.JsonObject)noticeField.get(bridge);
+                        var confirmed=SmokeReflect.undoField("lastConfirmedUndoId"); confirmed.setAccessible(true);
+                        confirmed.set(SmokeReflect.undo(bridge),"old-id");
+                        var load=SmokeReflect.undoMethod("loadUndoNotice",boolean.class); load.setAccessible(true);
+                        load.invoke(SmokeReflect.undo(bridge),false);
+                        var noticeField=SmokeReflect.undoField("undoNotice"); noticeField.setAccessible(true);
+                        var notice=(com.google.gson.JsonObject)noticeField.get(SmokeReflect.undo(bridge));
                         check(notice!=null && notice.get("undo_id").getAsString().equals("fresh-id"),"unconfirmed undo journal was not restored");
                     } catch(Exception e) { throw new RuntimeException(e); }
                 });
@@ -3030,8 +3027,8 @@ public final class PanelGameTest implements FabricClientGameTest {
                 waitForServer(c,world.getServer(),server->!busy(distant[0]),100);
                 world.getServer().runOnServer(server->{
                     forceBindingChanged.set(false);
-                    var noticeField=com.su2mc.SyncBridge.class.getDeclaredField("undoNotice"); noticeField.setAccessible(true);
-                    var notice=(com.google.gson.JsonObject)noticeField.get(distant[0]);
+                    var noticeField=SmokeReflect.undoField("undoNotice"); noticeField.setAccessible(true);
+                    var notice=(com.google.gson.JsonObject)noticeField.get(SmokeReflect.undo(distant[0]));
                     var connectedField=com.su2mc.SyncBridge.class.getDeclaredField("connected"); connectedField.setAccessible(true);
                     var partsField=com.su2mc.SyncBridge.class.getDeclaredField("payloadParts"); partsField.setAccessible(true);
                     check(notice!=null && notice.get("undo_id").getAsString().equals("part-mismatch"),"part session mismatch cleared undo notice");
@@ -3061,10 +3058,10 @@ public final class PanelGameTest implements FabricClientGameTest {
                     var noticePos=new com.google.gson.JsonArray();
                     var coord=new com.google.gson.JsonArray(); coord.add(1); coord.add(1); coord.add(1); noticePos.add(coord);
                     notice.add("positions",noticePos);
-                    var noticeField=com.su2mc.SyncBridge.class.getDeclaredField("undoNotice"); noticeField.setAccessible(true);
-                    noticeField.set(bridge,notice);
+                    var noticeField=SmokeReflect.undoField("undoNotice"); noticeField.setAccessible(true);
+                    noticeField.set(SmokeReflect.undo(bridge),notice);
                     bridge.tick(server);
-                    check(noticeField.get(bridge)==notice,"oversized terminal still mutated undo notice");
+                    check(noticeField.get(SmokeReflect.undo(bridge))==notice,"oversized terminal still mutated undo notice");
                     var partsField=com.su2mc.SyncBridge.class.getDeclaredField("payloadParts"); partsField.setAccessible(true);
                     check(partsField.get(bridge)==null,"oversized terminal started a payload upload");
                     // requestBind must not rebuild owned JSON while oversized terminal + owned size unchanged.
@@ -3108,8 +3105,8 @@ public final class PanelGameTest implements FabricClientGameTest {
                     notice.add("positions",noticePos);
                     var payloadUndo=com.su2mc.SyncBridge.class.getDeclaredField("payloadUndoNotice"); payloadUndo.setAccessible(true);
                     payloadUndo.set(bridge,notice);
-                    var noticeField=com.su2mc.SyncBridge.class.getDeclaredField("undoNotice"); noticeField.setAccessible(true);
-                    noticeField.set(bridge,notice);
+                    var noticeField=SmokeReflect.undoField("undoNotice"); noticeField.setAccessible(true);
+                    noticeField.set(SmokeReflect.undo(bridge),notice);
                     var partsField=com.su2mc.SyncBridge.class.getDeclaredField("payloadParts"); partsField.setAccessible(true);
                     partsField.set(bridge,java.util.List.of("[[2,3,4]]"));
                     var kind=com.su2mc.SyncBridge.class.getDeclaredField("payloadKind"); kind.setAccessible(true); kind.set(bridge,"undo");
@@ -3126,8 +3123,8 @@ public final class PanelGameTest implements FabricClientGameTest {
                 world.getServer().runOnServer(server->{
                     forcePermanentReject.set(false);
                     var partsBefore=payloadParts.get();
-                    var noticeField=com.su2mc.SyncBridge.class.getDeclaredField("undoNotice"); noticeField.setAccessible(true);
-                    var notice=(com.google.gson.JsonObject)noticeField.get(distant[0]);
+                    var noticeField=SmokeReflect.undoField("undoNotice"); noticeField.setAccessible(true);
+                    var notice=(com.google.gson.JsonObject)noticeField.get(SmokeReflect.undo(distant[0]));
                     var terminal=com.su2mc.SyncBridge.class.getDeclaredField("payloadSendTerminal"); terminal.setAccessible(true);
                     var partsField=com.su2mc.SyncBridge.class.getDeclaredField("payloadParts"); partsField.setAccessible(true);
                     check(notice!=null && notice.get("undo_id").getAsString().equals("perm-reject"),"permanent reject cleared undo notice");
@@ -3139,13 +3136,13 @@ public final class PanelGameTest implements FabricClientGameTest {
                     check(partsField.get(distant[0])==null,"permanent reject tick recreated payload");
                     check(batchHits.get()==batchesBefore,"undo terminal still requested /v1/batch");
                     // Quarantine clears undoNotice but must keep undoReconcilePending blocking /v1/batch.
-                    var quarantine=com.su2mc.SyncBridge.class.getDeclaredMethod("quarantineUndoNotice",String.class);
+                    var quarantine=SmokeReflect.undoMethod("quarantineUndoNotice",String.class);
                     quarantine.setAccessible(true);
-                    quarantine.invoke(distant[0],"gametest-quarantine");
-                    check(noticeField.get(distant[0])==null,"quarantine did not clear undoNotice");
-                    var pendingField=com.su2mc.SyncBridge.class.getDeclaredField("undoReconcilePending");
+                    quarantine.invoke(SmokeReflect.undo(distant[0]),"gametest-quarantine");
+                    check(noticeField.get(SmokeReflect.undo(distant[0]))==null,"quarantine did not clear undoNotice");
+                    var pendingField=SmokeReflect.undoField("undoReconcilePending");
                     pendingField.setAccessible(true);
-                    check((boolean)pendingField.get(distant[0]),"quarantine cleared undoReconcilePending");
+                    check((boolean)pendingField.get(SmokeReflect.undo(distant[0])),"quarantine cleared undoReconcilePending");
                     int batchesAfterQuarantine=batchHits.get();
                     distant[0].tick(server);
                     check(batchHits.get()==batchesAfterQuarantine,"quarantined undo still requested /v1/batch");
@@ -3159,10 +3156,10 @@ public final class PanelGameTest implements FabricClientGameTest {
                         var saved=com.google.gson.JsonParser.parseString(Files.readString(statePath)).getAsJsonObject();
                         check(saved.has("undo_reconcile_pending") && saved.get("undo_reconcile_pending").getAsBoolean(),
                                 "undo_reconcile_pending not persisted after quarantine");
-                        pendingField.set(distant[0], false);
-                        noticeField.set(distant[0], null);
+                        pendingField.set(SmokeReflect.undo(distant[0]), false);
+                        noticeField.set(SmokeReflect.undo(distant[0]), null);
                         if (saved.has("undo_reconcile_pending") && saved.get("undo_reconcile_pending").getAsBoolean())
-                            pendingField.set(distant[0], true);
+                            pendingField.set(SmokeReflect.undo(distant[0]), true);
                     } catch (Exception e) { throw new RuntimeException(e); }
                     int batchesAfterReload=batchHits.get();
                     distant[0].tick(server);
@@ -3187,21 +3184,21 @@ public final class PanelGameTest implements FabricClientGameTest {
                                 default -> false;
                             });
                         }
-                        pendingField.set(confirmBridge, true);
+                        pendingField.set(SmokeReflect.undo(confirmBridge), true);
                         var confirmNotice=new com.google.gson.JsonObject();
                         confirmNotice.addProperty("undo_id","confirm-ok"); confirmNotice.addProperty("epoch",1);
                         var confirmPos=new com.google.gson.JsonArray();
                         var confirmCoord=new com.google.gson.JsonArray(); confirmCoord.add(9); confirmCoord.add(9); confirmCoord.add(9);
                         confirmPos.add(confirmCoord); confirmNotice.add("positions",confirmPos);
-                        noticeField.set(confirmBridge, confirmNotice);
-                        var confirm=com.su2mc.SyncBridge.class.getDeclaredMethod("confirmUndoFromCore",
+                        noticeField.set(SmokeReflect.undo(confirmBridge), confirmNotice);
+                        var confirm=SmokeReflect.undoMethod("confirmUndoFromCore",
                                 com.google.gson.JsonObject.class, com.google.gson.JsonObject.class);
                         confirm.setAccessible(true);
                         var reply=new com.google.gson.JsonObject();
                         reply.addProperty("pending",0); reply.addProperty("conflicts",0); reply.addProperty("skipped",0);
-                        confirm.invoke(confirmBridge, reply, confirmNotice);
-                        check(!(boolean)pendingField.get(confirmBridge),"confirm left undoReconcilePending set");
-                        check(noticeField.get(confirmBridge)==null,"confirm left undoNotice");
+                        confirm.invoke(SmokeReflect.undo(confirmBridge), reply, confirmNotice);
+                        check(!(boolean)pendingField.get(SmokeReflect.undo(confirmBridge)),"confirm left undoReconcilePending set");
+                        check(noticeField.get(SmokeReflect.undo(confirmBridge))==null,"confirm left undoNotice");
                         check(Files.isRegularFile(confirmState),"confirm did not write state");
                         var confirmedSaved=com.google.gson.JsonParser.parseString(Files.readString(confirmState)).getAsJsonObject();
                         check(!confirmedSaved.has("undo_reconcile_pending")
@@ -3211,12 +3208,12 @@ public final class PanelGameTest implements FabricClientGameTest {
                                 && confirmedSaved.get("last_confirmed_undo_id").getAsString().equals("confirm-ok"),
                                 "confirm did not persist last_confirmed_undo_id");
                         // Simulate restart load of the saved flag (absent/false → generation allowed).
-                        pendingField.set(confirmBridge, false);
-                        noticeField.set(confirmBridge, null);
+                        pendingField.set(SmokeReflect.undo(confirmBridge), false);
+                        noticeField.set(SmokeReflect.undo(confirmBridge), null);
                         if (confirmedSaved.has("undo_reconcile_pending")
                                 && confirmedSaved.get("undo_reconcile_pending").getAsBoolean())
-                            pendingField.set(confirmBridge, true);
-                        check(!(boolean)pendingField.get(confirmBridge),"reloaded confirmed undo revived pending");
+                            pendingField.set(SmokeReflect.undo(confirmBridge), true);
+                        check(!(boolean)pendingField.get(SmokeReflect.undo(confirmBridge)),"reloaded confirmed undo revived pending");
                     } catch (Exception e) { throw new RuntimeException(e); }
                     distant[0].stop(server);
                 });

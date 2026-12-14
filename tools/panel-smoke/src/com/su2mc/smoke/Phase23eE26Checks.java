@@ -49,9 +49,9 @@ final class Phase23eE26Checks {
         armPayload(bridge, "e26-08");
         JsonObject notice = new JsonObject();
         notice.addProperty("undo_id", "e26-08-notice");
-        Field undoNotice = SyncBridge.class.getDeclaredField("undoNotice");
+        Field undoNotice = SmokeReflect.undoField("undoNotice");
         undoNotice.setAccessible(true);
-        undoNotice.set(bridge, notice);
+        undoNotice.set(SmokeReflect.undo(bridge), notice);
         Field connected = SyncBridge.class.getDeclaredField("connected");
         connected.setAccessible(true);
         connected.set(bridge, true);
@@ -78,7 +78,7 @@ final class Phase23eE26Checks {
         SyncBridge.testCancelHttpForceFail = false;
         SyncBridge.testOnCancelHttp = null;
         clearPayload(bridge);
-        undoNotice.set(bridge, null);
+        undoNotice.set(SmokeReflect.undo(bridge), null);
     }
 
     /** ED-R06: Connect after auto budget exhaust resets cycles and fires cancel. */
@@ -87,9 +87,9 @@ final class Phase23eE26Checks {
         armPayload(bridge, "ed-r06");
         JsonObject notice = new JsonObject();
         notice.addProperty("undo_id", "ed-r06-notice");
-        Field undoNotice = SyncBridge.class.getDeclaredField("undoNotice");
+        Field undoNotice = SmokeReflect.undoField("undoNotice");
         undoNotice.setAccessible(true);
-        undoNotice.set(bridge, notice);
+        undoNotice.set(SmokeReflect.undo(bridge), notice);
         Field connected = SyncBridge.class.getDeclaredField("connected");
         connected.setAccessible(true);
         connected.set(bridge, true);
@@ -118,7 +118,7 @@ final class Phase23eE26Checks {
         SyncBridge.testCancelHttpForceFail = false;
         SyncBridge.testOnCancelHttp = null;
         clearPayload(bridge);
-        undoNotice.set(bridge, null);
+        undoNotice.set(SmokeReflect.undo(bridge), null);
     }
 
     /** Late cancel callback after generation bump must not remint. */
@@ -240,9 +240,7 @@ final class Phase23eE26Checks {
     }
 
     private static Object field(SyncBridge bridge, String name) throws Exception {
-        Field f = SyncBridge.class.getDeclaredField(name);
-        f.setAccessible(true);
-        return f.get(bridge);
+        return SmokeReflect.getField(bridge, name);
     }
 
     private static void check(boolean ok, String detail) {

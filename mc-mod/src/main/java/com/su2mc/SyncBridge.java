@@ -69,33 +69,14 @@ public final class SyncBridge {
     private final ExecutorService io = Executors.newSingleThreadExecutor(r -> {
         Thread t = new Thread(r, "su2mc-http"); t.setDaemon(true); return t;
     });
-    private final Map<BlockPos,String> undoBlocks = new LinkedHashMap<>();
-    private String undoStamp;
-    private final List<JsonObject> undoLogPending = new ArrayList<>();
-    private boolean resetUndoLog;
-    private volatile int undoCount;
-    private volatile boolean undoRunning, undoRequested;
-    private JsonObject undoNotice;
-    /** Survives quarantineUndoNotice(nulling undoNotice); cleared only on Core confirm or explicit discard. */
-    private boolean undoReconcilePending;
-    private int undoNoticePersistedCount;
-    private Iterator<Map.Entry<BlockPos,String>> undoIterator;
-    private Map.Entry<BlockPos,String> undoCurrent;
-    private int undoRemoved, undoPreserved;
-    private volatile String undoStatus="";
-    public String undoStatus() { return undoStatus; }
-    /** U19: UI + production entry — allow userPaused; refuse structural / incomplete recovery. */
-    public boolean canStartUndo() {
-        if (!worldLoaded || undoCount <= 0 || undoRunning || undoRequested) return false;
-        if (undoNotice != null) return false;
-        if (walRecoveryBlocked || ownedCheckpointBlocked || archiveWriteBlocked) return false;
-        if (undoRecoveryActive || !undoRecoveryQueue.isEmpty() || undoForceOnlyPending) return false;
-        if (undoExecPhase != UndoExecPhase.IDLE && undoExecPhase != UndoExecPhase.ACKED) return false;
-        if (batch != null || ack != null || pendingCount > 0 || reverseScanning || reverseUpload != null) return false;
-        if (forceInFlight()) return false;
-        return true;
-    }
-    public boolean canUndo() { return canStartUndo(); }
+    final UndoEngine undo = new UndoEngine(this);
+
+    public String undoStatus() { return undo.undoStatus; }
+    public boolean canStartUndo() { return undo.canStartUndo(); }
+    public boolean canUndo() { return undo.canUndo(); }
+    public void undoImport(MinecraftServer target, UUID playerId) { undo.undoImport(target, playerId); }
+    public long undoWalSubmitCountForTest() { return undo.undoWalSubmitCountForTest(); }
+
     /** Phase 2.3a: enable tick/persistence timing collection. */
     public void enablePerfStats() { perf.enable(); }
     public void resetPerfStats() { perf.reset(); }
@@ -126,8 +107,8 @@ public final class SyncBridge {
         if (phase != null && !phase.isEmpty()) ctx.addProperty("phase", phase);
         if (batch != null && batch.has("batch_id"))
             ctx.addProperty("batch_id", batch.get("batch_id").getAsString());
-        else if (undoNotice != null && undoNotice.has("undo_id"))
-            ctx.addProperty("batch_id", undoNotice.get("undo_id").getAsString());
+        else if (undo.undoNotice != null && undo.undoNotice.has("undo_id"))
+            ctx.addProperty("batch_id", undo.undoNotice.get("undo_id").getAsString());
         if (focus != null) {
             JsonArray chunk = new JsonArray();
             chunk.add(focus.getX() >> 4);
@@ -139,1431 +120,74 @@ public final class SyncBridge {
         return ctx;
     }
 
-    public void undoImport(MinecraftServer target, UUID playerId) {
-        if(target!=server || !worldLoaded) { undoStatus=status="请先连接当前世界"; return; }
-        var player=target.getPlayerManager().getPlayer(playerId);
-        if(player==null || player.isSpectator() || !playerInBoundDimension(player)) {
-            undoStatus=status="请回到绑定维度并以创造模式操作";
-            return;
-        }
-        if (!player.isInCreativeMode()) {
-            undoStatus=status="SU2MC 撤销仅支持创造模式";
-            return;
-        }
-        // D3-R21: allow in-flight Undo to finish; block starting a new Undo under Core fault / pairing switch.
-        if (coreRecoveryFaulted || pairingSwitchPending) {
-            undoStatus = status = "Core/配对切换处理中，暂不可开始新撤销（进行中的撤销可继续收尾）";
-            return;
-        }
-        if (!canStartUndo()) {
-            if (walRecoveryBlocked || ownedCheckpointBlocked)
-                undoStatus = status = "存档恢复未完成，暂不可撤销";
-            else if (undoRecoveryActive || !undoRecoveryQueue.isEmpty())
-                undoStatus = status = "请等待撤销恢复完成";
-            else if (undoNotice != null)
-                undoStatus = status = "请等待上一份撤销确认后再继续";
-            else if (batch != null || ack != null || pendingCount > 0 || reverseScanning || reverseUpload != null)
-                undoStatus = status = "请等待当前生成或导出完成后撤销";
-            else if (undoBlocks.isEmpty())
-                undoStatus = status = "没有可撤销的导入";
-            return;
-        }
-        userPaused=true;
-        try { saveWorldMetadata(); }
-        catch(IOException e) { undoStatus=status="暂停状态保存失败："+concise(e); return; }
-        releaseImportChunk();
-        undoRequested=true; undoStatus=status="正在准备撤销，生成已暂停";
-    }
 
-    /** U01–U03: undo work queue (group PREPARE-before-AIR). */
-    private final ArrayDeque<Map.Entry<BlockPos, String>> undoWorkQueue = new ArrayDeque<>();
-    /** U14: open undo_prepare rows waiting for chunk load / world apply. */
-    private final ArrayDeque<JsonObject> undoRecoveryQueue = new ArrayDeque<>();
-    private boolean undoRecoveryActive;
-    /** U16/U17/U23: RESULT/PREPARE bytes appended but force pending. */
-    private boolean undoForceOnlyPending;
-    /** U23: after force-only succeeds, advance undo exec to this phase. */
-    private UndoExecPhase undoForceSuccessPhase = UndoExecPhase.IDLE;
-    /** U25: COMMIT append vs force (never re-append after APPENDED). */
-    private enum UndoCommitPhase { NOT_WRITTEN, APPENDED, DURABLE }
-    private UndoCommitPhase undoCommitPhase = UndoCommitPhase.NOT_WRITTEN;
-    /** U23: explicit undo execution phases (mirror Batch, not a new framework). */
-    private enum UndoExecPhase {
-        IDLE,
-        BEGIN_PENDING,
-        PREPARE_PENDING,
-        WORLD_REMOVE_READY,
-        RESULT_PENDING,
-        COMMIT_PENDING,
-        READY_TO_SEND,
-        ACKED
-    }
-    private UndoExecPhase undoExecPhase = UndoExecPhase.IDLE;
-    /** Active PREPARE group held across force retry (U23). */
-    private List<Map.Entry<BlockPos, String>> undoActiveGroup = new ArrayList<>();
-    /** U28: transaction-level RESULT rows awaiting durable WAL. */
-    private List<JsonObject> pendingUndoResultRows = new ArrayList<>();
-    /** NOT_APPENDED retry bytes for current undo WAL stage. */
-    private byte[] pendingUndoWalBytes;
-    private boolean pendingUndoWalResultKind;
-    private String undoGroupId;
-    /** U41/U32: count of Undo WAL Worker/sync submits (test + duplicate-submit detection). */
-    private long undoWalSubmitCount;
-    /** U48: open PREPARE keys ({@code undoId|x,y,z}) — rebuilt on seed; hot path avoids full WAL scan. */
-    private final LinkedHashSet<String> openUndoPrepareKeys = new LinkedHashSet<>();
-    private LinkedHashSet<String> pendingOpenPrepareKeys;
-    private LinkedHashSet<String> pendingOpenResultKeys;
-    /** U45: Notice file cleanup bound to undo_id (null when idle). */
-    private String undoNoticeCleanupUndoId;
 
-    private boolean undoExecBusy() {
-        return undoRunning || undoRequested || undoRecoveryActive || !undoRecoveryQueue.isEmpty()
-                || undoForceOnlyPending || !pendingUndoResultRows.isEmpty()
-                || (undoExecPhase != UndoExecPhase.IDLE && undoExecPhase != UndoExecPhase.ACKED
-                && undoExecPhase != UndoExecPhase.READY_TO_SEND);
-    }
 
-    /** U32/U39: Undo owns pending append bytes or force-only — Batch must not steal the disk gate. */
-    private boolean undoDiskBusy() {
-        return pendingUndoWalBytes != null || undoForceOnlyPending;
-    }
 
-    /** U42: structural / archive blocks freeze all Undo disk work. */
-    private boolean undoDiskStructurallyBlocked() {
-        return walRecoveryBlocked || ownedCheckpointBlocked || archiveWriteBlocked;
-    }
 
-    /** U41 test hook. */
-    public long undoWalSubmitCountForTest() {
-        return undoWalSubmitCount;
-    }
 
-    private void undoTick() {
-        long undoTickStarted = System.nanoTime();
-        // E30-D3.2 / D3-R08: disk drain is independent of world-mutation admission.
-        // userPaused alone must not block — undoImport sets it while Undo is in progress.
-        if (!allowsPersistenceDrain() && !allowsUndoWorldMutation()) {
-            finishUndoTick(undoTickStarted);
-            return;
-        }
-        // U42: structural fault freezes Undo execution/retries.
-        if (undoDiskStructurallyBlocked()) {
-            finishUndoTick(undoTickStarted);
-            return;
-        }
-        // U32: never retry/submit while a disk task is already in flight.
-        if (forceInFlight()) {
-            finishUndoTick(undoTickStarted);
-            return;
-        }
-        // --- Disk drain (allowed under Soft Hold) ---
-        // U23: force-only retry restores business phase — never dead-end on !undoRunning.
-        if (undoForceOnlyPending) {
-            try {
-                retryUndoForceOnly();
-            } catch (IOException e) {
-                blockPersistence(PersistenceBlockReason.WAL_FORCE, "撤销 force 重试失败：" + concise(e));
-                undoStatus = status = "撤销 force 重试失败：" + concise(e);
-                finishUndoTick(undoTickStarted);
-                return;
-            }
-        }
-        // NOT_APPENDED retry for retained bytes at same phase.
-        if (pendingUndoWalBytes != null && !undoForceOnlyPending) {
-            try {
-                retryUndoWalAppend();
-            } catch (UndoWalException e) {
-                handleUndoWalFailure(e, undoExecPhase.name());
-                finishUndoTick(undoTickStarted);
-                return;
-            } catch (IOException e) {
-                blockPersistence(PersistenceBlockReason.UNDO_LOG, "撤销 WAL 重试失败：" + concise(e));
-                finishUndoTick(undoTickStarted);
-                return;
-            }
-        }
-        if (undoForceOnlyPending || forceInFlight() || pendingUndoWalBytes != null) {
-            finishUndoTick(undoTickStarted);
-            return;
-        }
-        if (!pendingUndoResultRows.isEmpty()
-                && (undoExecPhase == UndoExecPhase.RESULT_PENDING || undoExecPhase == UndoExecPhase.PREPARE_PENDING
-                || undoExecPhase == UndoExecPhase.WORLD_REMOVE_READY || undoExecPhase == UndoExecPhase.IDLE)) {
-            undoExecPhase = UndoExecPhase.RESULT_PENDING;
-            try {
-                durableUndoWalAppend(pendingUndoResultRows, true, UndoExecPhase.PREPARE_PENDING);
-                // U33: business cleanup only in onUndoWalDurable — never treat submit return as durable.
-            } catch (UndoWalException e) {
-                handleUndoWalFailure(e, "RESULT");
-                finishUndoTick(undoTickStarted);
-                return;
-            } catch (IOException e) {
-                blockPersistence(PersistenceBlockReason.UNDO_LOG, "撤销 RESULT 重试失败：" + concise(e));
-                finishUndoTick(undoTickStarted);
-                return;
-            }
-            if (undoDiskBusy() || forceInFlight()) {
-                finishUndoTick(undoTickStarted);
-                return;
-            }
-        }
-        // BEGIN / COMMIT are persistence wrap-up — keep retrying under Soft Hold.
-        if (undoExecPhase == UndoExecPhase.BEGIN_PENDING) {
-            try {
-                JsonObject begin = new JsonObject();
-                begin.addProperty("type", "undo_begin");
-                begin.addProperty("undo_id", undoNotice.get("undo_id").getAsString());
-                begin.addProperty("group_id", undoGroupId);
-                begin.addProperty("session_id", session != null ? session : "");
-                durableUndoWalAppend(List.of(begin), false, UndoExecPhase.PREPARE_PENDING);
-            } catch (UndoWalException e) {
-                handleUndoWalFailure(e, "BEGIN");
-                finishUndoTick(undoTickStarted);
-                return;
-            } catch (IOException e) {
-                undoExecPhase = UndoExecPhase.BEGIN_PENDING;
-                blockPersistence(PersistenceBlockReason.UNDO_LOG, "撤销 BEGIN 落盘失败：" + concise(e));
-                undoStatus = status = "撤销 BEGIN 落盘失败：" + concise(e);
-                finishUndoTick(undoTickStarted);
-                return;
-            }
-            if (undoDiskBusy() || forceInFlight() || undoExecPhase == UndoExecPhase.BEGIN_PENDING) {
-                finishUndoTick(undoTickStarted);
-                return;
-            }
-        }
-        if (undoExecPhase == UndoExecPhase.RESULT_PENDING && !pendingUndoResultRows.isEmpty()
-                && !undoForceOnlyPending && pendingUndoWalBytes == null) {
-            try {
-                durableUndoWalAppend(pendingUndoResultRows, true, UndoExecPhase.PREPARE_PENDING);
-            } catch (UndoWalException e) {
-                handleUndoWalFailure(e, "RESULT");
-                finishUndoTick(undoTickStarted);
-                return;
-            } catch (IOException e) {
-                blockPersistence(PersistenceBlockReason.UNDO_LOG, "撤销 RESULT 落盘失败：" + concise(e));
-                finishUndoTick(undoTickStarted);
-                return;
-            }
-            if (undoDiskBusy() || forceInFlight()) {
-                finishUndoTick(undoTickStarted);
-                return;
-            }
-        }
-        if (undoExecPhase == UndoExecPhase.COMMIT_PENDING)
-            maybeAdvanceUndoPersistAfterWork();
-        maybeAdvanceUndoPersistAfterWork();
-        // --- World mutation requires undo admission ---
-        if (!allowsUndoWorldMutation()) {
-            finishUndoTick(undoTickStarted);
-            return;
-        }
-        if (undoRecoveryActive || !undoRecoveryQueue.isEmpty()) {
-            undoRecoveryTick();
-            finishUndoTick(undoTickStarted);
-            return;
-        }
-        if (undoRequested) {
-            if (busy) {
-                finishUndoTick(undoTickStarted);
-                return;
-            }
-            undoRequested = false;
-            if (undoNotice != null && undoExecPhase != UndoExecPhase.IDLE) {
-                undoStatus = status = "请等待上一份撤销确认后再继续";
-                finishUndoTick(undoTickStarted);
-                return;
-            }
-            if (batch != null || ack != null || pendingCount > 0) {
-                undoStatus = status = "有新的生成任务，请完成后再撤销";
-                finishUndoTick(undoTickStarted);
-                return;
-            }
-            undoWorkQueue.clear();
-            // U08: chunk-ordered queue (spatial chunks, top-down Y within chunk).
-            long enqueueStarted = System.nanoTime();
-            enqueueUndoWorkChunkOrdered(undoBlocks);
-            perf.recordNanos(McPerfStats.UNDO_ENQUEUE, System.nanoTime() - enqueueStarted);
-            undoIterator = null; undoCurrent = null; undoRunning = true; undoRemoved = undoPreserved = 0;
-            undoGroupId = UUID.randomUUID().toString();
-            undoCommitPhase = UndoCommitPhase.NOT_WRITTEN;
-            openUndoPrepareKeys.clear();
-            pendingOpenPrepareKeys = null;
-            pendingOpenResultKeys = null;
-            undoActiveGroup.clear();
-            pendingUndoResultRows = new ArrayList<>();
-            pendingUndoWalBytes = null;
-                ensureUndoNoticeTransaction();
-            undoExecPhase = UndoExecPhase.BEGIN_PENDING;
-            // BEGIN append runs on disk-drain path next; same tick if already past soft-hold gate below.
-        }
-        // Same-tick BEGIN when admission allows starting Undo (disk drain already ran above).
-        if (undoExecPhase == UndoExecPhase.BEGIN_PENDING) {
-            try {
-                JsonObject begin = new JsonObject();
-                begin.addProperty("type", "undo_begin");
-                begin.addProperty("undo_id", undoNotice.get("undo_id").getAsString());
-                begin.addProperty("group_id", undoGroupId);
-                begin.addProperty("session_id", session != null ? session : "");
-                durableUndoWalAppend(List.of(begin), false, UndoExecPhase.PREPARE_PENDING);
-            } catch (UndoWalException e) {
-                handleUndoWalFailure(e, "BEGIN");
-                finishUndoTick(undoTickStarted);
-                return;
-            } catch (IOException e) {
-                undoExecPhase = UndoExecPhase.BEGIN_PENDING;
-                blockPersistence(PersistenceBlockReason.UNDO_LOG, "撤销 BEGIN 落盘失败：" + concise(e));
-                undoStatus = status = "撤销 BEGIN 落盘失败：" + concise(e);
-                finishUndoTick(undoTickStarted);
-                return;
-            }
-            if (undoDiskBusy() || forceInFlight() || undoExecPhase == UndoExecPhase.BEGIN_PENDING) {
-                finishUndoTick(undoTickStarted);
-                return;
-            }
-        }
-        // U36: resume remaining targets in the active group after a partial RESULT flush.
-        if (undoExecPhase == UndoExecPhase.PREPARE_PENDING && !undoActiveGroup.isEmpty()
-                && pendingUndoResultRows.isEmpty() && !undoDiskBusy())
-            undoExecPhase = UndoExecPhase.WORLD_REMOVE_READY;
-        if (undoExecPhase == UndoExecPhase.WORLD_REMOVE_READY)
-            applyUndoActiveGroupWorld();
-        if (undoDiskBusy() || forceInFlight()) {
-            finishUndoTick(undoTickStarted);
-            return;
-        }
-        if (undoExecPhase == UndoExecPhase.PREPARE_PENDING && undoRunning) {
-            long deadline = System.nanoTime() + worldMutateBudgetNanos;
-            int processed = 0;
-            while (!undoWorkQueue.isEmpty() && processed < 256 && System.nanoTime() < deadline
-                    && undoExecPhase == UndoExecPhase.PREPARE_PENDING) {
-                if (!undoActiveGroup.isEmpty()) break;
-                List<Map.Entry<BlockPos, String>> group = new ArrayList<>();
-                while (!undoWorkQueue.isEmpty() && group.size() < walGroupSize && System.nanoTime() < deadline) {
-                    Map.Entry<BlockPos, String> entry = undoWorkQueue.peek();
-                    BlockPos p = entry.getKey();
-                    if (!ensureImportChunk(p)) {
-                        if (chunkLoadFailed) {
-                            // U38: keep undoRunning + phase; re-request tickets next tick.
-                            undoExecPhase = UndoExecPhase.PREPARE_PENDING;
-                            undoStatus = status = "撤销区块加载失败，可重试";
-                        }
-                    break;
-                }
-                    group.add(undoWorkQueue.poll());
-                }
-                if (group.isEmpty()) break;
-                processed += group.size();
-                undoActiveGroup = new ArrayList<>(group);
-                try {
-                    persistUndoPrepareGroup(group);
-                    // PREPARE-before-AIR: only mutate after DURABLE (sync sets WORLD_REMOVE_READY).
-                    if (undoExecPhase == UndoExecPhase.WORLD_REMOVE_READY)
-                        applyUndoActiveGroupWorld();
-                    else
-                        break; // async Worker in flight
-                } catch (UndoWalException e) {
-                    // Keep undoActiveGroup for retry; do not clear undoRunning permanently.
-                    undoRunning = true;
-                    handleUndoWalFailure(e, "PREPARE");
-                    break;
-                } catch (IOException e) {
-                    undoRunning = true;
-                    blockPersistence(PersistenceBlockReason.UNDO_LOG, "撤销 PREPARE 落盘失败：" + concise(e));
-                    undoStatus = status = "撤销 PREPARE 落盘失败：" + concise(e);
-                    break;
-                }
-            }
-            undoCount = undoBlocks.size(); ownedCount = owned.size();
-            if (undoRunning && undoWorkQueue.isEmpty() && undoActiveGroup.isEmpty()
-                    && pendingUndoResultRows.isEmpty() && !undoForceOnlyPending
-                    && undoExecPhase == UndoExecPhase.PREPARE_PENDING) {
-                enterUndoDrainAfterResults();
-            }
-            if (undoDiskBusy() || forceInFlight()) {
-                finishUndoTick(undoTickStarted);
-                return;
-            }
-        }
-        if (undoExecPhase == UndoExecPhase.COMMIT_PENDING)
-            maybeAdvanceUndoPersistAfterWork();
-        if (!undoRunning && !undoRecoveryActive && undoExecPhase != UndoExecPhase.COMMIT_PENDING
-                && undoExecPhase != UndoExecPhase.READY_TO_SEND && undoExecPhase != UndoExecPhase.ACKED)
-            releaseImportChunk();
-        maybeAdvanceUndoPersistAfterWork();
-        if (undoRunning || undoExecPhase == UndoExecPhase.PREPARE_PENDING
-                || undoExecPhase == UndoExecPhase.WORLD_REMOVE_READY
-                || undoExecPhase == UndoExecPhase.RESULT_PENDING) {
-            try {
-                if (!flushPendingUndoOwnedWal())
-                    throw new IOException(status != null ? status : "undo owned_delta flush failed");
-                // U09: do not rewrite full Notice every group — final persist at drain / READY_TO_SEND.
-            } catch (IOException e) {
-                undoOwnedWalBlocked = !pendingUndoOwnedWal.isEmpty();
-                undoPersistPhase = UndoPersistPhase.OWNED_WAL_PENDING;
-                blockPersistence(PersistenceBlockReason.UNDO_LOG, status);
-                undoStatus = status = "撤销所有权尚未落盘，已暂停：" + concise(e);
-            }
-        }
-        finishUndoTick(undoTickStarted);
-    }
 
-    /** L01/L29: record undo_tick_ms; build context only when enabled and ≥10 ms. */
-    private void finishUndoTick(long undoTickStarted) {
-        long elapsed = System.nanoTime() - undoTickStarted;
-        perf.recordNanos(McPerfStats.UNDO_TICK, elapsed);
-        double ms = elapsed / 1_000_000.0;
-        if (!perf.enabled() || ms < 10.0) return;
-        BlockPos focus = undoActiveGroup.isEmpty() ? null : undoActiveGroup.get(0).getKey();
-        if (focus == null && !undoWorkQueue.isEmpty()) focus = undoWorkQueue.peek().getKey();
-        perf.noteSlowTick("undo_tick", ms, String.valueOf(undoExecPhase),
-                slowTickContext(String.valueOf(undoExecPhase), focus, -1, -1));
-    }
 
-    /**
-     * U08: fill {@link #undoWorkQueue} by chunk (x,z), then top-down Y within each chunk.
-     * U50: rebuild {@link #undoRemainingByChunk} once at enqueue.
-     */
-    private void enqueueUndoWorkChunkOrdered(Map<BlockPos, String> blocks) {
-        undoChunkOrder.clear();
-        undoRemainingByChunk.clear();
-        if (blocks == null || blocks.isEmpty()) return;
-        Map<ChunkPos, List<Map.Entry<BlockPos, String>>> byChunk = new TreeMap<>(
-                Comparator.comparingInt((ChunkPos c) -> c.x).thenComparingInt(c -> c.z));
-        for (Map.Entry<BlockPos, String> e : blocks.entrySet()) {
-            ChunkPos c = ChunkImportScheduler.chunkOf(e.getKey());
-            byChunk.computeIfAbsent(c, k -> new ArrayList<>()).add(e);
-        }
-        for (Map.Entry<ChunkPos, List<Map.Entry<BlockPos, String>>> chunkEntry : byChunk.entrySet()) {
-            List<Map.Entry<BlockPos, String>> group = chunkEntry.getValue();
-            group.sort(Comparator
-                    .comparingInt((Map.Entry<BlockPos, String> e) -> e.getKey().getY()).reversed()
-                    .thenComparingInt(e -> e.getKey().getX())
-                    .thenComparingInt(e -> e.getKey().getZ()));
-            ChunkPos chunk = chunkEntry.getKey();
-            undoChunkOrder.add(chunk);
-            undoRemainingByChunk.put(chunk, group.size());
-            undoWorkQueue.addAll(group);
-        }
-    }
 
-    /** U08/U50: rebuild chunk order + remaining counts from open recovery PREPARE rows. */
-    private void rebuildUndoChunkOrderFromRecovery() {
-        undoChunkOrder.clear();
-        undoRemainingByChunk.clear();
-        Set<ChunkPos> seen = new LinkedHashSet<>();
-        for (JsonObject prep : undoRecoveryQueue) {
-            if (prep == null || !prep.has("pos") || !prep.get("pos").isJsonArray()) continue;
-            ChunkPos c = ChunkImportScheduler.chunkOf(pos(prep.getAsJsonArray("pos")));
-            if (seen.add(c)) undoChunkOrder.add(c);
-            undoRemainingByChunk.merge(c, 1, Integer::sum);
-        }
-    }
 
-    private void enterUndoDrainAfterResults() {
-        long drainStarted = System.nanoTime();
-        undoRunning = false;
-        undoActiveGroup.clear();
-        undoExecPhase = UndoExecPhase.COMMIT_PENDING;
-        // U43: world work done — release import tickets immediately (not after Core ACK).
-        releaseImportChunk();
-        undoStatus = status = "撤销完成：移除 " + undoRemoved + "，保留已变更 " + undoPreserved + "；生成保持暂停";
-        if (undoPersistPhase == UndoPersistPhase.IDLE)
-            undoPersistPhase = UndoPersistPhase.OWNED_WAL_PENDING;
-        try {
-            long ownedStarted = System.nanoTime();
-            if (!flushPendingUndoOwnedWal())
-                throw new IOException(status != null ? status : "undo owned_delta flush failed");
-            perf.recordNanos(McPerfStats.UNDO_OWNED_FLUSH, System.nanoTime() - ownedStarted);
-            flushUndoLog();
-            // U09: single Notice persist at drain from in-memory positions (RESULT-backed).
-            if (undoNotice != null && undoNotice.has("positions")
-                    && !undoNotice.getAsJsonArray("positions").isEmpty()
-                    && (undoNoticeDirty > 0 || undoNoticePersistedCount != undoNotice.getAsJsonArray("positions").size()))
-                persistUndoNoticeDelta();
-            if (undoPersistPhase == UndoPersistPhase.OWNED_WAL_PENDING
-                    || undoPersistPhase == UndoPersistPhase.HISTORY_PENDING)
-                undoPersistPhase = UndoPersistPhase.NOTICE_PENDING;
-        } catch (IOException e) {
-            blockPersistence(PersistenceBlockReason.UNDO_LOG, "撤销 Drain 落盘失败：" + concise(e));
-            undoStatus = status = "撤销 Drain 落盘失败：" + concise(e);
-            perf.recordNanos(McPerfStats.UNDO_DRAIN_META, System.nanoTime() - drainStarted);
-            return;
-        }
-        // Complete NOTICE(+COMMIT) / checkpoint in the same tick when possible.
-        advanceUndoPersist();
-        perf.recordNanos(McPerfStats.UNDO_DRAIN_META, System.nanoTime() - drainStarted);
-    }
 
-    private void applyUndoActiveGroupWorld() {
-        // D3-R08: write-site admission — sync disk success must not mutate under Soft Hold.
-        if (!allowsUndoWorldMutation()) return;
-        if (undoActiveGroup.isEmpty()) {
-            undoExecPhase = UndoExecPhase.PREPARE_PENDING;
-            return;
-        }
-        // L20: budget starts at function entry (covers chunk checks + mutate).
-        long removeStarted = System.nanoTime();
-        long deadline = System.nanoTime() + worldMutateBudgetNanos;
-        perf.beginTickLocal();
-        // L20: one load-check per distinct chunk per tick (not per block).
-        LinkedHashSet<ChunkPos> checkedChunks = new LinkedHashSet<>();
-        int chunkRequests = 0;
-        BlockPos focusPos = null;
-        for (Map.Entry<BlockPos, String> entry : undoActiveGroup) {
-            BlockPos p = entry.getKey();
-            if (focusPos == null) focusPos = p;
-            ChunkPos chunk = ChunkImportScheduler.chunkOf(p);
-            if (!checkedChunks.add(chunk)) continue;
-            long reqStarted = System.nanoTime();
-            if (!hasLoadedChunk(p)) {
-                ensureImportChunk(p);
-                chunkRequests++;
-                perf.recordNanos(McPerfStats.CHUNK_REQUEST, System.nanoTime() - reqStarted);
-                undoExecPhase = UndoExecPhase.WORLD_REMOVE_READY;
-                perf.recordNanos(McPerfStats.UNDO_WORLD_REMOVE, System.nanoTime() - removeStarted);
-                return;
-            }
-            perf.recordNanos(McPerfStats.CHUNK_REQUEST, System.nanoTime() - reqStarted);
-        }
-        boolean budgetExhausted = false;
-        int mutationsThisTick = 0;
-        // U36: execution cursor — remove each successful target; keep remainder on mid-group failure.
-        java.util.Iterator<Map.Entry<BlockPos, String>> it = undoActiveGroup.iterator();
-        while (it.hasNext()) {
-            if (System.nanoTime() >= deadline) {
-                budgetExhausted = true;
-                break;
-            }
-            Map.Entry<BlockPos, String> entry = it.next();
-            BlockPos p = entry.getKey();
-            String expected = entry.getValue();
-            boolean removedOwned;
-            try {
-                long beforeMut = perf.worldMutations();
-                removedOwned = applyUndoPreparedTarget(p, expected);
-                mutationsThisTick += (int) Math.max(0, perf.worldMutations() - beforeMut);
-            } catch (IllegalStateException e) {
-                undoStatus = status = e.getMessage();
-                blockPersistence(PersistenceBlockReason.OTHER, e.getMessage());
-                if (!pendingUndoResultRows.isEmpty()) {
-                    undoExecPhase = UndoExecPhase.RESULT_PENDING;
-                    try {
-                        durableUndoWalAppend(pendingUndoResultRows, true, UndoExecPhase.PREPARE_PENDING);
-                    } catch (UndoWalException we) {
-                        handleUndoWalFailure(we, "RESULT");
-                    } catch (IOException ioe) {
-                        blockPersistence(PersistenceBlockReason.UNDO_LOG, "撤销 RESULT 落盘失败：" + concise(ioe));
-                    }
-                }
-                perf.recordNanos(McPerfStats.UNDO_WORLD_REMOVE, System.nanoTime() - removeStarted);
-                return;
-            }
-            // U28: retain each RESULT on the transaction queue immediately.
-            long buildStarted = System.nanoTime();
-            pendingUndoResultRows.add(buildUndoResultRow(p, expected, removedOwned));
-            perf.recordNanos(McPerfStats.RESULT_BUILD, System.nanoTime() - buildStarted);
-            it.remove();
-            // U50: target completed — drop remaining count for its chunk.
-            decChunkCount(undoRemainingByChunk, ChunkImportScheduler.chunkOf(p));
-        }
-        perf.recordNanos(McPerfStats.UNDO_WORLD_REMOVE, System.nanoTime() - removeStarted);
-        long removeMs = (System.nanoTime() - removeStarted) / 1_000_000L;
-        if (removeMs >= 10)
-            perf.noteSlowTick("undo_world_remove", removeMs, String.valueOf(undoExecPhase),
-                    slowTickContext(String.valueOf(undoExecPhase), focusPos, mutationsThisTick, chunkRequests));
-        if (budgetExhausted && !undoActiveGroup.isEmpty()) {
-            // Keep WORLD_REMOVE_READY; flush any completed RESULT rows this tick.
-            if (!pendingUndoResultRows.isEmpty()) {
-                undoExecPhase = UndoExecPhase.RESULT_PENDING;
-                try {
-                    durableUndoWalAppend(pendingUndoResultRows, true, UndoExecPhase.WORLD_REMOVE_READY);
-                } catch (UndoWalException e) {
-                    handleUndoWalFailure(e, "RESULT");
-                } catch (IOException e) {
-                    blockPersistence(PersistenceBlockReason.UNDO_LOG, "撤销 RESULT 落盘失败：" + concise(e));
-                    undoStatus = status = "撤销 RESULT 落盘失败：" + concise(e);
-                }
-            } else {
-                undoExecPhase = UndoExecPhase.WORLD_REMOVE_READY;
-            }
-            return;
-        }
-        if (pendingUndoResultRows.isEmpty()) {
-            undoExecPhase = UndoExecPhase.PREPARE_PENDING;
-            return;
-        }
-        undoExecPhase = UndoExecPhase.RESULT_PENDING;
-        try {
-            durableUndoWalAppend(pendingUndoResultRows, true, UndoExecPhase.PREPARE_PENDING);
-            // U33: rows/group cleanup only in onUndoWalDurable.
-        } catch (UndoWalException e) {
-            handleUndoWalFailure(e, "RESULT");
-        } catch (IOException e) {
-            blockPersistence(PersistenceBlockReason.UNDO_LOG, "撤销 RESULT 落盘失败：" + concise(e));
-            undoStatus = status = "撤销 RESULT 落盘失败：" + concise(e);
-        }
-    }
 
-    /** U24: strict COMMIT preconditions. */
-    private boolean canWriteUndoCommit() {
-        if (undoExecPhase != UndoExecPhase.COMMIT_PENDING) return false;
-        if (!undoWorkQueue.isEmpty() || !undoActiveGroup.isEmpty()) return false;
-        if (undoRecoveryActive || !undoRecoveryQueue.isEmpty()) return false;
-        if (!pendingUndoResultRows.isEmpty() || undoForceOnlyPending || pendingUndoWalBytes != null) return false;
-        if (undoRunning) return false;
-        // U48: open PREPARE index must be empty before COMMIT.
-        if (!openUndoPrepareKeys.isEmpty()) return false;
-        if (undoCommitPhase != UndoCommitPhase.NOT_WRITTEN && undoCommitPhase != UndoCommitPhase.APPENDED)
-            return undoCommitPhase == UndoCommitPhase.DURABLE; // allow meta after DURABLE
-        return true;
-    }
 
-    private void maybeAdvanceUndoPersistAfterWork() {
-        if (!canWriteUndoCommit() && undoExecPhase != UndoExecPhase.COMMIT_PENDING
-                && undoExecPhase != UndoExecPhase.READY_TO_SEND)
-            return;
-        if (undoExecPhase == UndoExecPhase.COMMIT_PENDING
-                || undoPersistPhase == UndoPersistPhase.OWNED_WAL_PENDING
-                || undoPersistPhase == UndoPersistPhase.HISTORY_PENDING
-                || undoPersistPhase == UndoPersistPhase.NOTICE_PENDING) {
-            if (undoPersistPhase == UndoPersistPhase.IDLE
-                    && (undoNotice != null || !pendingUndoOwnedWal.isEmpty() || !undoLogPending.isEmpty() || undoNoticeDirty > 0))
-                undoPersistPhase = UndoPersistPhase.OWNED_WAL_PENDING;
-            if (undoPersistPhase != UndoPersistPhase.IDLE && undoPersistPhase != UndoPersistPhase.READY_TO_SEND)
-                advanceUndoPersist();
-        }
-    }
 
-    /** U02: durable PREPARE for a group before any AIR mutate. */
-    private void persistUndoPrepareGroup(List<Map.Entry<BlockPos, String>> group) throws IOException {
-        if (group == null || group.isEmpty()) return;
-        ensureUndoNoticeTransaction();
-        List<JsonObject> rows = new ArrayList<>(group.size());
-        for (Map.Entry<BlockPos, String> entry : group) {
-            JsonObject row = new JsonObject();
-            row.addProperty("type", "undo_prepare");
-            row.addProperty("undo_id", undoNotice.get("undo_id").getAsString());
-            row.addProperty("group_id", undoGroupId != null ? undoGroupId : "");
-            row.add("pos", xyz(entry.getKey()));
-            row.addProperty("expected", entry.getValue());
-            rows.add(row);
-        }
-        // Force-only success advances to WORLD_REMOVE_READY (U23); never mutate before DURABLE.
-        durableUndoWalAppend(rows, false, UndoExecPhase.WORLD_REMOVE_READY);
-    }
 
-    private JsonObject buildUndoResultRow(BlockPos p, String expected, boolean removedOwned) {
-        JsonObject result = new JsonObject();
-        result.addProperty("type", "undo_result");
-        result.addProperty("undo_id", undoNotice.get("undo_id").getAsString());
-        if (undoGroupId != null) result.addProperty("group_id", undoGroupId);
-        result.add("pos", xyz(p));
-        if (expected != null) result.addProperty("expected", expected);
-        result.addProperty("state", removedOwned ? "REMOVED" : "SKIPPED");
-        if (removedOwned) result.addProperty("owned_remove", true);
-        return result;
-    }
 
-    /**
-     * U03/U06: apply one prepared undo target after durable PREPARE.
-     * Rechecks ownership/block; crash-after-AIR (owned + air) completes as REMOVED without blind delete.
-     * @return true when ownership was removed
-     */
-    private boolean applyUndoPreparedTarget(BlockPos p, String expected) {
-        boolean removedOwned = false;
-        long readStarted = System.nanoTime();
-        boolean canModify = canModifyOwnedBlock(p, expected);
-        boolean alreadyAir = !canModify && expected != null && expected.equals(owned.get(p))
-                && level.getBlockState(p).isAir();
-        perf.recordNanos(McPerfStats.WORLD_READ, System.nanoTime() - readStarted);
-        if (canModify) {
-            long setStarted = System.nanoTime();
-            if (!level.setBlockState(p, Blocks.AIR.getDefaultState(), 3))
-                throw new IllegalStateException("方块移除失败，请重试撤销");
-            ChunkPos setChunk = ChunkImportScheduler.chunkOf(p);
-            perf.recordBlockSet(System.nanoTime() - setStarted, setChunk.x, setChunk.z);
-            owned.remove(p);
-            undoRemoved++;
-            perf.addBlocksApplied(1);
-            perf.addWorldMutation(1);
-            perf.addOwnershipChange(1);
-            removedOwned = true;
-        } else if (alreadyAir) {
-            owned.remove(p);
-            undoRemoved++;
-            perf.addRecoveredAir(1);
-            perf.addOwnershipChange(1);
-            removedOwned = true;
-        } else {
-            undoPreserved++;
-        }
-        if (removedOwned && undoNotice != null) {
-            undoNotice.getAsJsonArray("positions").add(xyz(p));
-            undoNoticeDirty++;
-            // L06: durable undo_result.owned_remove is the ownership evidence — no owned_delta enqueue.
-        }
-        long buildStarted = System.nanoTime();
-        JsonObject removed = new JsonObject();
-        removed.add("remove", xyz(p));
-        if (removedOwned) removed.addProperty("owned_removed", true);
-        undoLogPending.add(removed);
-        undoBlocks.remove(p);
-        perf.recordNanos(McPerfStats.RESULT_BUILD, System.nanoTime() - buildStarted);
-        return removedOwned;
-    }
 
-    /** U16: classify append vs force for undo WAL (sync wait for PREPARE-before-mutate). */
-    private static final class UndoWalException extends IOException {
-        final WalWriteOutcome outcome;
-        UndoWalException(WalWriteOutcome outcome, Throwable cause) {
-            super(cause == null ? String.valueOf(outcome) : cause.getMessage(), cause);
-            this.outcome = outcome == null ? WalWriteOutcome.NOT_APPENDED : outcome;
-        }
-    }
 
-    private WalGroupRange pendingUndoForceRange = WalGroupRange.empty();
 
-    private void durableUndoWalAppend(List<JsonObject> rows, boolean resultWal) throws IOException {
-        durableUndoWalAppend(rows, resultWal, undoForceSuccessPhase != UndoExecPhase.IDLE
-                ? undoForceSuccessPhase : undoExecPhase);
-    }
 
-    /**
-     * U04/U23: durable undo WAL via Worker when available; sync fallback otherwise.
-     * {@code successPhase} is restored after force-only success (PREPARE→WORLD_REMOVE_READY, etc.).
-     */
-    private void durableUndoWalAppend(List<JsonObject> rows, boolean resultWal, UndoExecPhase successPhase)
-            throws IOException {
-        if (rows == null || rows.isEmpty()) return;
-        // U42/U46: admit disk before replacing pending task state.
-        if (undoDiskStructurallyBlocked())
-            throw new IOException("所有权日志恢复失败，禁止写入批次 WAL");
-        if (forceInFlight())
-            throw new IOException("persistence task in flight");
-        LinkedHashSet<String> prepareKeys = null;
-        LinkedHashSet<String> resultKeys = null;
-        for (JsonObject row : rows) {
-            if (!row.has("type") || !row.has("undo_id") || !row.has("pos")) continue;
-            String type = row.get("type").getAsString();
-            String key = undoPrepareKey(row);
-            if (key == null) continue;
-            if ("undo_prepare".equals(type)) {
-                if (prepareKeys == null) prepareKeys = new LinkedHashSet<>();
-                prepareKeys.add(key);
-            } else if ("undo_result".equals(type)) {
-                if (resultKeys == null) resultKeys = new LinkedHashSet<>();
-                resultKeys.add(key);
-            }
-        }
-        SerializedWal serialized = serializeWalRows(rows);
-        pendingUndoWalBytes = serialized.bytes();
-        pendingUndoWalResultKind = resultWal;
-        pendingUndoForceRange = serialized.range();
-        undoForceSuccessPhase = successPhase;
-        pendingOpenPrepareKeys = prepareKeys;
-        pendingOpenResultKeys = resultKeys;
-        submitUndoDurableWal(serialized.bytes(), serialized.range(), resultWal, successPhase, true);
-    }
 
-    private static String undoPrepareKey(JsonObject row) {
-        if (row == null || !row.has("undo_id") || !row.has("pos") || !row.get("pos").isJsonArray()) return null;
-        JsonArray pos = row.getAsJsonArray("pos");
-        if (pos.size() < 3) return null;
-        return row.get("undo_id").getAsString() + "|"
-                + pos.get(0).getAsInt() + "," + pos.get(1).getAsInt() + "," + pos.get(2).getAsInt();
-    }
 
-    /** U04: append+force through PersistenceWorker (same stack as Batch). */
-    private void submitUndoDurableWal(
-            byte[] bytes,
-            WalGroupRange range,
-            boolean resultWal,
-            UndoExecPhase successPhase,
-            boolean throwOnFailure
-    ) throws IOException {
-        // U32/U42: never replace an in-flight disk task; structural blocks freeze retries.
-        if (undoDiskStructurallyBlocked() || forceInFlight()) return;
-        Path journal = batchWalFile();
-        PersistenceContext ctx = currentPersistenceContext();
-        long started = System.nanoTime();
-        undoWalSubmitCount++;
-        if (persistenceWorker == null || persistenceWorker.isShutdown() || ctx.stateFile() == null) {
-            requireDiskExclusive();
-            java.util.concurrent.atomic.AtomicBoolean blocked = new java.util.concurrent.atomic.AtomicBoolean(false);
-            boolean appended = false;
-            try {
-                WalDisk.appendBytes(journal, bytes, resultWal ? "undo-result-wal" : "undo-prepare-wal", blocked);
-                appended = true;
-                WalDisk.force(journal, resultWal ? "undo-result-wal-force" : "undo-prepare-wal-force");
-                onUndoWalDurable(bytes.length, resultWal, range, successPhase, started);
-            } catch (IOException e) {
-                WalWriteOutcome outcome;
-                if (blocked.get()) {
-                    undoForceOnlyPending = false;
-                    pendingUndoWalBytes = null;
-                    pendingOpenPrepareKeys = null;
-                    pendingOpenResultKeys = null;
-                    try { quarantineBatchWal("partial undo WAL append"); }
-                    catch (IOException ignored) { /* already failing */ }
-                    outcome = WalWriteOutcome.TRUNCATION_FAILED;
-                } else if (appended) {
-                    batchWalDirty = true;
-                    undoForceOnlyPending = true;
-                    if (undoExecPhase == UndoExecPhase.COMMIT_PENDING)
-                        undoCommitPhase = UndoCommitPhase.APPENDED;
-                    outcome = WalWriteOutcome.APPENDED_NOT_DURABLE;
-                } else {
-                    outcome = WalWriteOutcome.NOT_APPENDED;
-                }
-                if (throwOnFailure) throw new UndoWalException(outcome, e);
-                handleUndoWalOutcome(outcome, resultWal ? "RESULT" : "WAL", e);
-            }
-            return;
-        }
-        // U46: async path also requires exclusive archive admission before submit.
-        if (archiveWriteBlocked || (stateFile != null && ArchiveDiskGate.blockedByOther(stateFile, persistenceWorker)))
-            throw new IOException("archive disk gate held by previous worker");
-        // Async Worker path — keep current exec phase until callback.
-        // D3-R05: capture worker/context/journal for the whole APPEND→FORCE transaction.
-        PersistenceWorker worker = persistenceWorker;
-        UndoExecPhase stay = undoExecPhase;
-        long taskId = nextPersistenceTaskId++;
-        ActivePersistenceTask handle = new ActivePersistenceTask(taskId, ctx, walAppendEpoch);
-        activePersistence = handle;
-        PersistenceTask forceTask = PersistenceTask.force(ctx, journal, "undo-wal-force");
-        CompletableFuture<PersistenceResult> chain = worker
-                .submit(PersistenceTask.appendBytes(ctx, journal, bytes, resultWal ? "undo-result-wal" : "undo-prepare-wal"))
-                .thenCompose(appendResult -> composeForceAfterAppend(worker, forceTask, appendResult));
-        activePersistenceFuture = chain;
-        MinecraftServer target = server;
-        chain.whenCompleteAsync((result, error) -> {
-            boolean matched = activePersistence != null && activePersistence.matches(handle);
-            if (matched) activePersistence = null;
-            if (activePersistenceFuture == chain) activePersistenceFuture = null;
-            // U46: require matching task identity, not only context.
-            if (!matched || target == null || target != server
-                    || !handle.context().matches(currentPersistenceContext()))
-                return;
-            boolean blockedFlag = worker.appendBlocked();
-            WalWriteOutcome outcome = WalWriteOutcome.fromChain(error, result, blockedFlag);
-            if (outcome != WalWriteOutcome.DURABLE) {
-                if (outcome == WalWriteOutcome.APPENDED_NOT_DURABLE) {
-                    batchWalDirty = true;
-                    undoForceOnlyPending = true;
-                    if (undoExecPhase == UndoExecPhase.COMMIT_PENDING)
-                        undoCommitPhase = UndoCommitPhase.APPENDED;
-                }
-                undoExecPhase = stay;
-                handleUndoWalOutcome(outcome, resultWal ? "RESULT" : "WAL",
-                        error instanceof Exception ex ? ex
-                                : (result != null && result.error() != null ? result.error()
-                                : new IOException("undo wal failed")));
-                return;
-            }
-            recordPersistenceTiming(result, 0);
-            if (result.forceExecuted()) perf.addBatchWalForceCall(result.diskNanos());
-            onUndoWalDurable(bytes.length, resultWal, range, successPhase, started);
-        }, command -> dispatchPersistenceCallback(target, handle, command));
-    }
 
-    private void onUndoWalDurable(
-            int byteCount, boolean resultWal, WalGroupRange range, UndoExecPhase successPhase, long startedNanos) {
-        batchWalDirty = false;
-        undoForceOnlyPending = false;
-        pendingUndoWalBytes = null;
-        advanceDurableFromRange(range);
-        noteDurableWalSuccess(byteCount, resultWal, range);
-        // U48/U49: apply open-PREPARE index deltas only after durable success.
-        applyDurableUndoIndexDelta();
-        // U31: only the success callback may mark COMMIT DURABLE.
-        if (undoExecPhase == UndoExecPhase.COMMIT_PENDING || undoCommitPhase == UndoCommitPhase.APPENDED
-                || (successPhase == UndoExecPhase.COMMIT_PENDING
-                && undoCommitPhase != UndoCommitPhase.DURABLE))
-            undoCommitPhase = UndoCommitPhase.DURABLE;
-        if (successPhase != null && successPhase != UndoExecPhase.IDLE)
-            undoExecPhase = successPhase;
-        undoForceSuccessPhase = UndoExecPhase.IDLE;
-        // U33: RESULT durable completes the business stage (rows + resume/drain).
-        if (resultWal) {
-            pendingUndoWalResultKind = true;
-            completeUndoResultBusinessAfterDurable(successPhase);
-        }
-        clearUndoTempPersistenceBlock();
-        long walElapsed = System.nanoTime() - startedNanos;
-        if (resultWal) {
-            perf.recordNanos(McPerfStats.RESULT_WAL, walElapsed);
-            perf.recordNanos(McPerfStats.UNDO_RESULT_WAL, walElapsed);
-        } else {
-            perf.recordNanos(McPerfStats.PREPARE_WAL, walElapsed);
-        }
-    }
 
-    private void retryUndoWalAppend() throws IOException {
-        if (pendingUndoWalBytes == null || undoForceOnlyPending || forceInFlight()
-                || undoDiskStructurallyBlocked()) return;
-        UndoExecPhase success = undoForceSuccessPhase != UndoExecPhase.IDLE
-                ? undoForceSuccessPhase : undoExecPhase;
-        submitUndoDurableWal(pendingUndoWalBytes, pendingUndoForceRange, pendingUndoWalResultKind, success, true);
-    }
 
-    /** U49: shared open-PREPARE index update for append+force and force-only success. */
-    private void applyDurableUndoIndexDelta() {
-        if (pendingOpenPrepareKeys != null) {
-            openUndoPrepareKeys.addAll(pendingOpenPrepareKeys);
-            pendingOpenPrepareKeys = null;
-        }
-        if (pendingOpenResultKeys != null) {
-            openUndoPrepareKeys.removeAll(pendingOpenResultKeys);
-            pendingOpenResultKeys = null;
-        }
-    }
 
-    private void retryUndoForceOnly() throws IOException {
-        if (!undoForceOnlyPending || forceInFlight() || undoDiskStructurallyBlocked()) return;
-        Path journal = batchWalFile();
-        PersistenceContext ctx = currentPersistenceContext();
-        UndoExecPhase success = undoForceSuccessPhase != UndoExecPhase.IDLE
-                ? undoForceSuccessPhase : undoExecPhase;
-        undoWalSubmitCount++;
-        if (persistenceWorker == null || persistenceWorker.isShutdown() || ctx.stateFile() == null) {
-            requireDiskExclusive();
-            WalDisk.force(journal, "undo-force-only");
-            batchWalDirty = false;
-            undoForceOnlyPending = false;
-            advanceDurableFromRange(pendingUndoForceRange);
-            applyDurableUndoIndexDelta();
-            if (undoCommitPhase == UndoCommitPhase.APPENDED)
-                undoCommitPhase = UndoCommitPhase.DURABLE;
-            if (success != UndoExecPhase.IDLE)
-                undoExecPhase = success;
-            undoForceSuccessPhase = UndoExecPhase.IDLE;
-            pendingUndoWalBytes = null;
-            completeUndoResultBusinessAfterDurable(success);
-            clearUndoTempPersistenceBlock();
-            return;
-        }
-        // U51: same archive disk gate as normal Undo WAL submit.
-        if (archiveWriteBlocked || (stateFile != null && ArchiveDiskGate.blockedByOther(stateFile, persistenceWorker)))
-            throw new IOException("archive disk gate held by previous worker");
-        PersistenceWorker worker = persistenceWorker;
-        long taskId = nextPersistenceTaskId++;
-        ActivePersistenceTask handle = new ActivePersistenceTask(taskId, ctx, walAppendEpoch);
-        activePersistence = handle;
-        MinecraftServer target = server;
-        CompletableFuture<PersistenceResult> submitted =
-                worker.submit(PersistenceTask.force(ctx, journal, "undo-force-only"));
-        activePersistenceFuture = submitted;
-        submitted.whenCompleteAsync((result, error) -> {
-            // U51: require matching task identity before mutating undo phase (align append+force).
-            boolean matched = activePersistence != null && activePersistence.matches(handle);
-            if (matched) activePersistence = null;
-            if (activePersistenceFuture == submitted) activePersistenceFuture = null;
-            if (!matched || target == null || target != server
-                    || !handle.context().matches(currentPersistenceContext()))
-                return;
-            if (error != null || result == null || !result.success()) {
-                blockPersistence(PersistenceBlockReason.WAL_FORCE, "撤销 force 重试失败：" + concise(
-                        error instanceof Exception ex ? ex
-                                : (result != null && result.error() != null ? result.error()
-                                : new IOException("force failed"))));
-                return;
-            }
-            recordPersistenceTiming(result, 0);
-            if (result.forceExecuted()) perf.addBatchWalForceCall(result.diskNanos());
-            batchWalDirty = false;
-            undoForceOnlyPending = false;
-            advanceDurableFromRange(pendingUndoForceRange);
-            applyDurableUndoIndexDelta();
-            if (undoCommitPhase == UndoCommitPhase.APPENDED)
-                undoCommitPhase = UndoCommitPhase.DURABLE;
-            if (success != UndoExecPhase.IDLE)
-                undoExecPhase = success;
-            undoForceSuccessPhase = UndoExecPhase.IDLE;
-            pendingUndoWalBytes = null;
-            completeUndoResultBusinessAfterDurable(success);
-            clearUndoTempPersistenceBlock();
-        }, command -> dispatchPersistenceCallback(target, handle, command));
-    }
 
-    /** U33: shared RESULT durable business cleanup (sync force-only + async callback). */
-    private void completeUndoResultBusinessAfterDurable(UndoExecPhase successPhase) {
-        if (!pendingUndoWalResultKind) return;
-        pendingUndoResultRows = new ArrayList<>();
-        if (successPhase == UndoExecPhase.PREPARE_PENDING) {
-            if (!undoActiveGroup.isEmpty())
-                undoExecPhase = UndoExecPhase.WORLD_REMOVE_READY;
-            else if (undoWorkQueue.isEmpty() && !undoRecoveryActive)
-                enterUndoDrainAfterResults();
-        }
-    }
 
-    private void handleUndoWalFailure(UndoWalException e, String stage) {
-        handleUndoWalOutcome(e.outcome, stage, e);
-    }
 
-    private void handleUndoWalOutcome(WalWriteOutcome outcome, String stage, Throwable cause) {
-        if (outcome == WalWriteOutcome.TRUNCATION_FAILED) {
-            // U42: freeze pending bytes / force-only so retries cannot bypass structural block.
-            pendingUndoWalBytes = null;
-            pendingOpenPrepareKeys = null;
-            pendingOpenResultKeys = null;
-            undoForceOnlyPending = false;
-            undoForceSuccessPhase = UndoExecPhase.IDLE;
-            blockWalRecovery("撤销 " + stage + " WAL 截断失败，已阻断");
-            undoStatus = status = "撤销 " + stage + " 结构失败：" + concise(cause);
-            return;
-        }
-        if (outcome == WalWriteOutcome.APPENDED_NOT_DURABLE) {
-            // U23: keep group/task + success phase; force-only restores business stage.
-            undoForceOnlyPending = true;
-            if (undoForceSuccessPhase == UndoExecPhase.IDLE) {
-                undoForceSuccessPhase = switch (undoExecPhase) {
-                    case BEGIN_PENDING -> UndoExecPhase.PREPARE_PENDING;
-                    case PREPARE_PENDING -> UndoExecPhase.WORLD_REMOVE_READY;
-                    case RESULT_PENDING -> UndoExecPhase.PREPARE_PENDING;
-                    case COMMIT_PENDING -> UndoExecPhase.COMMIT_PENDING;
-                    default -> undoExecPhase;
-                };
-            }
-            if (undoExecPhase == UndoExecPhase.COMMIT_PENDING)
-                undoCommitPhase = UndoCommitPhase.APPENDED;
-            blockPersistence(PersistenceBlockReason.WAL_FORCE, "撤销 " + stage + " force 失败，可仅重试 force");
-            undoStatus = status = "撤销 " + stage + " force 失败：" + concise(cause);
-            return;
-        }
-        // NOT_APPENDED: keep pendingUndoWalBytes / pendingUndoResultRows for same-phase retry.
-        blockPersistence(PersistenceBlockReason.UNDO_LOG, "撤销 " + stage + " 追加失败：" + concise(cause));
-        undoStatus = status = "撤销 " + stage + " 追加失败：" + concise(cause);
-    }
 
-    /**
-     * U13/U26: rebuild Notice + history from durable undo_result.
-     * Ownership is applied only by {@link BatchRecovery#collectOwnedDeltasInWalOrder} — never {@code owned.remove} here.
-     */
-    private void rebuildUndoFromDurableResults(List<JsonObject> rows) {
-        List<JsonObject> results = BatchRecovery.durableUndoResultsForRebuild(rows, ownedCheckpointLsn);
-        if (results.isEmpty()) return;
-        LinkedHashSet<String> undoIds = new LinkedHashSet<>();
-        for (JsonObject row : results) {
-            if (row.has("undo_id")) undoIds.add(row.get("undo_id").getAsString());
-        }
-        if (undoIds.size() > 1) {
-            blockWalRecovery("多个未完成撤销事务，已阻断：" + undoIds);
-            return;
-        }
-        String undoId = undoIds.isEmpty() ? null : undoIds.getFirst();
-        if (undoId != null) {
-            if (undoNotice == null) {
-                ensureUndoNoticeTransaction();
-                undoNotice.addProperty("undo_id", undoId);
-            } else if (!undoId.equals(undoNotice.get("undo_id").getAsString())) {
-                blockWalRecovery("撤销 Notice undo_id 与 WAL 不一致，已阻断");
-                return;
-            }
-        } else {
-            ensureUndoNoticeTransaction();
-        }
-        if (undoNotice != null && !undoIdentityMatchesWal(undoNotice)) {
-            blockWalRecovery("撤销 Notice 身份与世界不一致，已阻断");
-            return;
-        }
-        JsonArray positions = undoNotice.getAsJsonArray("positions");
-        java.util.HashSet<String> seen = new java.util.HashSet<>();
-        for (int i = 0; i < positions.size(); i++) {
-            JsonArray p = positions.get(i).getAsJsonArray();
-            seen.add(p.get(0).getAsInt() + "," + p.get(1).getAsInt() + "," + p.get(2).getAsInt());
-        }
-        for (JsonObject row : results) {
-            if (!row.has("pos")) continue;
-            BlockPos p = pos(row.getAsJsonArray("pos"));
-            String key = p.getX() + "," + p.getY() + "," + p.getZ();
-            boolean removed = "REMOVED".equals(row.has("state") ? row.get("state").getAsString() : "")
-                    || (row.has("owned_remove") && row.get("owned_remove").getAsBoolean());
-            if (removed) {
-                undoBlocks.remove(p);
-                JsonObject hist = new JsonObject();
-                hist.add("remove", xyz(p));
-                hist.addProperty("owned_removed", true);
-                undoLogPending.add(hist);
-                if (seen.add(key)) positions.add(xyz(p));
-            }
-        }
-        undoNoticeDirty = Math.max(undoNoticeDirty, positions.size() - undoNoticePersistedCount);
-        undoCount = undoBlocks.size();
-        ownedCount = owned.size();
-        undoReconcilePending = true;
-        if (undoPersistPhase == UndoPersistPhase.IDLE)
-            undoPersistPhase = UndoPersistPhase.OWNED_WAL_PENDING;
-        // U29: durable REMOVED but unsaved chunk still shows expected — finish AIR conservatively.
-        finishChunkLagRemovals(results);
-    }
 
-    private boolean undoIdentityMatchesWal(JsonObject notice) {
-        if (notice == null) return true;
-        if (notice.has("world_id") && worldId != null
-                && !worldId.equals(notice.get("world_id").getAsString()))
-            return false;
-        if (notice.has("dimension") && level != null
-                && !dimension().equals(notice.get("dimension").getAsString()))
-            return false;
-        return true;
-    }
 
-    /** U29: after durable REMOVED, finish AIR when world still shows expected (chunk save lag). */
-    private void finishChunkLagRemovals(List<JsonObject> results) {
-        if (level == null || results == null) return;
-        for (JsonObject row : results) {
-            if (!row.has("pos") || !row.has("expected")) continue;
-            boolean removed = "REMOVED".equals(row.has("state") ? row.get("state").getAsString() : "")
-                    || (row.has("owned_remove") && row.get("owned_remove").getAsBoolean());
-            if (!removed) continue;
-            BlockPos p = pos(row.getAsJsonArray("pos"));
-            String expected = row.get("expected").getAsString();
-            if (level.getBlockState(p).isAir()) continue;
-            if (canModifyOwnedBlock(p, expected)) {
-                if (!level.setBlockState(p, Blocks.AIR.getDefaultState(), 3)) continue;
-                owned.remove(p);
-                undoRemoved++;
-            }
-            // else: player/other change or unmanaged residual — never blind-delete / invent ownership
-        }
-    }
 
-    /**
-     * U14: seed cross-tick recovery from open PREPARE rows. Does not COMMIT.
-     * Notice rebuild is separate from ownership reducer (U26/U27).
-     */
-    private void seedUndoRecoveryFromWal() throws IOException {
-        Path journal = batchWalFile();
-        if (!Files.isRegularFile(journal)) return;
-        List<String> lines = Files.readAllLines(journal, StandardCharsets.UTF_8);
-        List<JsonObject> rows;
-        try {
-            rows = BatchRecovery.parseWalLines(lines, 0L);
-        } catch (IllegalArgumentException e) {
-            blockWalRecovery("批次 WAL 损坏，原文件已保留：" + concise(e));
-            throw new IOException(status, e);
-        }
-        BatchRecovery.UndoOpenScan scan = BatchRecovery.scanOpenUndo(rows);
-        if (scan.incompleteCommitError != null) {
-            blockWalRecovery("撤销事务不完整，已阻断：" + scan.incompleteCommitError);
-            return;
-        }
-        // U48: rebuild open-PREPARE index from WAL only on seed/recovery.
-        rebuildOpenUndoPrepareKeys(scan.openPrepares);
-        LinkedHashSet<String> openIds = new LinkedHashSet<>();
-        for (JsonObject prep : scan.openPrepares) {
-            if (prep.has("undo_id")) openIds.add(prep.get("undo_id").getAsString());
-        }
-        List<JsonObject> rebuildRows = BatchRecovery.durableUndoResultsForRebuild(rows, ownedCheckpointLsn);
-        for (JsonObject row : rebuildRows) {
-            if (row.has("undo_id")) openIds.add(row.get("undo_id").getAsString());
-        }
-        if (openIds.size() > 1) {
-            blockWalRecovery("多个未完成撤销事务，已阻断：" + openIds);
-            return;
-        }
-        rebuildUndoFromDurableResults(rows);
-        if (walRecoveryBlocked) return;
-        undoRecoveryQueue.clear();
-        undoRecoveryQueue.addAll(scan.openPrepares);
-        // U08: recovery shares chunk-ordered windowing with live undo.
-        rebuildUndoChunkOrderFromRecovery();
-        undoRecoveryActive = !undoRecoveryQueue.isEmpty();
-        if (undoRecoveryActive) {
-            undoExecPhase = UndoExecPhase.WORLD_REMOVE_READY;
-            String resumeUndoId = undoRecoveryQueue.peek().has("undo_id")
-                    ? undoRecoveryQueue.peek().get("undo_id").getAsString() : null;
-            if (resumeUndoId != null) {
-                if (undoNotice == null) {
-                    ensureUndoNoticeTransaction();
-                    undoNotice.addProperty("undo_id", resumeUndoId);
-                } else if (!resumeUndoId.equals(undoNotice.get("undo_id").getAsString())) {
-                    blockWalRecovery("撤销恢复 undo_id 与 Notice 不一致，已阻断");
-                    undoRecoveryQueue.clear();
-                    undoRemainingByChunk.clear();
-                    undoChunkOrder.clear();
-                    undoRecoveryActive = false;
-                    return;
-                }
-                if (undoRecoveryQueue.peek().has("group_id"))
-                    undoGroupId = undoRecoveryQueue.peek().get("group_id").getAsString();
-                // U40: if WAL already has COMMIT for this id, never re-append.
-                if (walHasUndoCommit(rows, resumeUndoId))
-                    undoCommitPhase = UndoCommitPhase.DURABLE;
-            }
-            undoStatus = status = "撤销恢复进行中：待处理 " + undoRecoveryQueue.size();
-        } else if (undoNotice != null && undoReconcilePending) {
-            undoExecPhase = UndoExecPhase.COMMIT_PENDING;
-            if (undoNotice.has("undo_id") && walHasUndoCommit(rows, undoNotice.get("undo_id").getAsString()))
-                undoCommitPhase = UndoCommitPhase.DURABLE;
-            if (undoPersistPhase == UndoPersistPhase.IDLE)
-                undoPersistPhase = UndoPersistPhase.OWNED_WAL_PENDING;
-        } else if (undoNotice != null && undoNotice.has("undo_id")
-                && walHasUndoCommit(rows, undoNotice.get("undo_id").getAsString())) {
-            // U40: notice pending with durable COMMIT — skip re-append.
-            undoCommitPhase = UndoCommitPhase.DURABLE;
-        }
-    }
 
-    /** U40: durable undo_commit present for undo_id. */
-    private static boolean walHasUndoCommit(List<JsonObject> rows, String undoId) {
-        if (rows == null || undoId == null || undoId.isEmpty()) return false;
-        for (JsonObject row : rows) {
-            if (!row.has("type") || !"undo_commit".equals(row.get("type").getAsString())) continue;
-            if (row.has("undo_id") && undoId.equals(row.get("undo_id").getAsString()))
-                return true;
-        }
-        return false;
-    }
 
-    /** Reflective GameTest alias — seeds recovery queue (U14). */
-    @Deprecated
-    private void resumeIncompleteUndoFromWal() throws IOException {
-        seedUndoRecoveryFromWal();
-        // One opportunistic tick for already-loaded chunks (tests); cold chunks wait for tick().
-        if (undoRecoveryActive) undoRecoveryTick();
-    }
 
-    /** U14/U28: process recovery queue; retain RESULT rows on the transaction list. */
-    private void undoRecoveryTick() {
-        if (!undoRecoveryActive && undoRecoveryQueue.isEmpty()) return;
-        // E30-D3.1: recovery that writes blocks requires undo admission (not userPaused).
-        if (!allowsUndoWorldMutation()) return;
-        // U34: at most one RESULT persistence task while recovering.
-        if (forceInFlight() || undoDiskBusy()) return;
-        undoRecoveryActive = true;
-        long deadline = System.nanoTime() + worldMutateBudgetNanos;
-        int processed = 0;
-        while (!undoRecoveryQueue.isEmpty() && processed < 256 && System.nanoTime() < deadline) {
-            JsonObject prep = undoRecoveryQueue.peek();
-            if (prep != null && (!prep.has("pos") || !prep.has("expected"))) {
-                undoRecoveryQueue.poll();
-                continue;
-            }
-            BlockPos p = pos(prep.getAsJsonArray("pos"));
-            if (!ensureImportChunk(p)) {
-                if (chunkLoadFailed) {
-                    blockPersistence(PersistenceBlockReason.CHUNK_LOAD, "撤销恢复区块加载失败，可重试");
-                    return;
-                }
-                break;
-            }
-            undoRecoveryQueue.poll();
-            processed++;
-            String expected = prep.get("expected").getAsString();
-            boolean removedOwned;
-            try {
-                removedOwned = applyUndoPreparedTarget(p, expected);
-            } catch (IllegalStateException e) {
-                undoRecoveryQueue.addFirst(prep);
-                blockPersistence(PersistenceBlockReason.OTHER, e.getMessage());
-                undoStatus = status = e.getMessage();
-                return;
-            }
-            // U50: recovery target completed.
-            decChunkCount(undoRemainingByChunk, ChunkImportScheduler.chunkOf(p));
-            // U28: transaction-level retention — not a local list lost on early return.
-            pendingUndoResultRows.add(buildUndoResultRow(p, expected, removedOwned));
-            if (pendingUndoResultRows.size() >= walGroupSize) {
-                if (!flushRecoveryResults()) return;
-            }
-        }
-        if (!pendingUndoResultRows.isEmpty() && !flushRecoveryResults()) return;
-        undoCount = undoBlocks.size();
-        ownedCount = owned.size();
-        if (undoRecoveryQueue.isEmpty() && pendingUndoResultRows.isEmpty() && !undoForceOnlyPending
-                && pendingUndoWalBytes == null) {
-            undoRecoveryActive = false;
-            releaseImportChunk();
-            undoExecPhase = UndoExecPhase.COMMIT_PENDING;
-            undoStatus = status = "撤销恢复完成：移除 " + undoRemoved + "，保留已变更 " + undoPreserved;
-            if (undoPersistPhase == UndoPersistPhase.IDLE)
-                undoPersistPhase = UndoPersistPhase.OWNED_WAL_PENDING;
-            maybeAdvanceUndoPersistAfterWork();
-        } else {
-            undoStatus = status = "撤销恢复进行中：待处理 " + undoRecoveryQueue.size();
-        }
-    }
 
-    private boolean flushRecoveryResults() {
-        if (pendingUndoResultRows.isEmpty()) return true;
-        if (forceInFlight() || undoDiskBusy()) return false;
-        List<JsonObject> snapshot = new ArrayList<>(pendingUndoResultRows);
-        try {
-            durableUndoWalAppend(snapshot, true, UndoExecPhase.WORLD_REMOVE_READY);
-            // U34: do not clear rows or continue recovery until durable callback.
-            return pendingUndoWalBytes == null && !undoForceOnlyPending && !forceInFlight();
-        } catch (UndoWalException e) {
-            // rows already on pendingUndoResultRows (U28)
-            handleUndoWalFailure(e, "RESULT");
-            return false;
-        } catch (IOException e) {
-            blockPersistence(PersistenceBlockReason.UNDO_LOG, "撤销恢复 RESULT 落盘失败：" + concise(e));
-            return false;
-        }
-    }
 
-    /**
-     * Advance undo persistence: OWNED_WAL → HISTORY → NOTICE(+COMMIT tri-state) → READY_TO_SEND.
-     * U24/U25: COMMIT only via {@link #canWriteUndoCommit}; never re-append after APPENDED.
-     */
-    private boolean advanceUndoPersist() {
-        // U51: structural disk damage must freeze all Undo persist advances (not only undoTick).
-        if (undoDiskStructurallyBlocked()) return false;
-        if (undoExecPhase != UndoExecPhase.COMMIT_PENDING && undoExecPhase != UndoExecPhase.READY_TO_SEND
-                && undoPersistPhase != UndoPersistPhase.OWNED_WAL_PENDING
-                && undoPersistPhase != UndoPersistPhase.HISTORY_PENDING
-                && undoPersistPhase != UndoPersistPhase.NOTICE_PENDING) {
-            return false;
-        }
-        if (undoRecoveryActive || !undoRecoveryQueue.isEmpty() || undoRunning
-                || !pendingUndoResultRows.isEmpty() || undoForceOnlyPending
-                || pendingUndoWalBytes != null || !undoActiveGroup.isEmpty()) {
-            return false;
-        }
-        try {
-            while (undoPersistPhase != UndoPersistPhase.IDLE
-                    && undoPersistPhase != UndoPersistPhase.READY_TO_SEND) {
-                switch (undoPersistPhase) {
-                    case OWNED_WAL_PENDING -> {
-                        if (!flushPendingUndoOwnedWal())
-                            throw new IOException(status != null ? status : "undo owned_delta flush failed");
-                        undoPersistPhase = UndoPersistPhase.HISTORY_PENDING;
-                    }
-                    case HISTORY_PENDING -> {
-            flushUndoLog();
-                        undoPersistPhase = UndoPersistPhase.NOTICE_PENDING;
-                    }
-                    case NOTICE_PENDING -> {
-                        if (undoNoticeDirty > 0 || (undoNotice != null && undoNotice.has("positions")
-                                && !undoNotice.getAsJsonArray("positions").isEmpty()
-                                && undoNoticePersistedCount != undoNotice.getAsJsonArray("positions").size()))
-                            persistUndoNoticeDelta();
-                        if (!writeUndoCommitIfNeeded())
-                            return false;
-                        try {
-                            writeOwnedCheckpoint();
-                        } catch (IOException cpErr) {
-                            checkpointMaintenancePending = true;
-                            checkpointMaintenanceError = concise(cpErr);
-                            checkpointRetryFailures++;
-                            nextCheckpointRetryAt = System.currentTimeMillis() + checkpointRetryBackoffMs();
-                            blockPersistence(PersistenceBlockReason.CHECKPOINT, "撤销后检查点提交失败：" + concise(cpErr));
-                        }
-                        writeState(pendingBatch);
-                        undoPersistPhase = UndoPersistPhase.READY_TO_SEND;
-                        undoExecPhase = UndoExecPhase.READY_TO_SEND;
-                        undoOwnedWalBlocked = false;
-                    }
-                    default -> {
-                        return undoPersistPhase == UndoPersistPhase.READY_TO_SEND;
-                    }
-                }
-            }
-            return undoPersistPhase == UndoPersistPhase.READY_TO_SEND;
-        } catch (UndoWalException e) {
-            handleUndoWalFailure(e, "COMMIT");
-            return false;
-        } catch (IOException e) {
-            undoOwnedWalBlocked = !pendingUndoOwnedWal.isEmpty()
-                    || undoPersistPhase == UndoPersistPhase.OWNED_WAL_PENDING;
-            blockPersistence(PersistenceBlockReason.UNDO_LOG, status);
-            if (batchWalDirty) {
-                try { forceBatchWal(); } catch (IOException ignored) { /* keep pause below */ }
-            }
-            undoStatus = status = "撤销持久化停在 " + undoPersistPhase + "：" + concise(e);
-            return false;
-        }
-    }
 
-    /** U24/U25/U31: write COMMIT once; only success callback sets DURABLE. */
-    private boolean writeUndoCommitIfNeeded() throws IOException {
-        if (undoNotice == null || !undoNotice.has("undo_id")) return true;
-        if (undoCommitPhase == UndoCommitPhase.DURABLE) return true;
-        if (undoCommitPhase == UndoCommitPhase.APPENDED) {
-            undoForceOnlyPending = true;
-            undoForceSuccessPhase = UndoExecPhase.COMMIT_PENDING;
-            retryUndoForceOnly();
-            return undoCommitPhase == UndoCommitPhase.DURABLE;
-        }
-        if (!canWriteUndoCommit()) return false;
-        if (forceInFlight() || undoDiskBusy() || undoDiskStructurallyBlocked()) return false;
-        // U48: in-memory open-PREPARE index (no hot-path full WAL scan).
-        if (!openUndoPrepareKeys.isEmpty())
-            return false;
-        JsonObject commit = new JsonObject();
-        commit.addProperty("type", "undo_commit");
-        commit.addProperty("undo_id", undoNotice.get("undo_id").getAsString());
-        if (undoGroupId != null) commit.addProperty("group_id", undoGroupId);
-        durableUndoWalAppend(List.of(commit), false, UndoExecPhase.COMMIT_PENDING);
-        // U31: never treat async submit return as DURABLE — only onUndoWalDurable may set it.
-        return undoCommitPhase == UndoCommitPhase.DURABLE;
-    }
 
-    /** U48: rebuild open PREPARE keys from durable open rows (seed/recovery only). */
-    private void rebuildOpenUndoPrepareKeys(List<JsonObject> openPrepares) {
-        openUndoPrepareKeys.clear();
-        pendingOpenPrepareKeys = null;
-        pendingOpenResultKeys = null;
-        if (openPrepares == null) return;
-        for (JsonObject prep : openPrepares) {
-            String key = undoPrepareKey(prep);
-            if (key != null) openUndoPrepareKeys.add(key);
-        }
-    }
 
-    private void recordUndo(BlockPos p,String id,JsonObject source) {
-        String stamp=source==null?"manual":source.get("session_id").getAsString()+":"+source.get("revision").getAsInt();
-        if(!stamp.equals(undoStamp)) {
-            undoBlocks.clear(); undoStamp=stamp; undoLogPending.clear(); resetUndoLog=true;
-            JsonObject header=new JsonObject(); header.addProperty("stamp",stamp); undoLogPending.add(header);
-        }
-        undoBlocks.put(p.toImmutable(),id); undoCount=undoBlocks.size();
-        JsonObject row=new JsonObject(); row.add("pos",xyz(p)); row.addProperty("block",id); undoLogPending.add(row);
-    }
 
-    private void updateUndoExpected(BlockPos p, String id) {
-        if(!undoBlocks.containsKey(p)) return;
-        undoBlocks.put(p.toImmutable(), id);
-        JsonObject row=new JsonObject(); row.add("pos",xyz(p)); row.addProperty("block",id); undoLogPending.add(row);
-    }
 
-    private void removeUndo(BlockPos p) {
-        if(undoBlocks.remove(p)==null) return;
-        undoCount=undoBlocks.size();
-        JsonObject removed=new JsonObject(); removed.add("remove",xyz(p)); undoLogPending.add(removed);
-    }
 
-    private final Map<BlockPos, String> owned = new HashMap<>();
-    private volatile String status = "未连接";
-    private volatile boolean connected, reachable;
+    final Map<BlockPos, String> owned = new HashMap<>();
+    volatile String status = "未连接";
+    volatile boolean connected, reachable;
     /** User-initiated pause — highest priority; never cleared by disk callbacks (H03). */
-    private volatile boolean userPaused;
+    volatile boolean userPaused;
     /** Persistence/disk failure pause — cleared when the blocking condition recovers (H03). */
     private volatile boolean persistenceBlocked;
     /** Independent of batch FSM: periodic owned-checkpoint / compact maintenance (H02). */
-    private boolean checkpointMaintenancePending;
-    private String checkpointMaintenanceError;
-    private ChunkImportScheduler chunkImports = new ChunkImportScheduler();
+    boolean checkpointMaintenancePending;
+    String checkpointMaintenanceError;
+    ChunkImportScheduler chunkImports = new ChunkImportScheduler();
     /** J02: ordered unique chunks in current batch (accept/rebuild). */
     private final List<ChunkPos> batchChunkOrder = new ArrayList<>();
-    /** U08: stable spatial chunk order for undo / recovery prefetch window. */
-    private final List<ChunkPos> undoChunkOrder = new ArrayList<>();
-    /** U50: remaining undo targets per chunk (work + active + recovery). */
-    private final Map<ChunkPos, Integer> undoRemainingByChunk = new LinkedHashMap<>();
     /** J02: remaining WAITING ops per chunk. */
     private final Map<ChunkPos, Integer> waitingChunkOps = new LinkedHashMap<>();
     /** J02: remaining PREPARED ops per chunk (must retain tickets). */
     private final Map<ChunkPos, Integer> preparedChunkOps = new LinkedHashMap<>();
     /** Last focus used for chunk-change-driven window sync. */
-    private ChunkPos windowSyncedFocus;
+    ChunkPos windowSyncedFocus;
     /** J07: monotonic stamp incremented once per SyncBridge.tick(). */
     private long bridgeTickSeq;
     /** J03: backoff for async checkpoint maintenance retries. */
-    private long nextCheckpointRetryAt;
-    private int checkpointRetryFailures;
+    long nextCheckpointRetryAt;
+    int checkpointRetryFailures;
     /** GameTest / McPerf Experiment A — replace scheduler window size (I09). */
     public void replaceChunkImportsForTest(ChunkImportScheduler scheduler) {
         if (scheduler == null) throw new IllegalArgumentException("scheduler");
@@ -1571,14 +195,14 @@ public final class SyncBridge {
         chunkImports = scheduler;
         if (level != null) bindChunkScheduler();
     }
-    private volatile int ownedCount, conflictCount, pendingCount, skippedCount;
-    private MinecraftServer server;
-    private ServerWorld level;
+    volatile int ownedCount, conflictCount, pendingCount, skippedCount;
+    MinecraftServer server;
+    ServerWorld level;
     private volatile BlockPos anchor;
-    private Path stateFile;
+    Path stateFile;
     private OwnedCheckpoint ownedCheckpoint;
     /** Covered WAL LSN from the loaded checkpoint file (replay filter floor). */
-    private long ownedCheckpointLsn;
+    long ownedCheckpointLsn;
     /** Next LSN to assign on WAL append (monotonic; independent of replay floor). */
     private long nextWalLsn = 1;
     /**
@@ -1587,7 +211,7 @@ public final class SyncBridge {
      */
     private long durableAppliedLsn;
     /** True when a previous Worker still holds this archive — block new writes (E04). */
-    private boolean archiveWriteBlocked;
+    boolean archiveWriteBlocked;
     /** F03: tick-driven reconnect disk handoff (no sync sleep on warm reconnect). */
     private enum ReconnectPhase {
         IDLE,
@@ -1601,28 +225,15 @@ public final class SyncBridge {
     private long completedBatchesSinceCheckpoint;
     private long walBytesSinceCheckpoint;
     /** True when WAL/checkpoint recovery failed closed — blocks further generation. */
-    private boolean walRecoveryBlocked;
+    boolean walRecoveryBlocked;
     /** J-03: both owned checkpoint files quarantined — pause until operator rebuilds ownership. */
-    private boolean ownedCheckpointBlocked;
+    boolean ownedCheckpointBlocked;
     private String walRecoveryError;
     private String walQuarantinePath;
     /** COMMIT WAL stages (T04): append vs force are separate so force failure does not re-append. */
     private enum CommitWalPhase { NOT_WRITTEN, APPENDED, DURABLE }
     private CommitWalPhase commitWalPhase = CommitWalPhase.NOT_WRITTEN;
     private boolean batchCommitMetaDurable;
-    /** Undo ownership deltas waiting for Batch WAL append. */
-    private final List<JsonObject> pendingUndoOwnedWal = new ArrayList<>();
-    /** True while pendingUndoOwnedWal could not be flushed — blocks notice/bind/checkpoint. */
-    private boolean undoOwnedWalBlocked;
-    /** C02: undo persistence stages before Core /v1/undo is allowed. */
-    private enum UndoPersistPhase {
-        IDLE,
-        OWNED_WAL_PENDING,
-        HISTORY_PENDING,
-        NOTICE_PENDING,
-        READY_TO_SEND
-    }
-    private UndoPersistPhase undoPersistPhase = UndoPersistPhase.IDLE;
     /** Async Batch hot-path phases (2.3c.2 / wrap-up F01). */
     private enum BatchPersistPhase {
         IDLE,
@@ -1668,11 +279,11 @@ public final class SyncBridge {
     ) {}
     private PendingAckContinuation pendingAckAfterCheckpoint;
     /** Async persistence worker; FORCE/append may leave the server thread. */
-    private PersistenceWorker persistenceWorker = new PersistenceWorker();
+    PersistenceWorker persistenceWorker = new PersistenceWorker();
     /** In-flight async persistence handle — never leave stuck after generation change (D01). */
-    private ActivePersistenceTask activePersistence;
+    ActivePersistenceTask activePersistence;
     /** Latest Worker future — GameTest drain joins this before pumping server tasks (D11). */
-    private volatile CompletableFuture<?> activePersistenceFuture;
+    volatile CompletableFuture<?> activePersistenceFuture;
     /**
      * D3-R04/R10: bounded server-bound hop queue — never a single shared Runnable slot.
      * Each hop captures server + PersistenceContext + taskId; overflow drops only stale hops.
@@ -1687,42 +298,38 @@ public final class SyncBridge {
             long taskId,
             Runnable command
     ) {}
-    private long nextPersistenceTaskId = 1;
+    long nextPersistenceTaskId = 1;
     /** Bumped on every WAL append; async FORCE callback only clears dirty if unchanged. */
-    private long walAppendEpoch;
+    long walAppendEpoch;
     /** Backpressure when the persistence queue rejects submit. */
     private boolean persistBackpressured;
     private Path pairingFile;
-    private String worldId, session, token;
+    String worldId, session, token;
     private int port, generation, cursor;
-    private boolean busy;
-    private long nextPoll, nextHeartbeat, nextBindCleanup;
+    boolean busy;
+    long nextPoll, nextHeartbeat, nextBindCleanup;
     private long requestSerial, requestTicket;
     private int ackFailures;
-    private JsonObject batch, ack, pendingBatch;
+    JsonObject batch, ack, pendingBatch;
     private JsonArray results;
-    private boolean worldLoaded;
-    private boolean automaticConnect;
+    boolean worldLoaded;
+    boolean automaticConnect;
     private boolean bindCleanupPending, pendingRecovered, bindAfterRecovery, recoveryWalReplayed;
     private ChunkPos recoveryFocusChunk;
     private boolean recoveryProgressed;
     private final List<JsonObject> pendingResultWal = new ArrayList<>();
-    private final McPerfStats perf = new McPerfStats();
-    private int revokeEpoch;
-    private int undoNoticeDirty; // positions added since last notice persist
-    private boolean undoNoticeFileCleanupPending;
-    private boolean undoEpochResync; // clamp notice epoch after Core rebuild / ahead-epoch 400
-    private String lastConfirmedUndoId; // durable ACK identity; journal with same id is orphan
+    final McPerfStats perf = new McPerfStats();
+    int revokeEpoch;
     /** Soft limit before switching bind/undo to segmented /v1/payload uploads. */
     private static final int PAYLOAD_SOFT_LIMIT = 6 * 1024 * 1024;
     /** Hard assemble cap — must match Core MAX_PAYLOAD_BYTES. */
     private static final int MAX_PAYLOAD_BYTES = 64 * 1024 * 1024;
     private static final int PAYLOAD_PART_CHARS = 4 * 1024 * 1024;
-    private List<String> payloadParts;
+    List<String> payloadParts;
     private int payloadPartIndex;
     private String payloadRequestId, payloadKind;
     private JsonObject payloadCommit;
-    private JsonObject payloadUndoNotice; // original notice while segmented undo is in flight
+    JsonObject payloadUndoNotice; // original notice while segmented undo is in flight
     /**
      * ED-00C: immutable connection identity for cancel — captured when upload starts,
      * never uses post-reconnect token/port.
@@ -1756,12 +363,12 @@ public final class SyncBridge {
     public static volatile Consumer<PayloadCancelIdentity> testOnCancelHttp;
 
     /** Terminal: oversized undo/bind must not reserialize every tick. */
-    private boolean payloadOversized;
+    boolean payloadOversized;
     /** Terminal: permanent protocol/HTTP reject — keep notice, stop auto-send. */
-    private boolean payloadSendTerminal;
+    boolean payloadSendTerminal;
     /** Owned size when bind oversized terminal was set; unchanged size skips reserialize. */
     private int payloadTerminalOwnedCount = -1;
-    private long nextConnect;
+    long nextConnect;
     private long nextPairingCheck;
     /** Soft-park when the reference player leaves creative — keep world/owned/anchor. */
     private boolean creativeParked;
@@ -1769,11 +376,11 @@ public final class SyncBridge {
     /** D3-R15: explicit user/auto connect intent — not inferred from generic busy. */
     private boolean userConnectWanted;
     /** D3-R12: pairing confirmed; wait for persistence boundary before publishing port/token. */
-    private boolean pairingSwitchPending;
+    boolean pairingSwitchPending;
     private int confirmedPairingPort;
     private String confirmedPairingToken;
     /** D3-R16: Core RECOVERY_REQUIRED — pause auto-reconnect; keep local txn for drain. */
-    private boolean coreRecoveryFaulted;
+    boolean coreRecoveryFaulted;
     /**
      * E30-D3.1: why world mutation is held. Soft holds must not invalidate persistence.
      * {@link #creativeParked} remains true whenever this is not {@code NONE} (GameTest compat).
@@ -1790,14 +397,14 @@ public final class SyncBridge {
     private volatile String anchorDimension;
     private volatile boolean referenceAbove, anchorLocked;
     private volatile String anchorDescription = "模型参考点：尚未设置";
-    private JsonObject reverseUpload;
+    JsonObject reverseUpload;
     private JsonArray reverseBlocks, reversePalette;
     private final Map<String,Integer> reversePaletteIds = new HashMap<>();
     private JsonArray reverseRun;
     private int reverseLastIndex;
     private int reverseRadius, reverseCursor;
     private volatile String reverseStatus = "";
-    private volatile boolean reverseScanning;
+    volatile boolean reverseScanning;
     private String reverseSentId;
     public String reverseStatus() { return reverseStatus; }
 
@@ -1805,18 +412,18 @@ public final class SyncBridge {
         if (target != server || !connected() || anchor == null) { reverseStatus="请先设置参考点并连接服务"; return; }
         var player=target.getPlayerManager().getPlayer(playerId);
         if (player==null || player.getEntityWorld()!=level) { reverseStatus="请回到已绑定维度"; return; }
-        if (undoRunning || undoRequested || reverseScanning || reverseUpload!=null || busy || batch!=null || ack!=null || pendingCount>0) { reverseStatus="正在处理，请等待生成或上次导出完成"; return; }
+        if (undo.undoRunning || undo.undoRequested || reverseScanning || reverseUpload!=null || busy || batch!=null || ack!=null || pendingCount>0) { reverseStatus="正在处理，请等待生成或上次导出完成"; return; }
         if (radius<1 || radius>64) { reverseStatus="导出半径必须为 1–64 格"; return; }
         reverseRadius=radius; reverseCursor=0; reverseBlocks=new JsonArray(); reversePalette=new JsonArray(); reversePaletteIds.clear(); reverseRun=null; reverseScanning=true;
         reverseStatus="正在分帧扫描方块…";
     }
 
     // Wave B: multi-ticket sliding window via ChunkImportScheduler (G07–G15).
-    private boolean chunkLoadFailed;
+    boolean chunkLoadFailed;
     /** Reflection/GameTest alias for current focus ticket (kept in sync with scheduler). */
     private ChunkPos importChunk;
     private CompletableFuture<?> importChunkFuture;
-    private void bindChunkScheduler() {
+    void bindChunkScheduler() {
         chunkImports.bindLevel(level);
         chunkImports.setWaitListener(() -> perf.addChunkWaitTick(bridgeTickSeq));
         chunkImports.setWaitCheckListener(perf::addChunkWaitCheck);
@@ -1829,11 +436,11 @@ public final class SyncBridge {
         chunkImports.setActiveTicketsListener(perf::noteActiveTickets);
         perf.noteActiveTickets(chunkImports.heldCount());
     }
-    private void syncImportChunkAlias() {
+    void syncImportChunkAlias() {
         importChunk = chunkImports.importChunk();
         importChunkFuture = chunkImports.importChunkFuture();
     }
-    private void releaseImportChunk() {
+    void releaseImportChunk() {
         chunkImports.releaseAll();
         syncImportChunkAlias();
         windowSyncedFocus = null;
@@ -1912,7 +519,7 @@ public final class SyncBridge {
         return null;
     }
 
-    private static void decChunkCount(Map<ChunkPos, Integer> map, ChunkPos c) {
+    static void decChunkCount(Map<ChunkPos, Integer> map, ChunkPos c) {
         Integer n = map.get(c);
         if (n == null) return;
         if (n <= 1) map.remove(c);
@@ -1923,16 +530,16 @@ public final class SyncBridge {
      * J01/J02: demand window — protect focus + PREPARED + prior WAITING; prefetch limited ahead.
      * Recalculate only on focus change or forced events (drain / fail / resume / rebuild).
      */
-    private void maybeSyncImportWindow(ChunkPos focusChunk, boolean force) {
+    void maybeSyncImportWindow(ChunkPos focusChunk, boolean force) {
         if (!force && focusChunk != null && focusChunk.equals(windowSyncedFocus)) return;
         syncImportWindow(focusChunk);
     }
 
     private void syncImportWindow(ChunkPos focusChunk) {
         bindChunkScheduler();
-        // U08: undo / recovery drive the same ticket window with undoChunkOrder + prefetch=2.
-        if (undoWindowActive()) {
-            syncUndoImportWindow(focusChunk);
+        // U08: undo / recovery drive the same ticket window with undo.undoChunkOrder + prefetch=2.
+        if (undo.undoWindowActive()) {
+            undo.syncUndoImportWindow(focusChunk);
             return;
         }
         // K03: if caller still passes a drained focus, promote to the next remaining chunk.
@@ -1974,62 +581,11 @@ public final class SyncBridge {
         syncImportChunkAlias();
     }
 
-    private boolean undoWindowActive() {
-        return undoRunning || undoRecoveryActive || !undoRecoveryQueue.isEmpty()
-                || !undoWorkQueue.isEmpty() || !undoActiveGroup.isEmpty()
-                || undoExecPhase == UndoExecPhase.PREPARE_PENDING
-                || undoExecPhase == UndoExecPhase.WORLD_REMOVE_READY
-                || undoExecPhase == UndoExecPhase.RESULT_PENDING;
-    }
 
-    /** U50: O(1) remaining-work probe via per-chunk index (no full queue scans). */
-    private boolean undoChunkHasRemainingWork(ChunkPos c) {
-        if (c == null) return false;
-        return undoRemainingByChunk.getOrDefault(c, 0) > 0;
-    }
 
-    private ChunkPos nextUndoChunkFocus() {
-        for (ChunkPos c : undoChunkOrder) {
-            if (undoChunkHasRemainingWork(c)) return c;
-        }
-        return null;
-    }
 
-    private void syncUndoImportWindow(ChunkPos focusChunk) {
-        if (focusChunk != null && !undoChunkHasRemainingWork(focusChunk)) {
-            ChunkPos promoted = nextUndoChunkFocus();
-            if (promoted == null) {
-                // Keep tickets until enterUndoDrainAfterResults / finish explicitly releases.
-                windowSyncedFocus = null;
-                syncImportChunkAlias();
-                return;
-            }
-            focusChunk = promoted;
-        }
-        List<ChunkPos> protectedChunks = new ArrayList<>();
-        if (focusChunk != null) protectedChunks.add(focusChunk);
-        for (ChunkPos c : undoChunkOrder) {
-            if (focusChunk != null && c.equals(focusChunk)) break;
-            if (undoChunkHasRemainingWork(c)) protectedChunks.add(c);
-        }
-        List<ChunkPos> ahead = new ArrayList<>();
-        boolean pastFocus = focusChunk == null || !undoChunkHasRemainingWork(focusChunk);
-        for (ChunkPos c : undoChunkOrder) {
-            if (!undoChunkHasRemainingWork(c)) continue;
-            if (!pastFocus) {
-                if (c.equals(focusChunk)) pastFocus = true;
-                continue;
-            }
-            if (focusChunk != null && c.equals(focusChunk)) continue;
-            ahead.add(c);
-            if (ahead.size() >= chunkImports.prefetchLimit()) break;
-        }
-        chunkImports.syncWindow(focusChunk, protectedChunks, ahead);
-        windowSyncedFocus = focusChunk;
-        syncImportChunkAlias();
-    }
 
-    private boolean ensureImportChunk(BlockPos p) {
+    boolean ensureImportChunk(BlockPos p) {
         bindChunkScheduler();
         ChunkPos chunk = ChunkImportScheduler.chunkOf(p);
         maybeSyncImportWindow(chunk, false);
@@ -2052,7 +608,7 @@ public final class SyncBridge {
     }
 
     /** Query the server chunk cache without requesting chunk loading/generation. */
-    private boolean hasLoadedChunk(BlockPos pos) {
+    boolean hasLoadedChunk(BlockPos pos) {
         if (level == null) return false;
         return level.getChunkManager().isChunkLoaded(
             ChunkSectionPos.getSectionCoord(pos.getX()),
@@ -2151,10 +707,10 @@ public final class SyncBridge {
         NONE, CHUNK_LOAD, WAL_APPEND, WAL_FORCE, CHECKPOINT, METADATA_CLEAR, ARCHIVE_GATE, STRUCTURAL, UNDO_LOG, OTHER
     }
     private PersistenceBlockReason persistenceBlockReason = PersistenceBlockReason.NONE;
-    private void blockPersistence(String message) {
+    void blockPersistence(String message) {
         blockPersistence(PersistenceBlockReason.OTHER, message);
     }
-    private void blockPersistence(PersistenceBlockReason reason, String message) {
+    void blockPersistence(PersistenceBlockReason reason, String message) {
         PersistenceBlockReason next = reason == null ? PersistenceBlockReason.OTHER : reason;
         // K02: STRUCTURAL / dual-corrupt owned must not be downgraded by temporary CHECKPOINT/WAL/OTHER.
         if (persistenceBlockReason == PersistenceBlockReason.STRUCTURAL
@@ -2175,7 +731,7 @@ public final class SyncBridge {
     }
 
     /** U39: Undo success only clears temporary Undo/WAL-force blocks — never STRUCTURAL/CHECKPOINT/etc. */
-    private void clearUndoTempPersistenceBlock() {
+    void clearUndoTempPersistenceBlock() {
         if (persistenceBlockReason == PersistenceBlockReason.WAL_FORCE
                 || persistenceBlockReason == PersistenceBlockReason.UNDO_LOG
                 || persistenceBlockReason == PersistenceBlockReason.WAL_APPEND
@@ -2200,7 +756,7 @@ public final class SyncBridge {
             return;
         }
         if (connected && !reachable && !busy) { nextPoll=0; nextHeartbeat=0; status="正在重试连接，保留当前批次…"; return; }
-        if (undoRunning || undoRequested) { status="请等待撤销完成"; return; }
+        if (undo.undoRunning || undo.undoRequested) { status="请等待撤销完成"; return; }
         if (connected || busy) { status = "已有连接，请使用暂停/继续"; return; }
         if (target.isDedicated()) { status = "预览版只支持本机单人世界"; return; }
         try {
@@ -2245,10 +801,10 @@ public final class SyncBridge {
                 || batchPersistPhase == BatchPersistPhase.METADATA_PENDING
                 || batchPersistPhase == BatchPersistPhase.FORCE_RETRY_PENDING)
             return false;
-        if (undoDiskBusy())
+        if (undo.undoDiskBusy())
             return false;
-        if (undoExecPhase != UndoExecPhase.IDLE && undoExecPhase != UndoExecPhase.ACKED
-                && undoExecPhase != UndoExecPhase.READY_TO_SEND)
+        if (undo.undoExecPhase != UndoEngine.UndoExecPhase.IDLE && undo.undoExecPhase != UndoEngine.UndoExecPhase.ACKED
+                && undo.undoExecPhase != UndoEngine.UndoExecPhase.READY_TO_SEND)
             return false;
         return tryRefreshArchiveGate();
     }
@@ -2332,7 +888,7 @@ public final class SyncBridge {
             recoveryWalReplayed = false;
             recoveryFocusChunk = null;
             pendingResultWal.clear();
-            if (!flushPendingUndoOwnedWal()) {
+            if (!undo.flushPendingUndoOwnedWal()) {
                 status = "撤销所有权尚未落盘，暂缓连接：" + status;
                 return;
             }
@@ -2360,7 +916,7 @@ public final class SyncBridge {
     }
 
     private void requestBind() {
-        if (!flushPendingUndoOwnedWal()) {
+        if (!undo.flushPendingUndoOwnedWal()) {
             status = "撤销所有权尚未落盘，暂缓绑定：" + status;
             return;
         }
@@ -2416,9 +972,9 @@ public final class SyncBridge {
         payloadSendTerminal = false;
         payloadTerminalOwnedCount = -1;
         if (reply.has("revoke_epoch")) revokeEpoch = reply.get("revoke_epoch").getAsInt();
-        if (undoEpochResync && undoNotice != null) {
-            undoNotice.addProperty("epoch", revokeEpoch);
-            undoEpochResync = false;
+        if (undo.undoEpochResync && undo.undoNotice != null) {
+            undo.undoNotice.addProperty("epoch", revokeEpoch);
+            undo.undoEpochResync = false;
         }
         bindCleanupPending = true;
                 finishBindCleanup();
@@ -2431,7 +987,7 @@ public final class SyncBridge {
         return parts;
     }
 
-    private void startPayloadUpload(String kind, String assembledJson, JsonObject commitMeta) {
+    void startPayloadUpload(String kind, String assembledJson, JsonObject commitMeta) {
         if (payloadOversized || payloadSendTerminal) {
             status = payloadOversized
                     ? ("模型数据超过 " + (MAX_PAYLOAD_BYTES / 1024 / 1024) + " MiB 上限，已停止自动重试")
@@ -2447,7 +1003,7 @@ public final class SyncBridge {
             if ("undo".equals(kind)) {
                 // Keep notice on disk for forensics but stop the send loop.
                 payloadUndoNotice = null;
-                if (undoNotice != null) quarantineUndoNotice("payload exceeds " + (MAX_PAYLOAD_BYTES / 1024 / 1024) + " MiB");
+                if (undo.undoNotice != null) undo.quarantineUndoNotice("payload exceeds " + (MAX_PAYLOAD_BYTES / 1024 / 1024) + " MiB");
             }
             status = "模型数据超过 " + (MAX_PAYLOAD_BYTES / 1024 / 1024) + " MiB 上限，已停止自动重试";
             return;
@@ -2466,18 +1022,18 @@ public final class SyncBridge {
     /** Permanent reject: stop auto-send, keep unconfirmed undo notice for the user. */
     private void terminatePayloadSend(String detail) {
         if (payloadUndoNotice != null) {
-            undoNotice = payloadUndoNotice;
+            undo.undoNotice = payloadUndoNotice;
             payloadUndoNotice = null;
         }
         cancelActivePayload("terminate");
         payloadSendTerminal = true;
-        undoReconcilePending = true;
+        undo.undoReconcilePending = true;
         status = "分段上传被永久拒绝，已保留撤销记录: " + detail;
         reachable = true;
         nextPoll = 0;
     }
 
-    private void clearPayloadContext() {
+    void clearPayloadContext() {
         payloadParts = null;
         payloadCommit = null;
         payloadKind = null;
@@ -2746,7 +1302,7 @@ public final class SyncBridge {
         ackFailures = 0;
         cancelActivePayload("core-recovery");
         if (payloadUndoNotice != null) {
-            undoNotice = payloadUndoNotice;
+            undo.undoNotice = payloadUndoNotice;
             payloadUndoNotice = null;
         }
         status = "Core 恢复失败，请通过面板重新绑定并同步选择: " + detail;
@@ -2755,7 +1311,7 @@ public final class SyncBridge {
 
     private void payloadSessionMismatch(String detail) {
         if (payloadUndoNotice != null) {
-            undoNotice = payloadUndoNotice;
+            undo.undoNotice = payloadUndoNotice;
             payloadUndoNotice = null;
         }
         cancelActivePayload("session-mismatch");
@@ -2789,7 +1345,7 @@ public final class SyncBridge {
             String path = "bind".equals(payloadKind) ? "/v1/bind/commit" : "/v1/undo/commit";
             request(path, commit, reply -> {
                 if ("bind".equals(payloadKind)) onBindSuccess(reply);
-                else onSegmentedUndoSuccess(reply);
+                else undo.onSegmentedUndoSuccess(reply);
             });
             return;
         }
@@ -2806,102 +1362,9 @@ public final class SyncBridge {
         });
     }
 
-    private void onSegmentedUndoSuccess(JsonObject reply) {
-        confirmUndoFromCore(reply, payloadUndoNotice);
-        payloadUndoNotice = null;
-        clearPayloadContext();
-    }
 
-    /** Shared success path for direct /v1/undo and segmented /v1/undo/commit. */
-    private void confirmUndoFromCore(JsonObject reply, JsonObject notice) {
-        readCounts(reply);
-        if (notice != null && notice.has("undo_id"))
-            lastConfirmedUndoId = notice.get("undo_id").getAsString();
-        JsonObject keep = notice;
-        undoNotice = null;
-        undoNoticePersistedCount = 0;
-        undoNoticeDirty = 0;
-        undoEpochResync = false;
-        // Clear before save so a crash/restart cannot revive a confirmed undo as pending.
-        undoReconcilePending = false;
-        try { saveWorldMetadata(); }
-        catch (IOException e) {
-            undoNotice = keep;
-            if (keep != null && keep.has("positions"))
-                undoNoticePersistedCount = keep.getAsJsonArray("positions").size();
-            undoReconcilePending = true;
-            status = "撤销已确认但状态保存失败：" + concise(e);
-            return;
-        }
-        try {
-            Files.deleteIfExists(undoNoticeFile());
-            undoNoticeFileCleanupPending = false;
-            undoNoticeCleanupUndoId = null;
-        } catch (IOException e) {
-            // U45: bind cleanup to the confirmed undo_id.
-            undoNoticeFileCleanupPending = true;
-            undoNoticeCleanupUndoId = lastConfirmedUndoId;
-            status = "撤销已确认，通知文件待清理：" + concise(e);
-        }
-        // U37: enter ACKED so canStartUndo() accepts the next undo.
-        finishUndoTransaction(UndoExecPhase.ACKED);
-    }
 
-    /**
-     * U37: clear transaction fields and enter terminal phase after Core ACK (or empty-notice clear).
-     */
-    private void finishUndoTransaction(UndoExecPhase terminal) {
-        undoRunning = false;
-        undoRequested = false;
-        undoForceOnlyPending = false;
-        pendingUndoWalBytes = null;
-        pendingOpenPrepareKeys = null;
-        pendingOpenResultKeys = null;
-        openUndoPrepareKeys.clear();
-        undoActiveGroup = new ArrayList<>();
-        pendingUndoResultRows = new ArrayList<>();
-        undoForceSuccessPhase = UndoExecPhase.IDLE;
-        undoCommitPhase = UndoCommitPhase.NOT_WRITTEN;
-        undoPersistPhase = UndoPersistPhase.IDLE;
-        undoExecPhase = terminal == null ? UndoExecPhase.IDLE : terminal;
-        undoChunkOrder.clear();
-        undoRemainingByChunk.clear();
-        // U43: idempotent ticket release after world work / ACK.
-        releaseImportChunk();
-    }
 
-    private void handleUndoFailure(String detail) {
-        String lower = detail.toLowerCase(Locale.ROOT);
-        if (lower.contains("non-empty") || lower.contains("must be a non-empty")) {
-            clearUndoNotice();
-            clearPayloadContext();
-            payloadUndoNotice = null;
-            status = "撤销通知为空，已丢弃";
-        } else if (lower.contains("epoch is ahead")) {
-            // Keep deletions; rebind then clamp epoch — do not erase evidence.
-            undoEpochResync = true;
-            clearPayloadContext();
-            // Restore notice into send queue if segmented path held it aside.
-            if (payloadUndoNotice != null) {
-                undoNotice = payloadUndoNotice;
-                payloadUndoNotice = null;
-            }
-            connected = false;
-            automaticConnect = true;
-            nextConnect = 0;
-            status = "撤销 epoch 超前，保留通知并重新绑定…";
-        } else {
-            if (payloadUndoNotice != null) {
-                undoNotice = payloadUndoNotice;
-                payloadUndoNotice = null;
-            }
-            clearPayloadContext();
-            quarantineUndoNotice(detail);
-            status = "撤销通知被拒绝，已隔离保留：" + detail;
-        }
-        reachable = true;
-        nextPoll = 0;
-    }
 
     private ServerPlayerEntity prepareWorld(MinecraftServer target, UUID playerId) throws IOException {
         if (target.isDedicated()) throw new IOException("仅支持本机单人世界");
@@ -2948,10 +1411,10 @@ public final class SyncBridge {
         batchWalDirty = false;
         commitWalPhase = CommitWalPhase.NOT_WRITTEN;
         batchCommitMetaDurable = false;
-        pendingUndoOwnedWal.clear();
-        undoOwnedWalBlocked = false;
-        undoPersistPhase = UndoPersistPhase.IDLE;
-        owned.clear(); undoBlocks.clear(); undoLogPending.clear(); resetUndoLog=false; undoStamp=null; undoCount=0; anchor=null; anchorLocked=false; undoNotice=null; undoReconcilePending=false; undoNoticePersistedCount=0; undoNoticeDirty=0; undoNoticeFileCleanupPending=false; undoNoticeCleanupUndoId=null; openUndoPrepareKeys.clear(); pendingOpenPrepareKeys=null; pendingOpenResultKeys=null; undoChunkOrder.clear(); undoRemainingByChunk.clear(); undoEpochResync=false; lastConfirmedUndoId=null; pendingBatch=null; pendingRecovered=false; bindAfterRecovery=false; recoveryWalReplayed=false; recoveryFocusChunk=null; pendingResultWal.clear(); clearPayloadContext(); payloadUndoNotice=null; payloadOversized=false; payloadSendTerminal=false; payloadTerminalOwnedCount=-1;
+        undo.pendingUndoOwnedWal.clear();
+        undo.undoOwnedWalBlocked = false;
+        undo.undoPersistPhase = UndoEngine.UndoPersistPhase.IDLE;
+        owned.clear(); undo.undoBlocks.clear(); undo.undoLogPending.clear(); undo.resetUndoLog=false; undo.undoStamp=null; undo.undoCount=0; anchor=null; anchorLocked=false; undo.undoNotice=null; undo.undoReconcilePending=false; undo.undoNoticePersistedCount=0; undo.undoNoticeDirty=0; undo.undoNoticeFileCleanupPending=false; undo.undoNoticeCleanupUndoId=null; undo.openUndoPrepareKeys.clear(); undo.pendingOpenPrepareKeys=null; undo.pendingOpenResultKeys=null; undo.undoChunkOrder.clear(); undo.undoRemainingByChunk.clear(); undo.undoEpochResync=false; undo.lastConfirmedUndoId=null; pendingBatch=null; pendingRecovered=false; bindAfterRecovery=false; recoveryWalReplayed=false; recoveryFocusChunk=null; pendingResultWal.clear(); clearPayloadContext(); payloadUndoNotice=null; payloadOversized=false; payloadSendTerminal=false; payloadTerminalOwnedCount=-1;
         if (Files.exists(stateFile)) {
             JsonObject saved=JsonParser.parseString(Files.readString(stateFile)).getAsJsonObject();
             if (!saved.get("dimension").getAsString().equals(dimension())) throw new IOException("请回到首次绑定的维度");
@@ -2959,10 +1422,10 @@ public final class SyncBridge {
             userPaused=saved.has("paused") && saved.get("paused").getAsBoolean();
             anchorLocked=saved.has("anchor_locked") && saved.get("anchor_locked").getAsBoolean();
             boolean stateHasUndoNotice=saved.has("undo_notice");
-            if(stateHasUndoNotice) undoNotice=saved.getAsJsonObject("undo_notice");
+            if(stateHasUndoNotice) undo.undoNotice=saved.getAsJsonObject("undo_notice");
             boolean savedUndoReconcilePending=saved.has("undo_reconcile_pending")
                     && saved.get("undo_reconcile_pending").getAsBoolean();
-            if(saved.has("last_confirmed_undo_id")) lastConfirmedUndoId=saved.get("last_confirmed_undo_id").getAsString();
+            if(saved.has("last_confirmed_undo_id")) undo.lastConfirmedUndoId=saved.get("last_confirmed_undo_id").getAsString();
             long savedMetadataLsn = saved.has("owned_checkpoint_lsn")
                     ? saved.get("owned_checkpoint_lsn").getAsLong() : 0;
             // Prefer owned checkpoint file; empty owned map is a legal checkpoint (T02).
@@ -3046,38 +1509,38 @@ public final class SyncBridge {
                 needPostLoadCheckpoint = true;
             }
             if(saved.has("undo")) {
-                JsonObject undo=saved.getAsJsonObject("undo"); undoStamp=undo.get("stamp").getAsString();
-                String savedStamp=undoStamp;
-                if(undo.has("log")) {
+                JsonObject undoMeta=saved.getAsJsonObject("undo"); undo.undoStamp=undoMeta.get("stamp").getAsString();
+                String savedStamp=undo.undoStamp;
+                if(undoMeta.has("log")) {
                     Path log=stateFile.resolveSibling("su2mc-undo.jsonl");
                     if(!Files.isRegularFile(log)) throw new IOException("撤销记录文件缺失");
                     readJournal(log,row->{
-                        if(row.has("stamp")) { undoStamp=row.get("stamp").getAsString(); undoBlocks.clear(); }
-                        else if(row.has("remove")) undoBlocks.remove(pos(row.getAsJsonArray("remove")));
-                        else { String id=row.get("block").getAsString(); if(ALLOWED.contains(id)) undoBlocks.put(pos(row.getAsJsonArray("pos")),id); }
+                        if(row.has("stamp")) { undo.undoStamp=row.get("stamp").getAsString(); undo.undoBlocks.clear(); }
+                        else if(row.has("remove")) undo.undoBlocks.remove(pos(row.getAsJsonArray("remove")));
+                        else { String id=row.get("block").getAsString(); if(ALLOWED.contains(id)) undo.undoBlocks.put(pos(row.getAsJsonArray("pos")),id); }
                     });
                     // Belt-and-suspenders for pre-2.3b.2 undo journals without owned_delta WAL rows.
-                    if(savedStamp.equals(undoStamp) && undo.has("checkpoint"))
-                        reconcileUndoOwnership(log,undo.get("checkpoint").getAsLong());
+                    if(savedStamp.equals(undo.undoStamp) && undoMeta.has("checkpoint"))
+                        undo.reconcileUndoOwnership(log,undoMeta.get("checkpoint").getAsLong());
                 } else {
-                    resetUndoLog=true; JsonObject header=new JsonObject(); header.addProperty("stamp",undoStamp); undoLogPending.add(header);
-                    for(var element:undo.getAsJsonArray("blocks")) {
+                    undo.resetUndoLog=true; JsonObject header=new JsonObject(); header.addProperty("stamp",undo.undoStamp); undo.undoLogPending.add(header);
+                    for(var element:undoMeta.getAsJsonArray("blocks")) {
                         var row=element.getAsJsonObject(); String id=row.get("block").getAsString();
                         if(!ALLOWED.contains(id)) continue;
-                        undoBlocks.put(pos(row.getAsJsonArray("pos")),id); undoLogPending.add(row.deepCopy());
+                        undo.undoBlocks.put(pos(row.getAsJsonArray("pos")),id); undo.undoLogPending.add(row.deepCopy());
                     }
                 }
-                undoCount=undoBlocks.size();
+                undo.undoCount=undo.undoBlocks.size();
             }
-            loadUndoNotice(stateHasUndoNotice);
-            // Quarantine may clear undoNotice while leaving reconcile pending across restarts.
-            if (savedUndoReconcilePending) undoReconcilePending = true;
+            undo.loadUndoNotice(stateHasUndoNotice);
+            // Quarantine may clear undo.undoNotice while leaving reconcile pending across restarts.
+            if (savedUndoReconcilePending) undo.undoReconcilePending = true;
             // U13/U14: rebuild from durable RESULT; seed cross-tick recovery (no early COMMIT).
-            if (!walRecoveryBlocked) seedUndoRecoveryFromWal();
+            if (!walRecoveryBlocked) undo.seedUndoRecoveryFromWal();
             // Loaded notice already on disk — allow Core send only when recovery is idle.
-            if (undoNotice != null && undoPersistPhase == UndoPersistPhase.IDLE
-                    && !undoRecoveryActive && undoRecoveryQueue.isEmpty())
-                undoPersistPhase = UndoPersistPhase.READY_TO_SEND;
+            if (undo.undoNotice != null && undo.undoPersistPhase == UndoEngine.UndoPersistPhase.IDLE
+                    && !undo.undoRecoveryActive && undo.undoRecoveryQueue.isEmpty())
+                undo.undoPersistPhase = UndoEngine.UndoPersistPhase.READY_TO_SEND;
             // Only after pending + WAL + undo recovery: migrate legacy owned / compact history.
             if (needPostLoadCheckpoint && !walRecoveryBlocked) maybeOwnedCheckpoint(true);
             owned.entrySet().removeIf(e -> hasLoadedChunk(e.getKey())
@@ -3158,9 +1621,9 @@ public final class SyncBridge {
             if (!connected) { automaticConnect=true; referencePlayer=player.getUuid(); nextConnect=0; }
             return;
         }
-        if (undoNotice != null) throw new IOException("请等待上一份撤销确认后再移动参考点");
+        if (undo.undoNotice != null) throw new IOException("请等待上一份撤销确认后再移动参考点");
         if (payloadParts != null) throw new IOException("请等待分段上传完成后再移动参考点");
-        if (undoRunning || undoRequested || busy || batch!=null || ack!=null) throw new IOException("当前批次尚未完成，请稍后重试");
+        if (undo.undoRunning || undo.undoRequested || busy || batch!=null || ack!=null) throw new IOException("当前批次尚未完成，请稍后重试");
         BlockPos previous=anchor; anchor=selected.toImmutable();
         try { saveWorldMetadata(); } catch(IOException e) { anchor=previous; throw e; }
         connected=false; generation++; invalidateActivePersistence(); busy=false; updateAnchorDescription();
@@ -3179,8 +1642,8 @@ public final class SyncBridge {
     }
 
     public void togglePause() {
-        if(undoRunning || undoRequested) { status="正在撤销，请等待完成"; return; }
-        if(undoNotice != null) { status="撤销尚未完成对账，无法恢复生成"; return; }
+        if(undo.undoRunning || undo.undoRequested) { status="正在撤销，请等待完成"; return; }
+        if(undo.undoNotice != null) { status="撤销尚未完成对账，无法恢复生成"; return; }
         if(stateFile==null || !worldLoaded) { status="请先连接当前世界"; return; }
         // I01: continue clears user pause OR retries typed persistence block — never flip blindly.
         if (userPaused) {
@@ -3302,7 +1765,7 @@ public final class SyncBridge {
         }
     }
 
-    private long checkpointRetryBackoffMs() {
+    long checkpointRetryBackoffMs() {
         if (checkpointRetryFailures <= 1) return 1_000L;
         if (checkpointRetryFailures == 2) return 5_000L;
         return 10_000L;
@@ -3363,31 +1826,31 @@ public final class SyncBridge {
         // Keep walRecoveryBlocked / error / quarantine path in lean state — restore on next prepareWorld (T06).
         cancelActivePayload("world-exit"); payloadUndoNotice=null; payloadOversized=false; payloadSendTerminal=false; payloadTerminalOwnedCount=-1;
         pendingResultWal.clear();
-        pendingUndoOwnedWal.clear();
-        undoOwnedWalBlocked = false;
-        undoPersistPhase = UndoPersistPhase.IDLE;
+        undo.pendingUndoOwnedWal.clear();
+        undo.undoOwnedWalBlocked = false;
+        undo.undoPersistPhase = UndoEngine.UndoPersistPhase.IDLE;
         commitWalPhase = CommitWalPhase.NOT_WRITTEN;
         batchCommitMetaDurable = false;
         // The write-ahead journal already describes an unfinished batch.
         server = null; level = null; batch = null; ack = null; pendingBatch=null;
         worldLoaded=false; anchor=null; anchorDimension=null; anchorLocked=false; updateAnchorDescription();
         automaticConnect=false; referencePlayer=null;
-        owned.clear(); ownedCount = 0; undoLogPending.clear(); resetUndoLog=false;
-        undoBlocks.clear(); undoCount=0; undoRunning=false; undoRequested=false; undoIterator=null;
-        undoWorkQueue.clear(); undoCurrent=null;
-        undoRecoveryQueue.clear(); undoRecoveryActive=false; undoForceOnlyPending=false;
-        pendingUndoResultRows = new ArrayList<>();
-        pendingUndoWalBytes = null;
-        undoActiveGroup = new ArrayList<>();
-        undoExecPhase = UndoExecPhase.IDLE;
-        undoCommitPhase = UndoCommitPhase.NOT_WRITTEN;
-        undoForceSuccessPhase = UndoExecPhase.IDLE;
-        pendingUndoForceRange = WalGroupRange.empty();
-        undoChunkOrder.clear();
-        undoRemainingByChunk.clear();
-        openUndoPrepareKeys.clear();
-        pendingOpenPrepareKeys = null;
-        pendingOpenResultKeys = null;
+        owned.clear(); ownedCount = 0; undo.undoLogPending.clear(); undo.resetUndoLog=false;
+        undo.undoBlocks.clear(); undo.undoCount=0; undo.undoRunning=false; undo.undoRequested=false; undo.undoIterator=null;
+        undo.undoWorkQueue.clear(); undo.undoCurrent=null;
+        undo.undoRecoveryQueue.clear(); undo.undoRecoveryActive=false; undo.undoForceOnlyPending=false;
+        undo.pendingUndoResultRows = new ArrayList<>();
+        undo.pendingUndoWalBytes = null;
+        undo.undoActiveGroup = new ArrayList<>();
+        undo.undoExecPhase = UndoEngine.UndoExecPhase.IDLE;
+        undo.undoCommitPhase = UndoEngine.UndoCommitPhase.NOT_WRITTEN;
+        undo.undoForceSuccessPhase = UndoEngine.UndoExecPhase.IDLE;
+        undo.pendingUndoForceRange = WalGroupRange.empty();
+        undo.undoChunkOrder.clear();
+        undo.undoRemainingByChunk.clear();
+        undo.openUndoPrepareKeys.clear();
+        undo.pendingOpenPrepareKeys = null;
+        undo.pendingOpenResultKeys = null;
         status = "世界已关闭 · 重新进入后连接";
     }
 
@@ -3395,7 +1858,7 @@ public final class SyncBridge {
      * Bound dimension check — compare the player's world to {@link #anchorDimension}.
      * Never retarget {@link #level} to the player's current world.
      */
-    private boolean playerInBoundDimension(ServerPlayerEntity player) {
+    boolean playerInBoundDimension(ServerPlayerEntity player) {
         if (player == null) return false;
         String playerDim = player.getEntityWorld().getRegistryKey().getValue().toString();
         if (anchorDimension != null && !anchorDimension.isEmpty())
@@ -3438,7 +1901,7 @@ public final class SyncBridge {
             // D3-R09: invalidate in-flight HTTP without bumping persistence generation.
             requestTicket = ++requestSerial;
             if (payloadUndoNotice != null) {
-                undoNotice = payloadUndoNotice;
+                undo.undoNotice = payloadUndoNotice;
                 payloadUndoNotice = null;
             }
             cancelActivePayload("lifecycle-hold");
@@ -3508,7 +1971,7 @@ public final class SyncBridge {
             // publishing port/token or bumping generation / invalidating Active Handle.
             cancelActivePayload("pairing-redirect");
             if (payloadUndoNotice != null) {
-                undoNotice = payloadUndoNotice;
+                undo.undoNotice = payloadUndoNotice;
                 payloadUndoNotice = null;
             }
             pairingFile = file;
@@ -3579,8 +2042,8 @@ public final class SyncBridge {
             double ms = elapsed / 1_000_000.0;
             if (perf.enabled() && ms >= 10.0) {
                 perf.noteSlowTick("bridge_tick", ms,
-                        undoExecPhase != UndoExecPhase.IDLE ? "undo=" + undoExecPhase : null,
-                        slowTickContext(String.valueOf(undoExecPhase), null, -1, -1));
+                        undo.undoExecPhase != UndoEngine.UndoExecPhase.IDLE ? "undo=" + undo.undoExecPhase : null,
+                        slowTickContext(String.valueOf(undo.undoExecPhase), null, -1, -1));
             }
         }
     }
@@ -3602,28 +2065,28 @@ public final class SyncBridge {
         // Non-hot-path async FORCE bridge (2.3c.1): only when not mid-apply / Undo disk busy (U39).
         // Soft holds still allow drain when the archive is valid.
         if (allowsPersistenceDrain()
-                && batchWalDirty && !forceInFlight() && !undoDiskBusy() && batch == null && ack == null)
+                && batchWalDirty && !forceInFlight() && !undo.undoDiskBusy() && batch == null && ack == null)
             scheduleForceBatchWalAsync();
         // C02: retry undo persistence by phase before any Core undo send.
         if (allowsPersistenceDrain()) {
-            if (undoPersistPhase != UndoPersistPhase.IDLE
-                    && undoPersistPhase != UndoPersistPhase.READY_TO_SEND) {
-                advanceUndoPersist();
-            } else if (undoOwnedWalBlocked || !pendingUndoOwnedWal.isEmpty()) {
-                if (undoPersistPhase == UndoPersistPhase.IDLE)
-                    undoPersistPhase = UndoPersistPhase.OWNED_WAL_PENDING;
-                advanceUndoPersist();
+            if (undo.undoPersistPhase != UndoEngine.UndoPersistPhase.IDLE
+                    && undo.undoPersistPhase != UndoEngine.UndoPersistPhase.READY_TO_SEND) {
+                undo.advanceUndoPersist();
+            } else if (undo.undoOwnedWalBlocked || !undo.pendingUndoOwnedWal.isEmpty()) {
+                if (undo.undoPersistPhase == UndoEngine.UndoPersistPhase.IDLE)
+                    undo.undoPersistPhase = UndoEngine.UndoPersistPhase.OWNED_WAL_PENDING;
+                undo.advanceUndoPersist();
             }
         }
         if(connected && bindCleanupPending) {
             if(System.currentTimeMillis()>=nextBindCleanup) finishBindCleanup();
-            if (undoExecBusy()) undoTick();
+            if (undo.undoExecBusy()) undo.undoTick();
             keepAlive();
             return;
         }
-        if (undoExecBusy()) {
+        if (undo.undoExecBusy()) {
             // undoTick self-gates world mutations under soft hold; FORCE retries still run.
-            undoTick();
+            undo.undoTick();
             keepAlive();
             return;
         }
@@ -3633,7 +2096,7 @@ public final class SyncBridge {
             if (!busy && System.currentTimeMillis() >= nextPairingCheck) {
                 nextPairingCheck = System.currentTimeMillis() + 3000;
                 if (pairingRedirected("核心服务已更新，正在自动重新连接…")) {
-                    if (payloadUndoNotice != null) { undoNotice = payloadUndoNotice; payloadUndoNotice = null; }
+                    if (payloadUndoNotice != null) { undo.undoNotice = payloadUndoNotice; payloadUndoNotice = null; }
                     return;
                 }
             }
@@ -3647,7 +2110,7 @@ public final class SyncBridge {
                 nextPairingCheck = System.currentTimeMillis() + 3000;
                 if (pairingRedirected("核心服务已更新，正在自动重新连接…")) {
                     // ED-R03: pairingRedirected already cancelled; restore undo notice only.
-                    if (payloadUndoNotice != null) { undoNotice = payloadUndoNotice; payloadUndoNotice = null; }
+                    if (payloadUndoNotice != null) { undo.undoNotice = payloadUndoNotice; payloadUndoNotice = null; }
                     return;
                 }
             }
@@ -3758,7 +2221,7 @@ public final class SyncBridge {
         }
         // Outstanding undo (including terminal/quarantine) blocks world generation only.
         // Drain already ran above; applyTick only advances PREPARE/world mutate when admitted.
-        boolean undoOutstanding = undoReconcilePending;
+        boolean undoOutstanding = undo.undoReconcilePending;
         if (batch != null && ack == null && canGenerate() && !undoOutstanding
                 && batchPersistPhase != BatchPersistPhase.FORCE_RETRY_PENDING
                 && batchPersistPhase != BatchPersistPhase.BEGIN_PENDING)
@@ -3773,56 +2236,56 @@ public final class SyncBridge {
             });
             return;
         }
-        if (undoNoticeFileCleanupPending) {
-            tryRetryUndoNoticeFileCleanup();
+        if (undo.undoNoticeFileCleanupPending) {
+            undo.tryRetryUndoNoticeFileCleanup();
         }
-        if (undoNotice != null && payloadKind == null && !payloadOversized && !payloadSendTerminal) {
+        if (undo.undoNotice != null && payloadKind == null && !payloadOversized && !payloadSendTerminal) {
             // C02: only READY_TO_SEND may hit /v1/undo — never send while a persist phase is open.
-            if (undoPersistPhase != UndoPersistPhase.READY_TO_SEND
-                    && undoPersistPhase != UndoPersistPhase.IDLE) {
-                if (!advanceUndoPersist()) {
+            if (undo.undoPersistPhase != UndoEngine.UndoPersistPhase.READY_TO_SEND
+                    && undo.undoPersistPhase != UndoEngine.UndoPersistPhase.IDLE) {
+                if (!undo.advanceUndoPersist()) {
                     status = "撤销持久化未完成，暂缓通知 Core：" + status;
                     keepAlive();
                     return;
                 }
             }
-            if (undoPersistPhase == UndoPersistPhase.IDLE
-                    && (undoOwnedWalBlocked || !pendingUndoOwnedWal.isEmpty() || undoNoticeDirty > 0)) {
-                undoPersistPhase = UndoPersistPhase.OWNED_WAL_PENDING;
-                if (!advanceUndoPersist()) {
+            if (undo.undoPersistPhase == UndoEngine.UndoPersistPhase.IDLE
+                    && (undo.undoOwnedWalBlocked || !undo.pendingUndoOwnedWal.isEmpty() || undo.undoNoticeDirty > 0)) {
+                undo.undoPersistPhase = UndoEngine.UndoPersistPhase.OWNED_WAL_PENDING;
+                if (!undo.advanceUndoPersist()) {
                     status = "撤销所有权尚未落盘，暂缓通知 Core：" + status;
                     keepAlive();
                     return;
                 }
             }
-            if (undoPersistPhase != UndoPersistPhase.READY_TO_SEND
-                    && undoPersistPhase != UndoPersistPhase.IDLE) {
+            if (undo.undoPersistPhase != UndoEngine.UndoPersistPhase.READY_TO_SEND
+                    && undo.undoPersistPhase != UndoEngine.UndoPersistPhase.IDLE) {
                 keepAlive();
                 return;
             }
-            JsonArray noticePositions = undoNotice.has("positions") ? undoNotice.getAsJsonArray("positions") : null;
+            JsonArray noticePositions = undo.undoNotice.has("positions") ? undo.undoNotice.getAsJsonArray("positions") : null;
             if (noticePositions == null || noticePositions.isEmpty()) {
-                clearUndoNotice();
+                undo.clearUndoNotice();
             } else {
                 // U31: production READY_TO_SEND / COMMIT path must not send until COMMIT is DURABLE.
-                if (undoCommitPhase != UndoCommitPhase.DURABLE
-                        && (undoExecPhase == UndoExecPhase.READY_TO_SEND
-                        || undoExecPhase == UndoExecPhase.COMMIT_PENDING
-                        || undoPersistPhase == UndoPersistPhase.READY_TO_SEND)) {
-                    if (undoExecPhase == UndoExecPhase.READY_TO_SEND
-                            || undoExecPhase == UndoExecPhase.COMMIT_PENDING) {
-                        undoExecPhase = UndoExecPhase.COMMIT_PENDING;
-                        if (undoPersistPhase == UndoPersistPhase.READY_TO_SEND
-                                || undoPersistPhase == UndoPersistPhase.IDLE)
-                            undoPersistPhase = UndoPersistPhase.NOTICE_PENDING;
-                        advanceUndoPersist();
+                if (undo.undoCommitPhase != UndoEngine.UndoCommitPhase.DURABLE
+                        && (undo.undoExecPhase == UndoEngine.UndoExecPhase.READY_TO_SEND
+                        || undo.undoExecPhase == UndoEngine.UndoExecPhase.COMMIT_PENDING
+                        || undo.undoPersistPhase == UndoEngine.UndoPersistPhase.READY_TO_SEND)) {
+                    if (undo.undoExecPhase == UndoEngine.UndoExecPhase.READY_TO_SEND
+                            || undo.undoExecPhase == UndoEngine.UndoExecPhase.COMMIT_PENDING) {
+                        undo.undoExecPhase = UndoEngine.UndoExecPhase.COMMIT_PENDING;
+                        if (undo.undoPersistPhase == UndoEngine.UndoPersistPhase.READY_TO_SEND
+                                || undo.undoPersistPhase == UndoEngine.UndoPersistPhase.IDLE)
+                            undo.undoPersistPhase = UndoEngine.UndoPersistPhase.NOTICE_PENDING;
+                        undo.advanceUndoPersist();
                     }
                     keepAlive();
                     return;
                 }
-                JsonObject notice=undoNotice.deepCopy();
+                JsonObject notice=undo.undoNotice.deepCopy();
             notice.addProperty("session_id",session);
-                if (undoEpochResync) notice.addProperty("epoch", revokeEpoch);
+                if (undo.undoEpochResync) notice.addProperty("epoch", revokeEpoch);
                 else if(!notice.has("epoch")) notice.addProperty("epoch", revokeEpoch);
                 if(!notice.has("undo_id")) notice.addProperty("undo_id", UUID.randomUUID().toString());
                 String positionsText = notice.getAsJsonArray("positions").toString();
@@ -3836,7 +2299,7 @@ public final class SyncBridge {
                     startPayloadUpload("undo", positionsText, commit);
                     return;
                 }
-                request("/v1/undo",notice,reply->confirmUndoFromCore(reply, notice));
+                request("/v1/undo",notice,reply->undo.confirmUndoFromCore(reply, notice));
                 return;
             }
         }
@@ -3978,7 +2441,7 @@ public final class SyncBridge {
                 return false;
             }
             // U14: unfinished undo recovery must reach a safe boundary before new generation.
-            if (undoExecBusy()) {
+            if (undo.undoExecBusy()) {
                 status = "撤销恢复未完成，暂缓接收新批次";
                 return false;
             }
@@ -4035,7 +2498,7 @@ public final class SyncBridge {
         }
     }
 
-    private void readCounts(JsonObject reply) {
+    void readCounts(JsonObject reply) {
         if (reverseSentId!=null && reply.has("reverse_pending") && reply.get("reverse_pending").isJsonNull()) {
             reverseSentId=null; reverseStatus="SketchUp 已接收";
         }
@@ -4049,10 +2512,10 @@ public final class SyncBridge {
 
     private static final int WAL_GROUP_DEFAULT = 64;
     /** Mutable for E12 Group-size benchmarks; production stays at {@link #WAL_GROUP_DEFAULT}. */
-    private static volatile int walGroupSize = WAL_GROUP_DEFAULT;
+    static volatile int walGroupSize = WAL_GROUP_DEFAULT;
     /** L04: per-tick world mutation budget (ns); independent of {@link #walGroupSize}. */
     private static final long WORLD_MUTATE_BUDGET_DEFAULT_NS = 2_000_000L;
-    private static volatile long worldMutateBudgetNanos = WORLD_MUTATE_BUDGET_DEFAULT_NS;
+    static volatile long worldMutateBudgetNanos = WORLD_MUTATE_BUDGET_DEFAULT_NS;
 
     /** GameTest / McPerf only — restores to 64 when {@code size <= 0}. */
     public static void setWalGroupForTest(int size) {
@@ -4099,11 +2562,11 @@ public final class SyncBridge {
     }
 
     /** Run a Worker completion hop on the server thread (or park for {@link #drainPersistenceForTest}). */
-    private void dispatchPersistenceCallback(MinecraftServer target, Runnable command) {
+    void dispatchPersistenceCallback(MinecraftServer target, Runnable command) {
         dispatchPersistenceCallback(target, activePersistence, command);
     }
 
-    private void dispatchPersistenceCallback(
+    void dispatchPersistenceCallback(
             MinecraftServer target, ActivePersistenceTask task, Runnable command) {
         if (command == null) return;
         PersistenceContext ctx = task != null ? task.context() : currentPersistenceContext();
@@ -4314,14 +2777,14 @@ public final class SyncBridge {
         blockPersistence(PersistenceBlockReason.OTHER, "batch_begin 未落盘，等待重试：" + status);
     }
 
-    private record SerializedWal(byte[] bytes, WalGroupRange range) {}
+    record SerializedWal(byte[] bytes, WalGroupRange range) {}
 
     /** Submit append+force on the Worker; advances {@link #batchPersistPhase} on success (D07/D09/E01/F05). */
     /**
      * D3-R05: after a successful APPEND, FORCE on the same captured Worker.
      * Worker shutdown / reject after APPEND → APPENDED_NOT_DURABLE (failed FORCE result), never NOT_APPENDED.
      */
-    private static CompletableFuture<PersistenceResult> composeForceAfterAppend(
+    static CompletableFuture<PersistenceResult> composeForceAfterAppend(
             PersistenceWorker worker,
             PersistenceTask forceTask,
             PersistenceResult appendResult
@@ -4446,7 +2909,7 @@ public final class SyncBridge {
         }, command -> dispatchPersistenceCallback(target, handle, command));
     }
 
-    private void noteDurableWalSuccess(int byteCount, boolean resultWal, WalGroupRange range) {
+    void noteDurableWalSuccess(int byteCount, boolean resultWal, WalGroupRange range) {
         walAppendEpoch++;
         batchWalDirty = false;
         walBytesSinceCheckpoint += byteCount;
@@ -4458,11 +2921,11 @@ public final class SyncBridge {
             durableAppliedLsn = Math.max(durableAppliedLsn, range.lastLsn());
     }
 
-    private void noteDurableWalSuccess(int byteCount, boolean resultWal) {
+    void noteDurableWalSuccess(int byteCount, boolean resultWal) {
         noteDurableWalSuccess(byteCount, resultWal, WalGroupRange.empty());
     }
 
-    private void advanceDurableFromRange(WalGroupRange range) {
+    void advanceDurableFromRange(WalGroupRange range) {
         if (range != null && !range.isEmpty())
             durableAppliedLsn = Math.max(durableAppliedLsn, range.lastLsn());
     }
@@ -4540,7 +3003,7 @@ public final class SyncBridge {
         if (notAppendedRollback != null) notAppendedRollback.run();
     }
 
-    private SerializedWal serializeWalRows(List<JsonObject> rows) {
+    SerializedWal serializeWalRows(List<JsonObject> rows) {
         if (rows == null || rows.isEmpty())
             return new SerializedWal(new byte[0], WalGroupRange.empty());
         long first = -1;
@@ -4702,7 +3165,7 @@ public final class SyncBridge {
             return;
         }
         ownedCount = owned.size();
-        try { flushUndoLog(); }
+        try { undo.flushUndoLog(); }
         catch (IOException e) {
             if (batchWalDirty) scheduleForceBatchWalAsync();
             blockPersistence(PersistenceBlockReason.UNDO_LOG, "撤销日志保存失败，已暂停：" + concise(e));
@@ -4854,7 +3317,7 @@ public final class SyncBridge {
         }
         batchPersistPhase = BatchPersistPhase.IDLE;
         ownedCount = owned.size();
-        try { flushUndoLog(); }
+        try { undo.flushUndoLog(); }
         catch (IOException e) {
             if (batchWalDirty) scheduleForceBatchWalAsync();
             blockPersistence(PersistenceBlockReason.UNDO_LOG, "撤销日志保存失败，已暂停：" + concise(e));
@@ -4906,7 +3369,7 @@ public final class SyncBridge {
                 if (OP_APPLIED.equals(states.get(i).getAsString()))
                     states.set(i, new JsonPrimitive(OP_COMMITTED));
             }
-            if (!flushPendingUndoOwnedWal()) {
+            if (!undo.flushPendingUndoOwnedWal()) {
                 blockPersistence(PersistenceBlockReason.UNDO_LOG, "撤销所有权尚未落盘，已暂停批次提交：" + status);
                 return;
             }
@@ -5181,23 +3644,23 @@ public final class SyncBridge {
         return row;
     }
 
-    private Path batchWalFile() {
+    Path batchWalFile() {
         return stateFile.resolveSibling("su2mc-batch.jsonl");
     }
 
     /** True when Batch WAL bytes were appended without an fsync yet. */
-    private boolean batchWalDirty;
+    boolean batchWalDirty;
 
-    private void appendBatchWalGroup(List<JsonObject> rows) throws IOException {
+    void appendBatchWalGroup(List<JsonObject> rows) throws IOException {
         appendBatchWalGroup(rows, true, true);
     }
 
-    private void appendBatchWalGroup(List<JsonObject> rows, boolean resultWal) throws IOException {
+    void appendBatchWalGroup(List<JsonObject> rows, boolean resultWal) throws IOException {
         // Hot-path prepare/result groups defer fsync so one applyTick can coalesce forces.
         appendBatchWalGroup(rows, resultWal, false);
     }
 
-    private void appendBatchWalGroup(List<JsonObject> rows, boolean resultWal, boolean forceNow) throws IOException {
+    void appendBatchWalGroup(List<JsonObject> rows, boolean resultWal, boolean forceNow) throws IOException {
         if (rows == null || rows.isEmpty()) return;
         if (walRecoveryBlocked)
             throw new IOException("所有权日志恢复失败，禁止写入批次 WAL");
@@ -5248,11 +3711,11 @@ public final class SyncBridge {
         }
     }
 
-    private PersistenceContext currentPersistenceContext() {
+    PersistenceContext currentPersistenceContext() {
         return new PersistenceContext(worldId, session, generation, stateFile);
     }
 
-    private boolean forceInFlight() {
+    boolean forceInFlight() {
         return activePersistence != null;
     }
 
@@ -5264,7 +3727,7 @@ public final class SyncBridge {
     }
 
     /** D03/E03/E04: refuse sync disk while Worker still owns the save path or archive gate is held. */
-    private void requireDiskExclusive() throws IOException {
+    void requireDiskExclusive() throws IOException {
         if (archiveWriteBlocked)
             throw new IOException("archive write blocked until previous PersistenceWorker exits");
         if (stateFile != null && ArchiveDiskGate.blockedByOther(stateFile, persistenceWorker))
@@ -5330,11 +3793,11 @@ public final class SyncBridge {
      * Sync force for apply/undo durability boundaries. Async worker bridge is
      * {@link #scheduleForceBatchWalAsync()} from the normal server {@link #tick}.
      */
-    private void forceBatchWal() throws IOException {
+    void forceBatchWal() throws IOException {
         doForceBatchWal();
     }
 
-    private void recordPersistenceTiming(PersistenceResult result, long callbackNanos) {
+    void recordPersistenceTiming(PersistenceResult result, long callbackNanos) {
         if (result == null) return;
         long t3 = System.nanoTime();
         long callback = callbackNanos > 0 ? callbackNanos : (result.t2Nanos() > 0 ? t3 - result.t2Nanos() : 0);
@@ -5348,7 +3811,7 @@ public final class SyncBridge {
      */
     private void scheduleForceBatchWalAsync() {
         // U39: one authoritative disk task per archive — Undo WAL/force owns the gate first.
-        if (!batchWalDirty || forceInFlight() || undoDiskBusy()) return;
+        if (!batchWalDirty || forceInFlight() || undo.undoDiskBusy()) return;
         Path journal = batchWalFile();
         if (!Files.isRegularFile(journal)) {
             batchWalDirty = false;
@@ -5412,14 +3875,14 @@ public final class SyncBridge {
         Files.deleteIfExists(batchWalFile());
     }
 
-    private void blockWalRecovery(String message) {
+    void blockWalRecovery(String message) {
         walRecoveryBlocked = true;
         // U42: freeze Undo pending disk state so retries cannot bypass the structural gate.
-        pendingUndoWalBytes = null;
-        pendingOpenPrepareKeys = null;
-        pendingOpenResultKeys = null;
-        undoForceOnlyPending = false;
-        undoForceSuccessPhase = UndoExecPhase.IDLE;
+        undo.pendingUndoWalBytes = null;
+        undo.pendingOpenPrepareKeys = null;
+        undo.pendingOpenResultKeys = null;
+        undo.undoForceOnlyPending = false;
+        undo.undoForceSuccessPhase = UndoEngine.UndoExecPhase.IDLE;
         blockPersistence(PersistenceBlockReason.STRUCTURAL, message);
         walRecoveryError = message;
         status = message;
@@ -5432,41 +3895,7 @@ public final class SyncBridge {
         }
     }
 
-    /** U44: undo_ids whose committed WAL span must survive compact until Core ACK. */
-    private List<String> currentProtectUndoIds() {
-        LinkedHashSet<String> ids = new LinkedHashSet<>();
-        if (undoNotice != null && undoNotice.has("undo_id")
-                && (undoReconcilePending
-                || undoExecPhase == UndoExecPhase.READY_TO_SEND
-                || undoExecPhase == UndoExecPhase.COMMIT_PENDING
-                || undoExecPhase == UndoExecPhase.ACKED
-                || undoPersistPhase == UndoPersistPhase.READY_TO_SEND
-                || undoPersistPhase == UndoPersistPhase.NOTICE_PENDING)) {
-            ids.add(undoNotice.get("undo_id").getAsString());
-        }
-        return ids.isEmpty() ? null : List.copyOf(ids);
-    }
 
-    /**
-     * Flush pending undo owned_delta rows; leave queue intact on failure (T05).
-     * L06: hot-path no longer enqueues deltas (RESULT-backed); empty queue is the common case.
-     */
-    private boolean flushPendingUndoOwnedWal() {
-        if (pendingUndoOwnedWal.isEmpty()) {
-            undoOwnedWalBlocked = false;
-            return true;
-        }
-        try {
-            appendBatchWalGroup(new ArrayList<>(pendingUndoOwnedWal), true, true);
-            pendingUndoOwnedWal.clear();
-            undoOwnedWalBlocked = false;
-            return true;
-        } catch (IOException e) {
-            undoOwnedWalBlocked = true;
-            blockPersistence(PersistenceBlockReason.UNDO_LOG, "撤销所有权尚未落盘：" + concise(e));
-            return false;
-        }
-    }
 
     /**
      * True when COMMIT is reliably durable — ACK-wait only (C01).
@@ -5605,7 +4034,7 @@ public final class SyncBridge {
         owned.putAll(sets);
     }
 
-    private void quarantineBatchWal(String reason) throws IOException {
+    void quarantineBatchWal(String reason) throws IOException {
         Path journal = batchWalFile();
         if (!Files.isRegularFile(journal)) return;
         Path isolated = journal.resolveSibling("su2mc-batch.quarantine." + System.currentTimeMillis() + ".jsonl");
@@ -5638,7 +4067,7 @@ public final class SyncBridge {
         }
     }
 
-    private boolean canModifyOwnedBlock(BlockPos p, String expectedId) {
+    boolean canModifyOwnedBlock(BlockPos p, String expectedId) {
         return expectedId != null
                 && expectedId.equals(owned.get(p))
                 && level.getBlockEntity(p) == null
@@ -5692,14 +4121,14 @@ public final class SyncBridge {
         if (!level.getBlockState(p).equals(target)) return false;
         if (release) {
             owned.remove(p);
-            removeUndo(p);
+            undo.removeUndo(p);
             perf.addOwnershipChange(1);
         } else {
             String block = op.get("block").getAsString();
             String prev = owned.put(p, block);
             if (prev == null || !prev.equals(block)) perf.addOwnershipChange(1);
-            if (created) recordUndo(p, block, batch);
-            else updateUndoExpected(p, block);
+            if (created) undo.recordUndo(p, block, batch);
+            else undo.updateUndoExpected(p, block);
         }
         return true;
     }
@@ -5737,7 +4166,7 @@ public final class SyncBridge {
                     }
                     if (level.getBlockState(p).isAir()) {
                         if (owned.remove(p) != null) recoveryProgressed = true;
-                        removeUndo(p);
+                        undo.removeUndo(p);
                     } else {
                         reconcileStaleOwned(p); // release applied but world non-air
                     }
@@ -5768,7 +4197,7 @@ public final class SyncBridge {
                 owned.put(p, block);
                 if (created && airBefore && pending.has("undo_tracking")) {
                     String stamp = pending.get("session_id").getAsString() + ":" + pending.get("revision").getAsInt();
-                    if (!stamp.equals(undoStamp) || !block.equals(undoBlocks.get(p))) recordUndo(p, block, pending);
+                    if (!stamp.equals(undo.undoStamp) || !block.equals(undo.undoBlocks.get(p))) undo.recordUndo(p, block, pending);
                 }
                 markRecoveryDone(done, i);
             }
@@ -5796,7 +4225,7 @@ public final class SyncBridge {
                 if (!wasEligible) { markRecoveryDone(done, i); continue; }
                 if (current.isAir()) {
                     if (owned.remove(p) != null) recoveryProgressed = true;
-                    removeUndo(p);
+                    undo.removeUndo(p);
                 } else reconcileStaleOwned(p);
                 markRecoveryDone(done, i);
             } else if (BatchRecovery.mayClaimLegacyEligible(wasEligible, current.equals(state(op.get("block").getAsString())))) {
@@ -5806,7 +4235,7 @@ public final class SyncBridge {
                 owned.put(p, block);
                 if (created && pending.has("undo_tracking")) {
                     String stamp = pending.get("session_id").getAsString() + ":" + pending.get("revision").getAsInt();
-                    if (!stamp.equals(undoStamp) || !block.equals(undoBlocks.get(p))) recordUndo(p, block, pending);
+                    if (!stamp.equals(undo.undoStamp) || !block.equals(undo.undoBlocks.get(p))) undo.recordUndo(p, block, pending);
                 }
                 markRecoveryDone(done, i);
             } else {
@@ -5858,7 +4287,7 @@ public final class SyncBridge {
         if (expected == null) return;
         if (level.getBlockState(p).equals(state(expected))) return; // save rollback — keep
         owned.remove(p);
-        removeUndo(p);
+        undo.removeUndo(p);
         recoveryProgressed = true;
     }
 
@@ -5873,49 +4302,21 @@ public final class SyncBridge {
     }
 
     private BlockState state(String id) { return Registries.BLOCK.get(Identifier.of(id)).getDefaultState(); }
-    private String dimension() { return level.getRegistryKey().getValue().toString(); }
-    private static BlockPos pos(JsonArray a) {
+    String dimension() { return level.getRegistryKey().getValue().toString(); }
+    static BlockPos pos(JsonArray a) {
         if (a.size() != 3) throw new IllegalArgumentException("Invalid position");
         int[] v = new int[3];
         for (int i=0; i<3; i++) { double n=a.get(i).getAsDouble(); if (!Double.isFinite(n) || n!=Math.rint(n) || Math.abs(n)>30_000_000) throw new IllegalArgumentException("Invalid coordinate"); v[i]=(int)n; }
         return new BlockPos(v[0],v[1],v[2]);
     }
-    private static JsonArray xyz(BlockPos p) { JsonArray a=new JsonArray(); a.add(p.getX()); a.add(p.getY()); a.add(p.getZ()); return a; }
-    private void flushUndoLog() throws IOException {
-        Path log=stateFile.resolveSibling("su2mc-undo.jsonl");
-        if(undoStamp!=null && !resetUndoLog && Files.notExists(log)) {
-            SU2MC.LOGGER.warn("Missing undo journal {}; rebuilding from in-memory history",log);
-            List<JsonObject> rebuilt=new ArrayList<>();
-            JsonObject header=new JsonObject(); header.addProperty("stamp",undoStamp); rebuilt.add(header);
-            for(var entry:undoBlocks.entrySet()) {
-                JsonObject row=new JsonObject(); row.add("pos",xyz(entry.getKey())); row.addProperty("block",entry.getValue()); rebuilt.add(row);
-            }
-            rebuilt.addAll(undoLogPending);
-            undoLogPending.clear(); undoLogPending.addAll(rebuilt); resetUndoLog=true;
-        }
-        if(undoLogPending.isEmpty()) return;
-        long started = System.nanoTime();
-        StringBuilder text=new StringBuilder(); for(var row:undoLogPending) text.append(row.toString()).append('\n');
-        if(resetUndoLog) Files.writeString(log,text,StandardCharsets.UTF_8,StandardOpenOption.CREATE,StandardOpenOption.TRUNCATE_EXISTING);
-        else Files.writeString(log,text,StandardCharsets.UTF_8,StandardOpenOption.CREATE,StandardOpenOption.APPEND);
-        try(var channel=FileChannel.open(log,StandardOpenOption.WRITE)) { channel.force(true); }
-        perf.addUndoLogBytes(text.length());
-        undoLogPending.clear(); resetUndoLog=false;
-        perf.addUndoForceCall();
-        long elapsed = System.nanoTime() - started;
-        perf.recordNanos(McPerfStats.UNDO_LOG, elapsed);
-        perf.recordNanos(McPerfStats.UNDO_HISTORY, elapsed);
-    }
+    static JsonArray xyz(BlockPos p) { JsonArray a=new JsonArray(); a.add(p.getX()); a.add(p.getY()); a.add(p.getZ()); return a; }
 
-    private Path undoNoticeFile() {
-        return stateFile.resolveSibling("su2mc-undo-notice.jsonl");
-    }
 
-    private void readJournal(Path journal, Consumer<JsonObject> read) throws IOException {
+    void readJournal(Path journal, Consumer<JsonObject> read) throws IOException {
         readJournal(journal,0,read);
     }
 
-    private void readJournal(Path journal, long offset, Consumer<JsonObject> read) throws IOException {
+    void readJournal(Path journal, long offset, Consumer<JsonObject> read) throws IOException {
         try(var channel=FileChannel.open(journal,StandardOpenOption.READ)) {
             channel.position(offset);
             var lines=new BufferedReader(Channels.newReader(channel,StandardCharsets.UTF_8));
@@ -5934,201 +4335,11 @@ public final class SyncBridge {
         }
     }
 
-    private void reconcileUndoOwnership(Path journal, long checkpoint) throws IOException {
-        if(checkpoint<0 || checkpoint>Files.size(journal)) {
-            SU2MC.LOGGER.warn("Undo journal checkpoint no longer matches {}; preserving ownership",journal);
-            return;
-        }
-        readJournal(journal,checkpoint,row->{
-            if(row.has("remove") && row.has("owned_removed") && row.get("owned_removed").getAsBoolean())
-                owned.remove(pos(row.getAsJsonArray("remove")));
-        });
-    }
 
-    private void ensureUndoNoticeTransaction() {
-        if (undoNotice != null) return;
-        // U45: attempt cleanup before allocating a new undo_id (disk write still gated in persist).
-        if (undoNoticeFileCleanupPending && undoNoticeCleanupUndoId != null)
-            tryRetryUndoNoticeFileCleanup();
-        payloadOversized = false;
-        payloadSendTerminal = false;
-        undoReconcilePending = true;
-        undoNotice = new JsonObject();
-        undoNotice.addProperty("undo_id", UUID.randomUUID().toString());
-        undoNotice.addProperty("epoch", revokeEpoch);
-        if (worldId != null) undoNotice.addProperty("world_id", worldId);
-        if (level != null) undoNotice.addProperty("dimension", dimension());
-        undoNotice.add("positions", new JsonArray());
-    }
 
-    private void clearUndoNotice() {
-        String cleanupId = undoNotice != null && undoNotice.has("undo_id")
-                ? undoNotice.get("undo_id").getAsString() : undoNoticeCleanupUndoId;
-        undoNotice = null;
-        undoNoticePersistedCount = 0;
-        undoNoticeDirty = 0;
-        undoEpochResync = false;
-        undoReconcilePending = false;
-        finishUndoTransaction(UndoExecPhase.IDLE);
-        try {
-            if (stateFile != null) Files.deleteIfExists(undoNoticeFile());
-            undoNoticeFileCleanupPending = false;
-            undoNoticeCleanupUndoId = null;
-        } catch (IOException ignored) {
-            undoNoticeFileCleanupPending = stateFile != null;
-            undoNoticeCleanupUndoId = cleanupId;
-        }
-    }
 
-    private void tryRetryUndoNoticeFileCleanup() {
-        if (!undoNoticeFileCleanupPending || stateFile == null) return;
-        Path journal = undoNoticeFile();
-        try {
-            if (!Files.isRegularFile(journal)) {
-            undoNoticeFileCleanupPending = false;
-                undoNoticeCleanupUndoId = null;
-                return;
-            }
-            // U45: only delete when file identity matches pending cleanup undo_id (or absent).
-            if (undoNoticeCleanupUndoId != null) {
-                String text = Files.readString(journal, StandardCharsets.UTF_8).trim();
-                if (!text.isEmpty()) {
-                    JsonObject row = JsonParser.parseString(text.lines().findFirst().orElse(text)).getAsJsonObject();
-                    if (row.has("undo_id")
-                            && !undoNoticeCleanupUndoId.equals(row.get("undo_id").getAsString())) {
-                        // Different notice owns the file — drop stale cleanup flag.
-                        undoNoticeFileCleanupPending = false;
-                        undoNoticeCleanupUndoId = null;
-                        return;
-                    }
-                }
-            }
-            Files.deleteIfExists(journal);
-            undoNoticeFileCleanupPending = false;
-            undoNoticeCleanupUndoId = null;
-        } catch (IOException | RuntimeException ignored) { /* retry next tick */ }
-    }
 
-    /** Isolate a non-empty rejected notice for forensics; clear the send queue. */
-    private void quarantineUndoNotice(String reason) {
-        Path journal = stateFile == null ? null : undoNoticeFile();
-        JsonObject keep = undoNotice;
-        undoNotice = null;
-        undoNoticePersistedCount = 0;
-        undoNoticeDirty = 0;
-        undoEpochResync = false;
-        // Keep generation blocked until Core confirms a later successful undo.
-        undoReconcilePending = true;
-        if (journal != null && Files.isRegularFile(journal)) {
-            try {
-                Path isolated = journal.resolveSibling("su2mc-undo-notice.quarantine." + System.currentTimeMillis() + ".jsonl");
-                try {
-                    Files.move(journal, isolated, StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING);
-                } catch (AtomicMoveNotSupportedException e) {
-                    Files.move(journal, isolated, StandardCopyOption.REPLACE_EXISTING);
-                }
-                SU2MC.LOGGER.warn("Quarantined undo notice ({}): {} -> {}", reason, journal, isolated);
-            } catch (IOException e) {
-                SU2MC.LOGGER.warn("Could not quarantine undo notice: {}", concise(e));
-            }
-        } else if (keep != null && stateFile != null) {
-            try {
-                Path isolated = stateFile.resolveSibling("su2mc-undo-notice.quarantine." + System.currentTimeMillis() + ".jsonl");
-                Files.writeString(isolated, keep.toString() + '\n', StandardCharsets.UTF_8);
-            } catch (IOException ignored) { /* memory already cleared from send queue */ }
-        }
-        undoNoticeFileCleanupPending = false;
-        undoNoticeCleanupUndoId = null;
-        if (stateFile != null) {
-            try { saveWorldMetadata(); }
-            catch (IOException e) { SU2MC.LOGGER.warn("Could not persist undo reconcile pending: {}", concise(e)); }
-        }
-    }
 
-    private void loadUndoNotice(boolean stateHasUndoNotice) throws IOException {
-        Path journal = undoNoticeFile();
-        JsonObject fromState = undoNotice;
-        JsonObject fromJournal = null;
-        JsonArray legacyPositions = new JsonArray();
-        Set<BlockPos> seen = new HashSet<>();
-        if (Files.isRegularFile(journal)) {
-            final JsonObject[] latest = {null};
-            readJournal(journal, row -> {
-                if (row.has("positions") && row.has("epoch")) {
-                    latest[0] = row;
-                } else if (row.has("pos")) {
-                    JsonArray entry = row.getAsJsonArray("pos");
-                    if (seen.add(pos(entry))) legacyPositions.add(entry);
-                } else {
-                    throw new IllegalArgumentException("Invalid undo notice row");
-                }
-            });
-            fromJournal = latest[0];
-            // Only drop a journal when Core already confirmed this exact undo_id.
-            if (!stateHasUndoNotice && fromState == null && fromJournal != null
-                    && fromJournal.has("undo_id")
-                    && fromJournal.get("undo_id").getAsString().equals(lastConfirmedUndoId)) {
-                try { Files.deleteIfExists(journal); }
-                catch (IOException e) { undoNoticeFileCleanupPending = true; }
-                undoNotice = null;
-                undoNoticePersistedCount = 0;
-                return;
-            }
-            // Snapshot missing undo_notice but journal has an unconfirmed notice — restore (crash window).
-            if (!stateHasUndoNotice && fromState == null && fromJournal != null) {
-                JsonArray loaded = fromJournal.has("positions") ? fromJournal.getAsJsonArray("positions") : null;
-                if (loaded != null && !loaded.isEmpty()) {
-                    undoNotice = fromJournal.deepCopy();
-                    if (!undoNotice.has("undo_id")) undoNotice.addProperty("undo_id", UUID.randomUUID().toString());
-                    undoNoticePersistedCount = loaded.size();
-                    undoReconcilePending = true;
-                    return;
-                }
-            }
-        }
-        if (fromJournal != null) {
-            JsonArray loaded = fromJournal.has("positions") ? fromJournal.getAsJsonArray("positions") : null;
-            if (loaded == null || loaded.isEmpty()) {
-                clearUndoNotice();
-                return;
-            }
-            undoNotice = fromJournal.deepCopy();
-            if (!undoNotice.has("undo_id")) undoNotice.addProperty("undo_id", UUID.randomUUID().toString());
-            undoNoticePersistedCount = loaded.size();
-            undoNoticeDirty = 0;
-            undoReconcilePending = true;
-            return;
-        }
-        JsonArray positions = new JsonArray();
-        seen.clear();
-        // Journal order first, then unpersisted state entries (legacy merge contract).
-        for (JsonElement element : legacyPositions) {
-            JsonArray entry = element.getAsJsonArray();
-            if (seen.add(pos(entry))) positions.add(entry);
-        }
-        if (fromState != null && fromState.has("positions")) {
-            for (JsonElement element : fromState.getAsJsonArray("positions")) {
-                JsonArray entry = element.getAsJsonArray();
-                if (seen.add(pos(entry))) positions.add(entry);
-            }
-        }
-        if (positions.isEmpty()) { clearUndoNotice(); return; }
-        undoNotice = new JsonObject();
-        if (fromState != null && fromState.has("undo_id"))
-            undoNotice.addProperty("undo_id", fromState.get("undo_id").getAsString());
-        else undoNotice.addProperty("undo_id", UUID.randomUUID().toString());
-        if (fromState != null && fromState.has("epoch"))
-            undoNotice.addProperty("epoch", fromState.get("epoch").getAsInt());
-        else undoNotice.addProperty("epoch", revokeEpoch);
-        if (fromState != null && fromState.has("world_id"))
-            undoNotice.addProperty("world_id", fromState.get("world_id").getAsString());
-        else if (worldId != null) undoNotice.addProperty("world_id", worldId);
-        if (fromState != null && fromState.has("dimension"))
-            undoNotice.addProperty("dimension", fromState.get("dimension").getAsString());
-        undoNotice.add("positions", positions);
-        undoNoticePersistedCount = positions.size();
-        undoReconcilePending = true;
-    }
 
     private void finishBindCleanup() {
         try {
@@ -6184,7 +4395,7 @@ public final class SyncBridge {
         if (needsOwnershipRecovery())
             throw new IOException("所有权恢复未完成，拒绝覆盖未恢复批次");
         // Fail closed: batch_begin must hit disk before any world apply.
-        if (!flushPendingUndoOwnedWal())
+        if (!undo.flushPendingUndoOwnedWal())
             throw new IOException("撤销所有权尚未落盘，拒绝新批次");
         pendingBatch = pending;
         pendingRecovered = false;
@@ -6221,7 +4432,7 @@ public final class SyncBridge {
         pendingRecovered = false;
     }
 
-    private void saveWorldMetadata() throws IOException {
+    void saveWorldMetadata() throws IOException {
         // Lean metadata only — callers that need a full owned snapshot call maybeOwnedCheckpoint explicitly.
         writeState(pendingBatch);
     }
@@ -6254,7 +4465,7 @@ public final class SyncBridge {
         if (batchPersistPhase == BatchPersistPhase.FORCE_RETRY_PENDING
                 || batchPersistPhase == BatchPersistPhase.CHECKPOINT_PENDING)
             throw new IOException("持久化重试/检查点进行中，禁止新检查点");
-        if (!flushPendingUndoOwnedWal())
+        if (!undo.flushPendingUndoOwnedWal())
             throw new IOException("撤销所有权尚未落盘，禁止检查点");
         if (!force && !ownedCheckpointDue())
             return;
@@ -6299,7 +4510,7 @@ public final class SyncBridge {
         recordOwnedCheckpointPerf(entries, started);
     }
 
-    private void writeOwnedCheckpoint() throws IOException {
+    void writeOwnedCheckpoint() throws IOException {
         if (stateFile == null) return;
         if (walRecoveryBlocked)
             throw new IOException("所有权日志恢复失败，禁止压缩检查点");
@@ -6481,7 +4692,7 @@ public final class SyncBridge {
             if (onSuccess != null) onSuccess.run();
             return;
         }
-        List<String> protectUndoIds = currentProtectUndoIds();
+        List<String> protectUndoIds = undo.currentProtectUndoIds();
         if (persistenceWorker == null || persistenceWorker.isShutdown() || stateFile == null) {
             // Sync fallback — parse on this thread when Worker unavailable.
             try {
@@ -6661,45 +4872,8 @@ public final class SyncBridge {
         if (!done.get()) throw new IOException("WAL compact timed out");
     }
 
-    private void persistUndoNoticeDelta() throws IOException {
-        if (undoNotice == null) return;
-        long started = System.nanoTime();
-        // U45: refuse writing a new notice while unsafe cleanup for a different id is pending.
-        if (undoNoticeFileCleanupPending && undoNoticeCleanupUndoId != null
-                && undoNotice.has("undo_id")
-                && !undoNoticeCleanupUndoId.equals(undoNotice.get("undo_id").getAsString())) {
-            tryRetryUndoNoticeFileCleanup();
-            if (undoNoticeFileCleanupPending
-                    && undoNoticeCleanupUndoId != null
-                    && !undoNoticeCleanupUndoId.equals(undoNotice.get("undo_id").getAsString()))
-                throw new IOException("撤销通知清理未完成，禁止写入新通知");
-        }
-        if (!flushPendingUndoOwnedWal())
-            throw new IOException("撤销所有权尚未落盘，禁止写入撤销通知");
-        ensureUndoNoticeTransaction();
-        if (!undoNotice.has("epoch")) undoNotice.addProperty("epoch", revokeEpoch);
-        if (!undoNotice.has("undo_id")) undoNotice.addProperty("undo_id", UUID.randomUUID().toString());
-        if (worldId != null && !undoNotice.has("world_id")) undoNotice.addProperty("world_id", worldId);
-        if (level != null && !undoNotice.has("dimension")) undoNotice.addProperty("dimension", dimension());
-        JsonArray positions = undoNotice.getAsJsonArray("positions");
-        // Never persist an empty notice — Core rejects it and empty send would block sync.
-        if (positions.isEmpty()) return;
-        // Temp + force + atomic replace so a crash cannot truncate away the prior notice.
-        Path journal = undoNoticeFile();
-        Path temp = journal.resolveSibling(journal.getFileName().toString() + ".tmp");
-        Files.writeString(temp, undoNotice.toString() + '\n', StandardCharsets.UTF_8,
-                StandardOpenOption.CREATE, StandardOpenOption.TRUNCATE_EXISTING);
-        try (var channel = FileChannel.open(temp, StandardOpenOption.WRITE)) { channel.force(true); }
-        try { Files.move(temp, journal, StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING); }
-        catch (AtomicMoveNotSupportedException e) { Files.move(temp, journal, StandardCopyOption.REPLACE_EXISTING); }
-        try { perf.addUndoNoticeBytes(Files.size(journal)); }
-        catch (IOException ignored) { perf.addUndoNoticeBytes(undoNotice.toString().length()); }
-        undoNoticePersistedCount = positions.size();
-        undoNoticeDirty = 0;
-        perf.recordNanos(McPerfStats.UNDO_NOTICE, System.nanoTime() - started);
-    }
 
-    private void writeState(JsonObject pending) throws IOException {
+    void writeState(JsonObject pending) throws IOException {
         long started = System.nanoTime();
         JsonObject value = new JsonObject(); value.addProperty("world_id", worldId); value.addProperty("dimension", dimension());
         value.add("anchor", xyz(anchor));
@@ -6721,17 +4895,17 @@ public final class SyncBridge {
             if (commitWalPhase == CommitWalPhase.DURABLE) value.addProperty("commit_durable", true);
             else if (commitWalPhase == CommitWalPhase.APPENDED) value.addProperty("commit_appended", true);
         }
-        if(undoNotice!=null) value.add("undo_notice",undoNotice);
-        if(undoReconcilePending) value.addProperty("undo_reconcile_pending", true);
-        if(lastConfirmedUndoId!=null) value.addProperty("last_confirmed_undo_id", lastConfirmedUndoId);
-        flushUndoLog();
-        if(undoStamp!=null) {
-            JsonObject undo=new JsonObject(); undo.addProperty("stamp",undoStamp); undo.addProperty("log","su2mc-undo.jsonl");
+        if(undo.undoNotice!=null) value.add("undo_notice",undo.undoNotice);
+        if(undo.undoReconcilePending) value.addProperty("undo_reconcile_pending", true);
+        if(undo.lastConfirmedUndoId!=null) value.addProperty("last_confirmed_undo_id", undo.lastConfirmedUndoId);
+        undo.flushUndoLog();
+        if(undo.undoStamp!=null) {
+            JsonObject undoMeta=new JsonObject(); undoMeta.addProperty("stamp",undo.undoStamp); undoMeta.addProperty("log","su2mc-undo.jsonl");
             Path log=stateFile.resolveSibling("su2mc-undo.jsonl");
             long checkpoint;
             try { checkpoint=Files.size(log); }
-            catch(NoSuchFileException e) { flushUndoLog(); checkpoint=Files.size(log); }
-            undo.addProperty("checkpoint",checkpoint); value.add("undo",undo);
+            catch(NoSuchFileException e) { undo.flushUndoLog(); checkpoint=Files.size(log); }
+            undoMeta.addProperty("checkpoint",checkpoint); value.add("undo",undoMeta);
         }
         Path temp = stateFile.resolveSibling("su2mc-state.json.tmp");
         long encodeStarted = System.nanoTime();
@@ -6869,7 +5043,7 @@ public final class SyncBridge {
                     reverseUpload=null; reverseStatus="导出被拒绝："+detail; reachable=true; return;
                 }
                 if ((path.equals("/v1/undo") || path.equals("/v1/undo/commit")) && detail.startsWith("HTTP 400")) {
-                    handleUndoFailure(detail);
+                    undo.handleUndoFailure(detail);
                     return;
                 }
                 if (path.equals("/v1/payload/part") || path.equals("/v1/bind/commit") || path.equals("/v1/undo/commit")) {
@@ -6882,7 +5056,7 @@ public final class SyncBridge {
                         payloadOversized = true;
                         payloadSendTerminal = true;
                         if (wasBind) payloadTerminalOwnedCount = ownedCount;
-                        if (undoNotice != null) quarantineUndoNotice(detail);
+                        if (undo.undoNotice != null) undo.quarantineUndoNotice(detail);
                         status = "分段上传被拒绝（超过容量上限），已停止自动重试: " + detail;
                         reachable = true;
                         nextPoll = 0;
@@ -7069,7 +5243,7 @@ public final class SyncBridge {
         return false;
     }
 
-    private static String concise(Throwable e) {
+    static String concise(Throwable e) {
         while(e.getCause()!=null) e=e.getCause();
         if (e instanceof CoreHttpException http) {
             String msg = "HTTP " + http.status() + ": " + http.errorMessage();

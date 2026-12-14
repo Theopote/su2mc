@@ -228,9 +228,9 @@ final class Phase23eEdChecks {
         JsonObject notice = new JsonObject();
         notice.addProperty("undo_id", "ed-r05-notice");
         notice.add("positions", new JsonArray());
-        Field undoNotice = SyncBridge.class.getDeclaredField("undoNotice");
+        Field undoNotice = SmokeReflect.undoField("undoNotice");
         undoNotice.setAccessible(true);
-        undoNotice.set(bridge, notice);
+        undoNotice.set(SmokeReflect.undo(bridge), notice);
         Field connected = SyncBridge.class.getDeclaredField("connected");
         connected.setAccessible(true);
         connected.set(bridge, true);
@@ -264,7 +264,7 @@ final class Phase23eEdChecks {
         }
         SyncBridge.testCancelHttpForceFail = false;
         clearPayloadViaReflection(bridge);
-        undoNotice.set(bridge, null);
+        undoNotice.set(SmokeReflect.undo(bridge), null);
     }
 
     /** ED-R05: remint budget stops automatic re-upload after MAX cycles. */
@@ -449,30 +449,30 @@ final class Phase23eEdChecks {
         unpause(bridge);
         check(bridge.canUndo(), "E25-09: canUndo=false");
         bridge.undoImport(server, playerId);
-        Method undoTick = SyncBridge.class.getDeclaredMethod("undoTick");
+        Method undoTick = SmokeReflect.undoMethod("undoTick");
         undoTick.setAccessible(true);
-        Field undoRunning = SyncBridge.class.getDeclaredField("undoRunning");
+        Field undoRunning = SmokeReflect.undoField("undoRunning");
         undoRunning.setAccessible(true);
-        Field undoRequested = SyncBridge.class.getDeclaredField("undoRequested");
+        Field undoRequested = SmokeReflect.undoField("undoRequested");
         undoRequested.setAccessible(true);
-        Field execPhase = SyncBridge.class.getDeclaredField("undoExecPhase");
+        Field execPhase = SmokeReflect.undoField("undoExecPhase");
         execPhase.setAccessible(true);
-        Field undoCommit = SyncBridge.class.getDeclaredField("undoCommitPhase");
+        Field undoCommit = SmokeReflect.undoField("undoCommitPhase");
         undoCommit.setAccessible(true);
         for (int i = 0; i < 80_000; i++) {
             busy.set(bridge, false);
-            undoTick.invoke(bridge);
+            undoTick.invoke(SmokeReflect.undo(bridge));
             bridge.drainPersistenceForTest(server);
-            boolean running = (boolean) undoRunning.get(bridge) || (boolean) undoRequested.get(bridge);
-            String phase = String.valueOf(execPhase.get(bridge));
+            boolean running = (boolean) undoRunning.get(SmokeReflect.undo(bridge)) || (boolean) undoRequested.get(SmokeReflect.undo(bridge));
+            String phase = String.valueOf(execPhase.get(SmokeReflect.undo(bridge)));
             if (!running && ("READY_TO_SEND".equals(phase) || "ACKED".equals(phase) || "IDLE".equals(phase)))
                 break;
             level.getChunkManager().tick(() -> true, true);
         }
-        check("READY_TO_SEND".equals(String.valueOf(execPhase.get(bridge))),
-                "E25-09: undoExecPhase=" + execPhase.get(bridge));
-        check("DURABLE".equals(String.valueOf(undoCommit.get(bridge))),
-                "E25-09: undoCommitPhase=" + undoCommit.get(bridge));
+        check("READY_TO_SEND".equals(String.valueOf(execPhase.get(SmokeReflect.undo(bridge)))),
+                "E25-09: undoExecPhase=" + execPhase.get(SmokeReflect.undo(bridge)));
+        check("DURABLE".equals(String.valueOf(undoCommit.get(SmokeReflect.undo(bridge)))),
+                "E25-09: undoCommitPhase=" + undoCommit.get(SmokeReflect.undo(bridge)));
         Object notice = field(bridge, "undoNotice");
         check(notice instanceof JsonObject, "E25-09: missing undo notice");
         Phase23eEbChecks.confirmUndoFromCore(bridge, "E25-09");
@@ -734,9 +734,7 @@ final class Phase23eEdChecks {
     }
 
     private static Object field(SyncBridge bridge, String name) throws Exception {
-        Field f = SyncBridge.class.getDeclaredField(name);
-        f.setAccessible(true);
-        return f.get(bridge);
+        return SmokeReflect.getField(bridge, name);
     }
 
     private static void check(boolean ok, String detail) {
