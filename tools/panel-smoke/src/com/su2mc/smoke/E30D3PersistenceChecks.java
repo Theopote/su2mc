@@ -120,16 +120,20 @@ final class E30D3PersistenceChecks {
             int before = queue.size();
             tickBody.invoke(bridge, server);
             bridge.drainPersistenceForTest(server);
-            // Drain should submit or keep retryable pending rows (not silently drop).
+            // D3-T02: do not treat bare IDLE as success — require retryable durability progress.
             @SuppressWarnings("unchecked")
             List<JsonObject> after = (List<JsonObject>) pendingResult.get(bridge);
             String phase = field(bridge, "batchPersistPhase").toString();
-            check(after.size() > 0 || "RESULT_PENDING".equals(phase) || "FORCE_RETRY_PENDING".equals(phase)
-                            || "IDLE".equals(phase),
-                    "RESULT: Soft Hold lost RESULT durability state before=" + before
+            boolean durableProgress = after.size() > 0
+                    || "RESULT_PENDING".equals(phase)
+                    || "FORCE_RETRY_PENDING".equals(phase)
+                    || "COMMIT_PENDING".equals(phase)
+                    || "METADATA_PENDING".equals(phase)
+                    || field(bridge, "ack") != null;
+            check(durableProgress,
+                    "RESULT: Soft Hold lost RESULT durability before=" + before
                             + " after=" + after.size() + " phase=" + phase);
-            check(!level.getBlockState(cell).isAir()
-                            || level.getBlockState(cell).isOf(Blocks.ORANGE_CONCRETE),
+            check(level.getBlockState(cell).isOf(Blocks.ORANGE_CONCRETE),
                     "RESULT: Soft Hold wiped placed block");
         } finally {
             PersistenceIoFault.clear();
@@ -148,6 +152,7 @@ final class E30D3PersistenceChecks {
         setField(bridge, "lifecycleHold", SyncBridge.LifecycleHoldReason.NONE);
         setField(bridge, "creativeParked", false);
         setField(bridge, "connected", true);
+        setField(bridge, "userConnectWanted", true);
         long ticketBefore = ((Number) field(bridge, "requestTicket")).longValue();
         Method park = SyncBridge.class.getDeclaredMethod("parkForNonCreative");
         park.setAccessible(true);
@@ -155,18 +160,26 @@ final class E30D3PersistenceChecks {
         long ticketAfter = ((Number) field(bridge, "requestTicket")).longValue();
         check(ticketAfter > ticketBefore, "HTTP: Soft Hold did not bump requestTicket");
         check(!(boolean) field(bridge, "connected"), "HTTP: Soft Hold left connected=true");
+        // D3-T02: stale ticket path — request() callback drops when ticket mismatches.
+        long staleTicket = ticketBefore;
+        long currentTicket = ((Number) field(bridge, "requestTicket")).longValue();
+        check(staleTicket != currentTicket, "HTTP: Soft Hold ticket unchanged");
         Method onBind = SyncBridge.class.getDeclaredMethod("onBindSuccess", JsonObject.class);
         onBind.setAccessible(true);
         JsonObject reply = new JsonObject();
         reply.addProperty("revoke_epoch", 1);
+        // Late bind after Soft Hold must not reconnect even if onBindSuccess is reached.
         onBind.invoke(bridge, reply);
         check(!(boolean) field(bridge, "connected"),
                 "HTTP: late bind reactivated Soft Hold connection");
-        check((boolean) field(bridge, "parkedWantedConnect"),
+        check((boolean) field(bridge, "parkedWantedConnect")
+                        || (boolean) field(bridge, "userConnectWanted"),
                 "HTTP: late bind did not preserve reconnect intent");
         Method resume = SyncBridge.class.getDeclaredMethod("resumeFromCreativePark");
         resume.setAccessible(true);
         resume.invoke(bridge);
+        check((boolean) field(bridge, "automaticConnect"),
+                "HTTP: resume lost automaticConnect after Soft Hold bind");
     }
 
     /** D3-R04: two hops enqueue without overwriting; both run on flush. */
@@ -240,20 +253,33 @@ final class E30D3PersistenceChecks {
         } finally {
             PersistenceIoFault.clear();
             setField(bridge, "compactWaitBudgetNanos", TimeUnit.MILLISECONDS.toNanos(5_000L));
-            // Let the delayed worker task finish so stop() is clean.
-            for (int i = 0; i < 40; i++) {
+            // D3-T02: wait past the injected 10s delay via production drain — no manual handle wipe.
+            for (int i = 0; i < 280; i++) {
+                bridge.drainPersistenceForTest(
+                        (MinecraftServer) field(bridge, "server"));
                 Object fut = field(bridge, "activePersistenceFuture");
-                if (fut == null || ((CompletableFuture<?>) fut).isDone()) break;
+                Object active = field(bridge, "activePersistence");
+                Method idleWait = SyncBridge.class.getDeclaredMethod("diskIdleForReconnect");
+                idleWait.setAccessible(true);
+                if ((fut == null || ((CompletableFuture<?>) fut).isDone()) && active == null
+                        && (boolean) idleWait.invoke(bridge))
+                    break;
                 try { Thread.sleep(50L); } catch (InterruptedException ie) {
                     Thread.currentThread().interrupt();
                     break;
                 }
             }
-            setField(bridge, "activePersistence", null);
-            setField(bridge, "activePersistenceFuture", null);
         }
         check(timedOut, "R06: compact did not time out under delayed worker");
         check(Files.isRegularFile(journal), "R06: timed-out compact deleted WAL");
+        // D3-R13 contract for this scenario: Future/callback for the compact task consumed.
+        check(field(bridge, "activePersistence") == null,
+                "R06: late compact left Active Handle set");
+        check(((java.util.Collection<?>) field(bridge, "pendingPersistenceHops")).isEmpty(),
+                "R06: late compact left persistence hops queued");
+        Object fut = field(bridge, "activePersistenceFuture");
+        check(fut == null || ((CompletableFuture<?>) fut).isDone(),
+                "R06: late compact Future still unfinished");
     }
 
     private static void bindIdentity(SyncBridge bridge, ServerWorld level, UUID playerId)

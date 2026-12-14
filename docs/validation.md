@@ -1,3 +1,11 @@
+## 最新状态（2026-12-14 · Phase 2.3e E30-D3.3 Core Disconnect / Reconnect / Pairing Redirect · 0.10.48）
+
+- E30-D3.3：D3-R10～R16 — 有效 Callback 不可丢弃；完整 Persistence Drain；Pairing 两阶段切换；重连门禁等业务回调；WAIT 不阻断 Drain；显式连接意图；Core 故障 ≠ 本地事务清空。
+- GameTest：E30D3ReconnectChecks + 收紧后的 E30D3PersistenceChecks；E30-D3.1/D3.2 回归保留。
+- **E30-D3.2 保留**；下一站 **E30-D3.4**；E28 / 真机维度传送 **NOT RUN**。
+- Core skipped=7：可选长测/HTTP/场景压力门禁未开（非回归）。
+- 报告：docs/phase23e-e30d3-3-0.10.48-acceptance.md。
+
 ## 最新状态（2026-12-14 · Phase 2.3e E30-D3.2 Persistence & Lifecycle Hardening · 0.10.47）
 
 - E30-D3.2：D3-R04～R09 — Batch/Undo 持久化收尾与施工门禁分离；HTTP ticket 与 persistence generation 隔离；Callback 队列；APPEND→FORCE Worker 捕获；Compact 超时预算。

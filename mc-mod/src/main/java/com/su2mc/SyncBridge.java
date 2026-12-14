@@ -959,7 +959,7 @@ public final class SyncBridge {
             recordPersistenceTiming(result, 0);
             if (result.forceExecuted()) perf.addBatchWalForceCall(result.diskNanos());
             onUndoWalDurable(bytes.length, resultWal, range, successPhase, started);
-        }, command -> dispatchPersistenceCallback(target, command));
+        }, command -> dispatchPersistenceCallback(target, handle, command));
     }
 
     private void onUndoWalDurable(
@@ -1078,7 +1078,7 @@ public final class SyncBridge {
             pendingUndoWalBytes = null;
             completeUndoResultBusinessAfterDurable(success);
             clearUndoTempPersistenceBlock();
-        }, command -> dispatchPersistenceCallback(target, command));
+        }, command -> dispatchPersistenceCallback(target, handle, command));
     }
 
     /** U33: shared RESULT durable business cleanup (sync force-only + async callback). */
@@ -1147,7 +1147,7 @@ public final class SyncBridge {
             blockWalRecovery("多个未完成撤销事务，已阻断：" + undoIds);
             return;
         }
-        String undoId = undoIds.isEmpty() ? null : undoIds.iterator().next();
+        String undoId = undoIds.isEmpty() ? null : undoIds.getFirst();
         if (undoId != null) {
             if (undoNotice == null) {
                 ensureUndoNoticeTransaction();
@@ -1660,14 +1660,19 @@ public final class SyncBridge {
     /** Latest Worker future — GameTest drain joins this before pumping server tasks (D11). */
     private volatile CompletableFuture<?> activePersistenceFuture;
     /**
-     * D3-R04: bounded server-bound hop queue — never a single shared Runnable slot.
-     * Each hop captures its target server; flush only runs hops for the current server.
+     * D3-R04/R10: bounded server-bound hop queue — never a single shared Runnable slot.
+     * Each hop captures server + PersistenceContext + taskId; overflow drops only stale hops.
      */
     /** D3-R06: monotonic compact wait budget (production 5s; GameTest may shorten). */
     private long compactWaitBudgetNanos = TimeUnit.MILLISECONDS.toNanos(5_000L);
     private static final int MAX_PERSISTENCE_HOPS = 64;
     private final ConcurrentLinkedQueue<PersistenceHop> pendingPersistenceHops = new ConcurrentLinkedQueue<>();
-    private record PersistenceHop(MinecraftServer target, Runnable command) {}
+    private record PersistenceHop(
+            MinecraftServer target,
+            PersistenceContext context,
+            long taskId,
+            Runnable command
+    ) {}
     private long nextPersistenceTaskId = 1;
     /** Bumped on every WAL append; async FORCE callback only clears dirty if unchanged. */
     private long walAppendEpoch;
@@ -1747,6 +1752,14 @@ public final class SyncBridge {
     /** Soft-park when the reference player leaves creative — keep world/owned/anchor. */
     private boolean creativeParked;
     private boolean parkedWantedConnect;
+    /** D3-R15: explicit user/auto connect intent — not inferred from generic busy. */
+    private boolean userConnectWanted;
+    /** D3-R12: pairing confirmed; wait for persistence boundary before publishing port/token. */
+    private boolean pairingSwitchPending;
+    private int confirmedPairingPort;
+    private String confirmedPairingToken;
+    /** D3-R16: Core RECOVERY_REQUIRED — pause auto-reconnect; keep local txn for drain. */
+    private boolean coreRecoveryFaulted;
     /**
      * E30-D3.1: why world mutation is held. Soft holds must not invalidate persistence.
      * {@link #creativeParked} remains true whenever this is not {@code NONE} (GameTest compat).
@@ -2081,6 +2094,8 @@ public final class SyncBridge {
     public boolean allowsWorldMutation() {
         if (!worldLoaded || level == null || server == null) return false;
         if (userPaused || persistenceBlocked) return false;
+        // D3-R12/R16: confirmed pairing switch or Core recovery fault — no new world work.
+        if (pairingSwitchPending || coreRecoveryFaulted) return false;
         if (lifecycleHold != LifecycleHoldReason.NONE || creativeParked) return false;
         if (referencePlayer != null) {
             ServerPlayerEntity player = server.getPlayerManager().getPlayer(referencePlayer);
@@ -2175,6 +2190,9 @@ public final class SyncBridge {
         if (connected || busy) { status = "已有连接，请使用暂停/继续"; return; }
         if (target.isDedicated()) { status = "预览版只支持本机单人世界"; return; }
         try {
+            // D3-R15: explicit connect intent survives Soft Hold mid-bind.
+            userConnectWanted = true;
+            coreRecoveryFaulted = false;
             reconnectPhase = ReconnectPhase.RECONNECT_REQUESTED;
             reconnectPlayerId = playerId;
             prepareWorld(target, playerId);
@@ -2192,13 +2210,51 @@ public final class SyncBridge {
         }
     }
 
-    /** True when Worker is idle (or absent) and archive gate is free for our worker (G02: non-blocking). */
+    /**
+     * D3-R13: Worker Future done ≠ business callback consumed.
+     * Reconnect / pairing switch requires handle cleared, hops drained, and durable wrap-up safe.
+     */
     private boolean diskIdleForReconnect() {
-        if (activePersistence != null && activePersistenceFuture != null && !activePersistenceFuture.isDone())
+        if (activePersistence != null)
+            return false;
+        if (hasPendingPersistenceHopsForServer(server))
             return false;
         if (persistenceWorker != null && !persistenceWorker.isShutdown() && !persistenceWorker.isIdle())
             return false;
+        if (!pendingResultWal.isEmpty())
+            return false;
+        if (commitWalPhase == CommitWalPhase.APPENDED)
+            return false;
+        if (batchPersistPhase == BatchPersistPhase.BEGIN_PENDING
+                || batchPersistPhase == BatchPersistPhase.RESULT_PENDING
+                || batchPersistPhase == BatchPersistPhase.COMMIT_PENDING
+                || batchPersistPhase == BatchPersistPhase.METADATA_PENDING
+                || batchPersistPhase == BatchPersistPhase.FORCE_RETRY_PENDING)
+            return false;
+        if (undoDiskBusy())
+            return false;
+        if (undoExecPhase != UndoExecPhase.IDLE && undoExecPhase != UndoExecPhase.ACKED
+                && undoExecPhase != UndoExecPhase.READY_TO_SEND)
+            return false;
         return tryRefreshArchiveGate();
+    }
+
+    private boolean hasPendingPersistenceHopsForServer(MinecraftServer expected) {
+        if (pendingPersistenceHops.isEmpty()) return false;
+        for (PersistenceHop hop : pendingPersistenceHops) {
+            if (hop == null) continue;
+            if (isStalePersistenceHop(hop)) continue;
+            if (expected != null && hop.target() != null && hop.target() != expected) continue;
+            return true;
+        }
+        return false;
+    }
+
+    private boolean isStalePersistenceHop(PersistenceHop hop) {
+        if (hop == null) return true;
+        if (hop.target() != null && server != null && hop.target() != server) return true;
+        if (hop.context() == null) return true;
+        return !hop.context().matches(currentPersistenceContext());
     }
 
     private void continueConnectAfterDiskIdle(MinecraftServer target, UUID playerId) throws Exception {
@@ -2222,6 +2278,7 @@ public final class SyncBridge {
             session = UUID.randomUUID().toString();
             generation++;
             invalidateActivePersistence();
+            coreRecoveryFaulted = false;
             clearPayloadContext();
             reverseScanning=false; reverseBlocks=null; reverseUpload=null; reverseSentId=null;
             JsonObject unfinished=batch!=null?batch:pendingBatch;
@@ -2657,13 +2714,23 @@ public final class SyncBridge {
 
     private boolean handleCoreRecoveryFailure(String detail) {
         if (!isCoreRecoveryFailure(detail)) return false;
+        // D3-R16: Core fault ≠ local txn fault — keep world/Owned/pending; allow drain; no auto-reconnect.
         connected = false;
         automaticConnect = false;
-        ack = null;
-        batch = null;
+        userConnectWanted = false;
+        coreRecoveryFaulted = true;
+        requestTicket = ++requestSerial;
+        ack = null; // forbid publish to a broken/wrong session; facts remain in batch/pendingBatch/WAL
+        if (batch != null) {
+            pendingBatch = batch.deepCopy();
+            // Keep live batch for Soft-Hold-safe COMMIT/Metadata drain.
+        }
         ackFailures = 0;
         cancelActivePayload("core-recovery");
-        payloadUndoNotice = null;
+        if (payloadUndoNotice != null) {
+            undoNotice = payloadUndoNotice;
+            payloadUndoNotice = null;
+        }
         status = "Core 恢复失败，请通过面板重新绑定并同步选择: " + detail;
         return true;
     }
@@ -3132,7 +3199,7 @@ public final class SyncBridge {
                 status = "正在重试区块加载…";
                 windowSyncedFocus = null;
                 if (importChunk != null) ensureImportChunk(new BlockPos(importChunk.getStartX(), 0, importChunk.getStartZ()));
-                else if (!batchChunkOrder.isEmpty()) maybeSyncImportWindow(batchChunkOrder.get(0), true);
+                else if (!batchChunkOrder.isEmpty()) maybeSyncImportWindow(batchChunkOrder.getFirst(), true);
                 else syncImportChunkAlias();
             }
             case WAL_FORCE -> {
@@ -3251,15 +3318,15 @@ public final class SyncBridge {
                 // E04: do not hand the archive to a new Worker while the old one may still write.
                 archiveWriteBlocked = true;
                 // Keep old worker as gate holder; do not release.
-                persistenceWorker = null;
             } else {
                 if (gatePath != null) ArchiveDiskGate.release(gatePath, old);
                 archiveWriteBlocked = false;
-                persistenceWorker = null;
             }
+            persistenceWorker = null;
         }
         connected = false; reachable = false; busy = false; userPaused = false; persistenceBlocked = false; persistenceBlockReason=PersistenceBlockReason.NONE; checkpointMaintenancePending=false; checkpointMaintenanceError=null; bindCleanupPending=false; pendingRecovered=false; bindAfterRecovery=false; recoveryWalReplayed=false; recoveryFocusChunk=null;
-        creativeParked=false; parkedWantedConnect=false; lifecycleHold=LifecycleHoldReason.NONE;
+        creativeParked=false; parkedWantedConnect=false; userConnectWanted=false; lifecycleHold=LifecycleHoldReason.NONE;
+        pairingSwitchPending=false; confirmedPairingPort=0; confirmedPairingToken=null; coreRecoveryFaulted=false;
         pairingChangeVotes=0; pendingPairingPort=0; pendingPairingToken=null;
         // Keep walRecoveryBlocked / error / quarantine path in lean state — restore on next prepareWorld (T06).
         cancelActivePayload("world-exit"); payloadUndoNotice=null; payloadOversized=false; payloadSendTerminal=false; payloadTerminalOwnedCount=-1;
@@ -3328,7 +3395,9 @@ public final class SyncBridge {
         lifecycleHold = reason;
         creativeParked = true;
         if (first) {
-            parkedWantedConnect = connected || automaticConnect || bindAfterRecovery || payloadParts != null;
+            // D3-R15: preserve explicit connect intent across Soft Hold mid-bind.
+            parkedWantedConnect = userConnectWanted || connected || automaticConnect
+                    || bindAfterRecovery || payloadParts != null;
             connected = false;
             reachable = false;
             busy = false;
@@ -3357,7 +3426,8 @@ public final class SyncBridge {
     private void resumeFromCreativePark() {
         lifecycleHold = LifecycleHoldReason.NONE;
         creativeParked = false;
-        if (parkedWantedConnect && anchor != null && worldLoaded) {
+        if ((parkedWantedConnect || userConnectWanted) && anchor != null && worldLoaded
+                && !coreRecoveryFaulted) {
             automaticConnect = true;
             nextConnect = 0;
             status = "已回到创造模式，正在重新连接…";
@@ -3402,27 +3472,51 @@ public final class SyncBridge {
                 status="检测到核心服务切换，确认中…";
                 return false;
             }
-            // ED-R03: cancel with old connection snapshot before publishing new pairing.
+            // D3-R12: two-phase switch — confirm + isolate HTTP, drain local persistence before
+            // publishing port/token or bumping generation / invalidating Active Handle.
             cancelActivePayload("pairing-redirect");
-            pairingFile=file;
-            port=nextPort;
-            token=nextToken;
-            pairingChangeVotes=0;
-            pendingPairingPort=0;
-            pendingPairingToken=null;
-            connected=false;
-            automaticConnect=true;
-            generation++;
-        releaseImportChunk(); // G15
-            invalidateActivePersistence();
-            nextConnect=0;
-            ack=null;
-            ackFailures=0;
-            status=message;
+            if (payloadUndoNotice != null) {
+                undoNotice = payloadUndoNotice;
+                payloadUndoNotice = null;
+            }
+            pairingFile = file;
+            confirmedPairingPort = nextPort;
+            confirmedPairingToken = nextToken;
+            pairingSwitchPending = true;
+            pairingChangeVotes = 0;
+            pendingPairingPort = 0;
+            pendingPairingToken = null;
+            connected = false;
+            automaticConnect = true;
+            userConnectWanted = true;
+            requestTicket = ++requestSerial;
+            releaseImportChunk(); // G15
+            nextConnect = 0;
+            ack = null;
+            ackFailures = 0;
+            if (reconnectPlayerId == null)
+                reconnectPlayerId = referencePlayer;
+            reconnectPhase = ReconnectPhase.WAIT_OLD_DISK_TASK;
+            status = message;
             return true;
         } catch(Exception ignored) {
             return false;
         }
+    }
+
+    /**
+     * D3-R12: publish confirmed pairing at the safe boundary.
+     * {@link #continueConnectAfterDiskIdle} still bumps generation and invalidates.
+     */
+    private void applyConfirmedPairingSwitch() {
+        if (!pairingSwitchPending) return;
+        if (confirmedPairingPort > 0 && confirmedPairingToken != null) {
+            port = confirmedPairingPort;
+            token = confirmedPairingToken;
+        }
+        pairingSwitchPending = false;
+        confirmedPairingPort = 0;
+        confirmedPairingToken = null;
     }
 
     /**
@@ -3532,7 +3626,13 @@ public final class SyncBridge {
             nextPairingCheck=System.currentTimeMillis()+3000;
             pairingRedirected("核心服务已更新，正在自动重新连接…");
         }
-        // G03: disk handoff + persist retries before ordinary !connected early-return.
+        // D3-R14: Callback flush + persistence drain BEFORE WAIT reconnect admission.
+        // Waiting for disk idle must never starve RESULT/FORCE/COMMIT/Metadata retries.
+        if (allowsPersistenceDrain()) {
+            flushPendingPersistenceCallback(server);
+            drainPendingBatchPersistence();
+        }
+        // G03: disk handoff after drain — ordinary !connected early-return still later.
         if (reconnectPhase == ReconnectPhase.WAIT_OLD_DISK_TASK && server != null && reconnectPlayerId != null) {
             // D3-R09: Soft Hold blocks connect continuation; keep waiting for disk + admission.
             if (lifecycleHold != LifecycleHoldReason.NONE || creativeParked) {
@@ -3549,9 +3649,13 @@ public final class SyncBridge {
                             return;
                         }
                     }
+                    // D3-R12: publish confirmed pairing only at the persistence safe boundary.
+                    if (pairingSwitchPending)
+                        applyConfirmedPairingSwitch();
                     continueConnectAfterDiskIdle(server, reconnectPlayerId);
                 } catch (Exception e) {
                     reconnectPhase = ReconnectPhase.IDLE;
+                    pairingSwitchPending = false;
                     status = "连接失败：" + concise(e);
                     SU2MC.LOGGER.warn("SU2MC connection preflight failed: {}", status);
                 }
@@ -3559,9 +3663,6 @@ public final class SyncBridge {
             keepAlive();
             return;
         }
-        // E30-D3.2 / D3-R07: batch durability drain before !connected / canGenerate gates.
-        if (allowsPersistenceDrain())
-            drainPendingBatchPersistence();
         // J03: async maintenance retry with backoff — does not require canGenerate.
         if (checkpointMaintenancePending && !userPaused && !forceInFlight()
                 && batchPersistPhase != BatchPersistPhase.CHECKPOINT_PENDING
@@ -3947,18 +4048,42 @@ public final class SyncBridge {
 
     /** Run a Worker completion hop on the server thread (or park for {@link #drainPersistenceForTest}). */
     private void dispatchPersistenceCallback(MinecraftServer target, Runnable command) {
+        dispatchPersistenceCallback(target, activePersistence, command);
+    }
+
+    private void dispatchPersistenceCallback(
+            MinecraftServer target, ActivePersistenceTask task, Runnable command) {
         if (command == null) return;
+        PersistenceContext ctx = task != null ? task.context() : currentPersistenceContext();
+        long taskId = task != null ? task.taskId() : 0L;
+        PersistenceHop incoming = new PersistenceHop(target, ctx, taskId, command);
         if (target == null) {
             command.run();
             return;
         }
-        // D3-R04: enqueue; never overwrite an in-flight hop with a later completion.
+        // D3-R10: never discard a completion without running it — the runnable clears Active Handle
+        // before its own identity guards. Overflow may only evict stale hops by *running* them.
         while (pendingPersistenceHops.size() >= MAX_PERSISTENCE_HOPS) {
-            PersistenceHop dropped = pendingPersistenceHops.poll();
-            if (dropped == null) break;
-            SU2MC.LOGGER.warn("SU2MC persistence hop queue full; dropping oldest hop");
+            PersistenceHop head = pendingPersistenceHops.peek();
+            if (head == null) break;
+            if (isStalePersistenceHop(head)) {
+                pendingPersistenceHops.poll();
+                try {
+                    head.command().run();
+                } catch (RuntimeException ex) {
+                    SU2MC.LOGGER.warn("SU2MC stale persistence hop failed during overflow eviction", ex);
+                }
+                SU2MC.LOGGER.warn("SU2MC persistence hop queue full; evicted stale hop via run");
+                continue;
+            }
+            persistBackpressured = true;
+            SU2MC.LOGGER.warn(
+                    "SU2MC persistence hop queue saturated with live callbacks; retaining completions and backpressuring");
+            break;
         }
-        pendingPersistenceHops.offer(new PersistenceHop(target, command));
+        pendingPersistenceHops.offer(incoming);
+        if (pendingPersistenceHops.size() < MAX_PERSISTENCE_HOPS / 2)
+            persistBackpressured = false;
         target.execute(() -> flushPendingPersistenceCallback(target));
     }
 
@@ -3972,8 +4097,14 @@ public final class SyncBridge {
         PersistenceHop hop;
         while ((hop = pendingPersistenceHops.poll()) != null) {
             MinecraftServer hopServer = hop.target();
-            // Drop hops whose server no longer owns this bridge.
+            // Foreign server: never run on this bridge. Still run the command so Active Handle clears
+            // when the hop belonged to a prior server identity that already invalidated.
             if (hopServer != null && server != null && hopServer != server) {
+                try {
+                    hop.command().run();
+                } catch (RuntimeException ex) {
+                    SU2MC.LOGGER.warn("SU2MC foreign-server persistence hop failed during drop", ex);
+                }
                 continue;
             }
             // Only run hops scheduled for the execute() target; keep others for later.
@@ -3985,6 +4116,8 @@ public final class SyncBridge {
         }
         for (PersistenceHop keep : deferred)
             pendingPersistenceHops.offer(keep);
+        if (pendingPersistenceHops.size() < MAX_PERSISTENCE_HOPS / 2)
+            persistBackpressured = false;
     }
 
     /** Drain MinecraftServer execute queue (Yarn {@code runTasks()} or {@code runTask()} loop). */
@@ -4034,17 +4167,28 @@ public final class SyncBridge {
     }
 
     /**
-     * E30-D3.2 / D3-R07: durability-only batch wrap-up — safe under Soft Hold / !connected.
-     * Never starts PREPARE or world mutation. Returns true when this tick did drain work
-     * (caller should not continue into mutate).
+     * E30-D3.2/D3.3: durability-only batch wrap-up — safe under Soft Hold / !connected.
+     * Covers BEGIN/RESULT/FORCE plus world-done COMMIT and Metadata clear retry (D3-R11).
+     * Never starts PREPARE or world mutation. Returns true when this tick did drain work.
      */
     private boolean drainPendingBatchPersistence() {
-        if (batch == null || !batch.has("op_states")) return false;
         if (ack != null) return false;
+        // D3-R11: FORCE / COMMIT-APPENDED retries may continue with pendingBatch only.
         if (batchPersistPhase == BatchPersistPhase.FORCE_RETRY_PENDING) {
             if (!forceInFlight()) retryPendingForce();
             return true;
         }
+        if (commitWalPhase == CommitWalPhase.APPENDED && !forceInFlight()
+                && (batch != null || pendingBatch != null)) {
+            submitCommitForceAsync();
+            return true;
+        }
+        if (persistenceBlockReason == PersistenceBlockReason.METADATA_CLEAR
+                && batch != null && results != null && !forceInFlight()) {
+            finishBatchMetadataAndAck();
+            return true;
+        }
+        if (batch == null || !batch.has("op_states")) return false;
         if (batchPersistPhase == BatchPersistPhase.BEGIN_PENDING || !batchBeginDurable) {
             if (batchPersistPhase != BatchPersistPhase.BEGIN_PENDING
                     && pendingBeginBytes != null && pendingBeginBytes.length > 0) {
@@ -4068,6 +4212,13 @@ public final class SyncBridge {
                     null,
                     outcome -> handleWalGroupFailure(outcome, () -> pendingResultWal.addAll(0, snapshot)));
             return true;
+        }
+        // D3-R11: world-applied wrap-up — COMMIT append retry / Metadata → ACK_READY.
+        if (batchPersistPhase == BatchPersistPhase.IDLE && pendingResultWal.isEmpty()) {
+            tryCompleteBatchCommit(System.nanoTime());
+            return batchPersistPhasePending() || ack != null
+                    || commitWalPhase != CommitWalPhase.NOT_WRITTEN
+                    || persistenceBlockReason == PersistenceBlockReason.METADATA_CLEAR;
         }
         return false;
     }
@@ -4219,10 +4370,12 @@ public final class SyncBridge {
         activePersistenceFuture = chain;
         MinecraftServer target = server;
         chain.whenCompleteAsync((result, error) -> {
-            if (activePersistence != null && activePersistence.matches(handle))
-                activePersistence = null;
+            boolean matched = activePersistence != null && activePersistence.matches(handle);
+            if (matched) activePersistence = null;
             if (activePersistenceFuture == chain) activePersistenceFuture = null;
-            if (target == null || target != server || !handle.context().matches(currentPersistenceContext())) {
+            // D3-R10: require matching task identity (same as Undo), not only context.
+            if (!matched || target == null || target != server
+                    || !handle.context().matches(currentPersistenceContext())) {
                 return;
             }
             boolean blocked = worker.appendBlocked();
@@ -4242,7 +4395,7 @@ public final class SyncBridge {
             clearPersistenceBlock();
             batchPersistPhase = successPhase;
             if (onSuccess != null) onSuccess.run();
-        }, command -> dispatchPersistenceCallback(target, command));
+        }, command -> dispatchPersistenceCallback(target, handle, command));
     }
 
     private void noteDurableWalSuccess(int byteCount, boolean resultWal, WalGroupRange range) {
@@ -4298,10 +4451,11 @@ public final class SyncBridge {
                 worker.submit(PersistenceTask.force(ctx, journal, "group-wal-force"));
         activePersistenceFuture = submitted;
         submitted.whenCompleteAsync((result, error) -> {
-            if (activePersistence != null && activePersistence.matches(handle))
-                activePersistence = null;
+            boolean matched = activePersistence != null && activePersistence.matches(handle);
+            if (matched) activePersistence = null;
             if (activePersistenceFuture == submitted) activePersistenceFuture = null;
-            if (target == null || target != server || !handle.context().matches(currentPersistenceContext()))
+            if (!matched || target == null || target != server
+                    || !handle.context().matches(currentPersistenceContext()))
                 return;
             if (error != null || result == null || !result.success()) {
                 enterForceRetry(ForceRetryKind.GROUP, "组 WAL 刷盘失败：" + concise(
@@ -4317,7 +4471,7 @@ public final class SyncBridge {
             clearPersistenceBlock();
             batchPersistPhase = successPhase;
             if (onSuccess != null) onSuccess.run();
-        }, command -> dispatchPersistenceCallback(target, command));
+        }, command -> dispatchPersistenceCallback(target, handle, command));
     }
 
     private void handleWalGroupFailure(WalWriteOutcome outcome, Runnable notAppendedRollback) {
@@ -4557,7 +4711,7 @@ public final class SyncBridge {
             chunkRequests++;
             perf.recordNanos(McPerfStats.CHUNK_REQUEST, System.nanoTime() - reqStarted);
         } else if (!preparedGroup.isEmpty()) {
-            BlockPos first = pos(operations.get(preparedGroup.get(0)).getAsJsonObject().getAsJsonArray("pos"));
+            BlockPos first = pos(operations.get(preparedGroup.getFirst()).getAsJsonObject().getAsJsonArray("pos"));
             maybeSyncImportWindow(ChunkImportScheduler.chunkOf(first), true);
         }
         perf.recordNanos(McPerfStats.CHUNK_WINDOW, System.nanoTime() - windowStarted);
@@ -4671,7 +4825,7 @@ public final class SyncBridge {
         if (!perf.enabled() || ms < 10.0) return;
         BlockPos focus = null;
         if (!preparedGroup.isEmpty() && batch != null && batch.has("operations")) {
-            int idx = preparedGroup.get(0);
+            int idx = preparedGroup.getFirst();
             JsonArray ops = batch.getAsJsonArray("operations");
             if (idx >= 0 && idx < ops.size())
                 focus = pos(ops.get(idx).getAsJsonObject().getAsJsonArray("pos"));
@@ -4803,10 +4957,11 @@ public final class SyncBridge {
                 worker.submit(PersistenceTask.force(ctx, journal, "batch-wal-force"));
         activePersistenceFuture = submitted;
         submitted.whenCompleteAsync((result, error) -> {
-            if (activePersistence != null && activePersistence.matches(handle))
-                activePersistence = null;
+            boolean matched = activePersistence != null && activePersistence.matches(handle);
+            if (matched) activePersistence = null;
             if (activePersistenceFuture == submitted) activePersistenceFuture = null;
-            if (target == null || target != server || !handle.context().matches(currentPersistenceContext()))
+            if (!matched || target == null || target != server
+                    || !handle.context().matches(currentPersistenceContext()))
                 return;
             if (error != null || result == null || !result.success()) {
                 commitWalPhase = CommitWalPhase.APPENDED;
@@ -4834,7 +4989,7 @@ public final class SyncBridge {
             }
             batchPersistPhase = BatchPersistPhase.METADATA_PENDING;
             finishBatchMetadataAndAck();
-        }, command -> dispatchPersistenceCallback(target, command));
+        }, command -> dispatchPersistenceCallback(target, handle, command));
     }
 
     /** Metadata best-effort then ACK_READY — never publish ack earlier (D10/F06). H02 splits critical clear vs maintenance. */
@@ -5190,7 +5345,7 @@ public final class SyncBridge {
             } else {
                 blockPersistence(PersistenceBlockReason.WAL_FORCE, "异步刷盘失败：" + concise(result.error() != null ? result.error() : new IOException("force failed")));
             }
-        }, command -> dispatchPersistenceCallback(target, command));
+        }, command -> dispatchPersistenceCallback(target, handle, command));
     }
 
     private void clearBatchWal() throws IOException {
@@ -6319,7 +6474,7 @@ public final class SyncBridge {
             } catch (IOException ignored) { walBytesSinceCheckpoint = 0; }
             perf.addBatchWalCompactBytes(walBytesSinceCheckpoint);
             if (onSuccess != null) onSuccess.run();
-        }, command -> dispatchPersistenceCallback(target, command));
+        }, command -> dispatchPersistenceCallback(target, handle, command));
     }
 
     /** F06: compact rewrite without {@code join}; sync fallback when Worker unavailable. */
@@ -6366,7 +6521,7 @@ public final class SyncBridge {
             walBytesSinceCheckpoint = bytes.length;
             perf.addBatchWalCompactBytes(bytes.length);
             if (onSuccess != null) onSuccess.run();
-        }, command -> dispatchPersistenceCallback(target, command));
+        }, command -> dispatchPersistenceCallback(target, handle, command));
     }
 
     private void rewriteWalFileSync(Path journal, byte[] bytes) throws IOException {
@@ -6583,7 +6738,7 @@ public final class SyncBridge {
             }
             recordPersistenceTiming(result, 0);
             if (onSuccess != null) onSuccess.run();
-        }, command -> dispatchPersistenceCallback(target, command));
+        }, command -> dispatchPersistenceCallback(target, handle, command));
     }
     private void request(String path, JsonObject body, Consumer<JsonObject> success) {
         busy = true;
