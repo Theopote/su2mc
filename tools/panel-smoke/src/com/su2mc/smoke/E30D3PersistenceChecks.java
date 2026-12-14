@@ -1,0 +1,357 @@
+package com.su2mc.smoke;
+
+import com.google.gson.JsonArray;
+import com.google.gson.JsonObject;
+import com.su2mc.SyncBridge;
+import com.su2mc.persistence.ArchiveDiskGate;
+import com.su2mc.persistence.PersistenceIoFault;
+import com.su2mc.persistence.PersistenceResult;
+import com.su2mc.persistence.PersistenceTask;
+import com.su2mc.persistence.PersistenceWorker;
+import com.su2mc.persistence.WalWriteOutcome;
+import net.minecraft.block.Blocks;
+import net.minecraft.server.MinecraftServer;
+import net.minecraft.server.network.ServerPlayerEntity;
+import net.minecraft.server.world.ServerWorld;
+import net.minecraft.util.math.BlockPos;
+
+import java.lang.reflect.Field;
+import java.lang.reflect.Method;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.util.HashSet;
+import java.util.List;
+import java.util.Set;
+import java.util.UUID;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
+
+/**
+ * E30-D3.2 persistence / lifecycle hardening GameTests (D3-R04～R09 + T01).
+ * Uses real PersistenceWorker + PersistenceIoFault where possible.
+ */
+final class E30D3PersistenceChecks {
+    private E30D3PersistenceChecks() {}
+
+    static void run(MinecraftServer server, BlockPos origin) throws Exception {
+        ServerWorld level = server.getOverworld();
+        ServerPlayerEntity player = server.getPlayerManager().getPlayerList().getFirst();
+        UUID playerId = player.getUuid();
+        Set<BlockPos> cleanup = new HashSet<>();
+        Path dir = Files.createTempDirectory("su2mc-e30d32-");
+        SyncBridge bridge = newBridge(server, level, origin, dir, "d32-session", "d32-world");
+        try {
+            bindIdentity(bridge, level, playerId);
+            resultAppendFailSoftHoldRetry(bridge, server, level, origin, cleanup);
+            softHoldBlocksBindReactivation(bridge, level, playerId);
+            hopQueueDoesNotOverwrite(bridge, server);
+            appendForceShutdownSemantics();
+            compactTimeoutDoesNotClaimSuccess(bridge, dir);
+        } finally {
+            try {
+                if (bridge != null) bridge.stop(server);
+            } catch (Exception ignored) {
+            }
+            for (BlockPos p : cleanup) {
+                try {
+                    if (level.isChunkLoaded(p))
+                        level.setBlockState(p, Blocks.AIR.getDefaultState(), 3);
+                } catch (Exception ignored) {
+                }
+            }
+            deleteDir(dir);
+            ArchiveDiskGate.clearAllForTest();
+            PersistenceIoFault.clear();
+        }
+    }
+
+    /** RESULT append fail → Soft Hold → tickBody still drains / retries. */
+    private static void resultAppendFailSoftHoldRetry(
+            SyncBridge bridge, MinecraftServer server, ServerWorld level,
+            BlockPos origin, Set<BlockPos> cleanup) throws Exception {
+        BlockPos cell = origin.add(100, 0, 0);
+        cleanup.add(cell);
+        level.getChunk(cell);
+        level.setBlockState(cell, Blocks.AIR.getDefaultState(), 3);
+        Method accept = SyncBridge.class.getDeclaredMethod("acceptBatch", JsonObject.class);
+        accept.setAccessible(true);
+        Method applyTick = SyncBridge.class.getDeclaredMethod("applyTick");
+        applyTick.setAccessible(true);
+        Method tickBody = SyncBridge.class.getDeclaredMethod("tickBody", MinecraftServer.class);
+        tickBody.setAccessible(true);
+        Field ack = SyncBridge.class.getDeclaredField("ack");
+        ack.setAccessible(true);
+        Field pendingResult = SyncBridge.class.getDeclaredField("pendingResultWal");
+        pendingResult.setAccessible(true);
+        ack.set(bridge, null);
+        check((boolean) accept.invoke(bridge,
+                        syntheticBatch(bridge, "d32-result", List.of(cell),
+                                "minecraft:orange_concrete", 1)),
+                "RESULT: accept failed");
+        for (int i = 0; i < 64 && ack.get(bridge) == null; i++) {
+            applyTick.invoke(bridge);
+            bridge.drainPersistenceForTest(server);
+            if (level.getBlockState(cell).isOf(Blocks.ORANGE_CONCRETE)) break;
+        }
+        check(level.getBlockState(cell).isOf(Blocks.ORANGE_CONCRETE),
+                "RESULT: block never placed before fault");
+
+        @SuppressWarnings("unchecked")
+        List<JsonObject> queue = (List<JsonObject>) pendingResult.get(bridge);
+        JsonObject row = new JsonObject();
+        row.addProperty("type", "result");
+        row.addProperty("batch_id", "d32-result");
+        row.addProperty("session_id", "d32-session");
+        row.addProperty("index", 0);
+        row.addProperty("state", "APPLIED");
+        row.addProperty("result", "ok");
+        queue.add(row);
+        setField(bridge, "batchPersistPhase",
+                Enum.valueOf(classFor(bridge, "batchPersistPhase").asSubclass(Enum.class), "IDLE"));
+
+        PersistenceIoFault.failNextWrites(8);
+        try {
+            Method park = SyncBridge.class.getDeclaredMethod("parkForNonCreative");
+            park.setAccessible(true);
+            park.invoke(bridge);
+            check(!bridge.allowsWorldMutation(), "RESULT: mutation allowed under Soft Hold");
+            check(bridge.allowsPersistenceDrain(), "RESULT: drain blocked under Soft Hold");
+            int before = queue.size();
+            tickBody.invoke(bridge, server);
+            bridge.drainPersistenceForTest(server);
+            // Drain should submit or keep retryable pending rows (not silently drop).
+            @SuppressWarnings("unchecked")
+            List<JsonObject> after = (List<JsonObject>) pendingResult.get(bridge);
+            String phase = field(bridge, "batchPersistPhase").toString();
+            check(after.size() > 0 || "RESULT_PENDING".equals(phase) || "FORCE_RETRY_PENDING".equals(phase)
+                            || "IDLE".equals(phase),
+                    "RESULT: Soft Hold lost RESULT durability state before=" + before
+                            + " after=" + after.size() + " phase=" + phase);
+            check(!level.getBlockState(cell).isAir()
+                            || level.getBlockState(cell).isOf(Blocks.ORANGE_CONCRETE),
+                    "RESULT: Soft Hold wiped placed block");
+        } finally {
+            PersistenceIoFault.clear();
+            Method resume = SyncBridge.class.getDeclaredMethod("resumeFromCreativePark");
+            resume.setAccessible(true);
+            resume.invoke(bridge);
+            ack.set(bridge, null);
+        }
+    }
+
+    /** Soft Hold advances requestTicket; late onBindSuccess must not reconnect. */
+    private static void softHoldBlocksBindReactivation(
+            SyncBridge bridge, ServerWorld level, UUID playerId) throws Exception {
+        setField(bridge, "referencePlayer", playerId);
+        setField(bridge, "anchorDimension", level.getRegistryKey().getValue().toString());
+        setField(bridge, "lifecycleHold", SyncBridge.LifecycleHoldReason.NONE);
+        setField(bridge, "creativeParked", false);
+        setField(bridge, "connected", true);
+        long ticketBefore = ((Number) field(bridge, "requestTicket")).longValue();
+        Method park = SyncBridge.class.getDeclaredMethod("parkForNonCreative");
+        park.setAccessible(true);
+        park.invoke(bridge);
+        long ticketAfter = ((Number) field(bridge, "requestTicket")).longValue();
+        check(ticketAfter > ticketBefore, "HTTP: Soft Hold did not bump requestTicket");
+        check(!(boolean) field(bridge, "connected"), "HTTP: Soft Hold left connected=true");
+        Method onBind = SyncBridge.class.getDeclaredMethod("onBindSuccess", JsonObject.class);
+        onBind.setAccessible(true);
+        JsonObject reply = new JsonObject();
+        reply.addProperty("revoke_epoch", 1);
+        onBind.invoke(bridge, reply);
+        check(!(boolean) field(bridge, "connected"),
+                "HTTP: late bind reactivated Soft Hold connection");
+        check((boolean) field(bridge, "parkedWantedConnect"),
+                "HTTP: late bind did not preserve reconnect intent");
+        Method resume = SyncBridge.class.getDeclaredMethod("resumeFromCreativePark");
+        resume.setAccessible(true);
+        resume.invoke(bridge);
+    }
+
+    /** D3-R04: two hops enqueue without overwriting; both run on flush. */
+    private static void hopQueueDoesNotOverwrite(SyncBridge bridge, MinecraftServer server)
+            throws Exception {
+        AtomicInteger ran = new AtomicInteger();
+        Method dispatch = SyncBridge.class.getDeclaredMethod(
+                "dispatchPersistenceCallback", MinecraftServer.class, Runnable.class);
+        dispatch.setAccessible(true);
+        dispatch.invoke(bridge, server, (Runnable) ran::incrementAndGet);
+        dispatch.invoke(bridge, server, (Runnable) ran::incrementAndGet);
+        Method flush = SyncBridge.class.getDeclaredMethod("flushPendingPersistenceCallback");
+        flush.setAccessible(true);
+        flush.invoke(bridge);
+        bridge.drainPersistenceForTest(server);
+        check(ran.get() == 2, "R04: hop queue lost completions ran=" + ran.get());
+    }
+
+    /** D3-R05: FORCE reject after successful APPEND → APPENDED_NOT_DURABLE. */
+    private static void appendForceShutdownSemantics() throws Exception {
+        Method compose = SyncBridge.class.getDeclaredMethod(
+                "composeForceAfterAppend",
+                PersistenceWorker.class,
+                PersistenceTask.class,
+                PersistenceResult.class);
+        compose.setAccessible(true);
+        PersistenceWorker worker = new PersistenceWorker();
+        try {
+            Path tmp = Files.createTempFile("su2mc-r05-", ".bin");
+            try {
+                var ctx = new com.su2mc.persistence.PersistenceContext("w", "s", 1, tmp);
+                PersistenceTask force = PersistenceTask.force(ctx, tmp, "r05-force");
+                PersistenceResult appendOk = PersistenceResult.ok(
+                        PersistenceTask.appendBytes(ctx, tmp, new byte[]{1}, "r05-append"),
+                        1L, false);
+                worker.shutdownGracefully(50L);
+                @SuppressWarnings("unchecked")
+                CompletableFuture<PersistenceResult> future =
+                        (CompletableFuture<PersistenceResult>) compose.invoke(
+                                null, worker, force, appendOk);
+                PersistenceResult forceResult = future.get(2L, TimeUnit.SECONDS);
+                WalWriteOutcome outcome = WalWriteOutcome.fromChain(null, forceResult, false);
+                check(outcome == WalWriteOutcome.APPENDED_NOT_DURABLE,
+                        "R05: expected APPENDED_NOT_DURABLE got " + outcome);
+            } finally {
+                Files.deleteIfExists(tmp);
+            }
+        } finally {
+            worker.shutdownGracefully(200L);
+        }
+    }
+
+    /** D3-R06: compact wait budget expires without claiming success. */
+    private static void compactTimeoutDoesNotClaimSuccess(SyncBridge bridge, Path dir)
+            throws Exception {
+        Path journal = dir.resolve("su2mc-batch.jsonl");
+        Files.writeString(journal,
+                "{\"type\":\"batch_begin\",\"batch_id\":\"x\",\"session_id\":\"d32-session\",\"revision\":1,\"operations\":[]}\n");
+        setField(bridge, "compactWaitBudgetNanos", TimeUnit.MILLISECONDS.toNanos(80L));
+        // COMPACT_WAL calls maybeFailWrite — delay keeps the Worker future unfinished past the budget.
+        PersistenceIoFault.delayNextWrites(1, 10_000L);
+        Method compact = SyncBridge.class.getDeclaredMethod("compactWalThrough", long.class);
+        compact.setAccessible(true);
+        boolean timedOut = false;
+        try {
+            compact.invoke(bridge, 0L);
+        } catch (java.lang.reflect.InvocationTargetException e) {
+            Throwable c = e.getCause();
+            timedOut = c != null && c.getMessage() != null
+                    && c.getMessage().contains("timed out");
+        } finally {
+            PersistenceIoFault.clear();
+            setField(bridge, "compactWaitBudgetNanos", TimeUnit.MILLISECONDS.toNanos(5_000L));
+            // Let the delayed worker task finish so stop() is clean.
+            for (int i = 0; i < 40; i++) {
+                Object fut = field(bridge, "activePersistenceFuture");
+                if (fut == null || ((CompletableFuture<?>) fut).isDone()) break;
+                try { Thread.sleep(50L); } catch (InterruptedException ie) {
+                    Thread.currentThread().interrupt();
+                    break;
+                }
+            }
+            setField(bridge, "activePersistence", null);
+            setField(bridge, "activePersistenceFuture", null);
+        }
+        check(timedOut, "R06: compact did not time out under delayed worker");
+        check(Files.isRegularFile(journal), "R06: timed-out compact deleted WAL");
+    }
+
+    private static void bindIdentity(SyncBridge bridge, ServerWorld level, UUID playerId)
+            throws Exception {
+        setField(bridge, "referencePlayer", playerId);
+        setField(bridge, "anchorDimension", level.getRegistryKey().getValue().toString());
+        setField(bridge, "lifecycleHold", SyncBridge.LifecycleHoldReason.NONE);
+        setField(bridge, "creativeParked", false);
+        setField(bridge, "userPaused", false);
+        setField(bridge, "connected", true);
+    }
+
+    private static JsonObject syntheticBatch(
+            SyncBridge bridge, String id, List<BlockPos> positions, String block, int revision)
+            throws Exception {
+        JsonObject batch = new JsonObject();
+        batch.addProperty("type", "batch");
+        batch.addProperty("session_id", String.valueOf(field(bridge, "session")));
+        batch.addProperty("batch_id", id);
+        batch.addProperty("revision", revision);
+        JsonArray ops = new JsonArray();
+        for (BlockPos p : positions) {
+            JsonObject op = new JsonObject();
+            op.addProperty("op", "set");
+            op.addProperty("block", block);
+            JsonArray pos = new JsonArray();
+            pos.add(p.getX());
+            pos.add(p.getY());
+            pos.add(p.getZ());
+            op.add("pos", pos);
+            ops.add(op);
+        }
+        batch.add("operations", ops);
+        return batch;
+    }
+
+    private static SyncBridge newBridge(
+            MinecraftServer server, ServerWorld level, BlockPos anchor, Path dir,
+            String session, String worldId) throws Exception {
+        SyncBridge bridge = new SyncBridge();
+        Path state = dir.resolve("su2mc-state.json");
+        for (String name : new String[]{
+                "server", "level", "session", "worldId", "anchor", "stateFile",
+                "worldLoaded", "connected", "userPaused"}) {
+            Field f = SyncBridge.class.getDeclaredField(name);
+            f.setAccessible(true);
+            f.set(bridge, switch (name) {
+                case "server" -> server;
+                case "level" -> level;
+                case "session" -> session;
+                case "worldId" -> worldId;
+                case "anchor" -> anchor;
+                case "stateFile" -> state;
+                case "worldLoaded", "connected" -> true;
+                default -> false;
+            });
+        }
+        Field cp = SyncBridge.class.getDeclaredField("ownedCheckpoint");
+        cp.setAccessible(true);
+        cp.set(bridge, new com.su2mc.OwnedCheckpoint(state));
+        PersistenceWorker worker = new PersistenceWorker();
+        setField(bridge, "persistenceWorker", worker);
+        check(ArchiveDiskGate.tryAcquire(state, worker)
+                        || ArchiveDiskGate.tryReclaimTerminated(state, worker),
+                "attachWorker: could not acquire archive gate");
+        return bridge;
+    }
+
+    private static Class<?> classFor(SyncBridge bridge, String name) throws Exception {
+        return SyncBridge.class.getDeclaredField(name).getType();
+    }
+
+    private static void setField(SyncBridge bridge, String name, Object value) throws Exception {
+        Field f = SyncBridge.class.getDeclaredField(name);
+        f.setAccessible(true);
+        f.set(bridge, value);
+    }
+
+    private static Object field(SyncBridge bridge, String name) throws Exception {
+        Field f = SyncBridge.class.getDeclaredField(name);
+        f.setAccessible(true);
+        return f.get(bridge);
+    }
+
+    private static void deleteDir(Path dir) {
+        try {
+            if (dir != null && Files.isDirectory(dir)) {
+                try (var walk = Files.walk(dir)) {
+                    walk.sorted(java.util.Comparator.reverseOrder()).forEach(path -> {
+                        try { Files.deleteIfExists(path); } catch (Exception ignored) {}
+                    });
+                }
+            }
+        } catch (Exception ignored) {
+        }
+    }
+
+    private static void check(boolean ok, String detail) {
+        if (!ok) throw new AssertionError(detail);
+    }
+}

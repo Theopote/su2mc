@@ -67,7 +67,34 @@ final class E30D3LifecycleChecks {
         List<BlockPos> cells = cells(origin.add(80, 0, 0), 4);
         cleanup.addAll(cells);
         preload(level, cells);
-        drainBatch(bridge, server, cells, "minecraft:white_concrete", "d31-a-build", 2);
+        for (BlockPos p : cells)
+            level.setBlockState(p, Blocks.AIR.getDefaultState(), 3);
+        Method accept = SyncBridge.class.getDeclaredMethod("acceptBatch", JsonObject.class);
+        accept.setAccessible(true);
+        Method applyTick = SyncBridge.class.getDeclaredMethod("applyTick");
+        applyTick.setAccessible(true);
+        Field ack = SyncBridge.class.getDeclaredField("ack");
+        ack.setAccessible(true);
+        ack.set(bridge, null);
+        // One op per apply group so Soft Hold can interrupt mid-batch.
+        SyncBridge.setWalGroupForTest(1);
+        int placed;
+        try {
+            check((boolean) accept.invoke(bridge,
+                            syntheticBatch(bridge, "d31-a-mid", cells, "minecraft:white_concrete", 2)),
+                    "A: mid-batch accept failed");
+            placed = 0;
+            for (int i = 0; i < 64 && ack.get(bridge) == null && placed < 1; i++) {
+                applyTick.invoke(bridge);
+                bridge.drainPersistenceForTest(server);
+                placed = countBlock(level, cells, Blocks.WHITE_CONCRETE);
+            }
+            check(ack.get(bridge) == null, "A: mid-batch already ACK before hold");
+            check(placed >= 1, "A: mid-batch never placed a block before hold");
+            check(countAir(level, cells) >= 1, "A: mid-batch fully applied before hold");
+        } finally {
+            SyncBridge.setWalGroupForTest(0);
+        }
         @SuppressWarnings("unchecked")
         Map<BlockPos, String> owned = (Map<BlockPos, String>) field(bridge, "owned");
         int ownedBefore = owned.size();
@@ -81,21 +108,18 @@ final class E30D3LifecycleChecks {
         check(bridge.allowsPersistenceDrain(), "A: drain blocked off-dimension");
         check(bridge.status().contains("绑定维度"), "A: status missing dimension CTA");
 
-        // Attempt apply while held — must no-op.
-        Field ack = SyncBridge.class.getDeclaredField("ack");
-        ack.setAccessible(true);
-        ack.set(bridge, null);
-        Method applyTick = SyncBridge.class.getDeclaredMethod("applyTick");
-        applyTick.setAccessible(true);
         applyTick.invoke(bridge);
+        tickBody(bridge, server);
+        check(countBlock(level, cells, Blocks.WHITE_CONCRETE) == placed,
+                "A: placed more blocks while off-dimension");
         check(owned.size() == ownedBefore, "A: owned changed while off-dimension");
 
-        // Return to bound dimension (simulated).
         setField(bridge, "anchorDimension", level.getRegistryKey().getValue().toString());
         tickBody(bridge, server);
         check(bridge.lifecycleHoldReason() == SyncBridge.LifecycleHoldReason.NONE,
                 "A: hold not cleared on return");
         check(owned.size() == ownedBefore, "A: owned wiped on dimension return");
+        ack.set(bridge, null);
     }
 
     /** B: absent / non-creative; absent must not resume. */
@@ -129,46 +153,51 @@ final class E30D3LifecycleChecks {
 
     /**
      * C: soft creative park must not invalidate persistence context or bump generation
-     * (simulated PREPARE/RESULT pending handle).
+     * while a real BEGIN append is in flight.
      */
     private static void cSoftParkKeepsPersistence(
             SyncBridge bridge, MinecraftServer server, ServerWorld level,
             BlockPos origin, Set<BlockPos> cleanup, UUID playerId) throws Exception {
         setField(bridge, "referencePlayer", playerId);
         setField(bridge, "anchorDimension", level.getRegistryKey().getValue().toString());
-        Path state = (Path) field(bridge, "stateFile");
-        PersistenceContext ctx = new PersistenceContext("d31-world", "d31-session", 7, state);
-        com.su2mc.persistence.ActivePersistenceTask handle =
-                new com.su2mc.persistence.ActivePersistenceTask(42L, ctx, 1L);
-        setField(bridge, "activePersistence", handle);
-        java.util.concurrent.CompletableFuture<?> futureSentinel =
-                java.util.concurrent.CompletableFuture.completedFuture(Boolean.TRUE);
-        setField(bridge, "activePersistenceFuture", futureSentinel);
         Field gen = SyncBridge.class.getDeclaredField("generation");
         gen.setAccessible(true);
         int genBefore = gen.getInt(bridge);
+        BlockPos cell = origin.add(90, 0, 0);
+        cleanup.add(cell);
+        level.getChunk(cell);
+        level.setBlockState(cell, Blocks.AIR.getDefaultState(), 3);
+        Method accept = SyncBridge.class.getDeclaredMethod("acceptBatch", JsonObject.class);
+        accept.setAccessible(true);
+        com.su2mc.persistence.PersistenceIoFault.failNextWrites(64);
+        try {
+            check((boolean) accept.invoke(bridge,
+                            syntheticBatch(bridge, "d31-c-begin", List.of(cell),
+                                    "minecraft:light_blue_concrete", 3)),
+                    "C: BEGIN-fail accept");
+            Object handleBefore = field(bridge, "activePersistence");
+            Object futureBefore = field(bridge, "activePersistenceFuture");
+            Method park = SyncBridge.class.getDeclaredMethod("parkForNonCreative");
+            park.setAccessible(true);
+            park.invoke(bridge);
 
-        Method park = SyncBridge.class.getDeclaredMethod("parkForNonCreative");
-        park.setAccessible(true);
-        park.invoke(bridge);
-
-        check(bridge.lifecycleHoldReason() == SyncBridge.LifecycleHoldReason.NON_CREATIVE,
-                "C: park reason");
-        check(field(bridge, "activePersistence") == handle, "C: soft park cleared activePersistence");
-        check(field(bridge, "activePersistenceFuture") == futureSentinel,
-                "C: soft park cleared activePersistenceFuture");
-        check(gen.getInt(bridge) == genBefore, "C: soft park bumped generation");
-        check(bridge.allowsPersistenceDrain(), "C: drain false after soft park");
-        check(!bridge.allowsWorldMutation(), "C: mutation still allowed after soft park");
-
+            check(bridge.lifecycleHoldReason() == SyncBridge.LifecycleHoldReason.NON_CREATIVE,
+                    "C: park reason");
+            check(field(bridge, "activePersistence") == handleBefore,
+                    "C: soft park cleared activePersistence");
+            check(field(bridge, "activePersistenceFuture") == futureBefore,
+                    "C: soft park cleared activePersistenceFuture");
+            check(gen.getInt(bridge) == genBefore, "C: soft park bumped generation");
+            check(bridge.allowsPersistenceDrain(), "C: drain false after soft park");
+            check(!bridge.allowsWorldMutation(), "C: mutation still allowed after soft park");
+            check(!(boolean) field(bridge, "batchBeginDurable"), "C: BEGIN became durable under fault");
+        } finally {
+            com.su2mc.persistence.PersistenceIoFault.clear();
+        }
         com.su2mc.ChunkImportScheduler sched =
                 (com.su2mc.ChunkImportScheduler) field(bridge, "chunkImports");
         if (sched != null)
             check(sched.heldCount() == 0, "C: tickets held while soft parked");
-
-        // Clear sentinels so stop() is clean.
-        setField(bridge, "activePersistence", null);
-        setField(bridge, "activePersistenceFuture", null);
         Method resume = SyncBridge.class.getDeclaredMethod("resumeFromCreativePark");
         resume.setAccessible(true);
         resume.invoke(bridge);
@@ -336,6 +365,20 @@ final class E30D3LifecycleChecks {
             }
         } catch (Exception ignored) {
         }
+    }
+
+    private static int countBlock(ServerWorld level, List<BlockPos> cells, net.minecraft.block.Block block) {
+        int n = 0;
+        for (BlockPos p : cells)
+            if (level.getBlockState(p).isOf(block)) n++;
+        return n;
+    }
+
+    private static int countAir(ServerWorld level, List<BlockPos> cells) {
+        int n = 0;
+        for (BlockPos p : cells)
+            if (level.getBlockState(p).isAir()) n++;
+        return n;
     }
 
     private static void check(boolean ok, String detail) {

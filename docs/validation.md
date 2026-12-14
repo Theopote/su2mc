@@ -1,6 +1,13 @@
+## 最新状态（2026-12-14 · Phase 2.3e E30-D3.2 Persistence & Lifecycle Hardening · 0.10.47）
+
+- E30-D3.2：D3-R04～R09 — Batch/Undo 持久化收尾与施工门禁分离；HTTP ticket 与 persistence generation 隔离；Callback 队列；APPEND→FORCE Worker 捕获；Compact 超时预算。
+- GameTest：E30D3LifecycleChecks（中途 Batch hold）+ E30D3PersistenceChecks（RESULT Soft Hold / HTTP / hop / R05 / R06）。
+- **E30-D3.1 保留**；下一站 **E30-D3.3**；E28 / 真机维度传送 **NOT RUN**。
+- 报告：docs/phase23e-e30d3-2-0.10.47-acceptance.md。
+
 ## 最新状态（2026-12-12 · Phase 2.3e E30-D3.1 Minecraft Lifecycle Admission · 0.10.46）
 
-- E30-D3.1：施工门禁与持久化收尾分离（LifecycleHoldReason / llowsWorldMutation / llowsPersistenceDrain）。
+- E30-D3.1：施工门禁与持久化收尾分离（LifecycleHoldReason / allowsWorldMutation / allowsPersistenceDrain）。
 - D3-R01/R02：离开绑定维度、玩家不存在、非创造 → soft hold；不得 resume 不存在玩家；不切换绑定 level。
 - D3-R03：Creative/维度 soft park 不再 invalidateActivePersistence / generation++；drain 仍可运行。
 - GameTest：E30D3LifecycleChecks（模拟门禁，非真机维度传送）。

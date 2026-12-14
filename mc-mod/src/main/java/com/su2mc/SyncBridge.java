@@ -235,9 +235,9 @@ public final class SyncBridge {
 
     private void undoTick() {
         long undoTickStarted = System.nanoTime();
-        // E30-D3.1: soft hold pauses new Undo world writes; FORCE/byte retries may still drain.
+        // E30-D3.2 / D3-R08: disk drain is independent of world-mutation admission.
         // userPaused alone must not block — undoImport sets it while Undo is in progress.
-        if (!allowsUndoWorldMutation() && !undoForceOnlyPending && pendingUndoWalBytes == null) {
+        if (!allowsPersistenceDrain() && !allowsUndoWorldMutation()) {
             finishUndoTick(undoTickStarted);
             return;
         }
@@ -251,6 +251,7 @@ public final class SyncBridge {
             finishUndoTick(undoTickStarted);
             return;
         }
+        // --- Disk drain (allowed under Soft Hold) ---
         // U23: force-only retry restores business phase — never dead-end on !undoRunning.
         if (undoForceOnlyPending) {
             try {
@@ -301,6 +302,57 @@ public final class SyncBridge {
                 return;
             }
         }
+        // BEGIN / COMMIT are persistence wrap-up — keep retrying under Soft Hold.
+        if (undoExecPhase == UndoExecPhase.BEGIN_PENDING) {
+            try {
+                JsonObject begin = new JsonObject();
+                begin.addProperty("type", "undo_begin");
+                begin.addProperty("undo_id", undoNotice.get("undo_id").getAsString());
+                begin.addProperty("group_id", undoGroupId);
+                begin.addProperty("session_id", session != null ? session : "");
+                durableUndoWalAppend(List.of(begin), false, UndoExecPhase.PREPARE_PENDING);
+            } catch (UndoWalException e) {
+                handleUndoWalFailure(e, "BEGIN");
+                finishUndoTick(undoTickStarted);
+                return;
+            } catch (IOException e) {
+                undoExecPhase = UndoExecPhase.BEGIN_PENDING;
+                blockPersistence(PersistenceBlockReason.UNDO_LOG, "撤销 BEGIN 落盘失败：" + concise(e));
+                undoStatus = status = "撤销 BEGIN 落盘失败：" + concise(e);
+                finishUndoTick(undoTickStarted);
+                return;
+            }
+            if (undoDiskBusy() || forceInFlight() || undoExecPhase == UndoExecPhase.BEGIN_PENDING) {
+                finishUndoTick(undoTickStarted);
+                return;
+            }
+        }
+        if (undoExecPhase == UndoExecPhase.RESULT_PENDING && !pendingUndoResultRows.isEmpty()
+                && !undoForceOnlyPending && pendingUndoWalBytes == null) {
+            try {
+                durableUndoWalAppend(pendingUndoResultRows, true, UndoExecPhase.PREPARE_PENDING);
+            } catch (UndoWalException e) {
+                handleUndoWalFailure(e, "RESULT");
+                finishUndoTick(undoTickStarted);
+                return;
+            } catch (IOException e) {
+                blockPersistence(PersistenceBlockReason.UNDO_LOG, "撤销 RESULT 落盘失败：" + concise(e));
+                finishUndoTick(undoTickStarted);
+                return;
+            }
+            if (undoDiskBusy() || forceInFlight()) {
+                finishUndoTick(undoTickStarted);
+                return;
+            }
+        }
+        if (undoExecPhase == UndoExecPhase.COMMIT_PENDING)
+            maybeAdvanceUndoPersistAfterWork();
+        maybeAdvanceUndoPersistAfterWork();
+        // --- World mutation requires undo admission ---
+        if (!allowsUndoWorldMutation()) {
+            finishUndoTick(undoTickStarted);
+            return;
+        }
         if (undoRecoveryActive || !undoRecoveryQueue.isEmpty()) {
             undoRecoveryTick();
             finishUndoTick(undoTickStarted);
@@ -338,7 +390,9 @@ public final class SyncBridge {
             pendingUndoWalBytes = null;
                 ensureUndoNoticeTransaction();
             undoExecPhase = UndoExecPhase.BEGIN_PENDING;
+            // BEGIN append runs on disk-drain path next; same tick if already past soft-hold gate below.
         }
+        // Same-tick BEGIN when admission allows starting Undo (disk drain already ran above).
         if (undoExecPhase == UndoExecPhase.BEGIN_PENDING) {
             try {
                 JsonObject begin = new JsonObject();
@@ -347,13 +401,11 @@ public final class SyncBridge {
                 begin.addProperty("group_id", undoGroupId);
                 begin.addProperty("session_id", session != null ? session : "");
                 durableUndoWalAppend(List.of(begin), false, UndoExecPhase.PREPARE_PENDING);
-                // Sync path advances via onUndoWalDurable; async waits for Worker callback.
             } catch (UndoWalException e) {
                 handleUndoWalFailure(e, "BEGIN");
                 finishUndoTick(undoTickStarted);
                 return;
             } catch (IOException e) {
-                // U38: keep transaction; retry BEGIN next tick.
                 undoExecPhase = UndoExecPhase.BEGIN_PENDING;
                 blockPersistence(PersistenceBlockReason.UNDO_LOG, "撤销 BEGIN 落盘失败：" + concise(e));
                 undoStatus = status = "撤销 BEGIN 落盘失败：" + concise(e);
@@ -374,25 +426,6 @@ public final class SyncBridge {
         if (undoDiskBusy() || forceInFlight()) {
             finishUndoTick(undoTickStarted);
             return;
-        }
-        if (undoExecPhase == UndoExecPhase.RESULT_PENDING && !pendingUndoResultRows.isEmpty()
-                && !undoForceOnlyPending && pendingUndoWalBytes == null) {
-            try {
-                durableUndoWalAppend(pendingUndoResultRows, true, UndoExecPhase.PREPARE_PENDING);
-                // U33: cleanup only in onUndoWalDurable.
-            } catch (UndoWalException e) {
-                handleUndoWalFailure(e, "RESULT");
-                finishUndoTick(undoTickStarted);
-                return;
-            } catch (IOException e) {
-                blockPersistence(PersistenceBlockReason.UNDO_LOG, "撤销 RESULT 落盘失败：" + concise(e));
-                finishUndoTick(undoTickStarted);
-                return;
-            }
-            if (undoDiskBusy() || forceInFlight()) {
-                finishUndoTick(undoTickStarted);
-                return;
-            }
         }
         if (undoExecPhase == UndoExecPhase.PREPARE_PENDING && undoRunning) {
             long deadline = System.nanoTime() + worldMutateBudgetNanos;
@@ -558,6 +591,8 @@ public final class SyncBridge {
     }
 
     private void applyUndoActiveGroupWorld() {
+        // D3-R08: write-site admission — sync disk success must not mutate under Soft Hold.
+        if (!allowsUndoWorldMutation()) return;
         if (undoActiveGroup.isEmpty()) {
             undoExecPhase = UndoExecPhase.PREPARE_PENDING;
             return;
@@ -885,17 +920,16 @@ public final class SyncBridge {
         if (archiveWriteBlocked || (stateFile != null && ArchiveDiskGate.blockedByOther(stateFile, persistenceWorker)))
             throw new IOException("archive disk gate held by previous worker");
         // Async Worker path — keep current exec phase until callback.
+        // D3-R05: capture worker/context/journal for the whole APPEND→FORCE transaction.
+        PersistenceWorker worker = persistenceWorker;
         UndoExecPhase stay = undoExecPhase;
         long taskId = nextPersistenceTaskId++;
         ActivePersistenceTask handle = new ActivePersistenceTask(taskId, ctx, walAppendEpoch);
         activePersistence = handle;
-        CompletableFuture<PersistenceResult> chain = persistenceWorker
+        PersistenceTask forceTask = PersistenceTask.force(ctx, journal, "undo-wal-force");
+        CompletableFuture<PersistenceResult> chain = worker
                 .submit(PersistenceTask.appendBytes(ctx, journal, bytes, resultWal ? "undo-result-wal" : "undo-prepare-wal"))
-                .thenCompose(appendResult -> {
-                    if (appendResult == null || !appendResult.success())
-                        return CompletableFuture.completedFuture(appendResult);
-                    return persistenceWorker.submit(PersistenceTask.force(ctx, journal, "undo-wal-force"));
-                });
+                .thenCompose(appendResult -> composeForceAfterAppend(worker, forceTask, appendResult));
         activePersistenceFuture = chain;
         MinecraftServer target = server;
         chain.whenCompleteAsync((result, error) -> {
@@ -906,7 +940,7 @@ public final class SyncBridge {
             if (!matched || target == null || target != server
                     || !handle.context().matches(currentPersistenceContext()))
                 return;
-            boolean blockedFlag = persistenceWorker != null && persistenceWorker.appendBlocked();
+            boolean blockedFlag = worker.appendBlocked();
             WalWriteOutcome outcome = WalWriteOutcome.fromChain(error, result, blockedFlag);
             if (outcome != WalWriteOutcome.DURABLE) {
                 if (outcome == WalWriteOutcome.APPENDED_NOT_DURABLE) {
@@ -1007,12 +1041,13 @@ public final class SyncBridge {
         // U51: same archive disk gate as normal Undo WAL submit.
         if (archiveWriteBlocked || (stateFile != null && ArchiveDiskGate.blockedByOther(stateFile, persistenceWorker)))
             throw new IOException("archive disk gate held by previous worker");
+        PersistenceWorker worker = persistenceWorker;
         long taskId = nextPersistenceTaskId++;
         ActivePersistenceTask handle = new ActivePersistenceTask(taskId, ctx, walAppendEpoch);
         activePersistence = handle;
         MinecraftServer target = server;
         CompletableFuture<PersistenceResult> submitted =
-                persistenceWorker.submit(PersistenceTask.force(ctx, journal, "undo-force-only"));
+                worker.submit(PersistenceTask.force(ctx, journal, "undo-force-only"));
         activePersistenceFuture = submitted;
         submitted.whenCompleteAsync((result, error) -> {
             // U51: require matching task identity before mutating undo phase (align append+force).
@@ -1624,8 +1659,15 @@ public final class SyncBridge {
     private ActivePersistenceTask activePersistence;
     /** Latest Worker future — GameTest drain joins this before pumping server tasks (D11). */
     private volatile CompletableFuture<?> activePersistenceFuture;
-    /** Server-thread callback parked for drain when Fabric execute queue is deferred (D11). */
-    private volatile Runnable pendingPersistenceCallback;
+    /**
+     * D3-R04: bounded server-bound hop queue — never a single shared Runnable slot.
+     * Each hop captures its target server; flush only runs hops for the current server.
+     */
+    /** D3-R06: monotonic compact wait budget (production 5s; GameTest may shorten). */
+    private long compactWaitBudgetNanos = TimeUnit.MILLISECONDS.toNanos(5_000L);
+    private static final int MAX_PERSISTENCE_HOPS = 64;
+    private final ConcurrentLinkedQueue<PersistenceHop> pendingPersistenceHops = new ConcurrentLinkedQueue<>();
+    private record PersistenceHop(MinecraftServer target, Runnable command) {}
     private long nextPersistenceTaskId = 1;
     /** Bumped on every WAL append; async FORCE callback only clears dirty if unchanged. */
     private long walAppendEpoch;
@@ -2288,6 +2330,13 @@ public final class SyncBridge {
     }
 
     private void onBindSuccess(JsonObject reply) {
+        // D3-R09: Soft Hold must not be reactivated by a late bind callback.
+        if (lifecycleHold != LifecycleHoldReason.NONE || creativeParked) {
+            parkedWantedConnect = true;
+            automaticConnect = false;
+            bindAfterRecovery = false;
+            return;
+        }
         connected = true;
         automaticConnect = false;
         bindAfterRecovery = false;
@@ -3285,6 +3334,8 @@ public final class SyncBridge {
             busy = false;
             automaticConnect = false;
             bindCleanupPending = false;
+            // D3-R09: invalidate in-flight HTTP without bumping persistence generation.
+            requestTicket = ++requestSerial;
             if (payloadUndoNotice != null) {
                 undoNotice = payloadUndoNotice;
                 payloadUndoNotice = null;
@@ -3483,6 +3534,11 @@ public final class SyncBridge {
         }
         // G03: disk handoff + persist retries before ordinary !connected early-return.
         if (reconnectPhase == ReconnectPhase.WAIT_OLD_DISK_TASK && server != null && reconnectPlayerId != null) {
+            // D3-R09: Soft Hold blocks connect continuation; keep waiting for disk + admission.
+            if (lifecycleHold != LifecycleHoldReason.NONE || creativeParked) {
+                keepAlive();
+                return;
+            }
             if (diskIdleForReconnect()) {
                 try {
                     // H01: archive may have been skipped while the old Worker held the disk gate.
@@ -3503,11 +3559,9 @@ public final class SyncBridge {
             keepAlive();
             return;
         }
-        // F01/G01: force/BEGIN retry even while paused or disconnected — durability without world mutate.
-        if (batchPersistPhase == BatchPersistPhase.FORCE_RETRY_PENDING && !forceInFlight())
-            retryPendingForce();
-        else if (batchPersistPhase == BatchPersistPhase.BEGIN_PENDING && !forceInFlight())
-            retryPendingBegin();
+        // E30-D3.2 / D3-R07: batch durability drain before !connected / canGenerate gates.
+        if (allowsPersistenceDrain())
+            drainPendingBatchPersistence();
         // J03: async maintenance retry with backoff — does not require canGenerate.
         if (checkpointMaintenancePending && !userPaused && !forceInFlight()
                 && batchPersistPhase != BatchPersistPhase.CHECKPOINT_PENDING
@@ -3516,6 +3570,11 @@ public final class SyncBridge {
                 && System.currentTimeMillis() >= nextCheckpointRetryAt)
             retryCheckpointMaintenance();
         if (!connected) {
+            // Soft Hold / lifecycle: do not reconnect until admission resumes.
+            if (lifecycleHold != LifecycleHoldReason.NONE || creativeParked) {
+                keepAlive();
+                return;
+            }
             if (bindAfterRecovery && !busy) {
                 // Recover until owned is final; then only retry bind — never re-enter recover on null pending.
                 if (needsOwnershipRecovery()) {
@@ -3549,6 +3608,7 @@ public final class SyncBridge {
             return;
         }
         // Outstanding undo (including terminal/quarantine) blocks world generation only.
+        // Drain already ran above; applyTick only advances PREPARE/world mutate when admitted.
         boolean undoOutstanding = undoReconcilePending;
         if (batch != null && ack == null && canGenerate() && !undoOutstanding
                 && batchPersistPhase != BatchPersistPhase.FORCE_RETRY_PENDING
@@ -3892,14 +3952,39 @@ public final class SyncBridge {
             command.run();
             return;
         }
-        pendingPersistenceCallback = command;
-        target.execute(() -> flushPendingPersistenceCallback());
+        // D3-R04: enqueue; never overwrite an in-flight hop with a later completion.
+        while (pendingPersistenceHops.size() >= MAX_PERSISTENCE_HOPS) {
+            PersistenceHop dropped = pendingPersistenceHops.poll();
+            if (dropped == null) break;
+            SU2MC.LOGGER.warn("SU2MC persistence hop queue full; dropping oldest hop");
+        }
+        pendingPersistenceHops.offer(new PersistenceHop(target, command));
+        target.execute(() -> flushPendingPersistenceCallback(target));
     }
 
     private void flushPendingPersistenceCallback() {
-        Runnable command = pendingPersistenceCallback;
-        pendingPersistenceCallback = null;
-        if (command != null) command.run();
+        flushPendingPersistenceCallback(server);
+    }
+
+    private void flushPendingPersistenceCallback(MinecraftServer expected) {
+        if (pendingPersistenceHops.isEmpty()) return;
+        List<PersistenceHop> deferred = new ArrayList<>();
+        PersistenceHop hop;
+        while ((hop = pendingPersistenceHops.poll()) != null) {
+            MinecraftServer hopServer = hop.target();
+            // Drop hops whose server no longer owns this bridge.
+            if (hopServer != null && server != null && hopServer != server) {
+                continue;
+            }
+            // Only run hops scheduled for the execute() target; keep others for later.
+            if (expected != null && hopServer != null && hopServer != expected) {
+                deferred.add(hop);
+                continue;
+            }
+            hop.command().run();
+        }
+        for (PersistenceHop keep : deferred)
+            pendingPersistenceHops.offer(keep);
     }
 
     /** Drain MinecraftServer execute queue (Yarn {@code runTasks()} or {@code runTask()} loop). */
@@ -3948,6 +4033,45 @@ public final class SyncBridge {
         }
     }
 
+    /**
+     * E30-D3.2 / D3-R07: durability-only batch wrap-up — safe under Soft Hold / !connected.
+     * Never starts PREPARE or world mutation. Returns true when this tick did drain work
+     * (caller should not continue into mutate).
+     */
+    private boolean drainPendingBatchPersistence() {
+        if (batch == null || !batch.has("op_states")) return false;
+        if (ack != null) return false;
+        if (batchPersistPhase == BatchPersistPhase.FORCE_RETRY_PENDING) {
+            if (!forceInFlight()) retryPendingForce();
+            return true;
+        }
+        if (batchPersistPhase == BatchPersistPhase.BEGIN_PENDING || !batchBeginDurable) {
+            if (batchPersistPhase != BatchPersistPhase.BEGIN_PENDING
+                    && pendingBeginBytes != null && pendingBeginBytes.length > 0) {
+                batchPersistPhase = BatchPersistPhase.BEGIN_PENDING;
+            }
+            if (batchPersistPhase == BatchPersistPhase.BEGIN_PENDING && !forceInFlight())
+                retryPendingBegin();
+            return true;
+        }
+        if (forceInFlight() || persistBackpressured || batchPersistPhasePending())
+            return true;
+        if (!pendingResultWal.isEmpty() && batchPersistPhase == BatchPersistPhase.IDLE) {
+            SerializedWal pendingBytes = serializeWalRows(new ArrayList<>(pendingResultWal));
+            List<JsonObject> snapshot = new ArrayList<>(pendingResultWal);
+            pendingResultWal.clear();
+            pendingGroupForceSuccessPhase = BatchPersistPhase.IDLE;
+            pendingGroupForceOnSuccess = null;
+            pendingForceRange = pendingBytes.range();
+            submitDurableWalAsync(pendingBytes.bytes(), pendingBytes.range(), true,
+                    BatchPersistPhase.RESULT_PENDING, BatchPersistPhase.IDLE,
+                    null,
+                    outcome -> handleWalGroupFailure(outcome, () -> pendingResultWal.addAll(0, snapshot)));
+            return true;
+        }
+        return false;
+    }
+
     /** G01: resubmit retained batch_begin bytes until durable. */
     private void retryPendingBegin() {
         if (batchPersistPhase != BatchPersistPhase.BEGIN_PENDING || forceInFlight()) return;
@@ -3994,6 +4118,38 @@ public final class SyncBridge {
     private record SerializedWal(byte[] bytes, WalGroupRange range) {}
 
     /** Submit append+force on the Worker; advances {@link #batchPersistPhase} on success (D07/D09/E01/F05). */
+    /**
+     * D3-R05: after a successful APPEND, FORCE on the same captured Worker.
+     * Worker shutdown / reject after APPEND → APPENDED_NOT_DURABLE (failed FORCE result), never NOT_APPENDED.
+     */
+    private static CompletableFuture<PersistenceResult> composeForceAfterAppend(
+            PersistenceWorker worker,
+            PersistenceTask forceTask,
+            PersistenceResult appendResult
+    ) {
+        if (appendResult == null || !appendResult.success())
+            return CompletableFuture.completedFuture(appendResult);
+        try {
+            return worker.submit(forceTask).handle((forceResult, forceError) -> {
+                if (forceError != null) {
+                    return PersistenceResult.failed(
+                            forceTask,
+                            new IOException("FORCE rejected after APPEND: " + forceError.getMessage(),
+                                    forceError instanceof Exception ex ? ex : null),
+                            0L,
+                            false);
+                }
+                return forceResult;
+            });
+        } catch (RuntimeException reject) {
+            return CompletableFuture.completedFuture(PersistenceResult.failed(
+                    forceTask,
+                    new IOException("FORCE rejected after APPEND: " + reject.getMessage(), reject),
+                    0L,
+                    false));
+        }
+    }
+
     private void submitDurableWalAsync(
             byte[] bytes,
             boolean resultWal,
@@ -4050,16 +4206,16 @@ public final class SyncBridge {
             }
             return;
         }
+        // D3-R05: capture worker for APPEND→FORCE — never re-read the mutable field mid-chain.
+        PersistenceWorker worker = persistenceWorker;
         long taskId = nextPersistenceTaskId++;
         ActivePersistenceTask handle = new ActivePersistenceTask(taskId, ctx, walAppendEpoch);
         activePersistence = handle;
         batchPersistPhase = pendingPhase;
         PersistenceTask append = PersistenceTask.appendBytes(ctx, journal, bytes, resultWal ? "result-wal" : "prepare-wal");
-        CompletableFuture<PersistenceResult> chain = persistenceWorker.submit(append).thenCompose(appendResult -> {
-            if (appendResult == null || !appendResult.success())
-                return CompletableFuture.completedFuture(appendResult);
-            return persistenceWorker.submit(PersistenceTask.force(ctx, journal, "batch-wal-force"));
-        });
+        PersistenceTask forceTask = PersistenceTask.force(ctx, journal, "batch-wal-force");
+        CompletableFuture<PersistenceResult> chain = worker.submit(append)
+                .thenCompose(appendResult -> composeForceAfterAppend(worker, forceTask, appendResult));
         activePersistenceFuture = chain;
         MinecraftServer target = server;
         chain.whenCompleteAsync((result, error) -> {
@@ -4069,7 +4225,7 @@ public final class SyncBridge {
             if (target == null || target != server || !handle.context().matches(currentPersistenceContext())) {
                 return;
             }
-            boolean blocked = persistenceWorker != null && persistenceWorker.appendBlocked();
+            boolean blocked = worker.appendBlocked();
             WalWriteOutcome outcome = WalWriteOutcome.fromChain(error, result, blocked);
             if (outcome != WalWriteOutcome.DURABLE) {
                 blockPersistence(PersistenceBlockReason.WAL_APPEND, status);
@@ -4132,13 +4288,14 @@ public final class SyncBridge {
             }
             return;
         }
+        PersistenceWorker worker = persistenceWorker;
         long taskId = nextPersistenceTaskId++;
         ActivePersistenceTask handle = new ActivePersistenceTask(taskId, ctx, walAppendEpoch);
         activePersistence = handle;
         batchPersistPhase = BatchPersistPhase.RESULT_PENDING;
         MinecraftServer target = server;
         CompletableFuture<PersistenceResult> submitted =
-                persistenceWorker.submit(PersistenceTask.force(ctx, journal, "group-wal-force"));
+                worker.submit(PersistenceTask.force(ctx, journal, "group-wal-force"));
         activePersistenceFuture = submitted;
         submitted.whenCompleteAsync((result, error) -> {
             if (activePersistence != null && activePersistence.matches(handle))
@@ -4214,24 +4371,8 @@ public final class SyncBridge {
         }
         // ACK already published — wait for /v1/ack-next; do not re-enter COMMIT append.
         if (ack != null) return;
-        // F01: force-only retry — never prepare/apply/commit-append while force pending.
-        if (batchPersistPhase == BatchPersistPhase.FORCE_RETRY_PENDING) {
-            retryPendingForce();
-            return;
-        }
-        // G01: BEGIN retry — never mutate until batch_begin is durable.
-        if (batchPersistPhase == BatchPersistPhase.BEGIN_PENDING || !batchBeginDurable) {
-            // Heal accept/race windows that left !durable with IDLE but retained begin bytes.
-            if (batchPersistPhase != BatchPersistPhase.BEGIN_PENDING
-                    && pendingBeginBytes != null && pendingBeginBytes.length > 0) {
-                batchPersistPhase = BatchPersistPhase.BEGIN_PENDING;
-            }
-            if (batchPersistPhase == BatchPersistPhase.BEGIN_PENDING) retryPendingBegin();
-            return;
-        }
-        // Wait for in-flight Worker work (PREPARE/RESULT/COMMIT/FORCE).
-        if (forceInFlight() || persistBackpressured) return;
-        if (batchPersistPhasePending()) return;
+        // D3-R07: durability drain first (also reachable from tickBody under Soft Hold).
+        if (drainPendingBatchPersistence()) return;
         long tickStarted = System.nanoTime();
         JsonArray operations = batch.getAsJsonArray("operations");
         JsonArray states = batch.getAsJsonArray("op_states");
@@ -4239,23 +4380,9 @@ public final class SyncBridge {
         JsonArray beforeOwned = batch.getAsJsonArray("before_owned");
         JsonArray beforeAir = batch.getAsJsonArray("before_air");
         if (results == null || results.size() != operations.size()) results = emptyResults(operations.size());
-        // Flush queued result evidence before preparing/applying anything new.
-        if (!pendingResultWal.isEmpty() && batchPersistPhase == BatchPersistPhase.IDLE) {
-            SerializedWal pendingBytes = serializeWalRows(new ArrayList<>(pendingResultWal));
-            List<JsonObject> snapshot = new ArrayList<>(pendingResultWal);
-            pendingResultWal.clear();
-            pendingGroupForceSuccessPhase = BatchPersistPhase.IDLE;
-            pendingGroupForceOnSuccess = null;
-            pendingForceRange = pendingBytes.range();
-            submitDurableWalAsync(pendingBytes.bytes(), pendingBytes.range(), true,
-                    BatchPersistPhase.RESULT_PENDING, BatchPersistPhase.IDLE,
-                    null,
-                    outcome -> handleWalGroupFailure(outcome, () -> pendingResultWal.addAll(0, snapshot)));
-            finishApplyTick(tickStarted);
-            return;
-        }
-        // E30-D3.1: soft hold / pause blocks new prepare+apply; drain paths above still run.
-        // tickBody already gates via canGenerate(); this is defense for soft-hold races.
+        // E30-D3.2: soft hold / pause blocks new prepare+apply; drain already ran above.
+        // Keep Soft Hold field checks (not full allowsWorldMutation) so direct GameTest
+        // applyTick paths without a full admission snapshot still exercise PREPARE.
         if (userPaused || persistenceBlocked
                 || lifecycleHold != LifecycleHoldReason.NONE || creativeParked) {
             finishApplyTick(tickStarted);
@@ -4666,13 +4793,14 @@ public final class SyncBridge {
             }
             return;
         }
+        PersistenceWorker worker = persistenceWorker;
         long taskId = nextPersistenceTaskId++;
         ActivePersistenceTask handle = new ActivePersistenceTask(taskId, ctx, walAppendEpoch);
         activePersistence = handle;
         batchPersistPhase = BatchPersistPhase.COMMIT_PENDING;
         MinecraftServer target = server;
         CompletableFuture<PersistenceResult> submitted =
-                persistenceWorker.submit(PersistenceTask.force(ctx, journal, "batch-wal-force"));
+                worker.submit(PersistenceTask.force(ctx, journal, "batch-wal-force"));
         activePersistenceFuture = submitted;
         submitted.whenCompleteAsync((result, error) -> {
             if (activePersistence != null && activePersistence.matches(handle))
@@ -4917,7 +5045,7 @@ public final class SyncBridge {
     private void invalidateActivePersistence() {
         activePersistence = null;
         activePersistenceFuture = null;
-        pendingPersistenceCallback = null;
+        pendingPersistenceHops.clear();
     }
 
     /** D03/E03/E04: refuse sync disk while Worker still owns the save path or archive gate is held. */
@@ -6213,12 +6341,13 @@ public final class SyncBridge {
             return;
         }
         PersistenceContext ctx = currentPersistenceContext();
+        PersistenceWorker worker = persistenceWorker;
         long taskId = nextPersistenceTaskId++;
         ActivePersistenceTask handle = new ActivePersistenceTask(taskId, ctx, walAppendEpoch);
         activePersistence = handle;
         MinecraftServer target = server;
         CompletableFuture<PersistenceResult> submitted =
-                persistenceWorker.submit(PersistenceTask.compactRewrite(ctx, journal, bytes, "wal-compact"));
+                worker.submit(PersistenceTask.compactRewrite(ctx, journal, bytes, "wal-compact"));
         activePersistenceFuture = submitted;
         submitted.whenCompleteAsync((result, error) -> {
             if (activePersistence != null && activePersistence.matches(handle))
@@ -6257,11 +6386,26 @@ public final class SyncBridge {
             done.set(true);
         });
         pumpPersistenceCallbacks();
-        long deadline = System.currentTimeMillis() + 5000;
-        while (!done.get() && System.currentTimeMillis() < deadline) {
-            if (activePersistenceFuture != null && !activePersistenceFuture.isDone()) {
-                try { activePersistenceFuture.join(); }
-                catch (CompletionException e) {
+        // D3-R06: single monotonic deadline; never unbounded Future.join().
+        long deadlineNanos = System.nanoTime() + compactWaitBudgetNanos;
+        while (!done.get() && System.nanoTime() < deadlineNanos) {
+            CompletableFuture<?> future = activePersistenceFuture;
+            if (future != null && !future.isDone()) {
+                long remaining = deadlineNanos - System.nanoTime();
+                if (remaining <= 0L) break;
+                try {
+                    future.get(remaining, TimeUnit.NANOSECONDS);
+                } catch (TimeoutException timeout) {
+                    break;
+                } catch (CancellationException cancelled) {
+                    fail.compareAndSet(null, new IOException("WAL compact cancelled", cancelled));
+                    done.set(true);
+                    break;
+                } catch (InterruptedException ie) {
+                    Thread.currentThread().interrupt();
+                    fail.compareAndSet(null, new IOException("WAL compact interrupted", ie));
+                    break;
+                } catch (ExecutionException e) {
                     Throwable c = e.getCause();
                     fail.set(c instanceof IOException io ? io : new IOException("WAL compact failed", c));
                     done.set(true);
