@@ -44,7 +44,7 @@ import java.util.function.Consumer;
 /** World access is confined to the integrated server thread. HTTP never touches a world. */
 public final class SyncBridge {
     private static final Gson JSON = new GsonBuilder().setPrettyPrinting().create();
-    private static final Set<String> ALLOWED = new HashSet<>();
+    static final Set<String> ALLOWED = new HashSet<>();
     static {
         Set<String> expected = new HashSet<>();
         try (InputStream input = SyncBridge.class.getResourceAsStream("/su2mc-safe-blocks.txt")) {
@@ -62,14 +62,91 @@ public final class SyncBridge {
         }
         if (!ALLOWED.equals(expected)) throw new ExceptionInInitializerError("Unsafe or missing block allowlist entry");
     }
-    private final HttpClient http = HttpClient.newBuilder()
-            .version(HttpClient.Version.HTTP_1_1)
-            .connectTimeout(Duration.ofSeconds(3))
-            .build();
-    private final ExecutorService io = Executors.newSingleThreadExecutor(r -> {
+    final CoreHttpClient coreHttp = new CoreHttpClient();
+    final ExecutorService io = Executors.newSingleThreadExecutor(r -> {
         Thread t = new Thread(r, "su2mc-http"); t.setDaemon(true); return t;
     });
     final UndoEngine undo = new UndoEngine(this);
+    final BatchEngine batchEngine = new BatchEngine(this);
+    final PayloadSession payload = new PayloadSession(this);
+    final LifecycleController life = new LifecycleController(this);
+
+    /** Thin delegates — GameTest still resolves these on SyncBridge after BatchEngine extract. */
+    SyncBridge.SerializedWal serializeWalRows(java.util.List<com.google.gson.JsonObject> rows) {
+        return batchEngine.serializeWalRows(rows);
+    }
+    Path batchWalFile() { return stateFile == null ? null : stateFile.resolveSibling("su2mc-batch.jsonl"); }
+    void quarantineBatchWal(String reason) throws java.io.IOException { batchEngine.quarantineBatchWal(reason); }
+    void forceBatchWal() throws java.io.IOException { batchEngine.forceBatchWal(); }
+    boolean acceptBatch(com.google.gson.JsonObject reply) { return batchEngine.acceptBatch(reply); }
+    void applyTick() { batchEngine.applyTick(); }
+    boolean drainPendingBatchPersistence() { return batchEngine.drainPendingBatchPersistence(); }
+    void scheduleForceBatchWalAsync() { batchEngine.scheduleForceBatchWalAsync(); }
+    void rebuildBatchChunkIndex() { batchEngine.rebuildBatchChunkIndex(); }
+    void clearBatchChunkIndex() { batchEngine.clearBatchChunkIndex(); }
+    void publishBatchAck() { batchEngine.publishBatchAck(); }
+    void doForceBatchWal() throws java.io.IOException { batchEngine.doForceBatchWal(); }
+    void forceBatchWalIfNeeded(boolean requireAppended) throws java.io.IOException {
+        batchEngine.forceBatchWalIfNeeded(requireAppended);
+    }
+    boolean isAckWaitingBatch(com.google.gson.JsonObject pending) { return batchEngine.isAckWaitingBatch(pending); }
+    void sealRecoveredBatch(com.google.gson.JsonObject pending) throws java.io.IOException {
+        batchEngine.sealRecoveredBatch(pending);
+    }
+    void replayBatchWal(com.google.gson.JsonObject pending) throws java.io.IOException {
+        batchEngine.replayBatchWal(pending);
+    }
+    void applyOwnedDeltasFromWal(java.util.List<com.google.gson.JsonObject> rows) {
+        batchEngine.applyOwnedDeltasFromWal(rows);
+    }
+    void validateBatch(com.google.gson.JsonObject value) throws java.io.IOException {
+        batchEngine.validateBatch(value);
+    }
+    boolean applyPrepared(com.google.gson.JsonObject op, boolean wasAir, boolean wasOwned) {
+        return batchEngine.applyPrepared(op, wasAir, wasOwned);
+    }
+    boolean recover(com.google.gson.JsonObject pending) { return batchEngine.recover(pending); }
+    void abandonUnexecutedOps(com.google.gson.JsonObject pending) { batchEngine.abandonUnexecutedOps(pending); }
+    void prepareBatch(com.google.gson.JsonObject pending) throws java.io.IOException {
+        batchEngine.prepareBatch(pending);
+    }
+    void checkpointBatch(com.google.gson.JsonObject pending) throws java.io.IOException {
+        batchEngine.checkpointBatch(pending);
+    }
+    void clearCommittedBatch() throws java.io.IOException { batchEngine.clearCommittedBatch(); }
+    void clearBatchWal() throws java.io.IOException { batchEngine.clearBatchWal(); }
+    void applyPreparedGroupWithRecheck(long tickStarted) { batchEngine.applyPreparedGroupWithRecheck(tickStarted); }
+    boolean batchPersistPhasePending() { return batchEngine.batchPersistPhasePending(); }
+    void enterForceRetry(BatchEngine.ForceRetryKind kind, String detail) { batchEngine.enterForceRetry(kind, detail); }
+    void retryPendingForce() { batchEngine.retryPendingForce(); }
+
+
+    /* PayloadSession / LifecycleController delegates (GameTest + tickBody). */
+    void startPayloadUpload(String kind, String assembledJson, JsonObject commitMeta) {
+        payload.startPayloadUpload(kind, assembledJson, commitMeta);
+    }
+    void clearPayloadContext() { payload.clearPayloadContext(); }
+    void cancelActivePayload(String reason) { payload.cancelActivePayload(reason); }
+    void beginAsyncStagingCorruptCancel(String detail) { payload.beginAsyncStagingCorruptCancel(detail); }
+    void capturePayloadCancelIdentity() { payload.capturePayloadCancelIdentity(); }
+    void remintPayloadAfterCancelOk() { payload.remintPayloadAfterCancelOk(); }
+    void tickPayloadCancelRecovery() { payload.tickPayloadCancelRecovery(); }
+    void terminatePayloadSend(String detail) { payload.terminatePayloadSend(detail); }
+    void payloadSessionMismatch(String detail) { payload.payloadSessionMismatch(detail); }
+    void recoverPayloadSuperseded(String detail) { payload.recoverPayloadSuperseded(detail); }
+    void sendNextPayloadPart() { payload.sendNextPayloadPart(); }
+    void retryFailedPayloadCancelRecovery() { payload.retryFailedPayloadCancelRecovery(); }
+    void onPayloadCancelHttpDone(long ticket, int cancelGeneration, PayloadCancelIdentity snap, Exception error) {
+        payload.onPayloadCancelHttpDone(ticket, cancelGeneration, snap, error);
+    }
+    boolean diskIdleForReconnect() { return life.diskIdleForReconnect(); }
+    void continueConnectAfterDiskIdle(MinecraftServer target, UUID playerId) throws Exception {
+        life.continueConnectAfterDiskIdle(target, playerId);
+    }
+    void enterLifecycleHold(LifecycleHoldReason reason) { life.enterLifecycleHold(reason); }
+    void parkForNonCreative() { life.parkForNonCreative(); }
+    void resumeFromCreativePark() { life.resumeFromCreativePark(); }
+    void resumeLifecycleHoldIfReady(ServerPlayerEntity player) { life.resumeLifecycleHoldIfReady(player); }
 
     public String undoStatus() { return undo.undoStatus; }
     public boolean canStartUndo() { return undo.canStartUndo(); }
@@ -170,17 +247,17 @@ public final class SyncBridge {
     /** User-initiated pause — highest priority; never cleared by disk callbacks (H03). */
     volatile boolean userPaused;
     /** Persistence/disk failure pause — cleared when the blocking condition recovers (H03). */
-    private volatile boolean persistenceBlocked;
+    volatile boolean persistenceBlocked;
     /** Independent of batch FSM: periodic owned-checkpoint / compact maintenance (H02). */
     boolean checkpointMaintenancePending;
     String checkpointMaintenanceError;
     ChunkImportScheduler chunkImports = new ChunkImportScheduler();
     /** J02: ordered unique chunks in current batch (accept/rebuild). */
-    private final List<ChunkPos> batchChunkOrder = new ArrayList<>();
+    final List<ChunkPos> batchChunkOrder = new ArrayList<>();
     /** J02: remaining WAITING ops per chunk. */
-    private final Map<ChunkPos, Integer> waitingChunkOps = new LinkedHashMap<>();
+    final Map<ChunkPos, Integer> waitingChunkOps = new LinkedHashMap<>();
     /** J02: remaining PREPARED ops per chunk (must retain tickets). */
-    private final Map<ChunkPos, Integer> preparedChunkOps = new LinkedHashMap<>();
+    final Map<ChunkPos, Integer> preparedChunkOps = new LinkedHashMap<>();
     /** Last focus used for chunk-change-driven window sync. */
     ChunkPos windowSyncedFocus;
     /** J07: monotonic stamp incremented once per SyncBridge.tick(). */
@@ -198,13 +275,13 @@ public final class SyncBridge {
     volatile int ownedCount, conflictCount, pendingCount, skippedCount;
     MinecraftServer server;
     ServerWorld level;
-    private volatile BlockPos anchor;
+    volatile BlockPos anchor;
     Path stateFile;
     private OwnedCheckpoint ownedCheckpoint;
     /** Covered WAL LSN from the loaded checkpoint file (replay filter floor). */
     long ownedCheckpointLsn;
     /** Next LSN to assign on WAL append (monotonic; independent of replay floor). */
-    private long nextWalLsn = 1;
+    long nextWalLsn = 1;
     /**
      * Highest LSN that has completed append+force and is safe for checkpoint coverage (E05).
      * Never advance past in-flight assigned LSNs that are still queued or not durable.
@@ -213,71 +290,52 @@ public final class SyncBridge {
     /** True when a previous Worker still holds this archive — block new writes (E04). */
     boolean archiveWriteBlocked;
     /** F03: tick-driven reconnect disk handoff (no sync sleep on warm reconnect). */
-    private enum ReconnectPhase {
+    enum ReconnectPhase {
         IDLE,
         RECONNECT_REQUESTED,
         WAIT_OLD_DISK_TASK,
         RECOVER_OWNERSHIP,
         REQUEST_BIND
     }
-    private ReconnectPhase reconnectPhase = ReconnectPhase.IDLE;
-    private UUID reconnectPlayerId;
-    private long completedBatchesSinceCheckpoint;
-    private long walBytesSinceCheckpoint;
+    ReconnectPhase reconnectPhase = ReconnectPhase.IDLE;
+    UUID reconnectPlayerId;
+    long completedBatchesSinceCheckpoint;
+    long walBytesSinceCheckpoint;
     /** True when WAL/checkpoint recovery failed closed — blocks further generation. */
     boolean walRecoveryBlocked;
     /** J-03: both owned checkpoint files quarantined — pause until operator rebuilds ownership. */
     boolean ownedCheckpointBlocked;
     private String walRecoveryError;
-    private String walQuarantinePath;
-    /** COMMIT WAL stages (T04): append vs force are separate so force failure does not re-append. */
-    private enum CommitWalPhase { NOT_WRITTEN, APPENDED, DURABLE }
-    private CommitWalPhase commitWalPhase = CommitWalPhase.NOT_WRITTEN;
-    private boolean batchCommitMetaDurable;
-    /** Async Batch hot-path phases (2.3c.2 / wrap-up F01). */
-    private enum BatchPersistPhase {
-        IDLE,
-        /** G01: batch_begin append failed — retry BEGIN only, never mutate world. */
-        BEGIN_PENDING,
-        PREPARE_PENDING,
-        WORLD_APPLY_READY,
-        RESULT_PENDING,
-        COMMIT_PENDING,
-        METADATA_PENDING,
-        ACK_READY,
-        /** Append landed; force failed — block world mutate until force succeeds (F01). */
-        FORCE_RETRY_PENDING,
-        CHECKPOINT_PENDING
-    }
-    private BatchPersistPhase batchPersistPhase = BatchPersistPhase.IDLE;
+    String walQuarantinePath;
+    BatchEngine.CommitWalPhase commitWalPhase = BatchEngine.CommitWalPhase.NOT_WRITTEN;
+    boolean batchCommitMetaDurable;
+    BatchEngine.BatchPersistPhase batchPersistPhase = BatchEngine.BatchPersistPhase.IDLE;
     /** Ops prepared in the current async prepare group (indices into batch). */
-    private final List<Integer> preparedGroup = new ArrayList<>();
-    private List<JsonObject> pendingPrepareRows;
-    private List<JsonObject> pendingApplyResultRows;
+    final List<Integer> preparedGroup = new ArrayList<>();
+    List<JsonObject> pendingPrepareRows;
+    List<JsonObject> pendingApplyResultRows;
     /** After APPENDED_NOT_DURABLE on PREPARE/RESULT — force-only then advance to this phase. */
-    private BatchPersistPhase pendingGroupForceSuccessPhase;
-    private Runnable pendingGroupForceOnSuccess;
-    /** Which force-only path to retry while {@link BatchPersistPhase#FORCE_RETRY_PENDING}. */
-    private enum ForceRetryKind { NONE, GROUP, COMMIT }
-    private ForceRetryKind forceRetryKind = ForceRetryKind.NONE;
+    BatchEngine.BatchPersistPhase pendingGroupForceSuccessPhase;
+    Runnable pendingGroupForceOnSuccess;
+    BatchEngine.ForceRetryKind forceRetryKind = BatchEngine.ForceRetryKind.NONE;
     /** LSN span awaiting force after APPENDED_NOT_DURABLE (F05). */
-    private WalGroupRange pendingForceRange = WalGroupRange.empty();
+    WalGroupRange pendingForceRange = WalGroupRange.empty();
     /** F07: batch_begin durable before applyTick may mutate the world. */
-    private boolean batchBeginDurable = true;
+    boolean batchBeginDurable = true;
     /** G01: serialized batch_begin retained for NOT_APPENDED retry. */
-    private byte[] pendingBeginBytes;
-    private WalGroupRange pendingBeginRange = WalGroupRange.empty();
+    byte[] pendingBeginBytes;
+    WalGroupRange pendingBeginRange = WalGroupRange.empty();
     /**
      * D3-R19: deferred ACK after async checkpoint — bound to PersistenceContext + batch identity.
      * Must not publish ACK for a different archive/session/batch.
      */
-    private record PendingAckContinuation(
+    record PendingAckContinuation(
             PersistenceContext context,
             String sessionId,
             String batchId,
             Runnable action
     ) {}
-    private PendingAckContinuation pendingAckAfterCheckpoint;
+    PendingAckContinuation pendingAckAfterCheckpoint;
     /** Async persistence worker; FORCE/append may leave the server thread. */
     PersistenceWorker persistenceWorker = new PersistenceWorker();
     /** In-flight async persistence handle — never leave stuck after generation change (D01). */
@@ -302,56 +360,56 @@ public final class SyncBridge {
     /** Bumped on every WAL append; async FORCE callback only clears dirty if unchanged. */
     long walAppendEpoch;
     /** Backpressure when the persistence queue rejects submit. */
-    private boolean persistBackpressured;
-    private Path pairingFile;
+    boolean persistBackpressured;
+    Path pairingFile;
     String worldId, session, token;
-    private int port, generation, cursor;
+    int port, generation, cursor;
     boolean busy;
     long nextPoll, nextHeartbeat, nextBindCleanup;
-    private long requestSerial, requestTicket;
-    private int ackFailures;
+    long requestSerial, requestTicket;
+    int ackFailures;
     JsonObject batch, ack, pendingBatch;
-    private JsonArray results;
+    JsonArray results;
     boolean worldLoaded;
     boolean automaticConnect;
-    private boolean bindCleanupPending, pendingRecovered, bindAfterRecovery, recoveryWalReplayed;
-    private ChunkPos recoveryFocusChunk;
-    private boolean recoveryProgressed;
-    private final List<JsonObject> pendingResultWal = new ArrayList<>();
+    boolean bindCleanupPending, pendingRecovered, bindAfterRecovery, recoveryWalReplayed;
+    ChunkPos recoveryFocusChunk;
+    boolean recoveryProgressed;
+    final List<JsonObject> pendingResultWal = new ArrayList<>();
     final McPerfStats perf = new McPerfStats();
     int revokeEpoch;
     /** Soft limit before switching bind/undo to segmented /v1/payload uploads. */
-    private static final int PAYLOAD_SOFT_LIMIT = 6 * 1024 * 1024;
+    static final int PAYLOAD_SOFT_LIMIT = 6 * 1024 * 1024;
     /** Hard assemble cap — must match Core MAX_PAYLOAD_BYTES. */
-    private static final int MAX_PAYLOAD_BYTES = 64 * 1024 * 1024;
-    private static final int PAYLOAD_PART_CHARS = 4 * 1024 * 1024;
+    static final int MAX_PAYLOAD_BYTES = 64 * 1024 * 1024;
+    static final int PAYLOAD_PART_CHARS = 4 * 1024 * 1024;
     List<String> payloadParts;
-    private int payloadPartIndex;
-    private String payloadRequestId, payloadKind;
-    private JsonObject payloadCommit;
+    int payloadPartIndex;
+    String payloadRequestId, payloadKind;
+    JsonObject payloadCommit;
     JsonObject payloadUndoNotice; // original notice while segmented undo is in flight
     /**
      * ED-00C: immutable connection identity for cancel — captured when upload starts,
      * never uses post-reconnect token/port.
      */
-    private PayloadCancelIdentity payloadCancelIdentity;
+    PayloadCancelIdentity payloadCancelIdentity;
 
     /** Snapshot of cancel identity; public so GameTest observers can inspect without static token copies. */
     public record PayloadCancelIdentity(
             String session, String requestId, String kind, String token, int port, int generation) {}
 
     /** ED-R01/R02: async StagingCorrupt cancel — never block the server thread. */
-    private enum PayloadCancelPhase { IDLE, CANCEL_PENDING, CANCEL_RETRY_WAIT, CANCEL_FAILED }
+    enum PayloadCancelPhase { IDLE, CANCEL_PENDING, CANCEL_RETRY_WAIT, CANCEL_FAILED }
 
-    private static final int MAX_PAYLOAD_RECOVERY_CYCLES = 3;
+    static final int MAX_PAYLOAD_RECOVERY_CYCLES = 3;
 
-    private PayloadCancelPhase payloadCancelPhase = PayloadCancelPhase.IDLE;
-    private int payloadCancelAttempts;
+    PayloadCancelPhase payloadCancelPhase = PayloadCancelPhase.IDLE;
+    int payloadCancelAttempts;
     /** Full cancel→remint cycles for one logical upload (ED-R05 / P2-01). */
-    private int payloadRecoveryCycles;
-    private long nextPayloadCancelAt;
-    private long payloadCancelSerial;
-    private long payloadCancelTicket;
+    int payloadRecoveryCycles;
+    long nextPayloadCancelAt;
+    long payloadCancelSerial;
+    long payloadCancelTicket;
     /** Test-only: delay cancel HTTP on the io thread (ED-R01). */
     public static volatile long testCancelHttpDelayMs;
     /** Test-only: force cancel HTTP failure (ED-R02). */
@@ -367,14 +425,14 @@ public final class SyncBridge {
     /** Terminal: permanent protocol/HTTP reject — keep notice, stop auto-send. */
     boolean payloadSendTerminal;
     /** Owned size when bind oversized terminal was set; unchanged size skips reserialize. */
-    private int payloadTerminalOwnedCount = -1;
+    int payloadTerminalOwnedCount = -1;
     long nextConnect;
     private long nextPairingCheck;
     /** Soft-park when the reference player leaves creative — keep world/owned/anchor. */
-    private boolean creativeParked;
-    private boolean parkedWantedConnect;
+    boolean creativeParked;
+    boolean parkedWantedConnect;
     /** D3-R15: explicit user/auto connect intent — not inferred from generic busy. */
-    private boolean userConnectWanted;
+    boolean userConnectWanted;
     /** D3-R12: pairing confirmed; wait for persistence boundary before publishing port/token. */
     boolean pairingSwitchPending;
     private int confirmedPairingPort;
@@ -388,24 +446,24 @@ public final class SyncBridge {
     public enum LifecycleHoldReason {
         NONE, USER_PAUSED, NON_CREATIVE, OFF_DIMENSION, PLAYER_ABSENT
     }
-    private LifecycleHoldReason lifecycleHold = LifecycleHoldReason.NONE;
+    LifecycleHoldReason lifecycleHold = LifecycleHoldReason.NONE;
     /** Debounce pairing file port/token flips before abandoning the live session. */
-    private int pairingChangeVotes;
-    private int pendingPairingPort;
-    private String pendingPairingToken;
+    int pairingChangeVotes;
+    int pendingPairingPort;
+    String pendingPairingToken;
     private UUID referencePlayer;
     private volatile String anchorDimension;
     private volatile boolean referenceAbove, anchorLocked;
     private volatile String anchorDescription = "模型参考点：尚未设置";
     JsonObject reverseUpload;
-    private JsonArray reverseBlocks, reversePalette;
+    JsonArray reverseBlocks, reversePalette;
     private final Map<String,Integer> reversePaletteIds = new HashMap<>();
     private JsonArray reverseRun;
     private int reverseLastIndex;
     private int reverseRadius, reverseCursor;
     private volatile String reverseStatus = "";
     volatile boolean reverseScanning;
-    private String reverseSentId;
+    String reverseSentId;
     public String reverseStatus() { return reverseStatus; }
 
     public void exportArea(MinecraftServer target, UUID playerId, int radius) {
@@ -446,78 +504,10 @@ public final class SyncBridge {
         windowSyncedFocus = null;
     }
 
-    /** J02: rebuild ordered chunk index + WAITING/PREPARED counts from current batch. */
-    private void rebuildBatchChunkIndex() {
-        batchChunkOrder.clear();
-        waitingChunkOps.clear();
-        preparedChunkOps.clear();
-        windowSyncedFocus = null;
-        if (batch == null || !batch.has("operations") || !batch.has("op_states")) return;
-        JsonArray operations = batch.getAsJsonArray("operations");
-        JsonArray states = batch.getAsJsonArray("op_states");
-        Set<ChunkPos> seen = new LinkedHashSet<>();
-        for (int i = 0; i < states.size(); i++) {
-            String st = states.get(i).getAsString();
-            ChunkPos c = ChunkImportScheduler.chunkOf(pos(operations.get(i).getAsJsonObject().getAsJsonArray("pos")));
-            if (seen.add(c)) batchChunkOrder.add(c);
-            if (OP_WAITING.equals(st)) waitingChunkOps.merge(c, 1, Integer::sum);
-            else if (OP_PREPARED.equals(st)) preparedChunkOps.merge(c, 1, Integer::sum);
-        }
-    }
 
-    private void clearBatchChunkIndex() {
-        batchChunkOrder.clear();
-        waitingChunkOps.clear();
-        preparedChunkOps.clear();
-        windowSyncedFocus = null;
-    }
 
-    private boolean chunkHasRemainingOps(ChunkPos c) {
-        return waitingChunkOps.getOrDefault(c, 0) > 0 || preparedChunkOps.getOrDefault(c, 0) > 0;
-    }
 
-    /** J02: track op state transitions for the chunk window index. */
-    private void setOpState(int index, String newState) {
-        if (batch == null || !batch.has("op_states")) return;
-        JsonArray states = batch.getAsJsonArray("op_states");
-        String old = states.get(index).getAsString();
-        if (Objects.equals(old, newState)) return;
-        states.set(index, new JsonPrimitive(newState));
-        if (!batch.has("operations")) return;
-        ChunkPos c = ChunkImportScheduler.chunkOf(
-                pos(batch.getAsJsonArray("operations").get(index).getAsJsonObject().getAsJsonArray("pos")));
-        boolean oldWaiting = OP_WAITING.equals(old);
-        boolean oldPrepared = OP_PREPARED.equals(old);
-        boolean newWaiting = OP_WAITING.equals(newState);
-        boolean newPrepared = OP_PREPARED.equals(newState);
-        if (oldWaiting) decChunkCount(waitingChunkOps, c);
-        if (oldPrepared) decChunkCount(preparedChunkOps, c);
-        if (newWaiting) waitingChunkOps.merge(c, 1, Integer::sum);
-        if (newPrepared) preparedChunkOps.merge(c, 1, Integer::sum);
-        if ((oldWaiting || oldPrepared) && !newWaiting && !newPrepared && !chunkHasRemainingOps(c)) {
-            // K03: advance focus after drain — but not mid WORLD_APPLY (G09 fixed PREPARED focus).
-            if (batchPersistPhase == BatchPersistPhase.WORLD_APPLY_READY
-                    || batchPersistPhase == BatchPersistPhase.RESULT_PENDING
-                    || batchPersistPhase == BatchPersistPhase.PREPARE_PENDING) {
-                return;
-            }
-            ChunkPos nextFocus = nextRemainingChunkFocus();
-            if (nextFocus == null) {
-                releaseImportChunk();
-                clearBatchChunkIndex();
-            } else {
-                maybeSyncImportWindow(nextFocus, true);
-            }
-        }
-    }
 
-    /** First batch chunk that still has WAITING/PREPARED ops, or null if none. */
-    private ChunkPos nextRemainingChunkFocus() {
-        for (ChunkPos c : batchChunkOrder) {
-            if (chunkHasRemainingOps(c)) return c;
-        }
-        return null;
-    }
 
     static void decChunkCount(Map<ChunkPos, Integer> map, ChunkPos c) {
         Integer n = map.get(c);
@@ -526,60 +516,7 @@ public final class SyncBridge {
         else map.put(c, n - 1);
     }
 
-    /**
-     * J01/J02: demand window — protect focus + PREPARED + prior WAITING; prefetch limited ahead.
-     * Recalculate only on focus change or forced events (drain / fail / resume / rebuild).
-     */
-    void maybeSyncImportWindow(ChunkPos focusChunk, boolean force) {
-        if (!force && focusChunk != null && focusChunk.equals(windowSyncedFocus)) return;
-        syncImportWindow(focusChunk);
-    }
 
-    private void syncImportWindow(ChunkPos focusChunk) {
-        bindChunkScheduler();
-        // U08: undo / recovery drive the same ticket window with undo.undoChunkOrder + prefetch=2.
-        if (undo.undoWindowActive()) {
-            undo.syncUndoImportWindow(focusChunk);
-            return;
-        }
-        // K03: if caller still passes a drained focus, promote to the next remaining chunk.
-        if (focusChunk != null && !chunkHasRemainingOps(focusChunk)) {
-            ChunkPos promoted = nextRemainingChunkFocus();
-            if (promoted == null) {
-                releaseImportChunk();
-                windowSyncedFocus = null;
-                return;
-            }
-            focusChunk = promoted;
-        }
-        List<ChunkPos> protectedChunks = new ArrayList<>();
-        if (focusChunk != null) protectedChunks.add(focusChunk);
-        // Prior chunks that still have work must not be evicted while focus advances.
-        for (ChunkPos c : batchChunkOrder) {
-            if (focusChunk != null && c.equals(focusChunk)) break;
-            if (chunkHasRemainingOps(c)) protectedChunks.add(c);
-        }
-        for (ChunkPos c : preparedChunkOps.keySet()) {
-            if (preparedChunkOps.getOrDefault(c, 0) > 0 && !protectedChunks.contains(c))
-                protectedChunks.add(c);
-        }
-        List<ChunkPos> ahead = new ArrayList<>();
-        // If focus has no remaining ops (should be rare after promote), treat as already past.
-        boolean pastFocus = focusChunk == null || !chunkHasRemainingOps(focusChunk);
-        for (ChunkPos c : batchChunkOrder) {
-            if (!chunkHasRemainingOps(c)) continue;
-            if (!pastFocus) {
-                if (c.equals(focusChunk)) pastFocus = true;
-                continue;
-            }
-            if (focusChunk != null && c.equals(focusChunk)) continue;
-            ahead.add(c);
-            if (ahead.size() >= chunkImports.prefetchLimit()) break;
-        }
-        chunkImports.syncWindow(focusChunk, protectedChunks, ahead);
-        windowSyncedFocus = focusChunk;
-        syncImportChunkAlias();
-    }
 
 
 
@@ -588,7 +525,7 @@ public final class SyncBridge {
     boolean ensureImportChunk(BlockPos p) {
         bindChunkScheduler();
         ChunkPos chunk = ChunkImportScheduler.chunkOf(p);
-        maybeSyncImportWindow(chunk, false);
+        batchEngine.maybeSyncImportWindow(chunk, false);
         if (chunkImports.ensure(p)) {
             chunkLoadFailed = false;
             syncImportChunkAlias();
@@ -706,7 +643,7 @@ public final class SyncBridge {
     public enum PersistenceBlockReason {
         NONE, CHUNK_LOAD, WAL_APPEND, WAL_FORCE, CHECKPOINT, METADATA_CLEAR, ARCHIVE_GATE, STRUCTURAL, UNDO_LOG, OTHER
     }
-    private PersistenceBlockReason persistenceBlockReason = PersistenceBlockReason.NONE;
+    PersistenceBlockReason persistenceBlockReason = PersistenceBlockReason.NONE;
     void blockPersistence(String message) {
         blockPersistence(PersistenceBlockReason.OTHER, message);
     }
@@ -725,7 +662,7 @@ public final class SyncBridge {
         persistenceBlockReason = next;
         if (message != null) status = message;
     }
-    private void clearPersistenceBlock() {
+    void clearPersistenceBlock() {
         persistenceBlocked = false;
         persistenceBlockReason = PersistenceBlockReason.NONE;
     }
@@ -784,32 +721,8 @@ public final class SyncBridge {
      * D3-R13: Worker Future done ≠ business callback consumed.
      * Reconnect / pairing switch requires handle cleared, hops drained, and durable wrap-up safe.
      */
-    private boolean diskIdleForReconnect() {
-        if (activePersistence != null)
-            return false;
-        if (hasPendingPersistenceHopsForServer(server))
-            return false;
-        if (persistenceWorker != null && !persistenceWorker.isShutdown() && !persistenceWorker.isIdle())
-            return false;
-        if (!pendingResultWal.isEmpty())
-            return false;
-        if (commitWalPhase == CommitWalPhase.APPENDED)
-            return false;
-        if (batchPersistPhase == BatchPersistPhase.BEGIN_PENDING
-                || batchPersistPhase == BatchPersistPhase.RESULT_PENDING
-                || batchPersistPhase == BatchPersistPhase.COMMIT_PENDING
-                || batchPersistPhase == BatchPersistPhase.METADATA_PENDING
-                || batchPersistPhase == BatchPersistPhase.FORCE_RETRY_PENDING)
-            return false;
-        if (undo.undoDiskBusy())
-            return false;
-        if (undo.undoExecPhase != UndoEngine.UndoExecPhase.IDLE && undo.undoExecPhase != UndoEngine.UndoExecPhase.ACKED
-                && undo.undoExecPhase != UndoEngine.UndoExecPhase.READY_TO_SEND)
-            return false;
-        return tryRefreshArchiveGate();
-    }
 
-    private boolean hasPendingPersistenceHopsForServer(MinecraftServer expected) {
+    boolean hasPendingPersistenceHopsForServer(MinecraftServer expected) {
         if (pendingPersistenceHops.isEmpty()) return false;
         for (PersistenceHop hop : pendingPersistenceHops) {
             if (hop == null) continue;
@@ -820,102 +733,15 @@ public final class SyncBridge {
         return false;
     }
 
-    private boolean isStalePersistenceHop(PersistenceHop hop) {
+    boolean isStalePersistenceHop(PersistenceHop hop) {
         if (hop == null) return true;
         if (hop.target() != null && server != null && hop.target() != server) return true;
         if (hop.context() == null) return true;
         return !hop.context().matches(currentPersistenceContext());
     }
 
-    private void continueConnectAfterDiskIdle(MinecraftServer target, UUID playerId) throws Exception {
-            reconnectPhase = ReconnectPhase.RECOVER_OWNERSHIP;
-            if (anchor == null) {
-                reconnectPhase = ReconnectPhase.IDLE;
-                status = "请先用同步工具右键方块设置模型参考点";
-                return;
-            }
-            pairingFile=findPairingFile();
-            if (pairingFile==null) throw new IOException("未找到配对文件，请在 SketchUp 点击启动并连接；预期路径："+pairingPathHint());
-            JsonObject pairing = JsonParser.parseString(Files.readString(pairingFile)).getAsJsonObject();
-            String newToken = pairing.get("token").getAsString();
-            int newPort = pairing.get("port").getAsInt();
-            if (newPort < 1 || newPort > 65535 || newToken.length() < 16) throw new IOException("配对配置无效");
-            // ED-00C: cancel with OLD connection snapshot before publishing new pairing.
-            cancelActivePayload("reconnect");
-            token = newToken;
-            port = newPort;
-            SU2MC.LOGGER.info("Connecting SU2MC core using {} on 127.0.0.1:{}",pairingFile,port);
-            session = UUID.randomUUID().toString();
-            generation++;
-            invalidateActivePersistence();
-            coreRecoveryFaulted = false;
-            clearPayloadContext();
-            reverseScanning=false; reverseBlocks=null; reverseUpload=null; reverseSentId=null;
-            JsonObject unfinished=batch!=null?batch:pendingBatch;
-            if(batch!=null) pendingRecovered=false;
-            // C01/D05/F04: APPENDED is not ACK-ready — force journal even if dirty cleared.
-            if (unfinished != null && commitWalPhase == CommitWalPhase.APPENDED) {
-                try {
-                    forceBatchWalIfNeeded(true);
-                    commitWalPhase = CommitWalPhase.DURABLE;
-                    unfinished.addProperty("commit_durable", true);
-                    unfinished.remove("commit_appended");
-                    writeState(unfinished);
-                } catch (IOException forceFail) {
-                    blockPersistence(PersistenceBlockReason.WAL_FORCE, status);
-                    commitWalPhase = CommitWalPhase.APPENDED;
-                    forceRetryKind = ForceRetryKind.COMMIT;
-                    batchPersistPhase = BatchPersistPhase.FORCE_RETRY_PENDING;
-                    reconnectPhase = ReconnectPhase.IDLE;
-                    status = "COMMIT 已追加但刷盘未完成，保留未完成批次：" + concise(forceFail);
-                    pendingBatch = unfinished.deepCopy();
-                    // D05: do not continue replay/recover/bind until disk recovers.
-                    return;
-                }
-            }
-            if (unfinished != null && isAckWaitingBatch(unfinished)) {
-                unfinished = null;
-                pendingBatch = null;
-                pendingRecovered = false;
-                commitWalPhase = CommitWalPhase.NOT_WRITTEN;
-            }
-            pendingBatch=unfinished==null?null:unfinished.deepCopy();
-            // New session must never continue or ACK an old batch under the new UUID.
-            batch = null; ack = null; cursor = 0; results = null;
-            ownedCount = owned.size(); conflictCount = 0; pendingCount = 0;
-            ackFailures=0;
-            bindAfterRecovery = false;
-            recoveryWalReplayed = false;
-            recoveryFocusChunk = null;
-            pendingResultWal.clear();
-            if (!undo.flushPendingUndoOwnedWal()) {
-                status = "撤销所有权尚未落盘，暂缓连接：" + status;
-                return;
-            }
-            if (pendingBatch != null) {
-                // Snapshot + WAL → finish ownership recovery before formal bind.
-                replayBatchWal(pendingBatch);
-                recoveryWalReplayed = true;
-                if (walRecoveryBlocked) return;
-                abandonUnexecutedOps(pendingBatch);
-                pendingRecovered = recover(pendingBatch);
-                if (recoveryProgressed) checkpointBatch(pendingBatch);
-                if (pendingRecovered) {
-                    maybeOwnedCheckpoint(true);
-                    recoveryFocusChunk = null;
-                } else {
-                    bindAfterRecovery = true;
-                    automaticConnect = false;
-                    status = paused() ? "正在认领未完成所有权（已暂停）" : "正在认领未完成所有权，稍后再绑定";
-                    return;
-                }
-            } else saveWorldMetadata();
-            reconnectPhase = ReconnectPhase.REQUEST_BIND;
-            requestBind();
-            reconnectPhase = ReconnectPhase.IDLE;
-    }
 
-    private void requestBind() {
+    void requestBind() {
         if (!undo.flushPendingUndoOwnedWal()) {
             status = "撤销所有权尚未落盘，暂缓绑定：" + status;
             return;
@@ -950,13 +776,13 @@ public final class SyncBridge {
     }
 
     /** Dimension build limits for Core clip + SketchUp height warnings. */
-    private void putBuildHeight(JsonObject target) {
+    void putBuildHeight(JsonObject target) {
         if (level == null) return;
         target.addProperty("build_min_y", level.getBottomY());
         target.addProperty("build_max_y", level.getTopYInclusive());
     }
 
-    private void onBindSuccess(JsonObject reply) {
+    void onBindSuccess(JsonObject reply) {
         // D3-R09: Soft Hold must not be reactivated by a late bind callback.
         if (lifecycleHold != LifecycleHoldReason.NONE || creativeParked) {
             parkedWantedConnect = true;
@@ -980,72 +806,10 @@ public final class SyncBridge {
                 finishBindCleanup();
     }
 
-    private static List<String> splitPayloadText(String text) {
-        List<String> parts = new ArrayList<>();
-        for (int i = 0; i < text.length(); i += PAYLOAD_PART_CHARS)
-            parts.add(text.substring(i, Math.min(text.length(), i + PAYLOAD_PART_CHARS)));
-        return parts;
-    }
 
-    void startPayloadUpload(String kind, String assembledJson, JsonObject commitMeta) {
-        if (payloadOversized || payloadSendTerminal) {
-            status = payloadOversized
-                    ? ("模型数据超过 " + (MAX_PAYLOAD_BYTES / 1024 / 1024) + " MiB 上限，已停止自动重试")
-                    : "分段上传已终止，保留记录等待处理";
-            return;
-        }
-        int bytes = assembledJson.getBytes(StandardCharsets.UTF_8).length;
-        if (bytes > MAX_PAYLOAD_BYTES) {
-            clearPayloadContext();
-            payloadOversized = true;
-            payloadSendTerminal = true;
-            if ("bind".equals(kind)) payloadTerminalOwnedCount = ownedCount;
-            if ("undo".equals(kind)) {
-                // Keep notice on disk for forensics but stop the send loop.
-                payloadUndoNotice = null;
-                if (undo.undoNotice != null) undo.quarantineUndoNotice("payload exceeds " + (MAX_PAYLOAD_BYTES / 1024 / 1024) + " MiB");
-            }
-            status = "模型数据超过 " + (MAX_PAYLOAD_BYTES / 1024 / 1024) + " MiB 上限，已停止自动重试";
-            return;
-        }
-        payloadOversized = false;
-        payloadKind = kind;
-        payloadRequestId = UUID.randomUUID().toString();
-        payloadParts = splitPayloadText(assembledJson);
-        payloadPartIndex = 0;
-        payloadCommit = commitMeta;
-        capturePayloadCancelIdentity();
-        status = kind.equals("bind") ? "正在分段上传所有权…" : "正在分段提交撤销…";
-        sendNextPayloadPart();
-    }
 
     /** Permanent reject: stop auto-send, keep unconfirmed undo notice for the user. */
-    private void terminatePayloadSend(String detail) {
-        if (payloadUndoNotice != null) {
-            undo.undoNotice = payloadUndoNotice;
-            payloadUndoNotice = null;
-        }
-        cancelActivePayload("terminate");
-        payloadSendTerminal = true;
-        undo.undoReconcilePending = true;
-        status = "分段上传被永久拒绝，已保留撤销记录: " + detail;
-        reachable = true;
-        nextPoll = 0;
-    }
 
-    void clearPayloadContext() {
-        payloadParts = null;
-        payloadCommit = null;
-        payloadKind = null;
-        payloadRequestId = null;
-        payloadPartIndex = 0;
-        payloadCancelIdentity = null;
-        payloadCancelPhase = PayloadCancelPhase.IDLE;
-        payloadCancelAttempts = 0;
-        payloadRecoveryCycles = 0;
-        nextPayloadCancelAt = 0;
-        payloadCancelTicket = 0;
-    }
 
     /**
      * ED-R05/R06: user Connect while CANCEL_FAILED — retry cancel without dropping undo notice
@@ -1053,213 +817,25 @@ public final class SyncBridge {
      * auto remint budget can open again (auto remint itself still caps at
      * {@link #MAX_PAYLOAD_RECOVERY_CYCLES}).
      */
-    private void retryFailedPayloadCancelRecovery() {
-        if (payloadParts == null || payloadCommit == null || payloadKind == null) {
-            status = "分段取消失败，缺少上传上下文，无法恢复";
-            return;
-        }
-        if (payloadCancelIdentity == null) capturePayloadCancelIdentity();
-        if (payloadCancelIdentity == null) {
-            status = "分段取消失败，缺少连接快照，无法恢复";
-            return;
-        }
-        // ED-R06: user-authorized Connect grants a fresh auto remint budget.
-        payloadRecoveryCycles = 0;
-        payloadCancelAttempts = 0;
-        payloadPartIndex = 0;
-        status = "分段取消失败，正在手动恢复取消（已重新开放恢复预算）…";
-        reachable = true;
-        schedulePayloadCancelAttempt();
-    }
 
-    private void capturePayloadCancelIdentity() {
-        if (session == null || payloadRequestId == null || payloadKind == null
-                || token == null || port < 1) {
-            payloadCancelIdentity = null;
-            return;
-        }
-        payloadCancelIdentity = new PayloadCancelIdentity(
-                session, payloadRequestId, payloadKind, token, port, generation);
-    }
 
     /**
      * EC-R10 / ED-00C: abandon in-flight segmented upload using the immutable
      * connection snapshot. Success-path clears must call {@link #clearPayloadContext}
      * only (no cancel). Late cancel HTTP callbacks must not mutate bridge state.
      */
-    private void cancelActivePayload(String reason) {
-        PayloadCancelIdentity snap = payloadCancelIdentity;
-        if (snap == null && payloadRequestId != null && payloadKind != null
-                && session != null && token != null && port >= 1) {
-            snap = new PayloadCancelIdentity(
-                    session, payloadRequestId, payloadKind, token, port, generation);
-        }
-        clearPayloadContext();
-        if (snap == null) return;
-        PayloadCancelIdentity cancelSnap = snap;
-        CompletableFuture.runAsync(() -> postCancelHttp(reason, cancelSnap), io);
-    }
 
-    private void postCancelHttp(String reason, PayloadCancelIdentity snap) {
-        try {
-            sendCancelHttp(snap);
-        } catch (Exception e) {
-            SU2MC.LOGGER.warn("SU2MC payload cancel ({}) failed: {}", reason, concise(e));
-        }
-    }
 
     /**
      * ED-R01: begin async StagingCorrupt cancel — server thread must not wait on HTTP.
      * Keeps upload context; tick gate blocks part sends until success or CANCEL_FAILED.
      */
-    private void beginAsyncStagingCorruptCancel(String detail) {
-        if (payloadParts == null || payloadCommit == null || payloadKind == null) {
-            status = "分段暂存损坏，已停止: " + detail;
-            reachable = true;
-            clearPayloadContext();
-            return;
-        }
-        if (payloadCancelIdentity == null) capturePayloadCancelIdentity();
-        if (payloadCancelIdentity == null) {
-            status = "分段暂存损坏，无法取消（缺少连接快照）: " + detail;
-            reachable = true;
-            payloadCancelPhase = PayloadCancelPhase.CANCEL_FAILED;
-            return;
-        }
-        payloadCancelAttempts = 0;
-        payloadPartIndex = 0;
-        status = "分段暂存损坏，正在异步取消后重传…";
-        reachable = true;
-        schedulePayloadCancelAttempt();
-    }
 
-    private void schedulePayloadCancelAttempt() {
-        PayloadCancelIdentity snap = payloadCancelIdentity;
-        if (snap == null) {
-            payloadCancelPhase = PayloadCancelPhase.CANCEL_FAILED;
-            status = "分段暂存损坏，取消失败：缺少连接快照";
-            return;
-        }
-        payloadCancelPhase = PayloadCancelPhase.CANCEL_PENDING;
-        payloadCancelAttempts++;
-        long ticket = ++payloadCancelSerial;
-        payloadCancelTicket = ticket;
-        int cancelGeneration = generation;
-        MinecraftServer executor = server;
-        PayloadCancelIdentity cancelSnap = snap;
-        CompletableFuture.runAsync(() -> {
-            Exception error = null;
-            try {
-                sendCancelHttp(cancelSnap);
-            } catch (Exception e) {
-                error = e;
-            }
-            Exception fail = error;
-            if (executor == null) return;
-            executor.execute(() -> onPayloadCancelHttpDone(ticket, cancelGeneration, cancelSnap, fail));
-        }, io);
-    }
 
-    private void onPayloadCancelHttpDone(
-            long ticket, int cancelGeneration, PayloadCancelIdentity snap, Exception error) {
-        if (ticket != payloadCancelTicket || cancelGeneration != generation || server == null)
-            return;
-        if (payloadCancelPhase != PayloadCancelPhase.CANCEL_PENDING
-                && payloadCancelPhase != PayloadCancelPhase.CANCEL_RETRY_WAIT)
-            return;
-        if (error == null || isCancelAlreadyGone(error)) {
-            remintPayloadAfterCancelOk();
-            return;
-        }
-        if (payloadCancelAttempts >= 3) {
-            payloadCancelPhase = PayloadCancelPhase.CANCEL_FAILED;
-            status = "分段暂存损坏，取消失败已暂停（请重连或稍后重试）: " + concise(error);
-            reachable = true;
-            nextPoll = 0;
-            return;
-        }
-        payloadCancelPhase = PayloadCancelPhase.CANCEL_RETRY_WAIT;
-        nextPayloadCancelAt = System.currentTimeMillis() + 500L * payloadCancelAttempts;
-        status = "分段暂存损坏，取消失败，稍后重试取消（不重传分段）: " + concise(error);
-        reachable = true;
-    }
 
-    private static boolean isCancelAlreadyGone(Exception error) {
-        String code = null;
-        String detail;
-        if (error instanceof CoreHttpException http) {
-            code = http.code();
-            detail = "HTTP " + http.status() + ": " + http.errorMessage();
-        } else {
-            detail = concise(error);
-            code = payloadErrorCode(detail);
-        }
-        String lower = detail.toLowerCase(Locale.ROOT);
-        return "PAYLOAD_EXPIRED".equals(code)
-                || (detail.startsWith("HTTP 409") && (lower.contains("no matching")
-                || lower.contains("expired")
-                || lower.contains("segment zero")));
-    }
 
-    private void remintPayloadAfterCancelOk() {
-        if (payloadParts == null || payloadCommit == null || payloadKind == null) {
-            clearPayloadContext();
-            return;
-        }
-        // ED-R05 / P2-01: cancel success must not infinitely remint the same logical upload.
-        if (payloadRecoveryCycles >= MAX_PAYLOAD_RECOVERY_CYCLES) {
-            payloadCancelPhase = PayloadCancelPhase.CANCEL_FAILED;
-            status = "分段暂存损坏，恢复次数已用尽（请重连或稍后重试）";
-            reachable = true;
-            nextPoll = 0;
-            return;
-        }
-        payloadRecoveryCycles++;
-        payloadRequestId = UUID.randomUUID().toString();
-        payloadPartIndex = 0;
-        payloadCancelPhase = PayloadCancelPhase.IDLE;
-        payloadCancelAttempts = 0;
-        nextPayloadCancelAt = 0;
-        payloadCancelTicket = 0;
-        capturePayloadCancelIdentity();
-        status = "分段暂存损坏，已取消并重新上传…";
-        reachable = true;
-        nextPoll = System.currentTimeMillis() + 500;
-    }
 
-    private void tickPayloadCancelRecovery() {
-        if (payloadCancelPhase == PayloadCancelPhase.CANCEL_RETRY_WAIT
-                && System.currentTimeMillis() >= nextPayloadCancelAt) {
-            schedulePayloadCancelAttempt();
-        }
-    }
 
-    private void sendCancelHttp(PayloadCancelIdentity snap) throws Exception {
-        Consumer<PayloadCancelIdentity> observer = testOnCancelHttp;
-        if (observer != null) {
-            try {
-                observer.accept(snap);
-            } catch (RuntimeException ignored) {
-                // Test observers must not break cancel HTTP.
-            }
-        }
-        if (testCancelHttpDelayMs > 0L) {
-            try {
-                Thread.sleep(testCancelHttpDelayMs);
-            } catch (InterruptedException e) {
-                Thread.currentThread().interrupt();
-                throw new IOException("cancel delay interrupted", e);
-            }
-        }
-        if (testCancelHttpForceFail)
-            throw new IOException("HTTP 500: {\"error\":\"injected cancel failure\"}");
-        JsonObject body = new JsonObject();
-        body.addProperty("session_id", snap.session());
-        body.addProperty("request_id", snap.requestId());
-        body.addProperty("kind", snap.kind());
-        sendHttp(URI.create("http://127.0.0.1:" + snap.port() + "/v1/payload/cancel"),
-                snap.token(), body, 10, true);
-    }
 
     /** Parse optional Conflict {@code code} from {@code HTTP NNN: {...}} detail bodies. */
     static String payloadErrorCode(String detail) {
@@ -1309,64 +885,15 @@ public final class SyncBridge {
         return true;
     }
 
-    private void payloadSessionMismatch(String detail) {
-        if (payloadUndoNotice != null) {
-            undo.undoNotice = payloadUndoNotice;
-            payloadUndoNotice = null;
-        }
-        cancelActivePayload("session-mismatch");
-        connected = false;
-        automaticConnect = true;
-        nextConnect = 0;
-        status = "服务会话已变化，正在自动重新连接并保留所有权…";
-        reachable = true;
-        nextPoll = 0;
-        SU2MC.LOGGER.warn("SU2MC payload session mismatch: {}", detail);
-    }
 
     /** ED-00B: abandon upload; next reconnect mints a new request_id (no same-identity loop). */
-    private void recoverPayloadSuperseded(String detail) {
-        cancelActivePayload("superseded");
-        connected = false;
-        automaticConnect = true;
-        nextConnect = 0;
-        status = "分段上传已被新绑定取代，正在重新连接并重建上传: " + detail;
-        reachable = true;
-        SU2MC.LOGGER.warn("SU2MC payload superseded: {}", detail);
-    }
-
-    private void sendNextPayloadPart() {
-        if (payloadParts == null) return;
-        if (payloadPartIndex >= payloadParts.size()) {
-            JsonObject commit = payloadCommit.deepCopy();
-            commit.addProperty("session_id", session);
-            commit.addProperty("request_id", payloadRequestId);
-            commit.addProperty("parts", payloadParts.size());
-            String path = "bind".equals(payloadKind) ? "/v1/bind/commit" : "/v1/undo/commit";
-            request(path, commit, reply -> {
-                if ("bind".equals(payloadKind)) onBindSuccess(reply);
-                else undo.onSegmentedUndoSuccess(reply);
-            });
-            return;
-        }
-        JsonObject part = new JsonObject();
-        part.addProperty("session_id", session);
-        part.addProperty("request_id", payloadRequestId);
-        part.addProperty("kind", payloadKind);
-        part.addProperty("index", payloadPartIndex);
-        part.addProperty("text", payloadParts.get(payloadPartIndex));
-        int index = payloadPartIndex;
-        request("/v1/payload/part", part, reply -> {
-            if (payloadPartIndex == index) payloadPartIndex++;
-            sendNextPayloadPart();
-        });
-    }
 
 
 
 
 
-    private ServerPlayerEntity prepareWorld(MinecraftServer target, UUID playerId) throws IOException {
+
+    ServerPlayerEntity prepareWorld(MinecraftServer target, UUID playerId) throws IOException {
         if (target.isDedicated()) throw new IOException("仅支持本机单人世界");
         ServerPlayerEntity player = target.getPlayerManager().getPlayer(playerId);
         if (player == null || player.isSpectator()) throw new IOException("请以非旁观者模式进入世界");
@@ -1409,7 +936,7 @@ public final class SyncBridge {
         walQuarantinePath = null;
         ownedCheckpointBlocked = false;
         batchWalDirty = false;
-        commitWalPhase = CommitWalPhase.NOT_WRITTEN;
+        commitWalPhase = BatchEngine.CommitWalPhase.NOT_WRITTEN;
         batchCommitMetaDurable = false;
         undo.pendingUndoOwnedWal.clear();
         undo.undoOwnedWalBlocked = false;
@@ -1489,14 +1016,14 @@ public final class SyncBridge {
                 pendingBatch=saved.getAsJsonObject("pending").deepCopy();
                 pendingRecovered=saved.has("pending_recovered") && saved.get("pending_recovered").getAsBoolean();
                 if (saved.has("commit_durable") && saved.get("commit_durable").getAsBoolean())
-                    commitWalPhase = CommitWalPhase.DURABLE;
+                    commitWalPhase = BatchEngine.CommitWalPhase.DURABLE;
                 else if (saved.has("commit_appended") && saved.get("commit_appended").getAsBoolean())
-                    commitWalPhase = CommitWalPhase.APPENDED;
-                replayBatchWal(pendingBatch);
+                    commitWalPhase = BatchEngine.CommitWalPhase.APPENDED;
+                batchEngine.replayBatchWal(pendingBatch);
                 recoveryWalReplayed=true;
                 if(!pendingRecovered) {
-                    pendingRecovered=recover(pendingBatch);
-                    if(recoveryProgressed || pendingRecovered) checkpointBatch(pendingBatch);
+                    pendingRecovered=batchEngine.recover(pendingBatch);
+                    if(recoveryProgressed || pendingRecovered) batchEngine.checkpointBatch(pendingBatch);
                 }
                 if(pendingRecovered) {
                     // Seal happens when pending is cleared (recoverOwnershipTick / bind cleanup).
@@ -1505,7 +1032,7 @@ public final class SyncBridge {
                 }
             } else if (!walRecoveryBlocked && Files.isRegularFile(batchWalFile())) {
                 // Committed-history WAL may exist without pending — replay owned deltas then compact.
-                replayBatchWal(null);
+                batchEngine.replayBatchWal(null);
                 needPostLoadCheckpoint = true;
             }
             if(saved.has("undo")) {
@@ -1684,19 +1211,19 @@ public final class SyncBridge {
                 status = "正在重试区块加载…";
                 windowSyncedFocus = null;
                 if (importChunk != null) ensureImportChunk(new BlockPos(importChunk.getStartX(), 0, importChunk.getStartZ()));
-                else if (!batchChunkOrder.isEmpty()) maybeSyncImportWindow(batchChunkOrder.getFirst(), true);
+                else if (!batchChunkOrder.isEmpty()) batchEngine.maybeSyncImportWindow(batchChunkOrder.getFirst(), true);
                 else syncImportChunkAlias();
             }
             case WAL_FORCE -> {
                 clearPersistenceBlock();
                 status = "正在重试 WAL force…";
-                if (batchPersistPhase == BatchPersistPhase.FORCE_RETRY_PENDING) retryPendingForce();
+                if (batchPersistPhase == BatchEngine.BatchPersistPhase.FORCE_RETRY_PENDING) batchEngine.retryPendingForce();
             }
             case WAL_APPEND -> {
                 clearPersistenceBlock();
                 status = "正在重试 WAL 追加…";
-                if (batchPersistPhase == BatchPersistPhase.BEGIN_PENDING) retryPendingBegin();
-                else if (batchPersistPhase == BatchPersistPhase.FORCE_RETRY_PENDING) retryPendingForce();
+                if (batchPersistPhase == BatchEngine.BatchPersistPhase.BEGIN_PENDING) batchEngine.retryPendingBegin();
+                else if (batchPersistPhase == BatchEngine.BatchPersistPhase.FORCE_RETRY_PENDING) batchEngine.retryPendingForce();
             }
             case CHECKPOINT -> {
                 status = "正在重试检查点维护…";
@@ -1705,7 +1232,7 @@ public final class SyncBridge {
             case METADATA_CLEAR -> {
                 status = "正在重试清除 pending 元数据…";
                 try {
-                    finishBatchMetadataAndAck();
+                    batchEngine.finishBatchMetadataAndAck();
                     if (!persistenceBlocked) status = "元数据已恢复";
                 } catch (RuntimeException e) {
                     blockPersistence(PersistenceBlockReason.METADATA_CLEAR, "元数据重试失败：" + concise(e));
@@ -1744,7 +1271,7 @@ public final class SyncBridge {
             status = "检查点维护等待重试…";
             return;
         }
-        if (batchPersistPhase == BatchPersistPhase.CHECKPOINT_PENDING || forceInFlight()) {
+        if (batchPersistPhase == BatchEngine.BatchPersistPhase.CHECKPOINT_PENDING || forceInFlight()) {
             status = "检查点仍在进行中…";
             return;
         }
@@ -1754,8 +1281,8 @@ public final class SyncBridge {
             writeOwnedCheckpoint();
         } catch (IOException e) {
             // K01: never leave a dead CHECKPOINT_PENDING that blocks all future retries.
-            if (batchPersistPhase == BatchPersistPhase.CHECKPOINT_PENDING)
-                batchPersistPhase = BatchPersistPhase.IDLE;
+            if (batchPersistPhase == BatchEngine.BatchPersistPhase.CHECKPOINT_PENDING)
+                batchPersistPhase = BatchEngine.BatchPersistPhase.IDLE;
             checkpointMaintenancePending = true;
             checkpointMaintenanceError = concise(e);
             checkpointRetryFailures++;
@@ -1788,7 +1315,7 @@ public final class SyncBridge {
         generation++;
         invalidateActivePersistence();
         persistBackpressured = false;
-        batchPersistPhase = BatchPersistPhase.IDLE;
+        batchPersistPhase = BatchEngine.BatchPersistPhase.IDLE;
         preparedGroup.clear();
         pendingPrepareRows = null;
         pendingApplyResultRows = null;
@@ -1829,7 +1356,7 @@ public final class SyncBridge {
         undo.pendingUndoOwnedWal.clear();
         undo.undoOwnedWalBlocked = false;
         undo.undoPersistPhase = UndoEngine.UndoPersistPhase.IDLE;
-        commitWalPhase = CommitWalPhase.NOT_WRITTEN;
+        commitWalPhase = BatchEngine.CommitWalPhase.NOT_WRITTEN;
         batchCommitMetaDurable = false;
         // The write-ahead journal already describes an unfinished batch.
         server = null; level = null; batch = null; ack = null; pendingBatch=null;
@@ -1866,79 +1393,17 @@ public final class SyncBridge {
         return level != null && player.getEntityWorld() == level;
     }
 
-    private void applyLifecycleHoldStatus(LifecycleHoldReason reason) {
-        switch (reason) {
-            case OFF_DIMENSION ->
-                    status = "SU2MC 已暂停：请返回绑定维度后继续同步";
-            case PLAYER_ABSENT ->
-                    status = "SU2MC 已暂停：绑定玩家不在线，暂不施工";
-            case NON_CREATIVE ->
-                    status = "SU2MC 已暂停：切回创造模式后自动继续（不影响其他模组）";
-            case USER_PAUSED -> { /* userPaused path sets its own status */ }
-            case NONE -> { }
-        }
-    }
 
     /**
      * E30-D3.1 soft hold: pause mutation + soft-pause network; keep persistence context.
      * Does not bump generation or invalidate active WAL handles.
      */
-    private void enterLifecycleHold(LifecycleHoldReason reason) {
-        if (reason == null || reason == LifecycleHoldReason.NONE) return;
-        releaseImportChunk(); // G15
-        boolean first = lifecycleHold == LifecycleHoldReason.NONE || !creativeParked;
-        lifecycleHold = reason;
-        creativeParked = true;
-        if (first) {
-            // D3-R15: preserve explicit connect intent across Soft Hold mid-bind.
-            parkedWantedConnect = userConnectWanted || connected || automaticConnect
-                    || bindAfterRecovery || payloadParts != null;
-            connected = false;
-            reachable = false;
-            busy = false;
-            automaticConnect = false;
-            bindCleanupPending = false;
-            // D3-R09: invalidate in-flight HTTP without bumping persistence generation.
-            requestTicket = ++requestSerial;
-            if (payloadUndoNotice != null) {
-                undo.undoNotice = payloadUndoNotice;
-                payloadUndoNotice = null;
-            }
-            cancelActivePayload("lifecycle-hold");
-            pairingChangeVotes = 0;
-            pendingPairingPort = 0;
-            pendingPairingToken = null;
-        }
-        applyLifecycleHoldStatus(reason);
-    }
 
     /** Leave creative: soft hold without wiping world/owned/anchor or persistence context. */
-    private void parkForNonCreative() {
-        enterLifecycleHold(LifecycleHoldReason.NON_CREATIVE);
-    }
 
     /** Test / direct resume path — clears soft hold; does not clear {@link #userPaused}. */
-    private void resumeFromCreativePark() {
-        lifecycleHold = LifecycleHoldReason.NONE;
-        creativeParked = false;
-        if ((parkedWantedConnect || userConnectWanted) && anchor != null && worldLoaded
-                && !coreRecoveryFaulted) {
-            automaticConnect = true;
-            nextConnect = 0;
-            status = "已回到创造模式，正在重新连接…";
-        }
-        parkedWantedConnect = false;
-    }
 
     /** Resume soft hold only when player is creative in the bound dimension. */
-    private void resumeLifecycleHoldIfReady(ServerPlayerEntity player) {
-        if (lifecycleHold == LifecycleHoldReason.NONE && !creativeParked) return;
-        if (player == null || player.isSpectator() || !player.isInCreativeMode()) return;
-        if (!playerInBoundDimension(player)) return;
-        resumeFromCreativePark();
-        if (!userPaused && (status == null || status.startsWith("SU2MC 已暂停")))
-            status = "已满足施工条件，正在重新连接…";
-    }
 
     /**
      * Require two consecutive mismatched pairing reads before abandoning the session.
@@ -2066,7 +1531,7 @@ public final class SyncBridge {
         // Soft holds still allow drain when the archive is valid.
         if (allowsPersistenceDrain()
                 && batchWalDirty && !forceInFlight() && !undo.undoDiskBusy() && batch == null && ack == null)
-            scheduleForceBatchWalAsync();
+            batchEngine.scheduleForceBatchWalAsync();
         // C02: retry undo persistence by phase before any Core undo send.
         if (allowsPersistenceDrain()) {
             if (undo.undoPersistPhase != UndoEngine.UndoPersistPhase.IDLE
@@ -2125,7 +1590,7 @@ public final class SyncBridge {
         // Waiting for disk idle must never starve RESULT/FORCE/COMMIT/Metadata retries.
         if (allowsPersistenceDrain()) {
             flushPendingPersistenceCallback(server);
-            drainPendingBatchPersistence();
+            batchEngine.drainPendingBatchPersistence();
         }
         // G03: disk handoff after drain — ordinary !connected early-return still later.
         if (reconnectPhase == ReconnectPhase.WAIT_OLD_DISK_TASK && server != null && reconnectPlayerId != null) {
@@ -2165,7 +1630,7 @@ public final class SyncBridge {
         }
         // J03: async maintenance retry with backoff — does not require canGenerate.
         if (checkpointMaintenancePending && !userPaused && !forceInFlight()
-                && batchPersistPhase != BatchPersistPhase.CHECKPOINT_PENDING
+                && batchPersistPhase != BatchEngine.BatchPersistPhase.CHECKPOINT_PENDING
                 && (persistenceBlockReason == PersistenceBlockReason.CHECKPOINT
                         || persistenceBlockReason == PersistenceBlockReason.NONE)
                 && System.currentTimeMillis() >= nextCheckpointRetryAt)
@@ -2199,12 +1664,12 @@ public final class SyncBridge {
                     request("/v1/ack-next", ack, reply -> {
                         JsonObject next=reply.getAsJsonObject("next");
                         if(next==null) throw new IllegalStateException("ack-next 响应缺少 next");
-                        if(!acceptBatch(next)) return;
+                        if(!batchEngine.acceptBatch(next)) return;
                         connected=true; automaticConnect=false; ack=null;
                         // D3-R17: batch retired after Core accepts ACK — reset local commit terminal.
                         if(next.get("type").getAsString().equals("idle")) {
                             batch=null;
-                            commitWalPhase = CommitWalPhase.NOT_WRITTEN;
+                            commitWalPhase = BatchEngine.CommitWalPhase.NOT_WRITTEN;
                             batchCommitMetaDurable = false;
                         }
                         ackFailures=0; readCounts(reply);
@@ -2223,9 +1688,9 @@ public final class SyncBridge {
         // Drain already ran above; applyTick only advances PREPARE/world mutate when admitted.
         boolean undoOutstanding = undo.undoReconcilePending;
         if (batch != null && ack == null && canGenerate() && !undoOutstanding
-                && batchPersistPhase != BatchPersistPhase.FORCE_RETRY_PENDING
-                && batchPersistPhase != BatchPersistPhase.BEGIN_PENDING)
-            applyTick();
+                && batchPersistPhase != BatchEngine.BatchPersistPhase.FORCE_RETRY_PENDING
+                && batchPersistPhase != BatchEngine.BatchPersistPhase.BEGIN_PENDING)
+            batchEngine.applyTick();
         if (busy || System.currentTimeMillis() < nextPoll) return;
         if (reverseScanning) { keepAlive(); return; }
         if (reverseUpload!=null) {
@@ -2314,11 +1779,11 @@ public final class SyncBridge {
             request("/v1/ack-next", ack, reply -> {
                 JsonObject next=reply.getAsJsonObject("next");
                 if(next==null) throw new IllegalStateException("ack-next 响应缺少 next");
-                if(!acceptBatch(next)) return;
+                if(!batchEngine.acceptBatch(next)) return;
                 ack=null; ackFailures=0;
                 if(next.get("type").getAsString().equals("idle")) {
                     batch=null;
-                    commitWalPhase = CommitWalPhase.NOT_WRITTEN;
+                    commitWalPhase = BatchEngine.CommitWalPhase.NOT_WRITTEN;
                     batchCommitMetaDurable = false;
                 }
                 readCounts(reply);
@@ -2330,11 +1795,11 @@ public final class SyncBridge {
         }
     }
 
-    private boolean needsOwnershipRecovery() {
+    boolean needsOwnershipRecovery() {
         if (walRecoveryBlocked) return true;
         return batch == null
                 && pendingBatch != null
-                && hasModernJournal(pendingBatch)
+                && batchEngine.hasModernJournal(pendingBatch)
                 && !pendingRecovered;
     }
 
@@ -2355,16 +1820,16 @@ public final class SyncBridge {
         }
         try {
             if (!recoveryWalReplayed) {
-                replayBatchWal(pendingBatch);
+                batchEngine.replayBatchWal(pendingBatch);
                 recoveryWalReplayed = true;
             }
             if (walRecoveryBlocked) return;
-            pendingRecovered = recover(pendingBatch);
-            if (recoveryProgressed) checkpointBatch(pendingBatch);
+            pendingRecovered = batchEngine.recover(pendingBatch);
+            if (recoveryProgressed) batchEngine.checkpointBatch(pendingBatch);
             if (pendingRecovered) {
                 if (batch == null) {
-                    sealRecoveredBatch(pendingBatch);
-                    clearCommittedBatch();
+                    batchEngine.sealRecoveredBatch(pendingBatch);
+                    batchEngine.clearCommittedBatch();
                     pendingBatch = null;
                     pendingRecovered = false;
                     recoveryFocusChunk = null;
@@ -2395,7 +1860,7 @@ public final class SyncBridge {
      * Claim or reclaim the archive gate when the previous holder has terminated.
      * Does not steal from idle/shutdown-in-progress holders (F02).
      */
-    private boolean tryRefreshArchiveGate() {
+    boolean tryRefreshArchiveGate() {
         if (stateFile == null) return !archiveWriteBlocked;
         if (persistenceWorker == null || persistenceWorker.isShutdown()) {
             persistenceWorker = new PersistenceWorker();
@@ -2424,79 +1889,12 @@ public final class SyncBridge {
         request("/v1/heartbeat",heartbeat,this::readCounts);
     }
 
-    private static final String OP_WAITING = "WAITING_CHUNK";
-    private static final String OP_PREPARED = "PREPARED";
-    private static final String OP_SKIPPED = "SKIPPED_EXISTING";
-    private static final String OP_APPLIED = "APPLIED";
-    private static final String OP_COMMITTED = "COMMITTED";
+    static final String OP_WAITING = "WAITING_CHUNK";
+    static final String OP_PREPARED = "PREPARED";
+    static final String OP_SKIPPED = "SKIPPED_EXISTING";
+    static final String OP_APPLIED = "APPLIED";
+    static final String OP_COMMITTED = "COMMITTED";
 
-    private boolean acceptBatch(JsonObject reply) {
-        if (reply.get("type").getAsString().equals("batch")) {
-            if (walRecoveryBlocked) {
-                status = "所有权日志恢复失败，已暂停生成";
-                return false;
-            }
-            if (ownedCheckpointBlocked) {
-                status = "所有权检查点主备均损坏已隔离，请重新同步后再生成";
-                return false;
-            }
-            // U14: unfinished undo recovery must reach a safe boundary before new generation.
-            if (undo.undoExecBusy()) {
-                status = "撤销恢复未完成，暂缓接收新批次";
-                return false;
-            }
-            if (persistBackpressured || (persistenceWorker != null && persistenceWorker.queueFull())) {
-                persistBackpressured = true;
-                busy = true;
-                status = "持久化队列已满，暂缓接收新批次";
-                return false;
-            }
-            try {
-                validateBatch(reply);
-                perf.recordAckAccepted();
-                JsonArray operations = reply.getAsJsonArray("operations");
-                JsonArray states = new JsonArray();
-                JsonArray beforeBlocks = new JsonArray();
-                JsonArray beforeOwned = new JsonArray();
-                JsonArray beforeAir = new JsonArray();
-                for (int i = 0; i < operations.size(); i++) {
-                    states.add(OP_WAITING);
-                    beforeBlocks.add(JsonNull.INSTANCE);
-                    beforeOwned.add(false);
-                    beforeAir.add(false);
-                }
-                reply.add("op_states", states);
-                reply.add("before_blocks", beforeBlocks);
-                reply.add("before_owned", beforeOwned);
-                reply.add("before_air", beforeAir);
-                reply.addProperty("undo_tracking", true);
-                prepareBatch(reply);
-                ack = null;
-                // prepareBatch already submitted batch_begin as BEGIN_PENDING (F07/G01).
-                // Do not clobber that phase — otherwise !batchBeginDurable + IDLE skips retry
-                // until an async failure callback races back into BEGIN_PENDING.
-                preparedGroup.clear();
-                pendingPrepareRows = null;
-                pendingApplyResultRows = null;
-                batch = reply; results = emptyResults(operations.size()); cursor = 0;
-                rebuildBatchChunkIndex();
-                // J02: index only here — window sync runs on first ensure/apply (tickets must not fail accept).
-                windowSyncedFocus = null;
-                status = "正在生成…";
-                return true;
-            } catch (Exception e) {
-                ack=null; batch=null; ackFailures=0;
-                connected = false; automaticConnect=true;
-                nextConnect=System.currentTimeMillis()+1000;
-                status = "批次拒绝，正在重新绑定: " + concise(e);
-                return false;
-            }
-        } else {
-            status = paused() ? "生成已暂停" : (reply.get("pending").getAsInt() == 0 ? "已连接 · 等待模型变化" : "正在同步…");
-            readCounts(reply);
-            return true;
-        }
-    }
 
     void readCounts(JsonObject reply) {
         if (reverseSentId!=null && reply.has("reverse_pending") && reply.get("reverse_pending").isJsonNull()) {
@@ -2550,7 +1948,7 @@ public final class SyncBridge {
             }
             flushPendingPersistenceCallback();
             drainServerExecuteQueue(target);
-            if (!forceInFlight() && !batchPersistPhasePending()) break;
+            if (!forceInFlight() && !batchEngine.batchPersistPhasePending()) break;
             try { Thread.sleep(1L); }
             catch (InterruptedException e) {
                 Thread.currentThread().interrupt();
@@ -2648,134 +2046,11 @@ public final class SyncBridge {
         while (target.runTask()) { /* public fallback */ }
     }
 
-    private boolean batchPersistPhasePending() {
-        return batchPersistPhase == BatchPersistPhase.BEGIN_PENDING
-                || batchPersistPhase == BatchPersistPhase.PREPARE_PENDING
-                || batchPersistPhase == BatchPersistPhase.RESULT_PENDING
-                || batchPersistPhase == BatchPersistPhase.COMMIT_PENDING
-                || batchPersistPhase == BatchPersistPhase.METADATA_PENDING
-                || batchPersistPhase == BatchPersistPhase.FORCE_RETRY_PENDING
-                || batchPersistPhase == BatchPersistPhase.CHECKPOINT_PENDING;
-    }
 
-    /** Enter force-only retry; never drop back to world-mutating IDLE (F01). */
-    private void enterForceRetry(ForceRetryKind kind, String detail) {
-        forceRetryKind = kind;
-        batchPersistPhase = BatchPersistPhase.FORCE_RETRY_PENDING;
-        blockPersistence(PersistenceBlockReason.WAL_FORCE, detail);
-    }
 
-    /** Tick/unpause: retry outstanding force without allowing PREPARE→apply (F01). */
-    private void retryPendingForce() {
-        if (batchPersistPhase != BatchPersistPhase.FORCE_RETRY_PENDING || forceInFlight()) return;
-        if (forceRetryKind == ForceRetryKind.COMMIT || commitWalPhase == CommitWalPhase.APPENDED) {
-            submitCommitForceAsync();
-            return;
-        }
-        if (forceRetryKind == ForceRetryKind.GROUP && pendingGroupForceSuccessPhase != null) {
-            submitGroupForceAsync(pendingGroupForceSuccessPhase, pendingGroupForceOnSuccess);
-        }
-    }
 
-    /**
-     * E30-D3.2/D3.3: durability-only batch wrap-up — safe under Soft Hold / !connected.
-     * Covers BEGIN/RESULT/FORCE plus world-done COMMIT and Metadata clear retry (D3-R11).
-     * Never starts PREPARE or world mutation. Returns true when this tick did drain work.
-     */
-    private boolean drainPendingBatchPersistence() {
-        if (ack != null) return false;
-        // D3-R11: FORCE / COMMIT-APPENDED retries may continue with pendingBatch only.
-        if (batchPersistPhase == BatchPersistPhase.FORCE_RETRY_PENDING) {
-            if (!forceInFlight()) retryPendingForce();
-            return true;
-        }
-        if (commitWalPhase == CommitWalPhase.APPENDED && !forceInFlight()
-                && (batch != null || pendingBatch != null)) {
-            submitCommitForceAsync();
-            return true;
-        }
-        if (persistenceBlockReason == PersistenceBlockReason.METADATA_CLEAR
-                && batch != null && results != null && !forceInFlight()) {
-            finishBatchMetadataAndAck();
-            return true;
-        }
-        if (batch == null || !batch.has("op_states")) return false;
-        if (batchPersistPhase == BatchPersistPhase.BEGIN_PENDING || !batchBeginDurable) {
-            if (batchPersistPhase != BatchPersistPhase.BEGIN_PENDING
-                    && pendingBeginBytes != null && pendingBeginBytes.length > 0) {
-                batchPersistPhase = BatchPersistPhase.BEGIN_PENDING;
-            }
-            if (batchPersistPhase == BatchPersistPhase.BEGIN_PENDING && !forceInFlight())
-                retryPendingBegin();
-            return true;
-        }
-        if (forceInFlight() || persistBackpressured || batchPersistPhasePending())
-            return true;
-        if (!pendingResultWal.isEmpty() && batchPersistPhase == BatchPersistPhase.IDLE) {
-            SerializedWal pendingBytes = serializeWalRows(new ArrayList<>(pendingResultWal));
-            List<JsonObject> snapshot = new ArrayList<>(pendingResultWal);
-            pendingResultWal.clear();
-            pendingGroupForceSuccessPhase = BatchPersistPhase.IDLE;
-            pendingGroupForceOnSuccess = null;
-            pendingForceRange = pendingBytes.range();
-            submitDurableWalAsync(pendingBytes.bytes(), pendingBytes.range(), true,
-                    BatchPersistPhase.RESULT_PENDING, BatchPersistPhase.IDLE,
-                    null,
-                    outcome -> handleWalGroupFailure(outcome, () -> pendingResultWal.addAll(0, snapshot)));
-            return true;
-        }
-        // D3-R11: world-applied wrap-up — COMMIT append retry / Metadata → ACK_READY.
-        if (batchPersistPhase == BatchPersistPhase.IDLE && pendingResultWal.isEmpty()) {
-            tryCompleteBatchCommit(System.nanoTime());
-            return batchPersistPhasePending() || ack != null
-                    || commitWalPhase != CommitWalPhase.NOT_WRITTEN
-                    || persistenceBlockReason == PersistenceBlockReason.METADATA_CLEAR;
-        }
-        return false;
-    }
 
-    /** G01: resubmit retained batch_begin bytes until durable. */
-    private void retryPendingBegin() {
-        if (batchPersistPhase != BatchPersistPhase.BEGIN_PENDING || forceInFlight()) return;
-        if (pendingBeginBytes == null || pendingBeginBytes.length == 0) return;
-        if (persistBackpressured) return;
-        byte[] bytes = pendingBeginBytes;
-        WalGroupRange range = pendingBeginRange;
-        pendingForceRange = range;
-        submitDurableWalAsync(bytes, range, false,
-                BatchPersistPhase.BEGIN_PENDING, BatchPersistPhase.IDLE,
-                () -> {
-                    batchBeginDurable = true;
-                    pendingBeginBytes = null;
-                    pendingBeginRange = WalGroupRange.empty();
-                    clearPersistenceBlock();
-                    status = "batch_begin 已落盘";
-                },
-                this::onBeginWalFailure);
-    }
 
-    private void onBeginWalFailure(WalWriteOutcome outcome) {
-        batchBeginDurable = false;
-        if (outcome == WalWriteOutcome.APPENDED_NOT_DURABLE) {
-            pendingGroupForceSuccessPhase = BatchPersistPhase.IDLE;
-            pendingGroupForceOnSuccess = () -> {
-                batchBeginDurable = true;
-                pendingBeginBytes = null;
-                pendingBeginRange = WalGroupRange.empty();
-            };
-            handleWalGroupFailure(outcome, null);
-            return;
-        }
-        if (outcome == WalWriteOutcome.TRUNCATION_FAILED) {
-            pendingBeginBytes = null;
-            pendingBeginRange = WalGroupRange.empty();
-            handleWalGroupFailure(outcome, null);
-            return;
-        }
-        // NOT_APPENDED — keep bytes and stay in BEGIN_PENDING for tick retry.
-        batchPersistPhase = BatchPersistPhase.BEGIN_PENDING;
-        blockPersistence(PersistenceBlockReason.OTHER, "batch_begin 未落盘，等待重试：" + status);
-    }
 
     record SerializedWal(byte[] bytes, WalGroupRange range) {}
 
@@ -2812,102 +2087,7 @@ public final class SyncBridge {
         }
     }
 
-    private void submitDurableWalAsync(
-            byte[] bytes,
-            boolean resultWal,
-            BatchPersistPhase pendingPhase,
-            BatchPersistPhase successPhase,
-            Runnable onSuccess,
-            Consumer<WalWriteOutcome> onFailure
-    ) {
-        submitDurableWalAsync(bytes, WalGroupRange.empty(), resultWal, pendingPhase, successPhase, onSuccess, onFailure);
-    }
 
-    private void submitDurableWalAsync(
-            byte[] bytes,
-            WalGroupRange range,
-            boolean resultWal,
-            BatchPersistPhase pendingPhase,
-            BatchPersistPhase successPhase,
-            Runnable onSuccess,
-            Consumer<WalWriteOutcome> onFailure
-    ) {
-        WalGroupRange covered = range == null ? WalGroupRange.empty() : range;
-        PersistenceContext ctx = currentPersistenceContext();
-        Path journal = batchWalFile();
-        if (persistenceWorker == null || persistenceWorker.isShutdown() || ctx.stateFile() == null) {
-            batchPersistPhase = pendingPhase;
-            java.util.concurrent.atomic.AtomicBoolean blocked = new java.util.concurrent.atomic.AtomicBoolean(false);
-            try {
-                requireDiskExclusive();
-                try {
-                    WalDisk.appendBytes(journal, bytes, resultWal ? "result-wal" : "prepare-wal", blocked);
-                } catch (IOException appendFail) {
-                    blockPersistence(PersistenceBlockReason.WAL_APPEND, "同步 WAL 追加失败：" + concise(appendFail));
-                    batchPersistPhase = BatchPersistPhase.IDLE;
-                    WalWriteOutcome outcome = blocked.get()
-                            ? WalWriteOutcome.TRUNCATION_FAILED : WalWriteOutcome.NOT_APPENDED;
-                    if (onFailure != null) onFailure.accept(outcome);
-                    return;
-                }
-                try {
-                    WalDisk.force(journal, "batch-wal-force");
-                } catch (IOException forceFail) {
-                    blockPersistence(PersistenceBlockReason.WAL_FORCE, "同步 WAL 刷盘失败：" + concise(forceFail));
-                    batchPersistPhase = BatchPersistPhase.IDLE;
-                    if (onFailure != null) onFailure.accept(WalWriteOutcome.APPENDED_NOT_DURABLE);
-                    return;
-                }
-                noteDurableWalSuccess(bytes.length, resultWal, covered);
-                batchPersistPhase = successPhase;
-                if (onSuccess != null) onSuccess.run();
-            } catch (IOException e) {
-                blockPersistence(PersistenceBlockReason.WAL_APPEND, "同步 WAL 失败：" + concise(e));
-                batchPersistPhase = BatchPersistPhase.IDLE;
-                if (onFailure != null) onFailure.accept(WalWriteOutcome.NOT_APPENDED);
-            }
-            return;
-        }
-        // D3-R05: capture worker for APPEND→FORCE — never re-read the mutable field mid-chain.
-        PersistenceWorker worker = persistenceWorker;
-        long taskId = nextPersistenceTaskId++;
-        ActivePersistenceTask handle = new ActivePersistenceTask(taskId, ctx, walAppendEpoch);
-        activePersistence = handle;
-        batchPersistPhase = pendingPhase;
-        PersistenceTask append = PersistenceTask.appendBytes(ctx, journal, bytes, resultWal ? "result-wal" : "prepare-wal");
-        PersistenceTask forceTask = PersistenceTask.force(ctx, journal, "batch-wal-force");
-        CompletableFuture<PersistenceResult> chain = worker.submit(append)
-                .thenCompose(appendResult -> composeForceAfterAppend(worker, forceTask, appendResult));
-        activePersistenceFuture = chain;
-        MinecraftServer target = server;
-        chain.whenCompleteAsync((result, error) -> {
-            boolean matched = activePersistence != null && activePersistence.matches(handle);
-            if (matched) activePersistence = null;
-            if (activePersistenceFuture == chain) activePersistenceFuture = null;
-            // D3-R10: require matching task identity (same as Undo), not only context.
-            if (!matched || target == null || target != server
-                    || !handle.context().matches(currentPersistenceContext())) {
-                return;
-            }
-            boolean blocked = worker.appendBlocked();
-            WalWriteOutcome outcome = WalWriteOutcome.fromChain(error, result, blocked);
-            if (outcome != WalWriteOutcome.DURABLE) {
-                blockPersistence(PersistenceBlockReason.WAL_APPEND, status);
-                status = "异步 WAL 失败（" + outcome + "）：" + concise(
-                        error instanceof Exception ex ? ex
-                                : (result != null && result.error() != null ? result.error() : new IOException("wal failed")));
-                batchPersistPhase = BatchPersistPhase.IDLE;
-                if (onFailure != null) onFailure.accept(outcome);
-                return;
-            }
-            recordPersistenceTiming(result, 0);
-            if (result.forceExecuted()) perf.addBatchWalForceCall(result.diskNanos());
-            noteDurableWalSuccess(bytes.length, resultWal, covered);
-            clearPersistenceBlock();
-            batchPersistPhase = successPhase;
-            if (onSuccess != null) onSuccess.run();
-        }, command -> dispatchPersistenceCallback(target, handle, command));
-    }
 
     void noteDurableWalSuccess(int byteCount, boolean resultWal, WalGroupRange range) {
         walAppendEpoch++;
@@ -2930,723 +2110,22 @@ public final class SyncBridge {
             durableAppliedLsn = Math.max(durableAppliedLsn, range.lastLsn());
     }
 
-    /** Force-only retry after APPENDED_NOT_DURABLE for PREPARE/RESULT groups (E02/F01). */
-    private void submitGroupForceAsync(BatchPersistPhase successPhase, Runnable onSuccess) {
-        pendingGroupForceSuccessPhase = successPhase;
-        pendingGroupForceOnSuccess = onSuccess;
-        forceRetryKind = ForceRetryKind.GROUP;
-        Path journal = batchWalFile();
-        PersistenceContext ctx = currentPersistenceContext();
-        if (persistenceWorker == null || persistenceWorker.isShutdown() || ctx.stateFile() == null) {
-            try {
-                requireDiskExclusive();
-                WalDisk.force(journal, "group-wal-force");
-                batchWalDirty = false;
-                advanceDurableFromRange(pendingForceRange);
-                forceRetryKind = ForceRetryKind.NONE;
-                batchPersistPhase = successPhase;
-                clearPersistenceBlock();
-                if (onSuccess != null) onSuccess.run();
-            } catch (IOException e) {
-                enterForceRetry(ForceRetryKind.GROUP, "组 WAL 刷盘失败：" + concise(e));
-            }
-            return;
-        }
-        PersistenceWorker worker = persistenceWorker;
-        long taskId = nextPersistenceTaskId++;
-        ActivePersistenceTask handle = new ActivePersistenceTask(taskId, ctx, walAppendEpoch);
-        activePersistence = handle;
-        batchPersistPhase = BatchPersistPhase.RESULT_PENDING;
-        MinecraftServer target = server;
-        CompletableFuture<PersistenceResult> submitted =
-                worker.submit(PersistenceTask.force(ctx, journal, "group-wal-force"));
-        activePersistenceFuture = submitted;
-        submitted.whenCompleteAsync((result, error) -> {
-            boolean matched = activePersistence != null && activePersistence.matches(handle);
-            if (matched) activePersistence = null;
-            if (activePersistenceFuture == submitted) activePersistenceFuture = null;
-            if (!matched || target == null || target != server
-                    || !handle.context().matches(currentPersistenceContext()))
-                return;
-            if (error != null || result == null || !result.success()) {
-                enterForceRetry(ForceRetryKind.GROUP, "组 WAL 刷盘失败：" + concise(
-                        error instanceof Exception ex ? ex
-                                : (result != null && result.error() != null ? result.error() : new IOException("force failed"))));
-                return;
-            }
-            recordPersistenceTiming(result, 0);
-            if (result.forceExecuted()) perf.addBatchWalForceCall(result.diskNanos());
-            batchWalDirty = false;
-            advanceDurableFromRange(pendingForceRange);
-            forceRetryKind = ForceRetryKind.NONE;
-            clearPersistenceBlock();
-            batchPersistPhase = successPhase;
-            if (onSuccess != null) onSuccess.run();
-        }, command -> dispatchPersistenceCallback(target, handle, command));
-    }
 
-    private void handleWalGroupFailure(WalWriteOutcome outcome, Runnable notAppendedRollback) {
-        if (outcome == WalWriteOutcome.TRUNCATION_FAILED) {
-            blockWalRecovery("WAL 截断失败，已阻断恢复：" + status);
-            return;
-        }
-        if (outcome == WalWriteOutcome.APPENDED_NOT_DURABLE) {
-            // Keep prepared/result evidence; force-only next tick (F01).
-            if (pendingGroupForceSuccessPhase != null) {
-                submitGroupForceAsync(pendingGroupForceSuccessPhase, pendingGroupForceOnSuccess);
-            } else {
-                enterForceRetry(ForceRetryKind.GROUP, "WAL 已追加但刷盘未完成");
-            }
-            return;
-        }
-        // NOT_APPENDED — rewind caller state so append can be retried.
-        if (notAppendedRollback != null) notAppendedRollback.run();
-    }
 
-    SerializedWal serializeWalRows(List<JsonObject> rows) {
-        if (rows == null || rows.isEmpty())
-            return new SerializedWal(new byte[0], WalGroupRange.empty());
-        long first = -1;
-        long last = -1;
-        StringBuilder text = new StringBuilder();
-        for (JsonObject row : rows) {
-            long lsn;
-            if (!row.has("lsn")) {
-                lsn = nextWalLsn++;
-                row.addProperty("lsn", lsn);
-            } else {
-                lsn = row.get("lsn").getAsLong();
-                nextWalLsn = Math.max(nextWalLsn, lsn + 1);
-            }
-            if (first < 0) first = lsn;
-            last = lsn;
-            text.append(row).append('\n');
-        }
-        return new SerializedWal(
-                text.toString().getBytes(StandardCharsets.UTF_8),
-                new WalGroupRange(first, last));
-    }
 
-    private void applyTick() {
-        if (batch == null || !batch.has("op_states")) {
-            // Legacy eligible-only pending must never enter the modern executor.
-            batch = null; results = null; cursor = 0;
-            batchPersistPhase = BatchPersistPhase.IDLE;
-            return;
-        }
-        // ACK already published — wait for /v1/ack-next; do not re-enter COMMIT append.
-        if (ack != null) return;
-        // D3-R07: durability drain first (also reachable from tickBody under Soft Hold).
-        if (drainPendingBatchPersistence()) return;
-        long tickStarted = System.nanoTime();
-        JsonArray operations = batch.getAsJsonArray("operations");
-        JsonArray states = batch.getAsJsonArray("op_states");
-        JsonArray beforeBlocks = batch.getAsJsonArray("before_blocks");
-        JsonArray beforeOwned = batch.getAsJsonArray("before_owned");
-        JsonArray beforeAir = batch.getAsJsonArray("before_air");
-        if (results == null || results.size() != operations.size()) results = emptyResults(operations.size());
-        // E30-D3.2: soft hold / pause blocks new prepare+apply; drain already ran above.
-        // Keep Soft Hold field checks (not full allowsWorldMutation) so direct GameTest
-        // applyTick paths without a full admission snapshot still exercise PREPARE.
-        if (userPaused || persistenceBlocked
-                || lifecycleHold != LifecycleHoldReason.NONE || creativeParked) {
-            finishApplyTick(tickStarted);
-            return;
-        }
-        // D08: after async PREPARE, re-validate world before mutate.
-        if (batchPersistPhase == BatchPersistPhase.WORLD_APPLY_READY) {
-            applyPreparedGroupWithRecheck(tickStarted);
-            return;
-        }
-        if (batchPersistPhase == BatchPersistPhase.ACK_READY) {
-            // Metadata already done — ack is set in commit success path.
-            batchPersistPhase = BatchPersistPhase.IDLE;
-        }
-        // One deadline covers prepare + WAL + apply + result WAL for this group (L04 mutate budget).
-        long deadline = System.nanoTime() + worldMutateBudgetNanos;
-        List<Integer> prepared = new ArrayList<>();
-        List<JsonObject> prepareRows = new ArrayList<>();
-        List<JsonObject> earlyResultRows = new ArrayList<>();
-        int grouped = 0;
-        long scanStarted = System.nanoTime();
-        perf.beginTickLocal();
-        // Scan by op_states — never rely on a single cursor that can skip WAITING after WAL failure.
-        for (int i = 0; i < operations.size() && grouped < walGroupSize && System.nanoTime() < deadline; i++) {
-            String stateName = states.get(i).getAsString();
-            if (OP_COMMITTED.equals(stateName) || OP_APPLIED.equals(stateName) || OP_SKIPPED.equals(stateName)) {
-                if (isBlankResult(i))
-                    setResult(i, OP_APPLIED.equals(stateName) || OP_COMMITTED.equals(stateName) ? "ok" : "skipped");
-                continue;
-            }
-            JsonObject operation = operations.get(i).getAsJsonObject();
-            BlockPos workPos = pos(operation.getAsJsonArray("pos"));
-            if (!level.isInBuildLimit(workPos) || !level.getWorldBorder().contains(workPos)) {
-                long buildStarted = System.nanoTime();
-                setOpState(i, OP_SKIPPED);
-                setResult(i, "conflict");
-                earlyResultRows.add(resultRow(i, OP_SKIPPED, "conflict"));
-                perf.recordNanos(McPerfStats.PREPARE_ROW_BUILD, System.nanoTime() - buildStarted);
-                grouped++;
-                continue;
-            }
-            if (OP_PREPARED.equals(stateName)) {
-                // PREPARED is durable intent, not a permanent chunk-loaded guarantee.
-                if (!hasLoadedChunk(workPos)) {
-                    long chunkStarted = System.nanoTime();
-                    ensureImportChunk(workPos);
-                    perf.recordNanos(McPerfStats.PREPARE_CHUNK, System.nanoTime() - chunkStarted);
-                    break;
-                }
-                prepared.add(i);
-                grouped++;
-                continue;
-            }
-            // J02: window sync is chunk-change driven inside ensureImportChunk / maybeSyncImportWindow.
-            long chunkStarted = System.nanoTime();
-            boolean loaded = ensureImportChunk(workPos);
-            perf.recordNanos(McPerfStats.PREPARE_CHUNK, System.nanoTime() - chunkStarted);
-            if (!loaded) break;
-            long readStarted = System.nanoTime();
-            BlockState actual = level.getBlockState(workPos);
-            boolean ownedHere = owned.containsKey(workPos);
-            boolean air = actual.isAir();
-            String beforeId = Registries.BLOCK.getId(actual.getBlock()).toString();
-            beforeBlocks.set(i, new JsonPrimitive(beforeId));
-            beforeOwned.set(i, new JsonPrimitive(ownedHere));
-            beforeAir.set(i, new JsonPrimitive(air));
-            perf.recordNanos(McPerfStats.PREPARE_WORLD_READ, System.nanoTime() - readStarted);
-            long buildStarted = System.nanoTime();
-            setOpState(i, OP_PREPARED);
-            prepareRows.add(prepareRow(i, beforeId, ownedHere, air));
-            perf.recordNanos(McPerfStats.PREPARE_ROW_BUILD, System.nanoTime() - buildStarted);
-            prepared.add(i);
-            grouped++;
-        }
-        perf.recordNanos(McPerfStats.PREPARE_SCAN, System.nanoTime() - scanStarted);
-        // D07: durable PREPARE via Worker before world mutate.
-        if (!earlyResultRows.isEmpty() || !prepareRows.isEmpty()) {
-            List<JsonObject> prewrite = new ArrayList<>(earlyResultRows.size() + prepareRows.size());
-            prewrite.addAll(earlyResultRows);
-            prewrite.addAll(prepareRows);
-            preparedGroup.clear();
-            preparedGroup.addAll(prepared);
-            pendingPrepareRows = prewrite;
-            SerializedWal bytes = serializeWalRows(prewrite);
-            List<JsonObject> earlySnap = new ArrayList<>(earlyResultRows);
-            List<JsonObject> prepSnap = new ArrayList<>(prepareRows);
-            pendingGroupForceSuccessPhase = BatchPersistPhase.WORLD_APPLY_READY;
-            pendingGroupForceOnSuccess = null;
-            pendingForceRange = bytes.range();
-            submitDurableWalAsync(bytes.bytes(), bytes.range(), false,
-                    BatchPersistPhase.PREPARE_PENDING, BatchPersistPhase.WORLD_APPLY_READY,
-                    null,
-                    outcome -> handleWalGroupFailure(outcome, () -> {
-                        for (JsonObject row : earlySnap) {
-                            int index = row.get("index").getAsInt();
-                            setOpState(index, OP_WAITING);
-                            setResult(index, "");
-                        }
-                        for (JsonObject row : prepSnap)
-                            setOpState(row.get("index").getAsInt(), OP_WAITING);
-                        preparedGroup.clear();
-                        pendingPrepareRows = null;
-                        rebuildBatchChunkIndex();
-                        windowSyncedFocus = null;
-                    }));
-            finishApplyTick(tickStarted);
-            return;
-        }
-        // Already-PREPARED ops with no new WAL this tick — apply immediately with recheck.
-        if (!prepared.isEmpty()) {
-            preparedGroup.clear();
-            preparedGroup.addAll(prepared);
-            batchPersistPhase = BatchPersistPhase.WORLD_APPLY_READY;
-            applyPreparedGroupWithRecheck(tickStarted);
-            return;
-        }
-        ownedCount = owned.size();
-        try { undo.flushUndoLog(); }
-        catch (IOException e) {
-            if (batchWalDirty) scheduleForceBatchWalAsync();
-            blockPersistence(PersistenceBlockReason.UNDO_LOG, "撤销日志保存失败，已暂停：" + concise(e));
-            finishApplyTick(tickStarted);
-            return;
-        }
-        tryCompleteBatchCommit(tickStarted);
-        if (batch != null && batchWalDirty && !forceInFlight() && !batchPersistPhasePending()
-                && batchPersistPhase != BatchPersistPhase.ACK_READY) {
-            // Soft durability between groups — Worker + D11 drain, not sync force on hot path.
-            scheduleForceBatchWalAsync();
-        }
-        finishApplyTick(tickStarted);
-    }
 
-    /**
-     * D08: after durable PREPARE, re-read chunk/block/air/owned before mutate.
-     * Unloaded ops wait; prepare evidence mismatch → skip/conflict (no rewrite of prepare rows).
-     */
-    private void applyPreparedGroupWithRecheck(long tickStarted) {
-        if (batch == null || !batch.has("op_states")) {
-            batchPersistPhase = BatchPersistPhase.IDLE;
-            preparedGroup.clear();
-            return;
-        }
-        JsonArray operations = batch.getAsJsonArray("operations");
-        JsonArray states = batch.getAsJsonArray("op_states");
-        JsonArray beforeBlocks = batch.getAsJsonArray("before_blocks");
-        JsonArray beforeOwned = batch.getAsJsonArray("before_owned");
-        JsonArray beforeAir = batch.getAsJsonArray("before_air");
-        long deadline = System.nanoTime() + worldMutateBudgetNanos;
-        List<JsonObject> resultRows = new ArrayList<>();
-        List<Integer> stillWaiting = new ArrayList<>();
-        int appliedThisTick = 0;
-        long applyStarted = System.nanoTime();
-        perf.beginTickLocal();
-        long mutationsBefore = perf.worldMutations();
-        int chunkRequests = 0;
-        BlockPos focusPos = null;
-        // G09/G14/I02/I03: demand window — fixed focus + remaining PREPARED chunks.
-        ChunkPos firstWaiting = null;
-        for (int index : preparedGroup) {
-            if (!OP_PREPARED.equals(states.get(index).getAsString())) continue;
-            BlockPos preview = pos(operations.get(index).getAsJsonObject().getAsJsonArray("pos"));
-            if (focusPos == null) focusPos = preview;
-            ChunkPos c = ChunkImportScheduler.chunkOf(preview);
-            if (!hasLoadedChunk(preview) && firstWaiting == null) firstWaiting = c;
-        }
-        long windowStarted = System.nanoTime();
-        if (firstWaiting != null) {
-            maybeSyncImportWindow(firstWaiting, true);
-            long reqStarted = System.nanoTime();
-            ensureImportChunk(new BlockPos(firstWaiting.getStartX(), 0, firstWaiting.getStartZ()));
-            chunkRequests++;
-            perf.recordNanos(McPerfStats.CHUNK_REQUEST, System.nanoTime() - reqStarted);
-        } else if (!preparedGroup.isEmpty()) {
-            BlockPos first = pos(operations.get(preparedGroup.getFirst()).getAsJsonObject().getAsJsonArray("pos"));
-            maybeSyncImportWindow(ChunkImportScheduler.chunkOf(first), true);
-        }
-        perf.recordNanos(McPerfStats.CHUNK_WINDOW, System.nanoTime() - windowStarted);
-        for (int index : preparedGroup) {
-            if (!OP_PREPARED.equals(states.get(index).getAsString())) continue;
-            JsonObject operation = operations.get(index).getAsJsonObject();
-            BlockPos workPos = pos(operation.getAsJsonArray("pos"));
-            if (!hasLoadedChunk(workPos)) {
-                // Focus already pinned above — do not replace tickets per op (G09).
-                stillWaiting.add(index);
-                continue;
-            }
-            if (System.nanoTime() >= deadline) {
-                stillWaiting.add(index);
-                continue;
-            }
-            long readStarted = System.nanoTime();
-            boolean air = beforeAir.get(index).getAsBoolean();
-            boolean ownedHere = beforeOwned.get(index).getAsBoolean();
-            String beforeId = beforeBlocks.get(index).getAsString();
-            BlockState actual = level.getBlockState(workPos);
-            boolean currentlyAir = actual.isAir();
-            boolean currentlyOwned = owned.containsKey(workPos);
-            String actualId = Registries.BLOCK.getId(actual.getBlock()).toString();
-            boolean release = operation.get("op").getAsString().equals("release");
-            perf.recordNanos(McPerfStats.WORLD_READ, System.nanoTime() - readStarted);
-            // Recheck prepare evidence — mismatch is conflict/skip, not a prepare rewrite.
-            if (!release && (air != currentlyAir || ownedHere != currentlyOwned
-                    || (air && !beforeId.equals(actualId)))) {
-                long buildStarted = System.nanoTime();
-                setOpState(index, OP_SKIPPED);
-                String result = currentlyAir ? "conflict" : "skipped";
-                setResult(index, result);
-                resultRows.add(resultRow(index, OP_SKIPPED, result));
-                perf.recordNanos(McPerfStats.RESULT_BUILD, System.nanoTime() - buildStarted);
-                continue;
-            }
-            boolean ok = false;
-            try { ok = applyPrepared(operation, air, ownedHere); }
-            catch (RuntimeException e) { SU2MC.LOGGER.warn("SU2MC block rejected", e); }
-            long buildStarted = System.nanoTime();
-            String result;
-            String ownedSet = null;
-            Boolean ownedRemove = null;
-            if (ok) {
-                setOpState(index, OP_APPLIED);
-                result = "ok";
-                appliedThisTick++;
-                if (release) ownedRemove = true;
-                else ownedSet = operation.get("block").getAsString();
-            } else {
-                setOpState(index, OP_SKIPPED);
-                result = level.getBlockState(workPos).isAir() ? "conflict" : "skipped";
-            }
-            setResult(index, result);
-            resultRows.add(resultRow(index, states.get(index).getAsString(), result, ownedSet, ownedRemove));
-            perf.recordNanos(McPerfStats.RESULT_BUILD, System.nanoTime() - buildStarted);
-        }
-        perf.recordNanos(McPerfStats.BLOCK_APPLY, System.nanoTime() - applyStarted);
-        long applyMs = (System.nanoTime() - applyStarted) / 1_000_000L;
-        if (applyMs >= 10)
-            perf.noteSlowTick("block_apply", applyMs, null,
-                    slowTickContext(String.valueOf(batchPersistPhase), focusPos,
-                            (int) Math.max(0, perf.worldMutations() - mutationsBefore), chunkRequests));
-        perf.addBlocksApplied(appliedThisTick);
-        preparedGroup.clear();
-        preparedGroup.addAll(stillWaiting);
-        pendingPrepareRows = null;
-        if (!resultRows.isEmpty()) {
-            pendingApplyResultRows = resultRows;
-            SerializedWal bytes = serializeWalRows(resultRows);
-            List<JsonObject> snap = new ArrayList<>(resultRows);
-            BatchPersistPhase next = preparedGroup.isEmpty()
-                    ? BatchPersistPhase.IDLE
-                    : BatchPersistPhase.WORLD_APPLY_READY;
-            pendingGroupForceSuccessPhase = next;
-            pendingGroupForceOnSuccess = () -> pendingApplyResultRows = null;
-            pendingForceRange = bytes.range();
-            submitDurableWalAsync(bytes.bytes(), bytes.range(), true, BatchPersistPhase.RESULT_PENDING, next,
-                    () -> pendingApplyResultRows = null,
-                    outcome -> handleWalGroupFailure(outcome, () -> {
-                        pendingResultWal.addAll(snap);
-                        pendingApplyResultRows = null;
-                    }));
-            finishApplyTick(tickStarted);
-            return;
-        }
-        if (!preparedGroup.isEmpty()) {
-            batchPersistPhase = BatchPersistPhase.WORLD_APPLY_READY;
-            finishApplyTick(tickStarted);
-            return;
-        }
-        batchPersistPhase = BatchPersistPhase.IDLE;
-        ownedCount = owned.size();
-        try { undo.flushUndoLog(); }
-        catch (IOException e) {
-            if (batchWalDirty) scheduleForceBatchWalAsync();
-            blockPersistence(PersistenceBlockReason.UNDO_LOG, "撤销日志保存失败，已暂停：" + concise(e));
-            finishApplyTick(tickStarted);
-            return;
-        }
-        tryCompleteBatchCommit(tickStarted);
-        finishApplyTick(tickStarted);
-    }
 
-    /** L01/L29: record apply_tick_ms; build context only when enabled and ≥10 ms. */
-    private void finishApplyTick(long tickStarted) {
-        long elapsed = System.nanoTime() - tickStarted;
-        perf.recordNanos(McPerfStats.APPLY_TICK, elapsed);
-        double ms = elapsed / 1_000_000.0;
-        if (!perf.enabled() || ms < 10.0) return;
-        BlockPos focus = null;
-        if (!preparedGroup.isEmpty() && batch != null && batch.has("operations")) {
-            int idx = preparedGroup.getFirst();
-            JsonArray ops = batch.getAsJsonArray("operations");
-            if (idx >= 0 && idx < ops.size())
-                focus = pos(ops.get(idx).getAsJsonObject().getAsJsonArray("pos"));
-        }
-        perf.noteSlowTick("apply_tick", ms,
-                batchPersistPhase != null ? String.valueOf(batchPersistPhase) : null,
-                slowTickContext(batchPersistPhase != null ? String.valueOf(batchPersistPhase) : null,
-                        focus, -1, -1));
-    }
 
-    /** D09/D10: durable COMMIT via Worker; ACK only after {@link BatchPersistPhase#ACK_READY}. */
-    private void tryCompleteBatchCommit(long tickStarted) {
-        if (batch == null || !batch.has("op_states") || ack != null) return;
-        if (forceInFlight() || batchPersistPhasePending()) return;
-        JsonArray operations = batch.getAsJsonArray("operations");
-        JsonArray states = batch.getAsJsonArray("op_states");
-        boolean allTerminal = true;
-        for (int i = 0; i < states.size(); i++) {
-            String stateName = states.get(i).getAsString();
-            if (!(OP_COMMITTED.equals(stateName) || OP_APPLIED.equals(stateName) || OP_SKIPPED.equals(stateName))) {
-                allTerminal = false; break;
-            }
-        }
-        if (!allTerminal || !pendingResultWal.isEmpty()) return;
-            releaseImportChunk();
-            clearBatchChunkIndex();
-            try {
-            validateAckResults(operations.size(), states);
-            for (int i = 0; i < states.size(); i++) {
-                if (OP_APPLIED.equals(states.get(i).getAsString()))
-                    states.set(i, new JsonPrimitive(OP_COMMITTED));
-            }
-            if (!undo.flushPendingUndoOwnedWal()) {
-                blockPersistence(PersistenceBlockReason.UNDO_LOG, "撤销所有权尚未落盘，已暂停批次提交：" + status);
-                return;
-            }
-            if (commitWalPhase == CommitWalPhase.DURABLE) {
-                finishBatchMetadataAndAck();
-                return;
-            }
-            if (commitWalPhase == CommitWalPhase.APPENDED) {
-                // Force-only path — commit row already on disk.
-                submitCommitForceAsync();
-                return;
-            }
-            // NOT_WRITTEN: append commit + force on Worker (T04: failure must not re-append).
-            JsonObject commitRow = batchCommitRow(batch);
-            SerializedWal bytes = serializeWalRows(List.of(commitRow));
-            pendingForceRange = bytes.range();
-            submitDurableWalAsync(bytes.bytes(), bytes.range(), true,
-                    BatchPersistPhase.COMMIT_PENDING, BatchPersistPhase.METADATA_PENDING,
-                    () -> {
-                        commitWalPhase = CommitWalPhase.DURABLE;
-                        if (pendingBatch != null) {
-                            pendingBatch.addProperty("commit_durable", true);
-                            pendingBatch.remove("commit_appended");
-                            try { writeState(pendingBatch); }
-                            catch (IOException e) {
-                                blockPersistence(PersistenceBlockReason.OTHER, "COMMIT 元数据标记失败，已暂停：" + concise(e));
-                                batchPersistPhase = BatchPersistPhase.IDLE;
-                                return;
-                            }
-                        }
-                        finishBatchMetadataAndAck();
-                    },
-                    outcome -> {
-                        if (outcome == WalWriteOutcome.TRUNCATION_FAILED) {
-                            commitWalPhase = CommitWalPhase.NOT_WRITTEN;
-                            blockWalRecovery("COMMIT WAL 截断失败，已阻断：" + status);
-                            return;
-                        }
-                        if (outcome == WalWriteOutcome.APPENDED_NOT_DURABLE) {
-                            // Append landed — force-only retry (E01/F01). Never mark APPENDED on append failure.
-                            commitWalPhase = CommitWalPhase.APPENDED;
-                            if (pendingBatch != null) {
-                                pendingBatch.addProperty("commit_appended", true);
-                                pendingBatch.remove("commit_durable");
-                                try { writeState(pendingBatch); }
-                                catch (IOException ignored) { /* paused below */ }
-                            }
-                            enterForceRetry(ForceRetryKind.COMMIT, "COMMIT 已追加但刷盘未完成");
-                            return;
-                        }
-                        // NOT_APPENDED — stay NOT_WRITTEN so next tick re-appends (no force-only ACK).
-                        commitWalPhase = CommitWalPhase.NOT_WRITTEN;
-                        if (pendingBatch != null) {
-                            pendingBatch.remove("commit_appended");
-                            pendingBatch.remove("commit_durable");
-                            try { writeState(pendingBatch); }
-                            catch (IOException ignored) { /* paused */ }
-                        }
-                        batchPersistPhase = BatchPersistPhase.IDLE;
-                    });
-        } catch (IllegalStateException e) {
-            blockPersistence(PersistenceBlockReason.OTHER, "批次结果不完整，已暂停：" + concise(e));
-        }
-    }
 
-    private void submitCommitForceAsync() {
-        forceRetryKind = ForceRetryKind.COMMIT;
-        Path journal = batchWalFile();
-        PersistenceContext ctx = currentPersistenceContext();
-        if (persistenceWorker == null || persistenceWorker.isShutdown() || ctx.stateFile() == null) {
-            try {
-                forceBatchWalIfNeeded(true);
-                forceRetryKind = ForceRetryKind.NONE;
-                commitWalPhase = CommitWalPhase.DURABLE;
-                clearPersistenceBlock();
-                if (pendingBatch != null) {
-                    pendingBatch.addProperty("commit_durable", true);
-                    pendingBatch.remove("commit_appended");
-                    writeState(pendingBatch);
-                }
-                batchPersistPhase = BatchPersistPhase.METADATA_PENDING;
-                finishBatchMetadataAndAck();
-            } catch (IOException e) {
-                commitWalPhase = CommitWalPhase.APPENDED;
-                enterForceRetry(ForceRetryKind.COMMIT, "COMMIT 刷盘失败，已暂停：" + concise(e));
-            }
-            return;
-        }
-        PersistenceWorker worker = persistenceWorker;
-        long taskId = nextPersistenceTaskId++;
-        ActivePersistenceTask handle = new ActivePersistenceTask(taskId, ctx, walAppendEpoch);
-        activePersistence = handle;
-        batchPersistPhase = BatchPersistPhase.COMMIT_PENDING;
-        MinecraftServer target = server;
-        CompletableFuture<PersistenceResult> submitted =
-                worker.submit(PersistenceTask.force(ctx, journal, "batch-wal-force"));
-        activePersistenceFuture = submitted;
-        submitted.whenCompleteAsync((result, error) -> {
-            boolean matched = activePersistence != null && activePersistence.matches(handle);
-            if (matched) activePersistence = null;
-            if (activePersistenceFuture == submitted) activePersistenceFuture = null;
-            if (!matched || target == null || target != server
-                    || !handle.context().matches(currentPersistenceContext()))
-                return;
-            if (error != null || result == null || !result.success()) {
-                commitWalPhase = CommitWalPhase.APPENDED;
-                enterForceRetry(ForceRetryKind.COMMIT, "COMMIT 刷盘失败，已暂停：" + concise(
-                        error instanceof Exception ex ? ex
-                                : (result != null && result.error() != null ? result.error() : new IOException("force failed"))));
-                return;
-            }
-            recordPersistenceTiming(result, 0);
-            if (result.forceExecuted()) perf.addBatchWalForceCall(result.diskNanos());
-            batchWalDirty = false;
-            advanceDurableFromRange(pendingForceRange);
-            forceRetryKind = ForceRetryKind.NONE;
-            commitWalPhase = CommitWalPhase.DURABLE;
-            clearPersistenceBlock();
-            if (pendingBatch != null) {
-                pendingBatch.addProperty("commit_durable", true);
-                pendingBatch.remove("commit_appended");
-                try { writeState(pendingBatch); }
-                catch (IOException e) {
-                    blockPersistence(PersistenceBlockReason.OTHER, "COMMIT 元数据标记失败，已暂停：" + concise(e));
-                    batchPersistPhase = BatchPersistPhase.IDLE;
-                    return;
-                }
-            }
-            batchPersistPhase = BatchPersistPhase.METADATA_PENDING;
-            finishBatchMetadataAndAck();
-        }, command -> dispatchPersistenceCallback(target, handle, command));
-    }
 
-    /** Metadata best-effort then ACK_READY — never publish ack earlier (D10/F06). H02 splits critical clear vs maintenance. */
-    private void finishBatchMetadataAndAck() {
-        if (batch == null || results == null) {
-            batchPersistPhase = BatchPersistPhase.IDLE;
-            return;
-        }
-        batchPersistPhase = BatchPersistPhase.METADATA_PENDING;
-        if (!batchCommitMetaDurable) {
-            try {
-                clearCommittedBatch();
-            } catch (IOException clearFail) {
-                // Critical lean-pending clear failed — do not pretend ACK cleared durable pending.
-                blockPersistence(PersistenceBlockReason.METADATA_CLEAR, "批次已提交，但清除 pending 元数据失败，已暂停：" + concise(clearFail));
-                batchPersistPhase = BatchPersistPhase.IDLE;
-                return;
-            }
-            // J04: clear only the METADATA_CLEAR block we just resolved (not STRUCTURAL/CHECKPOINT).
-            if (persistenceBlockReason == PersistenceBlockReason.METADATA_CLEAR)
-                clearPersistenceBlock();
-            try {
-                completedBatchesSinceCheckpoint++;
-                if (ownedCheckpointDue()) {
-                    String batchId = batch.get("batch_id").getAsString();
-                    String sessionId = session;
-                    PersistenceContext ctx = currentPersistenceContext();
-                    pendingAckAfterCheckpoint = new PendingAckContinuation(ctx, sessionId, batchId, () -> {
-                        batchCommitMetaDurable = true;
-                        publishBatchAck();
-                    });
-                    writeOwnedCheckpoint();
-                    return;
-                }
-                batchCommitMetaDurable = true;
-            } catch (IOException maintenanceFail) {
-                // Periodic checkpoint/compact failure — ACK committed batch; retry maintenance independently.
-                checkpointMaintenancePending = true;
-                checkpointMaintenanceError = concise(maintenanceFail);
-                checkpointRetryFailures++;
-                nextCheckpointRetryAt = System.currentTimeMillis() + checkpointRetryBackoffMs();
-                blockPersistence(PersistenceBlockReason.CHECKPOINT,
-                        "批次已提交，检查点维护失败，已暂停：" + checkpointMaintenanceError);
-                batchPersistPhase = BatchPersistPhase.IDLE;
-                batchCommitMetaDurable = true;
-                publishBatchAck();
-                return;
-            }
-        }
-        publishBatchAck();
-    }
 
-    private void publishBatchAck() {
-        if (batch == null || results == null) {
-            batchPersistPhase = BatchPersistPhase.IDLE;
-            return;
-        }
-        batchPersistPhase = BatchPersistPhase.ACK_READY;
-        ack = new JsonObject();
-        ack.addProperty("session_id", session);
-        ack.addProperty("batch_id", batch.get("batch_id").getAsString());
-        ack.add("results", results);
-        if (checkpointMaintenanceError != null)
-            status = "批次已执行 · 等待确认（维护待重试：" + checkpointMaintenanceError + "）";
-        else
-            status = "批次已执行 · 等待确认";
-        nextPoll = 0;
-        // D3-R17: local Durable COMMIT / Metadata facts must survive network ACK isolation.
-        // Reset only when the batch identity is retired (acceptBatch/prepareBatch/stop/abandon).
-        if (commitWalPhase == CommitWalPhase.APPENDED || commitWalPhase == CommitWalPhase.NOT_WRITTEN)
-            commitWalPhase = CommitWalPhase.DURABLE;
-        batchCommitMetaDurable = true;
-        batchBeginDurable = true;
-        if (pendingBatch != null) {
-            pendingBatch.addProperty("commit_durable", true);
-            pendingBatch.remove("commit_appended");
-            try { writeState(pendingBatch); }
-            catch (IOException ignored) { /* lean mark best-effort; WAL already durable */ }
-        }
-        batchPersistPhase = BatchPersistPhase.IDLE;
-        perf.markAckReady();
-    }
 
-    private static JsonArray emptyResults(int size) {
-        JsonArray values = new JsonArray();
-        for (int i = 0; i < size; i++) values.add("");
-        return values;
-    }
 
-    private boolean isBlankResult(int index) {
-        return index >= results.size() || results.get(index).isJsonNull()
-                || (results.get(index).isJsonPrimitive() && results.get(index).getAsString().isEmpty());
-    }
 
-    private void setResult(int index, String value) {
-        while (results.size() <= index) results.add("");
-        results.set(index, new JsonPrimitive(value));
-    }
 
-    private void validateAckResults(int opCount, JsonArray states) {
-        if (results == null || results.size() != opCount)
-            throw new IllegalStateException("ACK results size mismatch");
-        for (int i = 0; i < opCount; i++) {
-            if (isBlankResult(i)) throw new IllegalStateException("ACK missing result at " + i);
-            String stateName = states.get(i).getAsString();
-            if (!(OP_COMMITTED.equals(stateName) || OP_APPLIED.equals(stateName) || OP_SKIPPED.equals(stateName)))
-                throw new IllegalStateException("ACK non-terminal state at " + i);
-        }
-    }
 
-    private JsonObject prepareRow(int index, String beforeBlock, boolean beforeOwned, boolean beforeAir) {
-        JsonObject row = new JsonObject();
-        row.addProperty("type", "prepare");
-        row.addProperty("batch_id", batch.get("batch_id").getAsString());
-        row.addProperty("session_id", batch.get("session_id").getAsString());
-        row.addProperty("revision", batch.get("revision").getAsInt());
-        row.addProperty("index", index);
-        row.addProperty("state", OP_PREPARED);
-        row.addProperty("before_block", beforeBlock);
-        row.addProperty("before_owned", beforeOwned);
-        row.addProperty("before_air", beforeAir);
-        return row;
-    }
 
-    private JsonObject resultRow(int index, String state, String result) {
-        return resultRow(index, state, result, null, null);
-    }
 
-    private JsonObject resultRow(int index, String state, String result, String ownedSet, Boolean ownedRemove) {
-        JsonObject row = new JsonObject();
-        row.addProperty("type", "result");
-        row.addProperty("batch_id", batch.get("batch_id").getAsString());
-        row.addProperty("session_id", batch.get("session_id").getAsString());
-        row.addProperty("index", index);
-        row.addProperty("state", state);
-        row.addProperty("result", result);
-        if (ownedSet != null) row.addProperty("owned_set", ownedSet);
-        if (ownedRemove != null && ownedRemove) row.addProperty("owned_remove", true);
-        JsonObject op = batch.getAsJsonArray("operations").get(index).getAsJsonObject();
-        row.add("pos", op.getAsJsonArray("pos").deepCopy());
-        return row;
-    }
-
-    Path batchWalFile() {
-        return stateFile.resolveSibling("su2mc-batch.jsonl");
-    }
 
     /** True when Batch WAL bytes were appended without an fsync yet. */
     boolean batchWalDirty;
@@ -3694,7 +2173,7 @@ public final class SyncBridge {
         } catch (IOException e) {
             if (blocked.get()) {
                 SU2MC.LOGGER.error("Failed to truncate partial Batch WAL append");
-                try { quarantineBatchWal("partial WAL append"); }
+                try { batchEngine.quarantineBatchWal("partial WAL append"); }
                 catch (IOException ignored) { /* already failing */ }
             }
             throw e;
@@ -3720,7 +2199,7 @@ public final class SyncBridge {
     }
 
     /** D01: drop active handle immediately on generation/world change. */
-    private void invalidateActivePersistence() {
+    void invalidateActivePersistence() {
         activePersistence = null;
         activePersistenceFuture = null;
         pendingPersistenceHops.clear();
@@ -3761,41 +2240,8 @@ public final class SyncBridge {
         if (server != null) drainServerExecuteQueue(server);
     }
 
-    /** Synchronous force when dirty — used on routine PREPARE boundaries. */
-    private void doForceBatchWal() throws IOException {
-        if (!batchWalDirty) return;
-        forceBatchWalIfNeeded(false);
-    }
 
-    /**
-     * F04: force the batch WAL when dirty <em>or</em> when {@code requireAppended} and
-     * COMMIT is {@link CommitWalPhase#APPENDED}. Never no-op a required APPENDED force.
-     */
-    private void forceBatchWalIfNeeded(boolean requireAppended) throws IOException {
-        boolean mustForce = batchWalDirty
-                || (requireAppended && commitWalPhase == CommitWalPhase.APPENDED);
-        if (!mustForce) return;
-        requireDiskExclusive();
-        Path journal = batchWalFile();
-        if (!Files.isRegularFile(journal)) {
-            if (requireAppended && commitWalPhase == CommitWalPhase.APPENDED)
-                throw new IOException("COMMIT APPENDED but batch WAL missing");
-            batchWalDirty = false;
-            return;
-        }
-        long started = System.nanoTime();
-        WalDisk.force(journal, "batch-wal-force");
-        batchWalDirty = false;
-        perf.addBatchWalForceCall(System.nanoTime() - started);
-    }
 
-    /**
-     * Sync force for apply/undo durability boundaries. Async worker bridge is
-     * {@link #scheduleForceBatchWalAsync()} from the normal server {@link #tick}.
-     */
-    void forceBatchWal() throws IOException {
-        doForceBatchWal();
-    }
 
     void recordPersistenceTiming(PersistenceResult result, long callbackNanos) {
         if (result == null) return;
@@ -3805,75 +2251,7 @@ public final class SyncBridge {
         perf.addPersistenceTiming(result.queueWaitNanos(), result.diskNanos(), callback, e2e);
     }
 
-    /**
-     * Non-hot-path FORCE via {@link PersistenceWorker}. Does not {@code Future.get()};
-     * {@link #forceInFlight()} skips apply until the server-thread callback runs (D01).
-     */
-    private void scheduleForceBatchWalAsync() {
-        // U39: one authoritative disk task per archive — Undo WAL/force owns the gate first.
-        if (!batchWalDirty || forceInFlight() || undo.undoDiskBusy()) return;
-        Path journal = batchWalFile();
-        if (!Files.isRegularFile(journal)) {
-            batchWalDirty = false;
-            return;
-        }
-        PersistenceContext ctx = currentPersistenceContext();
-        if (ctx.stateFile() == null || persistenceWorker == null || persistenceWorker.isShutdown()) {
-            try { doForceBatchWal(); } catch (IOException e) {
-                blockPersistence(PersistenceBlockReason.WAL_FORCE, "刷盘失败：" + concise(e));
-            }
-            return;
-        }
-        long taskId = nextPersistenceTaskId++;
-        ActivePersistenceTask handle = new ActivePersistenceTask(taskId, ctx, walAppendEpoch);
-        PersistenceTask task = PersistenceTask.force(ctx, journal, "batch-wal-force");
-        CompletableFuture<PersistenceResult> submitted = persistenceWorker.submit(task);
-        if (submitted.isCompletedExceptionally()) {
-            try {
-                submitted.join();
-            } catch (CompletionException e) {
-                // J-07: Worker still owns the path when the queue is full — sync
-                // doForceBatchWal would hit requireDiskExclusive and fail. Back off only.
-                persistBackpressured = true;
-                busy = true;
-                status = "持久化队列已满，已暂停接收";
-                return;
-            }
-        }
-        activePersistence = handle;
-        activePersistenceFuture = submitted;
-        persistBackpressured = false;
-        MinecraftServer target = server;
-        submitted.whenCompleteAsync((result, error) -> {
-            // D01: always clear matching handle, even on generation mismatch.
-            if (activePersistence != null && activePersistence.matches(handle))
-                activePersistence = null;
-            if (activePersistenceFuture == submitted) activePersistenceFuture = null;
-            if (target == null || target != server || !handle.context().matches(currentPersistenceContext())) {
-                return;
-            }
-            if (error != null) {
-                blockPersistence(PersistenceBlockReason.WAL_FORCE, "异步刷盘失败：" + concise(error instanceof Exception ex ? ex : new IOException(error)));
-                return;
-            }
-            if (result == null) return;
-            recordPersistenceTiming(result, 0);
-            if (result.success()) {
-                if (handle.walEpoch() == walAppendEpoch) batchWalDirty = false;
-                if (result.forceExecuted()) perf.addBatchWalForceCall(result.diskNanos());
-                if (persistBackpressured) {
-                    persistBackpressured = false;
-                    busy = false;
-                }
-            } else {
-                blockPersistence(PersistenceBlockReason.WAL_FORCE, "异步刷盘失败：" + concise(result.error() != null ? result.error() : new IOException("force failed")));
-            }
-        }, command -> dispatchPersistenceCallback(target, handle, command));
-    }
 
-    private void clearBatchWal() throws IOException {
-        Files.deleteIfExists(batchWalFile());
-    }
 
     void blockWalRecovery(String message) {
         walRecoveryBlocked = true;
@@ -3897,175 +2275,11 @@ public final class SyncBridge {
 
 
 
-    /**
-     * True when COMMIT is reliably durable — ACK-wait only (C01).
-     * APPENDED must not clear pending; force first or recover as unfinished.
-     */
-    private boolean isAckWaitingBatch(JsonObject pending) {
-        if (pending == null) return false;
-        if (commitWalPhase == CommitWalPhase.APPENDED) return false;
-        if (commitWalPhase == CommitWalPhase.DURABLE) return true;
-        if (pending.has("commit_durable") && pending.get("commit_durable").getAsBoolean()) return true;
-        if (pending.has("commit_appended") && pending.get("commit_appended").getAsBoolean()) return false;
-        try {
-            Path journal = batchWalFile();
-            if (!Files.isRegularFile(journal)) return false;
-            BatchRecovery.WalGrouping grouping = BatchRecovery.groupWalTransactions(
-                    BatchRecovery.parseWalLines(
-                            Files.readAllLines(journal, StandardCharsets.UTF_8), ownedCheckpointLsn));
-            if (!grouping.ok()) return false;
-            // WAL batch_commit alone is not enough unless phase is already DURABLE (force done).
-            return commitWalPhase == CommitWalPhase.DURABLE
-                    && "batch_commit".equals(BatchRecovery.terminalTypeForPending(grouping, pending));
-        } catch (Exception e) {
-            return false;
-        }
-    }
 
-    /** Close an open recovered batch without claiming a full successful commit (T03). Idempotent. */
-    private void sealRecoveredBatch(JsonObject pending) throws IOException {
-        if (pending == null || !pending.has("batch_id") || !pending.has("session_id")) return;
-        Path journal = batchWalFile();
-        if (Files.isRegularFile(journal)) {
-            List<JsonObject> rows = BatchRecovery.parseWalLines(
-                    Files.readAllLines(journal, StandardCharsets.UTF_8), ownedCheckpointLsn);
-            BatchRecovery.WalGrouping grouping = BatchRecovery.groupWalTransactions(rows);
-            if (grouping.ok()) {
-                String terminal = BatchRecovery.terminalTypeForPending(grouping, pending);
-                if ("batch_commit".equals(terminal) || "batch_recovered".equals(terminal))
-                    return; // already closed — do not append a second terminal
-                boolean matchedOpen = grouping.open != null
-                        && pending.get("batch_id").getAsString().equals(grouping.open.batchId)
-                        && pending.get("session_id").getAsString().equals(grouping.open.sessionId);
-                boolean matchedCommitted = terminal != null;
-                if (!matchedOpen && !matchedCommitted && !rows.isEmpty())
-                    return; // no matching group — do not blind-append
-            }
-        }
-        JsonObject row = new JsonObject();
-        row.addProperty("type", "batch_recovered");
-        row.addProperty("batch_id", pending.get("batch_id").getAsString());
-        row.addProperty("session_id", pending.get("session_id").getAsString());
-        if (pending.has("revision")) row.addProperty("revision", pending.get("revision").getAsInt());
-        appendBatchWalGroup(List.of(row), false, true);
-    }
 
-    /**
-     * Validate multi-batch WAL, then commit owned deltas and merge only the pending group's evidence.
-     * Never mutates owned before grouping/identity checks succeed.
-     */
-    private void replayBatchWal(JsonObject pending) throws IOException {
-        Path journal = batchWalFile();
-        if (!Files.isRegularFile(journal)) return;
-        walBytesSinceCheckpoint = Files.size(journal);
-        List<String> lines = Files.readAllLines(journal, StandardCharsets.UTF_8);
-        List<JsonObject> rows;
-        try {
-            rows = BatchRecovery.parseWalLines(lines, ownedCheckpointLsn);
-        } catch (IllegalArgumentException e) {
-            // Mid-file corrupt: keep original WAL, fail closed.
-            blockWalRecovery("批次 WAL 损坏，原文件已保留：" + concise(e));
-            throw new IOException(status, e);
-        }
-        if (rows.isEmpty()) return;
-        nextWalLsn = Math.max(nextWalLsn, BatchRecovery.maxLsn(rows) + 1);
 
-        BatchRecovery.WalGrouping grouping = BatchRecovery.groupWalTransactions(rows);
-        if (!grouping.ok()) {
-            quarantineBatchWal(grouping.error);
-            blockWalRecovery("批次日志结构异常，已隔离：" + grouping.error);
-            return;
-        }
 
-        for (BatchRecovery.WalGroup group : grouping.committed) {
-            String validation = BatchRecovery.validateWalGroup(group);
-            if (validation != null) {
-                quarantineBatchWal(validation);
-                blockWalRecovery("批次日志内容校验失败，已隔离：" + validation);
-                return;
-            }
-        }
-        if (grouping.open != null && pending != null) {
-            String pendingId = pending.has("batch_id") ? pending.get("batch_id").getAsString() : null;
-            String pendingSession = pending.has("session_id") ? pending.get("session_id").getAsString() : null;
-            if (pendingId == null || !pendingId.equals(grouping.open.batchId)
-                    || pendingSession == null || !pendingSession.equals(grouping.open.sessionId)) {
-                quarantineBatchWal("open WAL batch does not match pending");
-                blockWalRecovery("批次日志与快照不一致，已隔离保留日志");
-                return;
-            }
-        }
 
-        // T01: ownership events follow original WAL order (batch result interleaved with undo deltas).
-        Map<BlockPos, String> deltaSets = new LinkedHashMap<>();
-        List<BlockPos> deltaRemoves = new ArrayList<>();
-        BatchRecovery.collectOwnedDeltasInWalOrder(rows, ownedCheckpointLsn, ALLOWED::contains, deltaSets, deltaRemoves);
-
-        if (pending != null) {
-            List<JsonObject> pendingRows = BatchRecovery.rowsForPending(grouping, pending);
-            if (pendingRows.isEmpty() && grouping.open == null && !rows.isEmpty()
-                    && grouping.ownershipDeltas.isEmpty()) {
-                // No rows for this pending identity among multi-batch history — quarantine.
-                quarantineBatchWal("pending batch absent from WAL groups");
-                blockWalRecovery("批次日志与快照不一致，已隔离保留日志");
-                return;
-            }
-            if (!pendingRows.isEmpty()) {
-                BatchRecovery.WalMerge merge = BatchRecovery.mergeWalIntoPending(pending, pendingRows);
-                if (merge.identityMismatch) {
-                    quarantineBatchWal(merge.message);
-                    blockWalRecovery("批次日志与快照不一致，已隔离保留日志");
-                    return;
-                }
-            }
-        }
-
-        // Validate-then-commit: apply ownership deltas only after structure + identity checks.
-        for (BlockPos p : deltaRemoves) owned.remove(p);
-        owned.putAll(deltaSets);
-    }
-
-    /** Apply ownership SET/REMOVE evidence from result WAL rows (post-checkpoint deltas). */
-    private void applyOwnedDeltasFromWal(List<JsonObject> rows) {
-        Map<BlockPos, String> sets = new LinkedHashMap<>();
-        List<BlockPos> removes = new ArrayList<>();
-        BatchRecovery.collectOwnedDeltas(rows, ownedCheckpointLsn, ALLOWED::contains, sets, removes);
-        for (BlockPos p : removes) owned.remove(p);
-        owned.putAll(sets);
-    }
-
-    void quarantineBatchWal(String reason) throws IOException {
-        Path journal = batchWalFile();
-        if (!Files.isRegularFile(journal)) return;
-        Path isolated = journal.resolveSibling("su2mc-batch.quarantine." + System.currentTimeMillis() + ".jsonl");
-        try {
-            Files.move(journal, isolated, java.nio.file.StandardCopyOption.ATOMIC_MOVE,
-                    java.nio.file.StandardCopyOption.REPLACE_EXISTING);
-        } catch (AtomicMoveNotSupportedException e) {
-            Files.move(journal, isolated, java.nio.file.StandardCopyOption.REPLACE_EXISTING);
-        }
-        walQuarantinePath = isolated.toString();
-        SU2MC.LOGGER.warn("Quarantined batch WAL ({}): {} -> {}", reason, journal, isolated);
-        status = "批次日志与快照不一致，已隔离保留日志";
-    }
-
-    private void validateBatch(JsonObject value) throws IOException {
-        if (!session.equals(value.get("session_id").getAsString())) throw new IOException("过期会话");
-        JsonArray operations = value.getAsJsonArray("operations");
-        if (operations.isEmpty() || operations.size() > 512) throw new IOException("批次过大");
-        Set<BlockPos> seen = new HashSet<>();
-        for (JsonElement element : operations) {
-            JsonObject op = element.getAsJsonObject(); BlockPos p = pos(op.getAsJsonArray("pos"));
-            if (!seen.add(p))
-                throw new IOException("批次包含重复坐标");
-            String action = op.get("op").getAsString();
-            if (action.equals("set")) {
-                if (!op.has("block") || !ALLOWED.contains(op.get("block").getAsString())) throw new IOException("方块不在许可列表");
-            } else if (!action.equals("release")) {
-                throw new IOException("未知操作");
-            }
-        }
-    }
 
     boolean canModifyOwnedBlock(BlockPos p, String expectedId) {
         return expectedId != null
@@ -4074,234 +2288,14 @@ public final class SyncBridge {
                 && level.getBlockState(p).equals(state(expectedId));
     }
 
-    private boolean applyPrepared(JsonObject op, boolean wasAir, boolean wasOwned) {
-        BlockPos p = pos(op.getAsJsonArray("pos"));
-        boolean release = op.get("op").getAsString().equals("release");
-        long readStarted = System.nanoTime();
-        String ownedBlock = owned.get(p);
-        boolean currentlyAir = level.getBlockState(p).isAir();
-        if (release) {
-            if (!canModifyOwnedBlock(p, ownedBlock)) {
-                perf.recordNanos(McPerfStats.WORLD_READ, System.nanoTime() - readStarted);
-                return false;
-            }
-        } else {
-            // Re-check live world — stale prepare-time wasAir must not authorize overwrites.
-            if (!(currentlyAir || canModifyOwnedBlock(p, ownedBlock))) {
-                perf.recordNanos(McPerfStats.WORLD_READ, System.nanoTime() - readStarted);
-                return false;
-            }
-            // Prepare evidence that no longer matches the world is a conflict, not a rewrite.
-            if (wasAir != currentlyAir) {
-                perf.recordNanos(McPerfStats.WORLD_READ, System.nanoTime() - readStarted);
-                return false;
-            }
-            if (wasOwned != owned.containsKey(p)) {
-                perf.recordNanos(McPerfStats.WORLD_READ, System.nanoTime() - readStarted);
-                return false;
-            }
-        }
-        boolean created = !release && currentlyAir;
-        BlockState target = release ? Blocks.AIR.getDefaultState() : state(op.get("block").getAsString());
-        if (!release && !target.canPlaceAt(level, p)) {
-            perf.recordNanos(McPerfStats.WORLD_READ, System.nanoTime() - readStarted);
-            return false;
-        }
-        BlockState before = level.getBlockState(p);
-        boolean needsSet = !before.equals(target);
-        perf.recordNanos(McPerfStats.WORLD_READ, System.nanoTime() - readStarted);
-        if (needsSet) {
-            long setStarted = System.nanoTime();
-            if (!level.setBlockState(p, target, 3)) return false;
-            ChunkPos setChunk = ChunkImportScheduler.chunkOf(p);
-            perf.recordBlockSet(System.nanoTime() - setStarted, setChunk.x, setChunk.z);
-            // L18: count only real world mutations (not same-material / ownership-only).
-            perf.addWorldMutation(1);
-        }
-        if (!level.getBlockState(p).equals(target)) return false;
-        if (release) {
-            owned.remove(p);
-            undo.removeUndo(p);
-            perf.addOwnershipChange(1);
-        } else {
-            String block = op.get("block").getAsString();
-            String prev = owned.put(p, block);
-            if (prev == null || !prev.equals(block)) perf.addOwnershipChange(1);
-            if (created) undo.recordUndo(p, block, batch);
-            else undo.updateUndoExpected(p, block);
-        }
-        return true;
-    }
 
-    private boolean recover(JsonObject pending) {
-        recoveryProgressed = false;
-        if (pending == null || !pending.has("operations")) return true;
-        JsonArray ops = pending.getAsJsonArray("operations");
-        if (ops == null) return true;
-        JsonArray done = ensureRecoveryDone(pending, ops.size());
-        boolean complete = true;
-        // Keep current focus while it still has unloaded ops; otherwise advance to the first unloaded chunk.
-        ChunkPos firstUnloaded = null;
-        ChunkPos focusStillUnloaded = null;
-        if (pending.has("op_states")) {
-            JsonArray states = pending.getAsJsonArray("op_states");
-            JsonArray beforeAir = pending.getAsJsonArray("before_air");
-        for (int i = 0; i < ops.size(); i++) {
-                if (done.get(i).getAsBoolean()) continue;
-                JsonObject op = ops.get(i).getAsJsonObject();
-                BlockPos p = pos(op.getAsJsonArray("pos"));
-                ChunkPos chunk = new ChunkPos(ChunkSectionPos.getSectionCoord(p.getX()), ChunkSectionPos.getSectionCoord(p.getZ()));
-                String opState = states.get(i).getAsString();
-                boolean loaded = hasLoadedChunk(p);
-                if (op.get("op").getAsString().equals("release")) {
-                    if (!(OP_APPLIED.equals(opState) || OP_COMMITTED.equals(opState))) {
-                        markRecoveryDone(done, i);
-                        continue;
-                    }
-                    if (!loaded) {
-                        if (firstUnloaded == null) firstUnloaded = chunk;
-                        if (recoveryFocusChunk != null && recoveryFocusChunk.equals(chunk)) focusStillUnloaded = chunk;
-                        complete = false;
-                        continue;
-                    }
-                    if (level.getBlockState(p).isAir()) {
-                        if (owned.remove(p) != null) recoveryProgressed = true;
-                        undo.removeUndo(p);
-                    } else {
-                        reconcileStaleOwned(p); // release applied but world non-air
-                    }
-                    markRecoveryDone(done, i);
-                    continue;
-                }
-                boolean airBefore = beforeAir != null && i < beforeAir.size() && !beforeAir.get(i).isJsonNull() && beforeAir.get(i).getAsBoolean();
-                boolean matches = loaded && level.getBlockState(p).equals(state(op.get("block").getAsString()));
-                BatchRecovery.ClaimResult claim = BatchRecovery.classifySet(opState, loaded, airBefore, matches);
-                if (claim == BatchRecovery.ClaimResult.UNLOADED) {
-                    if (firstUnloaded == null) firstUnloaded = chunk;
-                    if (recoveryFocusChunk != null && recoveryFocusChunk.equals(chunk)) focusStillUnloaded = chunk;
-                    complete = false;
-                    continue;
-                }
-                if (claim == BatchRecovery.ClaimResult.EXTERNALLY_MODIFIED) {
-                    reconcileStaleOwned(p);
-                    markRecoveryDone(done, i);
-                    continue;
-                }
-                if (!BatchRecovery.mayClaim(claim)) {
-                    markRecoveryDone(done, i);
-                    continue;
-                }
-                String block = op.get("block").getAsString();
-                boolean created = !owned.containsKey(p);
-                if (!block.equals(owned.get(p))) recoveryProgressed = true;
-                owned.put(p, block);
-                if (created && airBefore && pending.has("undo_tracking")) {
-                    String stamp = pending.get("session_id").getAsString() + ":" + pending.get("revision").getAsInt();
-                    if (!stamp.equals(undo.undoStamp) || !block.equals(undo.undoBlocks.get(p))) undo.recordUndo(p, block, pending);
-                }
-                markRecoveryDone(done, i);
-            }
-            ChunkPos focusNeeded = focusStillUnloaded != null ? focusStillUnloaded : firstUnloaded;
-            holdRecoveryFocus(focusNeeded);
-            return complete && focusNeeded == null;
-        }
-        // Legacy eligible[] batches: claim only; never enter applyTick.
-        if (!pending.has("eligible")) return true;
-        JsonArray checks = pending.getAsJsonArray("eligible");
-        for (int i = 0; i < ops.size(); i++) {
-            if (done.get(i).getAsBoolean()) continue;
-            boolean wasEligible = checks.get(i).getAsBoolean();
-            JsonObject op = ops.get(i).getAsJsonObject();
-            BlockPos p = pos(op.getAsJsonArray("pos"));
-            ChunkPos chunk = new ChunkPos(ChunkSectionPos.getSectionCoord(p.getX()), ChunkSectionPos.getSectionCoord(p.getZ()));
-            if (!hasLoadedChunk(p)) {
-                if (firstUnloaded == null) firstUnloaded = chunk;
-                if (recoveryFocusChunk != null && recoveryFocusChunk.equals(chunk)) focusStillUnloaded = chunk;
-                complete = false;
-                continue;
-            }
-            BlockState current = level.getBlockState(p);
-            if (op.get("op").getAsString().equals("release")) {
-                if (!wasEligible) { markRecoveryDone(done, i); continue; }
-                if (current.isAir()) {
-                    if (owned.remove(p) != null) recoveryProgressed = true;
-                    undo.removeUndo(p);
-                } else reconcileStaleOwned(p);
-                markRecoveryDone(done, i);
-            } else if (BatchRecovery.mayClaimLegacyEligible(wasEligible, current.equals(state(op.get("block").getAsString())))) {
-                String block = op.get("block").getAsString();
-                boolean created = !owned.containsKey(p);
-                if (!block.equals(owned.get(p))) recoveryProgressed = true;
-                owned.put(p, block);
-                if (created && pending.has("undo_tracking")) {
-                    String stamp = pending.get("session_id").getAsString() + ":" + pending.get("revision").getAsInt();
-                    if (!stamp.equals(undo.undoStamp) || !block.equals(undo.undoBlocks.get(p))) undo.recordUndo(p, block, pending);
-                }
-                markRecoveryDone(done, i);
-            } else {
-                if (wasEligible) reconcileStaleOwned(p);
-                markRecoveryDone(done, i);
-            }
-        }
-        ChunkPos focusNeeded = focusStillUnloaded != null ? focusStillUnloaded : firstUnloaded;
-        holdRecoveryFocus(focusNeeded);
-        return complete && focusNeeded == null;
-    }
 
-    private JsonArray ensureRecoveryDone(JsonObject pending, int opCount) {
-        if (!pending.has("recovery_done")) {
-            JsonArray done = new JsonArray();
-            for (int i = 0; i < opCount; i++) done.add(false);
-            pending.add("recovery_done", done);
-            recoveryProgressed = true;
-            return done;
-        }
-        JsonArray done = pending.getAsJsonArray("recovery_done");
-        while (done.size() < opCount) done.add(false);
-        return done;
-    }
 
-    private void markRecoveryDone(JsonArray done, int index) {
-        if (!done.get(index).getAsBoolean()) {
-            done.set(index, new JsonPrimitive(true));
-            recoveryProgressed = true;
-        }
-    }
 
-    private void holdRecoveryFocus(ChunkPos focusNeeded) {
-        if (focusNeeded == null) {
-            if (recoveryFocusChunk != null) {
-                releaseImportChunk();
-                recoveryFocusChunk = null;
-            }
-            return;
-        }
-        recoveryFocusChunk = focusNeeded;
-        BlockPos sample = new BlockPos(focusNeeded.getStartX(), 0, focusNeeded.getStartZ());
-        ensureImportChunk(sample);
-    }
 
-    /** Drop owned/undo when the live world no longer matches the managed expectation. */
-    private void reconcileStaleOwned(BlockPos p) {
-        String expected = owned.get(p);
-        if (expected == null) return;
-        if (level.getBlockState(p).equals(state(expected))) return; // save rollback — keep
-        owned.remove(p);
-        undo.removeUndo(p);
-        recoveryProgressed = true;
-    }
 
-    private void abandonUnexecutedOps(JsonObject pending) {
-        if (pending == null || !pending.has("op_states")) return;
-        JsonArray states = pending.getAsJsonArray("op_states");
-        for (int i = 0; i < states.size(); i++) {
-            String stateName = states.get(i).getAsString();
-            if (OP_WAITING.equals(stateName) || OP_PREPARED.equals(stateName))
-                states.set(i, new JsonPrimitive(OP_SKIPPED));
-        }
-    }
 
-    private BlockState state(String id) { return Registries.BLOCK.get(Identifier.of(id)).getDefaultState(); }
+    BlockState state(String id) { return Registries.BLOCK.get(Identifier.of(id)).getDefaultState(); }
     String dimension() { return level.getRegistryKey().getValue().toString(); }
     static BlockPos pos(JsonArray a) {
         if (a.size() != 3) throw new IllegalArgumentException("Invalid position");
@@ -4341,7 +2335,7 @@ public final class SyncBridge {
 
 
 
-    private void finishBindCleanup() {
+    void finishBindCleanup() {
         try {
             // New session: claim ownership from evidence, never resume WAITING/PREPARED execution,
             // and never ACK an old batch_id under the new session UUID.
@@ -4351,15 +2345,15 @@ public final class SyncBridge {
             cursor = 0;
             if (pendingBatch != null) {
                 if (!recoveryWalReplayed) {
-                    replayBatchWal(pendingBatch);
+                    batchEngine.replayBatchWal(pendingBatch);
                     recoveryWalReplayed = true;
                 }
-                abandonUnexecutedOps(pendingBatch);
-                if (!pendingRecovered) pendingRecovered = recover(pendingBatch);
-                if (recoveryProgressed) checkpointBatch(pendingBatch);
-                if (!hasModernJournal(pendingBatch) || pendingRecovered) {
-                    if (pendingRecovered) sealRecoveredBatch(pendingBatch);
-                    clearCommittedBatch();
+                batchEngine.abandonUnexecutedOps(pendingBatch);
+                if (!pendingRecovered) pendingRecovered = batchEngine.recover(pendingBatch);
+                if (recoveryProgressed) batchEngine.checkpointBatch(pendingBatch);
+                if (!batchEngine.hasModernJournal(pendingBatch) || pendingRecovered) {
+                    if (pendingRecovered) batchEngine.sealRecoveredBatch(pendingBatch);
+                    batchEngine.clearCommittedBatch();
                     pendingBatch = null;
                     pendingRecovered = false;
                     recoveryFocusChunk = null;
@@ -4370,12 +2364,12 @@ public final class SyncBridge {
                     return;
                 }
                 // Keep pending for tick-driven ownership recovery; never accept new batches yet.
-                checkpointBatch(pendingBatch);
+                batchEngine.checkpointBatch(pendingBatch);
                 bindCleanupPending = false;
                 status = paused() ? "已连接 · 待认领未完成所有权（已暂停）" : "已连接 · 正在认领未完成所有权";
                 return;
             }
-            clearCommittedBatch();
+            batchEngine.clearCommittedBatch();
             pendingBatch = null; bindCleanupPending = false; pendingRecovered = false;
             maybeOwnedCheckpoint(true);
             status = paused() ? "已连接 · 生成已暂停" : "已重新连接 · 等待 SketchUp 同步未完成场景";
@@ -4385,85 +2379,25 @@ public final class SyncBridge {
         }
     }
 
-    private static boolean hasModernJournal(JsonObject pending) {
-        return pending != null && pending.has("op_states");
-    }
 
-    private void prepareBatch(JsonObject pending) throws IOException {
-        if (walRecoveryBlocked)
-            throw new IOException("所有权日志恢复失败，禁止接受新批次");
-        if (needsOwnershipRecovery())
-            throw new IOException("所有权恢复未完成，拒绝覆盖未恢复批次");
-        // Fail closed: batch_begin must hit disk before any world apply.
-        if (!undo.flushPendingUndoOwnedWal())
-            throw new IOException("撤销所有权尚未落盘，拒绝新批次");
-        pendingBatch = pending;
-        pendingRecovered = false;
-        commitWalPhase = CommitWalPhase.NOT_WRITTEN;
-        batchCommitMetaDurable = false;
-        batchBeginDurable = false;
-        // Lean pending metadata sync so recovery/tests see the open batch immediately.
-        writeState(pending);
-        // F07/G01: BEGIN append+force via Worker — retain bytes on NOT_APPENDED for tick retry.
-        SerializedWal begin = serializeWalRows(List.of(batchBeginRow(pending)));
-        pendingBeginBytes = begin.bytes();
-        pendingBeginRange = begin.range();
-        pendingForceRange = begin.range();
-        submitDurableWalAsync(begin.bytes(), begin.range(), false,
-                BatchPersistPhase.BEGIN_PENDING, BatchPersistPhase.IDLE,
-                () -> {
-                    batchBeginDurable = true;
-                    pendingBeginBytes = null;
-                    pendingBeginRange = WalGroupRange.empty();
-                },
-                this::onBeginWalFailure);
-    }
 
-    private void checkpointBatch(JsonObject pending) throws IOException {
-        pendingBatch = pending;
-        writeState(pending);
-    }
 
-    private void clearCommittedBatch() throws IOException {
-        // Persist lean metadata first so a failed write cannot drop in-memory recovery state.
-        // Never rewrite the in-memory ACK batch as durable pending.
-        writeState(null);
-        pendingBatch = null;
-        pendingRecovered = false;
-    }
 
     void saveWorldMetadata() throws IOException {
         // Lean metadata only — callers that need a full owned snapshot call maybeOwnedCheckpoint explicitly.
         writeState(pendingBatch);
     }
 
-    private JsonObject batchBeginRow(JsonObject pending) {
-        JsonObject row = new JsonObject();
-        row.addProperty("type", "batch_begin");
-        row.addProperty("batch_id", pending.get("batch_id").getAsString());
-        row.addProperty("session_id", pending.get("session_id").getAsString());
-        row.addProperty("revision", pending.get("revision").getAsInt());
-        row.add("operations", pending.getAsJsonArray("operations").deepCopy());
-        return row;
-    }
 
-    private JsonObject batchCommitRow(JsonObject pending) {
-        JsonObject row = new JsonObject();
-        row.addProperty("type", "batch_commit");
-        row.addProperty("batch_id", pending.get("batch_id").getAsString());
-        row.addProperty("session_id", pending.get("session_id").getAsString());
-        row.addProperty("revision", pending.get("revision").getAsInt());
-        return row;
-    }
 
-    private boolean ownedCheckpointDue() {
+    boolean ownedCheckpointDue() {
         return completedBatchesSinceCheckpoint >= OwnedCheckpoint.BATCH_INTERVAL
                 || walBytesSinceCheckpoint >= OwnedCheckpoint.WAL_BYTES_THRESHOLD;
     }
 
-    private void maybeOwnedCheckpoint(boolean force) throws IOException {
-        if (batchPersistPhase == BatchPersistPhase.FORCE_RETRY_PENDING
-                || batchPersistPhase == BatchPersistPhase.CHECKPOINT_PENDING)
+    void maybeOwnedCheckpoint(boolean force) throws IOException {
+        if (batchPersistPhase == BatchEngine.BatchPersistPhase.FORCE_RETRY_PENDING
+                || batchPersistPhase == BatchEngine.BatchPersistPhase.CHECKPOINT_PENDING)
             throw new IOException("持久化重试/检查点进行中，禁止新检查点");
         if (!undo.flushPendingUndoOwnedWal())
             throw new IOException("撤销所有权尚未落盘，禁止检查点");
@@ -4535,7 +2469,7 @@ public final class SyncBridge {
                             checkpointRetryFailures++;
                             nextCheckpointRetryAt = System.currentTimeMillis() + checkpointRetryBackoffMs();
                             blockPersistence(PersistenceBlockReason.CHECKPOINT, "检查点后续维护失败：" + concise(e));
-                        batchPersistPhase = BatchPersistPhase.IDLE;
+                        batchPersistPhase = BatchEngine.BatchPersistPhase.IDLE;
                         // G04: durable COMMIT ACK is independent of checkpoint maintenance.
                         runPendingAckAfterCheckpoint();
                     }
@@ -4546,12 +2480,12 @@ public final class SyncBridge {
                         checkpointRetryFailures++;
                         nextCheckpointRetryAt = System.currentTimeMillis() + checkpointRetryBackoffMs();
                         blockPersistence(PersistenceBlockReason.CHECKPOINT, "检查点写入失败：" + concise(err));
-                    batchPersistPhase = BatchPersistPhase.IDLE;
+                    batchPersistPhase = BatchEngine.BatchPersistPhase.IDLE;
                     runPendingAckAfterCheckpoint();
                 });
-            batchPersistPhase = BatchPersistPhase.CHECKPOINT_PENDING;
+            batchPersistPhase = BatchEngine.BatchPersistPhase.CHECKPOINT_PENDING;
         } catch (IOException submitFail) {
-            batchPersistPhase = BatchPersistPhase.IDLE;
+            batchPersistPhase = BatchEngine.BatchPersistPhase.IDLE;
             checkpointMaintenancePending = true;
             checkpointMaintenanceError = concise(submitFail);
             checkpointRetryFailures++;
@@ -4583,7 +2517,7 @@ public final class SyncBridge {
             }
             if (metaOk) noteCheckpointMaintenanceSucceeded();
             recordOwnedCheckpointPerf(ownedCountSnap, started);
-            batchPersistPhase = BatchPersistPhase.IDLE;
+            batchPersistPhase = BatchEngine.BatchPersistPhase.IDLE;
             runPendingAckAfterCheckpoint();
             return;
         }
@@ -4603,7 +2537,7 @@ public final class SyncBridge {
             }
             if (metaOk) noteCheckpointMaintenanceSucceeded();
             recordOwnedCheckpointPerf(ownedCountSnap, started);
-            batchPersistPhase = BatchPersistPhase.IDLE;
+            batchPersistPhase = BatchEngine.BatchPersistPhase.IDLE;
             runPendingAckAfterCheckpoint();
             return;
         }
@@ -4622,7 +2556,7 @@ public final class SyncBridge {
                 blockPersistence(PersistenceBlockReason.CHECKPOINT, "检查点元数据写入失败：" + concise(e));
             }
             if (metaOk) noteCheckpointMaintenanceSucceeded();
-            batchPersistPhase = BatchPersistPhase.IDLE;
+            batchPersistPhase = BatchEngine.BatchPersistPhase.IDLE;
             // G04 independent-maintenance: ACK even when post-compact metadata fails.
             runPendingAckAfterCheckpoint();
         }, err -> {
@@ -4631,7 +2565,7 @@ public final class SyncBridge {
             checkpointRetryFailures++;
             nextCheckpointRetryAt = System.currentTimeMillis() + checkpointRetryBackoffMs();
             blockPersistence(PersistenceBlockReason.CHECKPOINT, "WAL 压缩失败：" + concise(err));
-            batchPersistPhase = BatchPersistPhase.IDLE;
+            batchPersistPhase = BatchEngine.BatchPersistPhase.IDLE;
             runPendingAckAfterCheckpoint();
         });
     }
@@ -4669,11 +2603,11 @@ public final class SyncBridge {
     private void clearArchiveDeferredContinuations() {
         pendingAckAfterCheckpoint = null;
         pendingGroupForceOnSuccess = null;
-        pendingGroupForceSuccessPhase = BatchPersistPhase.IDLE;
+        pendingGroupForceSuccessPhase = BatchEngine.BatchPersistPhase.IDLE;
         pendingForceRange = WalGroupRange.empty();
         pendingBeginBytes = null;
         pendingBeginRange = WalGroupRange.empty();
-        forceRetryKind = ForceRetryKind.NONE;
+        forceRetryKind = BatchEngine.ForceRetryKind.NONE;
         batchBeginDurable = true;
     }
 
@@ -4699,7 +2633,7 @@ public final class SyncBridge {
                 var computed = com.su2mc.persistence.WalCompactCompute.compute(
                         journal, compactLsn, ownedCheckpointLsn, protectUndoIds);
                 if (computed.deleteJournal()) {
-                    clearBatchWal();
+                    batchEngine.clearBatchWal();
                     walBytesSinceCheckpoint = 0;
                     perf.addBatchWalCompactBytes(0);
                 } else {
@@ -4719,7 +2653,7 @@ public final class SyncBridge {
                 }
                 if (!structural && onFailure != null) onFailure.accept(e);
                 else if (structural) {
-                    batchPersistPhase = BatchPersistPhase.IDLE;
+                    batchPersistPhase = BatchEngine.BatchPersistPhase.IDLE;
                     runPendingAckAfterCheckpoint();
                 } else throw e;
             }
@@ -4756,7 +2690,7 @@ public final class SyncBridge {
                 // K02: do not let temporary CHECKPOINT onFailure overwrite STRUCTURAL.
                 if (!structural && onFailure != null) onFailure.accept(fail);
                 else if (structural) {
-                    batchPersistPhase = BatchPersistPhase.IDLE;
+                    batchPersistPhase = BatchEngine.BatchPersistPhase.IDLE;
                     runPendingAckAfterCheckpoint();
                 }
                 return;
@@ -4892,8 +2826,8 @@ public final class SyncBridge {
         if(pending!=null) {
             value.add("pending",pending);
             if(pendingRecovered && pending==pendingBatch) value.addProperty("pending_recovered",true);
-            if (commitWalPhase == CommitWalPhase.DURABLE) value.addProperty("commit_durable", true);
-            else if (commitWalPhase == CommitWalPhase.APPENDED) value.addProperty("commit_appended", true);
+            if (commitWalPhase == BatchEngine.CommitWalPhase.DURABLE) value.addProperty("commit_durable", true);
+            else if (commitWalPhase == BatchEngine.CommitWalPhase.APPENDED) value.addProperty("commit_appended", true);
         }
         if(undo.undoNotice!=null) value.add("undo_notice",undo.undoNotice);
         if(undo.undoReconcilePending) value.addProperty("undo_reconcile_pending", true);
@@ -4925,7 +2859,7 @@ public final class SyncBridge {
         perf.recordNanos(McPerfStats.STATE_WRITE, System.nanoTime() - started);
     }
 
-    private JsonArray ownedJson() {
+    JsonArray ownedJson() {
         return ownedJsonFrom(owned);
     }
 
@@ -4996,7 +2930,7 @@ public final class SyncBridge {
             if (onSuccess != null) onSuccess.run();
         }, command -> dispatchPersistenceCallback(target, handle, command));
     }
-    private void request(String path, JsonObject body, Consumer<JsonObject> success) {
+    void request(String path, JsonObject body, Consumer<JsonObject> success) {
         busy = true;
         long ticket=++requestSerial;
         requestTicket=ticket;
@@ -5194,53 +3128,8 @@ public final class SyncBridge {
         String errorMessage() { return errorMessage; }
     }
 
-    /** One-shot retry on keep-alive drops (ClosedChannel / Connection reset) before surfacing failure. */
-    private JsonObject sendHttp(URI uri, String requestToken, JsonObject body, int timeoutSec, boolean allowRetry) throws Exception {
-        try {
-            // Do not set Connection: close — Java HttpClient treats it as a restricted header
-            // and fails every request ("restricted header name: Connection").
-            HttpRequest.Builder b = HttpRequest.newBuilder(uri)
-                    .timeout(Duration.ofSeconds(timeoutSec))
-                    .header("Authorization", "Bearer "+requestToken);
-            if(body!=null) b.header("Content-Type","application/json").POST(HttpRequest.BodyPublishers.ofString(body.toString()));
-            else b.GET();
-            HttpResponse<String> response = http.send(b.build(), HttpResponse.BodyHandlers.ofString());
-            if(response.statusCode()!=200) {
-                String raw = response.body() == null ? "" : response.body();
-                String code = null;
-                String message = raw;
-                try {
-                    JsonObject parsed = JsonParser.parseString(raw).getAsJsonObject();
-                    if (parsed.has("code") && parsed.get("code").isJsonPrimitive())
-                        code = parsed.get("code").getAsString();
-                    if (parsed.has("error") && parsed.get("error").isJsonPrimitive())
-                        message = parsed.get("error").getAsString();
-                } catch (Exception ignored) {
-                    /* non-JSON bodies keep raw text */
-                }
-                throw new CoreHttpException(response.statusCode(), code, message);
-            }
-            return JsonParser.parseString(response.body()).getAsJsonObject();
-        } catch(Exception e) {
-            if(allowRetry && isTransientTransport(e)) return sendHttp(uri, requestToken, body, timeoutSec, false);
-            throw e;
-        }
-    }
-
-    private static boolean isTransientTransport(Throwable e) {
-        for(Throwable t=e; t!=null; t=t.getCause()) {
-            String name=t.getClass().getSimpleName();
-            // J-02: do not treat HttpTimeout as retryable — POST may have already applied.
-            if(name.contains("ClosedChannel") || name.contains("ConnectionReset"))
-                return true;
-            String msg=t.getMessage();
-            if(msg!=null) {
-                String lower=msg.toLowerCase(Locale.ROOT);
-                if(lower.contains("connection reset") || lower.contains("broken pipe") || lower.contains("closed channel"))
-                    return true;
-            }
-        }
-        return false;
+    JsonObject sendHttp(URI uri, String requestToken, JsonObject body, int timeoutSec, boolean allowRetry) throws Exception {
+        return coreHttp.sendHttp(uri, requestToken, body, timeoutSec, allowRetry);
     }
 
     static String concise(Throwable e) {
@@ -5263,48 +3152,14 @@ public final class SyncBridge {
     }
 
     static String httpErrorDetail(Throwable error) {
-        for (Throwable t = error; t != null; t = t.getCause()) {
-            if (t instanceof CoreHttpException http)
-                return "HTTP " + http.status() + ": " + http.errorMessage()
-                        + (http.code() != null ? " {\"code\":\"" + http.code() + "\"}" : "");
-        }
-        return concise(error);
+        return CoreHttpClient.httpErrorDetail(error);
     }
 
-    private static Path findPairingFile() {
-        // GameTest / CI: isolate from the developer's real ~/.su2mc/connection.json.
-        String override = System.getenv("SU2MC_PAIRING_HOME");
-        if (override == null || override.isBlank())
-            override = System.getProperty("su2mc.pairing.home");
-        if (override != null && !override.isBlank()) {
-            Path isolated = Path.of(override, ".su2mc", "connection.json");
-            return Files.isRegularFile(isolated) ? isolated : null;
-        }
-        LinkedHashSet<String> homes=new LinkedHashSet<>();
-        homes.add(System.getenv("USERPROFILE"));
-        homes.add(System.getProperty("user.home"));
-        homes.add(System.getenv("HOME"));
-        Path newest=null;
-        for(String home:homes) {
-            if(home==null || home.isBlank()) continue;
-            Path candidate=Path.of(home,".su2mc","connection.json");
-            if(!Files.isRegularFile(candidate)) continue;
-            try {
-                if(newest==null || Files.getLastModifiedTime(candidate).compareTo(Files.getLastModifiedTime(newest))>0)
-                    newest=candidate;
-            } catch(IOException e) { SU2MC.LOGGER.warn("Cannot inspect SU2MC pairing file {}",candidate,e); }
-        }
-        return newest;
+    static Path findPairingFile() {
+        return CoreHttpClient.findPairingFile();
     }
 
-    private static String pairingPathHint() {
-        String override = System.getenv("SU2MC_PAIRING_HOME");
-        if (override == null || override.isBlank())
-            override = System.getProperty("su2mc.pairing.home");
-        if (override != null && !override.isBlank())
-            return Path.of(override, ".su2mc", "connection.json").toString();
-        String home=System.getenv("USERPROFILE");
-        if(home==null || home.isBlank()) home=System.getProperty("user.home");
-        return Path.of(home,".su2mc","connection.json").toString();
+    static String pairingPathHint() {
+        return CoreHttpClient.pairingPathHint();
     }
 }
