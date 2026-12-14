@@ -1224,7 +1224,7 @@ public final class BatchEngine {
 
     /**
      * Sync force for apply/undo durability boundaries. Async worker bridge is
-     * {@link #scheduleForceBatchWalAsync()} from the normal bridge.server {@link #tick}.
+     * {@link #scheduleForceBatchWalAsync()} from the normal bridge.server .
      */
     void forceBatchWal() throws IOException {
         doForceBatchWal();
@@ -1232,7 +1232,7 @@ public final class BatchEngine {
 
     /**
      * Non-hot-path FORCE via {@link PersistenceWorker}. Does not {@code Future.get()};
-     * {@link #bridge.forceInFlight()} skips apply until the bridge.server-thread callback runs (D01).
+     *  skips apply until the bridge.server-thread callback runs (D01).
      */
     void scheduleForceBatchWalAsync() {
         // U39: one authoritative disk task per archive — Undo WAL/force owns the gate first.

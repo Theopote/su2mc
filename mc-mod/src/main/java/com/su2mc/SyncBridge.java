@@ -1,7 +1,6 @@
 package com.su2mc;
 
 import com.google.gson.*;
-import net.minecraft.block.Blocks;
 import net.minecraft.block.BlockState;
 import net.minecraft.network.packet.s2c.play.OverlayMessageS2CPacket;
 import net.minecraft.registry.Registries;
@@ -25,7 +24,6 @@ import com.su2mc.persistence.PersistenceTask;
 import com.su2mc.persistence.PersistenceWorker;
 import com.su2mc.persistence.WalDisk;
 import com.su2mc.persistence.WalGroupRange;
-import com.su2mc.persistence.WalWriteOutcome;
 
 import java.io.IOException;
 import java.io.BufferedReader;
@@ -37,7 +35,6 @@ import java.nio.channels.Channels;
 import java.nio.channels.FileChannel;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.*;
-import java.time.Duration;
 import java.util.*;
 import java.util.concurrent.*;
 import java.util.function.Consumer;
@@ -805,37 +802,6 @@ public final class SyncBridge {
         bindCleanupPending = true;
                 finishBindCleanup();
     }
-
-
-
-    /** Permanent reject: stop auto-send, keep unconfirmed undo notice for the user. */
-
-
-    /**
-     * ED-R05/R06: user Connect while CANCEL_FAILED — retry cancel without dropping undo notice
-     * or running a full reconnect. Manual Connect resets {@link #payloadRecoveryCycles} so the
-     * auto remint budget can open again (auto remint itself still caps at
-     * {@link #MAX_PAYLOAD_RECOVERY_CYCLES}).
-     */
-
-
-    /**
-     * EC-R10 / ED-00C: abandon in-flight segmented upload using the immutable
-     * connection snapshot. Success-path clears must call {@link #clearPayloadContext}
-     * only (no cancel). Late cancel HTTP callbacks must not mutate bridge state.
-     */
-
-
-    /**
-     * ED-R01: begin async StagingCorrupt cancel — server thread must not wait on HTTP.
-     * Keeps upload context; tick gate blocks part sends until success or CANCEL_FAILED.
-     */
-
-
-
-
-
-
 
     /** Parse optional Conflict {@code code} from {@code HTTP NNN: {...}} detail bodies. */
     static String payloadErrorCode(String detail) {
