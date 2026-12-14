@@ -27,10 +27,19 @@
 - **Handoff:** `switch_or_rebind_document!` → `reset_document_local_state!(handoff: true)` → cancel pending → new token
 - **Manual:** bind → confirm → begin_sync_job → export; `prepare_clear_revoked?(…, current_job_id:)`
 
-## Tests
+## Tests run
 
-- All Ruby harnesses including auto-sync / lifecycle / mesh / sync_job / recovery / edit / incremental / scene recovery
-- Core unittest / GameTest / package — see ship verify
+- `ruby tools/ruby_incremental_test.rb`
+- `ruby tools/ruby_sync_job_test.rb`
+- `ruby tools/ruby_scene_upload_recovery_test.rb`
+- `ruby tools/ruby_document_lifecycle_test.rb`
+- `ruby tools/ruby_document_recovery_harness.rb`
+- `ruby tools/ruby_auto_sync_harness.rb`
+- `ruby tools/ruby_mesh_cache_test.rb`
+- `ruby tools/ruby_edit_transform_test.rb`
+- Core unittest: **387** OK (7 skipped)
+- Minecraft GameTest (`runPanelGameTest`): **BUILD SUCCESSFUL**
+- `package.py` + `check_package.py`: **0.10.52** OK
 
 ## Remaining risk / NOT RUN
 
