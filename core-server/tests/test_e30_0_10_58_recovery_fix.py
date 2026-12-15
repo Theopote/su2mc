@@ -115,11 +115,24 @@ class ReadyBeforePreserveTests(unittest.TestCase):
         self.assertIsNone(self.engine.undo_recovery)
 
     def test_ready_before_survives_core_restart(self):
+        """R9-01: first undo durable failure still flushes the recovery gate."""
         undo_id = "u-restart"
-        self._fail_checkpoint(undo_id, times=2)
+        real = self.engine._durable_checkpoint
+        calls = {"n": 0}
+
+        def fail_undo_flush_allow_gate(**kwargs):
+            calls["n"] += 1
+            # Undo's own checkpoint fails; enter_recovery_failure best-effort flush succeeds.
+            if calls["n"] == 1:
+                raise OSError("disk full")
+            return real(**kwargs)
+
+        with patch.object(self.engine, "_durable_checkpoint", side_effect=fail_undo_flush_allow_gate):
+            with self.assertRaises(Conflict) as ctx:
+                self._undo(undo_id)
+        self.assertEqual(ctx.exception.code, RECOVERY_REQUIRED)
         self.assertEqual(self.engine.undo_recovery["ready_before"], True)
-        # Checkpoint failure itself cannot flush; persist the gate for cold start.
-        self.engine._durable_checkpoint(promote_bak=True)
+        self.assertGreaterEqual(calls["n"], 2)
 
         again = Engine(state_path=self.path)
         self.assertIsNotNone(again.recovery_error)

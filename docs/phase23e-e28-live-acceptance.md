@@ -1,7 +1,7 @@
 # SU2MC — E28 Live Acceptance Record
 
 **Status:** NOT RUN（清单已就绪，等待实机填写）  
-**Baseline version:** 0.10.58  
+**Baseline version:** 0.10.59  
 **Git SHA:** `27704160f1ca780e8b6ab781311a61cedb2ffaae`  
 **Freeze held:** G64 / Prefetch 2 / Max Tickets 3 / 2 ms；WAL / Ownership / Undo Stamp / 玩家保护 / 非破坏性建造。  
 **规则：** 未实际执行的项目必须保持 **NOT RUN**。禁止用 CI / 单元测试冒充三端实机 PASS。
@@ -11,14 +11,14 @@
 | Component | Version / identity | Notes |
 |-----------|-------------------|-------|
 | Git SHA | `27704160f1ca780e8b6ab781311a61cedb2ffaae` | 填写测试时若检出不同提交请改此行 |
-| Core | 0.10.58 | |
-| SketchUp plugin | 0.10.58 | SketchUp 版本：_(fill)_ |
-| Minecraft mod | 0.10.58 | MC / Fabric Loader / API：_(fill)_ |
+| Core | 0.10.59 | |
+| SketchUp plugin | 0.10.59 | SketchUp 版本：_(fill)_ |
+| Minecraft mod | 0.10.59 | MC / Fabric Loader / API：_(fill)_ |
 | Python | _(fill)_ | 建议 3.12 |
 | Test model | _(fill path / name)_ | 建议先用简单立方体 |
 | Minecraft save | _(fill)_ | 独立测试世界 |
 | Host OS | _(fill)_ | |
-| Artifacts | `dist/su2mc-0.10.58.{jar,rbz}` + optional core zip | `package.py` + `check_package.py` |
+| Artifacts | `dist/su2mc-0.10.59.{jar,rbz}` + optional core zip | `package.py` + `check_package.py` |
 
 ## E28-A · 基础同步
 

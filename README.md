@@ -4,7 +4,7 @@
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](https://opensource.org/licenses/MIT)
 
-**当前版本：0.10.58（实机测试基线）**  
+**当前版本：0.10.59（实机测试基线）**  
 E30 主体架构治理已冻结。当前工作重点是 [E28 实机联动验收](docs/phase23e-e28-live-acceptance.md)，正式发布候选版需等待实机验收通过。
 
 先阅读：[安装与使用](docs/quickstart.md) · [反向导入](docs/reverse-import.md) · [侧栏交互](docs/minecraft-sidebar.md) · [颜色映射](docs/color-mapping.md)
@@ -17,7 +17,7 @@ E30 主体架构治理已冻结。当前工作重点是 [E28 实机联动验收]
 - **非破坏性增量**：缩小、删除、移动模型或切换同步范围，不会自动拆除已生成建筑；清理请用游戏内撤销。
 - **所有权与玩家保护**：只写入空气，或仍与 SU2MC 记录一致的已管理方块（可改色）；玩家改过的方块与地形不会被覆盖。
 - **撤销**：可撤销最近一次有效生成窗口内的方块；自动同步不会自动补回已撤销格；主动「立即同步 / 同步所选」可补回。
-- **材质**：单色输出或 CIELAB 材质颜色映射（Minecraft 1.21.10 目录扫描；安全建筑候选约 280 种）。
+- **材质**：单色输出或 CIELAB 材质颜色映射（Minecraft 1.21.10 目录扫描；安全建筑候选约 277 种）。
 - **反向导入**：参考点周围区域导入为 SketchUp 组（见反向导入文档）。
 - 施工参数冻结：WAL Group **64** / Prefetch **2** / Max Tickets **3** / 每 tick 世界修改软预算 **2 ms**；Core 每批最多 **512** 操作。
 
@@ -48,9 +48,9 @@ venv\Scripts\python.exe tools\check_package.py
 
 | 文件 | 用途 |
 | --- | --- |
-| `su2mc-0.10.58.jar` | Minecraft 模组 |
-| `su2mc-0.10.58.rbz` | SketchUp 扩展（内含 Core） |
-| `su2mc-core-0.10.58.zip` | 独立 Core 诊断包 |
+| `su2mc-0.10.59.jar` | Minecraft 模组 |
+| `su2mc-0.10.59.rbz` | SketchUp 扩展（内含 Core） |
+| `su2mc-core-0.10.59.zip` | 独立 Core 诊断包 |
 
 日常使用安装 **JAR + RBZ**（必须同版本）。详见 [quickstart](docs/quickstart.md)。
 
@@ -82,6 +82,6 @@ Fabric Mod / Minecraft 逻辑服务端
 ## 开发状态
 
 - **E29** 性能基线已冻结（见 `docs/phase23e-e29-performance-baseline.md`）。
-- **E30** A–D 及最终恢复补丁（至 0.10.58）代码治理已收尾。
+- **E30** A–D 及最终恢复补丁（至 0.10.59）代码治理已收尾。
 - **E28** 真实三端联动：**NOT RUN**（验收清单见上）。
 - 安装器与纹理 UV 逐像素采样尚未提供。

@@ -134,9 +134,10 @@ class PayloadUploadTests(unittest.TestCase):
         with self.assertRaises(Conflict) as wrong:
             self.payloads.commit_undo({**commit, "undo_id": "wrong-id"})
         self.assertEqual(wrong.exception.code, RECOVERY_REQUIRED)
-        # Same session may re-ACK the staged part while recovering.
+        # Same session may re-ACK the staged part while recovering (must carry undo_id).
         self.payloads.part({
             "session_id": "s1", "request_id": "u-rec", "kind": "undo", "index": 0, "text": text,
+            "undo_id": "seg-rec",
         })
         status = self.payloads.commit_undo(commit)
         self.assertIsNone(self.engine.recovery_error)

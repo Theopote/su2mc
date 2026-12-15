@@ -16,7 +16,7 @@ require_relative 'document_lifecycle'
 module SU2MC
   METERS = 0.0254
   IDENTITY = Geom::Transformation.new
-  VERSION = '0.10.58'
+  VERSION = '0.10.59'
 
   class Changes < Sketchup::ModelObserver
     def onTransactionCommit(model); SU2MC.observe_model_event(model) { SU2MC.changed }; end
@@ -1845,7 +1845,25 @@ module SU2MC
           @export_abort_streak = 0
           @sync_quiet_s = 0.35
           @mesh_cache.delete_if { |cache_key, _| !@used_cache_keys.key?(cache_key) }
-          prepare_payload(*result, job)
+          meshes, instances = result
+          # D9R-01: deleted/hidden selection roots must not silently upload an empty scene.
+          if @scope == 'selection'
+            @roots = Array(@roots).select { |root| root && root.respond_to?(:valid?) && root.valid? }
+            if @roots.empty? || (meshes.empty? && instances.empty?)
+              @dirty = true
+              clear_sync_stage
+              clear_sync_job
+              report('所选组/组件已删除或不可见，已取消同步（未提交空场景）。')
+              next
+            end
+          elsif meshes.empty? && instances.empty?
+            @dirty = true
+            clear_sync_stage
+            clear_sync_job
+            report('当前模型无可同步几何，已取消同步（未提交空场景）。')
+            next
+          end
+          prepare_payload(meshes, instances, job)
         rescue StandardError => e
           UI.stop_timer(@export_timer) if @export_timer
           @export_timer = nil

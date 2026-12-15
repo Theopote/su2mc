@@ -329,6 +329,15 @@ final class PayloadSession {
         part.addProperty("kind", bridge.payloadKind);
         part.addProperty("index", bridge.payloadPartIndex);
         part.addProperty("text", bridge.payloadParts.get(bridge.payloadPartIndex));
+        // R9-03: undo parts must carry undo_id so Core can reject foreign staging under recovery.
+        if ("undo".equals(bridge.payloadKind)) {
+            String undoId = null;
+            if (bridge.payloadUndoNotice != null && bridge.payloadUndoNotice.has("undo_id"))
+                undoId = bridge.payloadUndoNotice.get("undo_id").getAsString();
+            else if (bridge.undo.undoNotice != null && bridge.undo.undoNotice.has("undo_id"))
+                undoId = bridge.undo.undoNotice.get("undo_id").getAsString();
+            if (undoId != null && !undoId.isEmpty()) part.addProperty("undo_id", undoId);
+        }
         int index = bridge.payloadPartIndex;
         bridge.request("/v1/payload/part", part, reply -> {
             if (bridge.payloadPartIndex == index) bridge.payloadPartIndex++;

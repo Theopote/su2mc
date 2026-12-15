@@ -315,8 +315,8 @@ class PayloadUploads:
         with self.lock:
             if kind == "undo":
                 with self.engine.lock:
-                    # D5-R12: matching undo_recovery may retry parts; never global check bypass.
-                    self.engine.check_undo_payload(identity[0])
+                    # D5-R12 / R9-03: matching undo_recovery may retry parts; require undo_id.
+                    self.engine.check_undo_payload(identity[0], data.get("undo_id"))
             if self.identity and time.monotonic() - self.last_activity > PAYLOAD_TTL_SECONDS:
                 self._clear_staging()
             if identity != self.identity:

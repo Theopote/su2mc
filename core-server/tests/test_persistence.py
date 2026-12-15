@@ -240,8 +240,13 @@ class WalPersistenceTests(unittest.TestCase):
             with self.assertRaises(OSError):
                 self.store.append_transaction(_issued("fail"))
         self.assertTrue(self.store.append_blocked)
-        with self.assertRaises(PersistenceError):
-            self.store.append_transaction(_issued("blocked"))
+        # D9P-02: next append attempts repair; once the WAL is consistent the latch clears.
+        self.store.append_transaction(_issued("after-repair"))
+        self.assertFalse(self.store.append_blocked)
+        with patch.object(self.store, "repair_wal_tail", side_effect=PersistenceError("still torn")):
+            self.store.append_blocked = True
+            with self.assertRaises(PersistenceError):
+                self.store.append_transaction(_issued("still-blocked"))
 
     def test_checkpoint_covered_corrupt_record_is_skipped(self):
         """C-02: LSN <= checkpoint must not hard-fail scan/repair."""

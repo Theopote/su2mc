@@ -620,8 +620,16 @@ class Persistence:
         """Append one JSONL WAL record. Assigns lsn if missing (after any repair)."""
         if not self.wal_path:
             raise PersistenceError("No WAL path configured")
+        # D9P-02: try one repair before staying latched forever after a prior write failure.
         if self.append_blocked:
-            raise PersistenceError("WAL append blocked after unverified write failure")
+            try:
+                self.repair_wal_tail()
+            except PersistenceError as repair_error:
+                raise PersistenceError(
+                    "WAL append blocked after unverified write failure"
+                ) from repair_error
+            if self.append_blocked:
+                raise PersistenceError("WAL append blocked after unverified write failure")
         started = time.perf_counter()
         body = dict(record)
         _validate_record_fields(body)

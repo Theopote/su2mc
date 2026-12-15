@@ -585,6 +585,9 @@ class Engine:
                 "bak_promote_validate_ms": promote_stats.get("bak_promote_validate_ms", 0.0),
                 "bak_promote_copy_ms": promote_stats.get("bak_promote_copy_ms", 0.0),
             })
+        # D9P-02: successful durable snapshot means WAL/base is consistent enough to accept appends.
+        if self.store is not None:
+            self.store.clear_append_block()
         return stats
 
     def _maybe_checkpoint(self):
@@ -635,10 +638,21 @@ class Engine:
         self.dispatch_order.clear()
         self._in_dispatch.clear()
         self.scene_job = None
+        # R9-01: best-effort flush so first checkpoint failure still leaves a durable gate
+        # (ready=false + recovery_error/undo_recovery). Secondary persist errors keep memory gate.
+        if self.state_path:
+            try:
+                self._durable_checkpoint(promote_bak=True)
+            except Exception as persist_error:
+                logging.error(
+                    "Recovery gate could not be flushed after enter (memory gate retained): %s",
+                    persist_error,
+                )
 
     def _clear_undo_recovery_and_restore(self):
         """D5-R06 / 0.10.57: after durable undo flush, clear scoped gate; restore prior ready only."""
-        ready_before = True
+        # R9-05: missing ready_before must fail closed (do not invent ready=true).
+        ready_before = False
         if isinstance(self.undo_recovery, dict) and "ready_before" in self.undo_recovery:
             ready_before = bool(self.undo_recovery.get("ready_before"))
         self.undo_recovery = None
@@ -1272,7 +1286,8 @@ class Engine:
                 self.undo_recovery = {
                     "session_id": str(saved_undo_recovery.get("session_id", "")),
                     "undo_id": str(saved_undo_recovery.get("undo_id", "")),
-                    "ready_before": bool(saved_undo_recovery.get("ready_before", True)),
+                    # R9-05: absent ready_before fails closed.
+                    "ready_before": bool(saved_undo_recovery.get("ready_before", False)),
                 }
             else:
                 self.undo_recovery = None
@@ -1794,6 +1809,18 @@ class Engine:
                 # D06: checkpoint failure enters recovery-required (no half-applied bind).
                 previous_generation = self.bind_generation
                 self.bind_generation = previous_generation + 1
+                # R7-14: same-session rebind invalidates non-durable computing job and
+                # clears last_request so old identity cannot idempotent-replay as current.
+                job = self.scene_job
+                if job and job.get("state") == "computing":
+                    self.scene_job = {
+                        "session_id": job.get("session_id"),
+                        "request_id": job.get("request_id"),
+                        "state": "failed",
+                        "error": "Scene superseded by rebind",
+                    }
+                    self._active_worker_token = None
+                self.last_request = None
                 # E30-D-R07: drop retired and clear inflight before requeue so old gen
                 # batches are never re-dispatched while ACK rejects them.
                 self.inflight = None
@@ -1895,15 +1922,14 @@ class Engine:
         """D5-R12: allow matching undo_recovery through payload part/assemble only.
 
         Never a global check() bypass — non-matching sessions/undo_ids still hit check().
+        R9-03: while undo_recovery is active, parts/assemble must carry the matching undo_id
+        (session-only is not enough — foreign undo staging must not occupy the slot).
         """
         session = str(session)
         recovery = self.undo_recovery
         if recovery is not None and recovery.get("session_id") == session:
             if not self.binding or session != self.binding["session_id"]:
                 raise Conflict("Minecraft binding changed; reconnect and synchronize selection")
-            if undo_id is None:
-                # part(): session-scoped retry while undo recovery is active.
-                return
             if (
                 isinstance(undo_id, str)
                 and bool(undo_id)
@@ -1911,6 +1937,10 @@ class Engine:
                 and undo_id in self.processed_undo_ids
             ):
                 return
+            raise Conflict(
+                "Undo payload identity does not match active undo recovery",
+                code=RECOVERY_REQUIRED,
+            )
         self.check(session)
 
     def scene_direct(self, data):

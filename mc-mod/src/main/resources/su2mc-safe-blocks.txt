@@ -88,7 +88,6 @@ minecraft:emerald_block
 minecraft:emerald_ore
 minecraft:end_stone
 minecraft:end_stone_bricks
-minecraft:frosted_ice
 minecraft:gilded_blackstone
 minecraft:glass
 minecraft:gold_block
@@ -238,8 +237,6 @@ minecraft:stripped_spruce_log
 minecraft:stripped_spruce_wood
 minecraft:stripped_warped_hyphae
 minecraft:stripped_warped_stem
-minecraft:suspicious_gravel
-minecraft:suspicious_sand
 minecraft:terracotta
 minecraft:tinted_glass
 minecraft:tuff

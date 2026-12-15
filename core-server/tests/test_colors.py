@@ -60,6 +60,9 @@ class ColorMathTests(unittest.TestCase):
             'minecraft:infested_deepslate',
             'minecraft:infested_mossy_stone_bricks',
             'minecraft:infested_stone_bricks',
+            'minecraft:frosted_ice',
+            'minecraft:suspicious_sand',
+            'minecraft:suspicious_gravel',
         ):
             self.assertNotIn(block, BLOCK_ALLOWLIST)
         for block in dangerous:
@@ -80,7 +83,7 @@ class ColorMathTests(unittest.TestCase):
         ).encode()
         self.assertEqual(
             hashlib.sha256(encoded).hexdigest(),
-            '8a7a883b48cb7d399ad151c45ee277911c124d731aab9df40026b94883662004',
+            '7de53684684cff32ba12e563d906803e0206dcd690fced6181e012619bb72e60',
         )
 
     def test_broader_palette_never_increases_color_distance(self):
