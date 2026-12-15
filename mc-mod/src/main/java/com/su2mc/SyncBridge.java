@@ -870,20 +870,31 @@ public final class SyncBridge {
     }
 
     /**
-     * D5-R06: keep undo notice for identical-id retry; do not set {@link #coreRecoveryFaulted}.
+     * D5-R06 / 0.10.57: keep undo notice for identical-id retry; do not set {@link #coreRecoveryFaulted}.
+     * Segmented undo: retain request_id / parts / commit meta and retry COMMIT (avoid PAYLOAD_UPLOAD_BUSY).
      * Other Recovery Required faults still use {@link #handleCoreRecoveryFailure}.
      */
     private boolean handleUndoCheckpointRecovery(String detail) {
         if (!isUndoCheckpointRecovery(detail)) return false;
-        if (payloadUndoNotice != null) {
-            undo.undoNotice = payloadUndoNotice;
-            payloadUndoNotice = null;
+        boolean keepSegmented = "undo".equals(payloadKind)
+                && payloadParts != null && !payloadParts.isEmpty()
+                && payloadCommit != null
+                && payloadRequestId != null && !payloadRequestId.isBlank();
+        if (keepSegmented) {
+            // Parts already staged under this request_id — retry COMMIT only.
+            payloadPartIndex = payloadParts.size();
+            status = "撤销落盘恢复中，重试同一分段 COMMIT: " + detail;
+        } else {
+            if (payloadUndoNotice != null) {
+                undo.undoNotice = payloadUndoNotice;
+                payloadUndoNotice = null;
+            }
+            clearPayloadContext();
+            status = "撤销落盘恢复中，将重试同一 undo_id: " + detail;
         }
-        clearPayloadContext();
-        // Stay connected so tick can re-POST the same undo_id once Core durable flush succeeds.
+        // Stay connected so tick can re-POST the same undo_id / COMMIT once Core flush succeeds.
         reachable = true;
         nextPoll = System.currentTimeMillis() + 2000;
-        status = "撤销落盘恢复中，将重试同一 undo_id: " + detail;
         return true;
     }
 

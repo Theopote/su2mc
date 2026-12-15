@@ -146,6 +146,73 @@ public final class PanelGameTest implements FabricClientGameTest {
                     check(!com.su2mc.SyncBridge.isUndoCheckpointRecovery(
                             "HTTP 409: {\"error\":\"Core recovery failed; rebind\",\"code\":\"RECOVERY_REQUIRED\"}"),
                             "D5-R06: non-undo RECOVERY_REQUIRED must not be undo-checkpoint recovery");
+                    // 0.10.57: segmented undo recovery must keep request_id / parts for COMMIT retry.
+                    {
+                        var undoBridge = new com.su2mc.SyncBridge();
+                        var reqId = java.util.UUID.randomUUID().toString();
+                        var partsField = com.su2mc.SyncBridge.class.getDeclaredField("payloadParts");
+                        partsField.setAccessible(true);
+                        partsField.set(undoBridge, java.util.List.of("[0,80,0]", "[1,80,0]"));
+                        var kindField = com.su2mc.SyncBridge.class.getDeclaredField("payloadKind");
+                        kindField.setAccessible(true);
+                        kindField.set(undoBridge, "undo");
+                        var idField = com.su2mc.SyncBridge.class.getDeclaredField("payloadRequestId");
+                        idField.setAccessible(true);
+                        idField.set(undoBridge, reqId);
+                        var commitField = com.su2mc.SyncBridge.class.getDeclaredField("payloadCommit");
+                        commitField.setAccessible(true);
+                        var commitMeta = new com.google.gson.JsonObject();
+                        commitMeta.addProperty("undo_id", "seg-keep");
+                        commitField.set(undoBridge, commitMeta);
+                        var idxField = com.su2mc.SyncBridge.class.getDeclaredField("payloadPartIndex");
+                        idxField.setAccessible(true);
+                        idxField.setInt(undoBridge, 2);
+                        var recover = com.su2mc.SyncBridge.class.getDeclaredMethod(
+                                "handleUndoCheckpointRecovery", String.class);
+                        recover.setAccessible(true);
+                        boolean kept = (boolean) recover.invoke(undoBridge, undoCk);
+                        check(kept, "0.10.57: handleUndoCheckpointRecovery must accept undo checkpoint detail");
+                        check(reqId.equals(idField.get(undoBridge)),
+                                "0.10.57: segmented undo recovery must keep payloadRequestId");
+                        check(partsField.get(undoBridge) != null,
+                                "0.10.57: segmented undo recovery must keep payloadParts");
+                        check(commitField.get(undoBridge) != null,
+                                "0.10.57: segmented undo recovery must keep payloadCommit");
+                        check(idxField.getInt(undoBridge) == 2,
+                                "0.10.57: COMMIT retry must leave partIndex at parts.size()");
+                    }
+                    // 0.10.57: segmented undo checkpoint recovery must keep request_id / COMMIT meta.
+                    {
+                        var undoBridge = new com.su2mc.SyncBridge();
+                        String keepId = "undo-req-keep";
+                        java.util.List<String> parts = java.util.List.of("[0,80,0]");
+                        var commitMeta = new com.google.gson.JsonObject();
+                        commitMeta.addProperty("undo_id", "u-keep");
+                        commitMeta.addProperty("epoch", 0);
+                        var pk = com.su2mc.SyncBridge.class.getDeclaredField("payloadKind");
+                        pk.setAccessible(true); pk.set(undoBridge, "undo");
+                        var pr = com.su2mc.SyncBridge.class.getDeclaredField("payloadRequestId");
+                        pr.setAccessible(true); pr.set(undoBridge, keepId);
+                        var pp = com.su2mc.SyncBridge.class.getDeclaredField("payloadParts");
+                        pp.setAccessible(true); pp.set(undoBridge, new java.util.ArrayList<>(parts));
+                        var pc = com.su2mc.SyncBridge.class.getDeclaredField("payloadCommit");
+                        pc.setAccessible(true); pc.set(undoBridge, commitMeta);
+                        var pi = com.su2mc.SyncBridge.class.getDeclaredField("payloadPartIndex");
+                        pi.setAccessible(true); pi.setInt(undoBridge, 0);
+                        var handle = com.su2mc.SyncBridge.class.getDeclaredMethod(
+                                "handleUndoCheckpointRecovery", String.class);
+                        handle.setAccessible(true);
+                        check(Boolean.TRUE.equals(handle.invoke(undoBridge, undoCk)),
+                                "0.10.57: handleUndoCheckpointRecovery must accept undo checkpoint detail");
+                        check(keepId.equals(pr.get(undoBridge)),
+                                "0.10.57: segmented undo recovery must keep payloadRequestId");
+                        check(pp.get(undoBridge) != null,
+                                "0.10.57: segmented undo recovery must keep payloadParts");
+                        check(pc.get(undoBridge) != null,
+                                "0.10.57: segmented undo recovery must keep payloadCommit");
+                        check(pi.getInt(undoBridge) == parts.size(),
+                                "0.10.57: recovery must point at COMMIT retry (partIndex=size)");
+                    }
                     var level=server.getOverworld();
                     var bridge=new com.su2mc.SyncBridge();
                     var field=com.su2mc.SyncBridge.class.getDeclaredField("level"); field.setAccessible(true); field.set(bridge,level);

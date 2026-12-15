@@ -141,8 +141,12 @@ class PayloadUploadTests(unittest.TestCase):
         status = self.payloads.commit_undo(commit)
         self.assertIsNone(self.engine.recovery_error)
         self.assertIsNone(self.engine.undo_recovery)
-        self.assertTrue(self.engine.ready)
+        # Bind-only fixture never had ready=true — restore must not invent it (0.10.57).
+        self.assertFalse(self.engine.ready)
         self.assertIn("pending", status)
+        # Gate lifted: batch is allowed even when idle/not ready.
+        batch = self.engine.batch("s1")
+        self.assertIn("type", batch)
 
     def test_http_segmented_bind_exceeds_direct_body_limit(self):
         engine = Engine(state_path=Path(self.tmpdir.name) / "http-state.json")

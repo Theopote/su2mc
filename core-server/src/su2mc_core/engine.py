@@ -336,6 +336,8 @@ class Engine:
             "reverse_receipt": self.reverse_receipt,
             "skipped": self.skipped,
             "ready": self.ready,
+            "recovery_error": self.recovery_error,
+            "undo_recovery": self.undo_recovery,
             "sequence": self.sequence,
             "last_request": self.last_request,
             "last_ack": self.last_ack,
@@ -602,10 +604,15 @@ class Engine:
         logging.error("Core recovery refused (files retained): %s", message)
         self.recovery_error = message
         if undo_recovery is not None:
+            # 0.10.57: persist ready_before so restore does not invent a live scene.
             self.undo_recovery = {
                 "session_id": str(undo_recovery.get("session_id", "")),
                 "undo_id": str(undo_recovery.get("undo_id", "")),
+                "ready_before": bool(undo_recovery.get("ready_before", self.ready)),
             }
+        else:
+            # Ordinary Recovery Required must not inherit a prior undo_recovery grant.
+            self.undo_recovery = None
         self.ready = False
         self.inflight = None
         self.remaining = set()
@@ -614,14 +621,17 @@ class Engine:
         self.scene_job = None
 
     def _clear_undo_recovery_and_restore(self):
-        """D5-R06: after durable undo flush, clear scoped gate and restore dispatch."""
+        """D5-R06 / 0.10.57: after durable undo flush, clear scoped gate; restore prior ready only."""
+        ready_before = True
+        if isinstance(self.undo_recovery, dict) and "ready_before" in self.undo_recovery:
+            ready_before = bool(self.undo_recovery.get("ready_before"))
         self.undo_recovery = None
         if self.recovery_error and (
             "Undo checkpoint failed" in self.recovery_error
             or (self.recovery_error.startswith("Undo checkpoint"))
         ):
             self.recovery_error = None
-        if self.binding and self.recovery_error is None:
+        if self.binding and self.recovery_error is None and ready_before:
             self.ready = True
             self.requeue()
 
@@ -986,9 +996,10 @@ class Engine:
         self.store.next_lsn = 1
         self.store.valid_end_offset = 0
         self.store.invalidate_lsn_cache()
-        self._durable_checkpoint(promote_bak=True)
+        # Clear gate before durable write so restart does not rehydrate Recovery Required.
         self.recovery_error = None
         self.undo_recovery = None
+        self._durable_checkpoint(promote_bak=True)
 
     def _recover_invalid_snapshot(self, error):
         primary = self.state_path
@@ -1187,6 +1198,9 @@ class Engine:
         self.forced = {position(item) for item in value.get("forced", [])}
         self.sequence = int(value.get("sequence", 0))
         self.ready = bool(value.get("ready", False))
+        # 0.10.57: durable undo-recovery gate survives Core restart mid-checkpoint.
+        saved_recovery = value.get("recovery_error")
+        saved_undo_recovery = value.get("undo_recovery")
         self.scene_job = value.get("scene_job")
         self._demote_interrupted_scene_job()
         self.reverse_job = value.get("reverse_job")
@@ -1219,8 +1233,24 @@ class Engine:
             self._replay_wal()
             # WAL may restore a computing job written after the last checkpoint.
             self._demote_interrupted_scene_job()
-            self.requeue()
-            self.recovery_error = None
+            if isinstance(saved_recovery, str) and saved_recovery:
+                self.recovery_error = saved_recovery
+                self.ready = False
+                self.inflight = None
+                self.remaining = set()
+                self.dispatch_order.clear()
+                self._in_dispatch.clear()
+            else:
+                self.recovery_error = None
+                self.requeue()
+            if isinstance(saved_undo_recovery, dict) and saved_undo_recovery.get("undo_id"):
+                self.undo_recovery = {
+                    "session_id": str(saved_undo_recovery.get("session_id", "")),
+                    "undo_id": str(saved_undo_recovery.get("undo_id", "")),
+                    "ready_before": bool(saved_undo_recovery.get("ready_before", True)),
+                }
+            else:
+                self.undo_recovery = None
         except PersistenceError as wal_error:
             # Keep snapshot memory; refuse silent apply of mismatched/corrupt WAL.
             self._enter_recovery_failure(wal_error)
