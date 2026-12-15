@@ -4,64 +4,84 @@
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](https://opensource.org/licenses/MIT)
 
-当前阶段：**0.10.12 开发预览版**（2.3d.1 Wave A：BEGIN 重试、生产路径去 drain、重连 Tick 优先级、检查点 ACK 契约、无门禁读盘、Worker 内编码/压缩）。单次 SketchUp 选中转换上限为 **100 万 contribution cells**（过大请拆成多个组/组件分批同步）；Minecraft 侧仍按批次写入，采用 64 MiB 分段上传、后台体素计算、按区块顺序生成与远处区块按需加载。支持 Minecraft 撤销最近一次实际新增（空气→方块）的模型方块；主动完整同步可补回撤销空位。新增 Minecraft 参考点周围区域反向导入（半径滑动条、隐藏面剔除、贪婪合并）。支持单方块和 CIELAB 材质颜色映射，完整扫描 Minecraft 1.21.10 原版目录 1,166 个方块，并将生成限制为 280 个安全建筑方块。支持按哈希增量上传、定义网格缓存、owned/核心状态恢复、HTTP 在线检测与自动重连。安装器和纹理 UV 采样尚未实现。
+**当前版本：0.10.58（实机测试基线）**  
+E30 主体架构治理已冻结。当前工作重点是 [E28 实机联动验收](docs/phase23e-e28-live-acceptance.md)，正式发布候选版需等待实机验收通过。
 
-先阅读 [反向导入](docs/reverse-import.md)、[安装与使用](docs/quickstart.md)、[验证记录](docs/validation.md) 和 [实际预览协议](docs/protocol-preview.md)。`docs/architecture.md`、`docs/protocol.md` 是长期设计，部分功能尚未实现。
+先阅读：[安装与使用](docs/quickstart.md) · [反向导入](docs/reverse-import.md) · [侧栏交互](docs/minecraft-sidebar.md) · [颜色映射](docs/color-mapping.md)
 
-Minecraft 界面现为左侧四分之一宽度的 HUD 面板，鼠标内外分配 UI/游戏操作，面板外按住中键转视角。详见 [侧栏交互](docs/minecraft-sidebar.md)。
+`docs/architecture.md`、`docs/protocol.md` 是长期设计参考；阶段验收与开发记录在 `docs/phase23e-*.md` 与 [validation.md](docs/validation.md)。
 
-开发版入口：SketchUp **SU2MC 工具条 → 启动并连接**；Minecraft 持工具右键方块设置模型参考点，右键空气或 **K** 打开面板。RBZ 已携带核心代码，后台启动仍需要 Python 3.12。
+## 当前能力（摘要）
 
-## 产品目标
+- SketchUp ↔ 本地 Python Core ↔ Minecraft Fabric 三端本机同步。
+- **非破坏性增量**：缩小、删除、移动模型或切换同步范围，不会自动拆除已生成建筑；清理请用游戏内撤销。
+- **所有权与玩家保护**：只写入空气，或仍与 SU2MC 记录一致的已管理方块（可改色）；玩家改过的方块与地形不会被覆盖。
+- **撤销**：可撤销最近一次有效生成窗口内的方块；自动同步不会自动补回已撤销格；主动「立即同步 / 同步所选」可补回。
+- **材质**：单色输出或 CIELAB 材质颜色映射（Minecraft 1.21.10 目录扫描；安全建筑候选约 280 种）。
+- **反向导入**：参考点周围区域导入为 SketchUp 组（见反向导入文档）。
+- 施工参数冻结：WAL Group **64** / Prefetch **2** / Max Tickets **3** / 每 tick 世界修改软预算 **2 ms**；Core 每批最多 **512** 操作。
 
-- 首次导入所选模型，之后可重复提交移动、旋转、缩放和几何编辑后的模型。
-- SU2MC 默认采用**非破坏性增量生成**：缩小、删除、移动 SketchUp 模型或切换同步范围，不会自动清理已经生成的建筑。游戏内撤销仅作用于当前记录范围内的生成操作，而非任意历史建筑。
-- 操作完成后异步同步，允许逐步生成；只写自己的 acknowledged→desired 差异，并仅覆盖空气或本绑定尚未被玩家改动的方块。
-- 可使用指定的单一方块，或按 SU 材质的 RGB 在 CIELAB 中匹配最近方块。
-- Minecraft 端使用 Fabric；本地核心使用 Python 3.12；SketchUp 端使用 Ruby API。
-- 首版锁定 SketchUp 2026、Minecraft 1.21.10、Windows 本机单人世界；先实现一个同步绑定。
-- Minecraft 1.21.10 是当前兼容基线，用于保持现有玩家链路；计划在 1.21.10 稳定后回归 26.3，`minecraft-26.3` 分支作为未来升级路线的安全基线。
+## 环境基线
+
+| 组件 | 版本 |
+| --- | --- |
+| SketchUp | 2026（Windows） |
+| Minecraft Java | 1.21.10 + Fabric Loader / Fabric API |
+| Java | 25（模组构建与运行） |
+| Python | 3.12（RBZ 后台启动 Core；需本机可用） |
+
+开发版入口：SketchUp **SU2MC 工具条 → 启动并连接**；Minecraft 持同步工具右键方块设参考点，右键空气或 **K** 打开面板。
+
+## 安装包（同版本三件套）
+
+在仓库根目录构建后打包：
+
+```powershell
+cd mc-mod
+.\gradlew.bat build
+cd ..
+venv\Scripts\python.exe tools\package.py
+venv\Scripts\python.exe tools\check_package.py
+```
+
+`dist/` 生成：
+
+| 文件 | 用途 |
+| --- | --- |
+| `su2mc-0.10.58.jar` | Minecraft 模组 |
+| `su2mc-0.10.58.rbz` | SketchUp 扩展（内含 Core） |
+| `su2mc-core-0.10.58.zip` | 独立 Core 诊断包 |
+
+日常使用安装 **JAR + RBZ**（必须同版本）。详见 [quickstart](docs/quickstart.md)。
 
 ## 三端分工
 
 ```text
 SketchUp / Ruby 扩展
   提取三角网格、实例变换、材质；跟踪变化
-             │ 本机 HTTP：场景快照 / 场景增量
+             │ 本机 HTTP：场景快照 / 增量
              ▼
 Python 核心服务
   场景缓存 → 体素化 → 贡献合成 → 方块差分 → 可靠发送
-             │ HTTP 轮询：方块批次 / 确认 / 进度（后续可换 WebSocket）
+             │ HTTP：批次 / 确认 / 进度
              ▼
 Fabric Mod / Minecraft 逻辑服务端
-  校验世界与坐标 → 有界队列 → 每 tick 分批修改 → 记录实际结果
+  校验世界与坐标 → 有界队列 → 按 tick 预算修改 → 记录结果
 ```
-
-Minecraft 单人游戏也有逻辑服务端；世界修改必须在该端完成。
 
 ## 项目布局
 
-保留已有三个目录。`core-server` 是计算与状态核心，不只是消息转发器。
-
 | 路径 | 责任 |
 | --- | --- |
-| `core-server/` | Python 服务、几何与体素算法、材质映射、增量状态 |
-| `mc-mod/` | Fabric 模组、世界绑定、批次执行与恢复 |
-| `su-plugin/` | SketchUp Ruby 扩展，最终打包为 RBZ |
-| `docs/architecture.md` | 架构与算法决策 |
-| `docs/protocol.md` | 三端通信协议草案 |
-| `docs/roadmap.md` | 开发顺序、验收条件、风险与待确认事项 |
+| `core-server/` | Python 服务、几何与体素、材质映射、持久化 |
+| `mc-mod/` | Fabric 模组、世界绑定、批次与撤销 |
+| `su-plugin/` | SketchUp Ruby 扩展（打包为 RBZ） |
+| `docs/` | 用户说明、协议与阶段验收 |
+| `tools/` | 打包、Ruby / GameTest 验收脚本 |
 
-后续按需要增加 `protocol/`（JSON Schema 与跨语言样例）、`fixtures/`（小型测试场景）、`packaging/`（安装器），不提前堆放空模块。
+## 开发状态
 
-## 已检查的环境
-
-2026-09-27 本地检查结果：
-
-- `venv/pyvenv.cfg`：Python 3.12.10；保留现有虚拟环境，不重命名。
-- 已构建环境：Minecraft `1.21.10`、Loader `0.19.5`、Fabric API `0.138.4+1.21.10`、Loom `1.18-SNAPSHOT`、Gradle `9.8.0`、Temurin JDK `25`。
-- `gradlew build` 已通过，开发客户端日志已确认模组加载与集成服务端启动。
-- 已补齐客户端入口，删除未使用的模板 mixin 配置及 ExampleMixin。
-- 项目已初始化 Git；本机配对文件和构建产物不纳入版本控制。
-
-下一步：安装 0.10.12 RBZ/JAR（JAR+RBZ 必须同版本）；验证 G01–G06。阶段细节见 [phase23d1-persistence-finale](docs/phase23d1-persistence-finale.md)、[phase23c3-wrapup](docs/phase23c3-wrapup.md) 与 [开发路线](docs/roadmap.md)。
+- **E29** 性能基线已冻结（见 `docs/phase23e-e29-performance-baseline.md`）。
+- **E30** A–D 及最终恢复补丁（至 0.10.58）代码治理已收尾。
+- **E28** 真实三端联动：**NOT RUN**（验收清单见上）。
+- 安装器与纹理 UV 逐像素采样尚未提供。
