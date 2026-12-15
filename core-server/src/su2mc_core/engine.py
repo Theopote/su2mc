@@ -604,11 +604,27 @@ class Engine:
         logging.error("Core recovery refused (files retained): %s", message)
         self.recovery_error = message
         if undo_recovery is not None:
-            # 0.10.57: persist ready_before so restore does not invent a live scene.
+            session_id = str(undo_recovery.get("session_id", ""))
+            undo_id = str(undo_recovery.get("undo_id", ""))
+            # 0.10.58 R01: same session+undo_id inherits first-fault ready_before
+            # (self.ready is already False on retry and must not overwrite).
+            if "ready_before" in undo_recovery:
+                ready_before = bool(undo_recovery.get("ready_before"))
+            else:
+                prev = self.undo_recovery
+                if (
+                    isinstance(prev, dict)
+                    and prev.get("session_id") == session_id
+                    and prev.get("undo_id") == undo_id
+                    and "ready_before" in prev
+                ):
+                    ready_before = bool(prev.get("ready_before"))
+                else:
+                    ready_before = bool(self.ready)
             self.undo_recovery = {
-                "session_id": str(undo_recovery.get("session_id", "")),
-                "undo_id": str(undo_recovery.get("undo_id", "")),
-                "ready_before": bool(undo_recovery.get("ready_before", self.ready)),
+                "session_id": session_id,
+                "undo_id": undo_id,
+                "ready_before": ready_before,
             }
         else:
             # Ordinary Recovery Required must not inherit a prior undo_recovery grant.
@@ -996,10 +1012,19 @@ class Engine:
         self.store.next_lsn = 1
         self.store.valid_end_offset = 0
         self.store.invalidate_lsn_cache()
-        # Clear gate before durable write so restart does not rehydrate Recovery Required.
-        self.recovery_error = None
+        # Drop undo grant on rebind; only clear Recovery Required after durable success (R02).
         self.undo_recovery = None
-        self._durable_checkpoint(promote_bak=True)
+        self.recovery_error = None
+        try:
+            self._durable_checkpoint(promote_bak=True)
+        except Exception as persist_error:
+            self._enter_recovery_failure(
+                f"Recovery rebind checkpoint failed: {persist_error}"
+            )
+            raise Conflict(
+                f"Core recovery failed; rebind and synchronize selection ({self.recovery_error})",
+                code=RECOVERY_REQUIRED,
+            ) from persist_error
 
     def _recover_invalid_snapshot(self, error):
         primary = self.state_path
