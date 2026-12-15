@@ -644,8 +644,9 @@ public final class SyncBridge {
         if (!worldLoaded || level == null || server == null) return false;
         if (server != target) return false;
         if (stateFile == null) return false;
-        Path expected = target.getSavePath(WorldSavePath.ROOT).resolve("su2mc-state.json");
-        if (!Objects.equals(stateFile, expected)) return false;
+        Path expected = target.getSavePath(WorldSavePath.ROOT).resolve("su2mc-state.json")
+                .toAbsolutePath().normalize();
+        if (!stateFile.toAbsolutePath().normalize().equals(expected)) return false;
         if (archiveWriteBlocked || !tryRefreshArchiveGate()) return false;
         if (ownedCheckpoint == null || persistenceWorker == null || persistenceWorker.isShutdown()) return false;
         if (activePersistence != null) return false;

@@ -64,63 +64,45 @@ final class E30D52CombinedFaultChecks {
     }
 
     /**
-     * D5-13 / D5-R08: connect → gate blocked → WAIT; continueConnect stays WAIT when
-     * final admission fails. Uses the isolated bridge stateFile only (never the live save).
+     * D5-13 / D5-R08: admission + production continueConnectAfterDiskIdle stay WAIT when
+     * final admit fails. Avoids bridge.connect()/prepareWorld against the live save (E27 isolation).
      */
     private static void connectGateBlockedThenWaitPrepare(
             SyncBridge bridge, MinecraftServer server, UUID playerId) throws Exception {
-        Path isolated = (Path) field(bridge, "stateFile");
-        PersistenceWorker prevWorker = (PersistenceWorker) field(bridge, "persistenceWorker");
         Object prevLoaded = field(bridge, "worldLoaded");
-        PersistenceWorker foreign = new PersistenceWorker();
         try {
-            // Move archive gate to a foreign worker so connect/prepareWorld cannot finish init.
-            ArchiveDiskGate.release(isolated, prevWorker);
-            check(ArchiveDiskGate.tryAcquire(isolated, foreign)
-                            || ArchiveDiskGate.tryReclaimTerminated(isolated, foreign),
-                    "D5-13: could not hold isolated archive gate");
-            setField(bridge, "worldLoaded", false);
-            setField(bridge, "archiveWriteBlocked", false);
-            setField(bridge, "persistenceWorker", null);
-            setField(bridge, "anchor",
-                    server.getPlayerManager().getPlayerList().getFirst().getBlockPos());
-            setField(bridge, "reconnectPlayerId", playerId);
-            bridge.connect(server, playerId);
-            Object phase = field(bridge, "reconnectPhase");
-            check(phase != null && phase.toString().contains("WAIT"),
-                    "D5-13: connect under gate must enter WAIT_OLD_DISK_TASK");
             Method admit = SyncBridge.class.getDeclaredMethod(
                     "bindAdmissionOk", MinecraftServer.class, UUID.class);
             admit.setAccessible(true);
+            // D5-13: uninitialized / gate-blocked admission.
+            setField(bridge, "worldLoaded", false);
             check(!(Boolean) admit.invoke(bridge, server, playerId),
-                    "D5-13: bindAdmissionOk false while gate held / world not loaded");
-            // Release gate; production WAIT tick may prepareWorld.
-            ArchiveDiskGate.release(isolated, foreign);
-            foreign.shutdownGracefully(500);
-            setField(bridge, "persistenceWorker", prevWorker);
-            if (prevWorker != null)
-                ArchiveDiskGate.tryAcquire(isolated, prevWorker);
-            setField(bridge, "nextPairingCheck", 0L);
-            Method tick = SyncBridge.class.getDeclaredMethod("tickBody", MinecraftServer.class);
-            tick.setAccessible(true);
-            for (int i = 0; i < 8; i++) {
-                try {
-                    tick.invoke(bridge, server);
-                } catch (Exception ignored) {
-                }
-                if (Boolean.TRUE.equals(field(bridge, "worldLoaded"))
-                        && Boolean.FALSE.equals(field(bridge, "archiveWriteBlocked")))
-                    break;
-            }
-            // D5-R08: worldLoaded but archiveWriteBlocked → prepareWorld early-returns;
-            // continueConnect must stay WAIT (final admit fails).
-            Method continueConnect = SyncBridge.class.getDeclaredMethod(
-                    "continueConnectAfterDiskIdle", MinecraftServer.class, UUID.class);
-            continueConnect.setAccessible(true);
+                    "D5-13: bindAdmissionOk false when world not loaded");
+            setField(bridge, "worldLoaded", true);
+            setField(bridge, "archiveWriteBlocked", true);
+            check(!(Boolean) admit.invoke(bridge, server, playerId),
+                    "D5-13: bindAdmissionOk false when archiveWriteBlocked");
+            Class<?> phaseCls = Class.forName("com.su2mc.BatchEngine$CommitWalPhase");
+            setField(bridge, "archiveWriteBlocked", false);
+            setField(bridge, "commitWalPhase",
+                    Enum.valueOf(phaseCls.asSubclass(Enum.class), "APPENDED"));
+            Method idle = SyncBridge.class.getDeclaredMethod("diskIdleForReconnect");
+            idle.setAccessible(true);
+            check(Boolean.FALSE.equals(idle.invoke(bridge)),
+                    "D5-13: APPENDED blocks diskIdleForReconnect (connect would WAIT)");
+            setField(bridge, "commitWalPhase",
+                    Enum.valueOf(phaseCls.asSubclass(Enum.class), "NOT_WRITTEN"));
+            // D5-R08: production continueConnectAfterDiskIdle with blocked admission stays WAIT.
+            setField(bridge, "anchor",
+                    server.getPlayerManager().getPlayerList().getFirst().getBlockPos());
+            setField(bridge, "reconnectPlayerId", playerId);
             setField(bridge, "worldLoaded", true);
             setField(bridge, "server", server);
             setField(bridge, "archiveWriteBlocked", true);
             setField(bridge, "reconnectPhase", enumPhase(bridge, "WAIT_OLD_DISK_TASK"));
+            Method continueConnect = SyncBridge.class.getDeclaredMethod(
+                    "continueConnectAfterDiskIdle", MinecraftServer.class, UUID.class);
+            continueConnect.setAccessible(true);
             try {
                 continueConnect.invoke(bridge, server, playerId);
             } catch (Exception ignored) {
@@ -130,13 +112,15 @@ final class E30D52CombinedFaultChecks {
             check(!(Boolean) admit.invoke(bridge, server, playerId),
                     "D5-R08: bindAdmissionOk false while archiveWriteBlocked");
         } finally {
-            setField(bridge, "persistenceWorker", prevWorker);
             setField(bridge, "worldLoaded", prevLoaded);
             setField(bridge, "archiveWriteBlocked", false);
             setField(bridge, "reconnectPhase", enumPhase(bridge, "IDLE"));
-            ArchiveDiskGate.clearAllForTest();
-            if (prevWorker != null && isolated != null)
-                ArchiveDiskGate.tryAcquire(isolated, prevWorker);
+            try {
+                Class<?> phaseCls = Class.forName("com.su2mc.BatchEngine$CommitWalPhase");
+                setField(bridge, "commitWalPhase",
+                        Enum.valueOf(phaseCls.asSubclass(Enum.class), "NOT_WRITTEN"));
+            } catch (Exception ignored) {
+            }
         }
     }
 

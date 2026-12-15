@@ -32,10 +32,10 @@
 
 ## Tests run
 
-- Ruby: `ruby_document_lifecycle_test`, `ruby_scene_upload_recovery_test`, `ruby_auto_sync_harness`, `ruby_stability_harness`
-- Core unittest: **405** OK (**7** skipped) including `test_e30d5_2_undo_persist`, `test_e30d5_2_stale_undo`, `test_e30d5_3_stability`
-- Minecraft GameTest: `E30D52CombinedFaultChecks` production paths + PanelGameTest D5-R06 classifier
-- `package.py` + `check_package.py`: **0.10.55**
+- Ruby: `ruby_auto_sync_harness` OK; `ruby_stability_harness` OK (`cycles=12 parts=12 commits=12`)
+- Core unittest: **Ran 405 tests** — **OK (skipped=7)** including `test_e30d5_2_undo_persist`, `test_e30d5_2_stale_undo`, `test_e30d5_3_stability`
+- Minecraft GameTest: `runPanelGameTest -I ../tools/panel-smoke/smoke.gradle` — **BUILD SUCCESSFUL** (E27 live-save `stateFile` + bridge-identity `/v1/bind`; E30D52 production paths)
+- `package.py` + `check_package.py`: **0.10.55** OK (jar / rbz / core zip)
 
 ## Remaining / next
 

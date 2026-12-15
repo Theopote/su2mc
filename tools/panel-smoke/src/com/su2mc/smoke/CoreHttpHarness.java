@@ -152,9 +152,13 @@ final class CoreHttpHarness implements AutoCloseable {
     }
 
     void bind(String session, int ax, int ay, int az) throws Exception {
+        bind(session, "e27-world", ax, ay, az);
+    }
+
+    void bind(String session, String worldId, int ax, int ay, int az) throws Exception {
         JsonObject body = new JsonObject();
         body.addProperty("session_id", session);
-        body.addProperty("world_id", "e27-world");
+        body.addProperty("world_id", worldId == null || worldId.isBlank() ? "e27-world" : worldId);
         body.addProperty("dimension", "minecraft:overworld");
         JsonArray anchor = new JsonArray();
         anchor.add(ax); anchor.add(ay); anchor.add(az);

@@ -84,8 +84,22 @@ final class Phase23eE27Checks {
                 }
             });
             check(session != null && !session.isBlank(), "E27: session missing after connect");
-            // Bind Core to the production MC session (connect() mints a fresh UUID).
-            core.bind(session, origin.getX(), origin.getY(), origin.getZ());
+            // Bind using MC's live identity (sticky or prepareWorld-loaded) — never invent a second world/anchor.
+            String[] worldIdH = {null};
+            int[] anchorH = {0, 0, 0};
+            world.getServer().runOnServer(s -> {
+                try {
+                    worldIdH[0] = (String) field(bridge, "worldId");
+                    BlockPos a = (BlockPos) field(bridge, "anchor");
+                    check(a != null, "E27: anchor missing after connect");
+                    anchorH[0] = a.getX();
+                    anchorH[1] = a.getY();
+                    anchorH[2] = a.getZ();
+                } catch (Exception e) {
+                    throw new RuntimeException(e);
+                }
+            });
+            core.bind(session, worldIdH[0], anchorH[0], anchorH[1], anchorH[2]);
 
             e27_01FirstPlace(c, world, core, bridge, session, cleanup);
             e27_02NoChange(c, world, core, bridge, session);
@@ -812,7 +826,8 @@ final class Phase23eE27Checks {
             MinecraftServer server, ServerWorld level, BlockPos anchor, Path dir,
             String session, int port, String token) throws Exception {
         SyncBridge bridge = new SyncBridge();
-        Path state = dir.resolve("su2mc-state.json");
+        // D5-R08: bindAdmissionOk requires live save identity; keep sticky worldLoaded/anchor.
+        Path state = server.getSavePath(net.minecraft.util.WorldSavePath.ROOT).resolve("su2mc-state.json");
         for (String name : new String[]{
                 "server", "level", "session", "worldId", "anchor", "stateFile",
                 "worldLoaded", "userPaused", "port", "token"}) {
@@ -838,6 +853,8 @@ final class Phase23eE27Checks {
         Field pw = SyncBridge.class.getDeclaredField("persistenceWorker");
         pw.setAccessible(true);
         pw.set(bridge, worker);
+        // Prior GameTest cases may leave the live-save gate held; clear before E27 attach.
+        ArchiveDiskGate.clearAllForTest();
         check(ArchiveDiskGate.tryAcquire(state, worker)
                         || ArchiveDiskGate.tryReclaimTerminated(state, worker),
                 "E27 attachWorker");

@@ -6,6 +6,7 @@ import net.minecraft.server.network.ServerPlayerEntity;
 
 import java.io.IOException;
 import java.nio.file.Files;
+import java.nio.file.Path;
 import java.util.*;
 
 /** Soft-hold + reconnect disk handoff — extracted from SyncBridge. */
