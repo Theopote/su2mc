@@ -1836,6 +1836,28 @@ class Engine:
         if not self.binding or session != self.binding["session_id"]:
             raise Conflict("Minecraft binding changed; reconnect and synchronize selection")
 
+    def check_undo_payload(self, session, undo_id=None):
+        """D5-R12: allow matching undo_recovery through payload part/assemble only.
+
+        Never a global check() bypass — non-matching sessions/undo_ids still hit check().
+        """
+        session = str(session)
+        recovery = self.undo_recovery
+        if recovery is not None and recovery.get("session_id") == session:
+            if not self.binding or session != self.binding["session_id"]:
+                raise Conflict("Minecraft binding changed; reconnect and synchronize selection")
+            if undo_id is None:
+                # part(): session-scoped retry while undo recovery is active.
+                return
+            if (
+                isinstance(undo_id, str)
+                and bool(undo_id)
+                and recovery.get("undo_id") == undo_id
+                and undo_id in self.processed_undo_ids
+            ):
+                return
+        self.check(session)
+
     def scene_direct(self, data):
         identity = (data["session_id"], data["request_id"])
         cancel = threading.Event()
@@ -2395,6 +2417,18 @@ class Engine:
                         and self.undo_recovery.get("session_id") == str(session_id)
                     ):
                         self._clear_undo_recovery_and_restore()
+                        # D5-R13: persist ready/requeue — snapshot must not stay ready=false.
+                        try:
+                            self._durable_checkpoint(promote_bak=True)
+                        except Exception as persist_error:
+                            self._enter_recovery_failure(
+                                f"Undo checkpoint failed after recovery restore: {persist_error}",
+                                undo_recovery={"session_id": session_id, "undo_id": undo_id},
+                            )
+                            raise Conflict(
+                                f"Core recovery failed; rebind and synchronize selection ({self.recovery_error})",
+                                code=RECOVERY_REQUIRED,
+                            ) from persist_error
                     return self.status()
             # Intent (revoked tombstones) is epoch-gated. Physical deletes still
             # reconcile ownership so Core cannot stay "converged" while MC is air.
@@ -2410,14 +2444,11 @@ class Engine:
                     self.conflicts.pop(item, None)
                     self.blocked.discard(item)
             else:
-                # D5-R04/R11: stale-epoch physical deletes clear orphan ack
-                # (ack without desired). Completed newer SET (desired matches
-                # ack) keeps ownership — MC UndoOutstanding normally isolates
-                # apply until undo ACKs, but late Core HTTP can still cross-order.
+                # D5-R14: stale-epoch always clears ack (keep desired). Material
+                # equality does not prove a post-undo SET — MC UndoOutstanding
+                # isolates apply; Core redispatches when ack is cleared.
                 for item in coords:
                     if item not in self.acknowledged:
-                        continue
-                    if item in self.desired and self.acknowledged.get(item) == self.desired.get(item):
                         continue
                     self._ack_clear(item, floor=undo_floor)
                     self.conflicts.pop(item, None)

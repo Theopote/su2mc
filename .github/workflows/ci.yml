@@ -38,6 +38,8 @@ jobs:
         run: ruby tools/ruby_mesh_cache_test.rb
       - name: Test Ruby edit-context transform
         run: ruby tools/ruby_edit_transform_test.rb
+      - name: Test Ruby stability harness
+        run: ruby tools/ruby_stability_harness.rb
 
   package:
     runs-on: windows-latest

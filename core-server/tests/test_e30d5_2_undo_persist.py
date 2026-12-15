@@ -167,6 +167,36 @@ class UndoPersistFailureTests(unittest.TestCase):
         self.assertIn((0, 80, -1), restored.revoked)
         self.assertNotIn((0, 80, -1), restored.acknowledged)
 
+    def test_d5_r13_ready_persisted_after_recovery_reload(self):
+        """D5-R13: after undo recovery success, ready must survive Engine reload."""
+        with patch.object(self.engine, "_durable_checkpoint", side_effect=OSError("disk full")):
+            with self.assertRaises(Conflict):
+                self.engine.undo({
+                    "session_id": "session",
+                    "positions": [[0, 80, -1]],
+                    "epoch": 0,
+                    "undo_id": "u-r13",
+                })
+        self.assertFalse(self.engine.ready)
+        self.assertEqual(self.engine.undo_recovery["undo_id"], "u-r13")
+        self.engine.undo({
+            "session_id": "session",
+            "positions": [[0, 80, -1]],
+            "epoch": 0,
+            "undo_id": "u-r13",
+        })
+        self.assertTrue(self.engine.ready)
+        self.assertIsNone(self.engine.recovery_error)
+        # No further writes — reload must see durable ready.
+        restored = Engine(state_path=self.path)
+        self.assertTrue(restored.ready)
+        self.assertIsNone(restored.recovery_error)
+        self.assertIsNone(restored.undo_recovery)
+        self.assertIn((0, 80, -1), restored.revoked)
+        self.assertNotIn((0, 80, -1), restored.acknowledged)
+        batch = restored.batch("session")
+        self.assertIn("type", batch)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -315,7 +315,8 @@ class PayloadUploads:
         with self.lock:
             if kind == "undo":
                 with self.engine.lock:
-                    self.engine.check(identity[0])
+                    # D5-R12: matching undo_recovery may retry parts; never global check bypass.
+                    self.engine.check_undo_payload(identity[0])
             if self.identity and time.monotonic() - self.last_activity > PAYLOAD_TTL_SECONDS:
                 self._clear_staging()
             if identity != self.identity:
@@ -362,7 +363,8 @@ class PayloadUploads:
         self._require_staging_writable()
         identity = (data["session_id"], data["request_id"], kind)
         if kind == "undo":
-            self.engine.check(identity[0])
+            # D5-R12: commit/assemble must match undo_recovery identity when recovering.
+            self.engine.check_undo_payload(identity[0], data.get("undo_id"))
         if self.identity is not None and time.monotonic() - self.last_activity > PAYLOAD_TTL_SECONDS:
             raise Conflict(
                 "Payload upload expired; resend from segment zero",

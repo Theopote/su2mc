@@ -469,6 +469,12 @@ before_manual = FakeHttp.count
 SU2MC.auto_sync_tick!
 check(FakeHttp.count == before_manual, 'manual_resume: zero uploads')
 SU2MC.clear_auto_pause!(:recovery_budget_exhausted)
+SU2MC.refresh_pending_mode_from_pauses!
+check(SU2MC.instance_variable_get(:@pending_mode) == :wait_reconcile,
+      'D5-R16 clear pause → wait_reconcile not ready_to_resume')
+before_wait = FakeHttp.count
+SU2MC.send_pending
+check(FakeHttp.count == before_wait, 'D5-R16 wait_reconcile blocks send_pending')
 
 # --- F: A→B handoff while computing — cancel then wait, no early new token ---
 reset_su2mc_state!(model_a)
@@ -500,10 +506,17 @@ kept = SU2MC.settle_cancel_wait!(
 )
 check(kept[:action] == :keep, 'D5-R09 receiving keeps handoff wait')
 check(SU2MC.instance_variable_get(:@handoff_in_progress), 'handoff still in progress while receiving')
-# Forbid roots/scope mutation during handoff
+# Forbid roots/scope/baseline mutation during handoff (D5-R15)
 scope_before = SU2MC.instance_variable_get(:@scope)
+roots_before = SU2MC.instance_variable_get(:@roots)
+mesh_before = SU2MC.instance_variable_get(:@mesh_hashes).dup
+SU2MC.instance_variable_set(:@mesh_hashes, { 'keep' => 1 })
+mesh_marker = SU2MC.instance_variable_get(:@mesh_hashes).dup
 SU2MC.set_scope('model')
 check(SU2MC.instance_variable_get(:@scope) == scope_before, 'handoff forbids scope mutation')
+check(SU2MC.instance_variable_get(:@roots).equal?(roots_before) ||
+      SU2MC.instance_variable_get(:@roots) == roots_before, 'handoff forbids roots mutation')
+check(SU2MC.instance_variable_get(:@mesh_hashes) == mesh_marker, 'D5-R15 handoff keeps hash baseline')
 # Simulate worker exit via settle
 SU2MC.settle_cancel_wait!(
   job: { 'session_id' => 'sess-test', 'request_id' => 'req-handoff', 'state' => 'failed',
@@ -589,15 +602,33 @@ check(SU2MC.instance_variable_get(:@accepted_generation) == 9, 'commit accepts p
 # --- K: D5-07 budget exhausted then manual re-auth ---
 reset_su2mc_state!(model_a)
 token_a = SU2MC.instance_variable_get(:@document_token)
-install_pending!(token_a)
+install_pending!(token_a, request_id: 'req-d507')
 SU2MC.pause_auto!(:recovery_budget_exhausted)
 before = FakeHttp.count
 SU2MC.auto_sync_tick!
 check(FakeHttp.count == before, 'D5-07 paused: no upload')
 SU2MC.clear_auto_pause!(:recovery_budget_exhausted)
 SU2MC.apply_recovery_budget_reset!
+SU2MC.refresh_pending_mode_from_pauses!
+check(SU2MC.instance_variable_get(:@pending_mode) == :wait_reconcile,
+      'D5-07/R16 clear pause waits for status reconcile')
+# Status decision unlocks continuation (manual auth alone is not enough).
+SU2MC.accept_status({
+  'ready' => true, 'revision' => SU2MC.instance_variable_get(:@revision),
+  'minecraft_online' => true,
+  'binding' => {
+    'session_id' => 'sess-test', 'world_id' => 'w',
+    'dimension' => 'minecraft:overworld', 'anchor' => [0, 64, 0]
+  },
+  'scene_upload' => {
+    'session_id' => 'sess-test', 'request_id' => 'req-d507',
+    'status' => 'present', 'next_index' => 0, 'started' => false
+  }
+}, quiet: true)
+check(SU2MC.instance_variable_get(:@pending_mode) == :ready_to_resume,
+      'D5-07 status reconcile → ready_to_resume')
 FakeHttp.on('/v1/scene/part') { |_| { 'ok' => true } }
 SU2MC.auto_sync_tick!
-check(FakeHttp.count('/v1/scene/part') > before, 'D5-07 after manual clear: upload resumes')
+check(FakeHttp.count('/v1/scene/part') > before, 'D5-07 after manual clear + status: upload resumes')
 
 puts 'ruby_auto_sync_harness: ok'

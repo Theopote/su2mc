@@ -360,6 +360,20 @@ cycles.times do |i|
     FakeClock.advance(0.2)
     SU2MC.clear_auto_pause!(:recovery_budget_exhausted)
     SU2MC.refresh_pending_mode_from_pauses!
+    # D5-R16: manual clear → wait_reconcile; status decision before send.
+    SU2MC.accept_status({
+      'ready' => true,
+      'revision' => SU2MC.instance_variable_get(:@revision),
+      'minecraft_online' => true,
+      'binding' => {
+        'session_id' => 'sess-stability', 'world_id' => 'w',
+        'dimension' => 'minecraft:overworld', 'anchor' => [0, 64, 0]
+      },
+      'scene_upload' => {
+        'session_id' => 'sess-stability', 'request_id' => rid,
+        'status' => 'present', 'next_index' => 0, 'started' => false
+      }
+    }, quiet: true)
   end
   SU2MC.send_pending
   FakeClock.advance(0.05)

@@ -10,7 +10,9 @@ import urllib.request
 from http.server import ThreadingHTTPServer
 from pathlib import Path
 
-from su2mc_core.engine import Conflict, Engine
+from unittest.mock import patch
+
+from su2mc_core.engine import Conflict, Engine, RECOVERY_REQUIRED
 from su2mc_core.payload_uploads import PayloadUploads, MAX_PAYLOAD_BYTES, PAYLOAD_TTL_SECONDS
 from su2mc_core.server import MAX_BODY, handler_factory
 
@@ -98,6 +100,49 @@ class PayloadUploadTests(unittest.TestCase):
         })
         self.assertEqual(self.engine.acknowledged, {})
         self.assertIn("seg-undo", self.engine.processed_undo_ids)
+
+    def test_d5_r12_segmented_undo_recovery_retry(self):
+        """D5-R12: under undo_recovery, same-identity part+commit must reach engine.undo()."""
+        self.engine.bind({
+            "session_id": "s1",
+            "world_id": "w",
+            "dimension": "minecraft:overworld",
+            "anchor": [0, 80, 0],
+            "owned": owned_entries(2),
+        })
+        coords = positions(2)
+        text = json.dumps(coords, separators=(",", ":"))
+        commit = {
+            "session_id": "s1",
+            "request_id": "u-rec",
+            "parts": 1,
+            "undo_id": "seg-rec",
+            "epoch": 0,
+        }
+        with patch.object(self.engine, "_durable_checkpoint", side_effect=OSError("disk full")):
+            self.payloads.part({
+                "session_id": "s1", "request_id": "u-rec", "kind": "undo", "index": 0, "text": text,
+            })
+            with self.assertRaises(Conflict) as raised:
+                self.payloads.commit_undo(commit)
+        self.assertEqual(raised.exception.code, RECOVERY_REQUIRED)
+        self.assertEqual(self.engine.undo_recovery["undo_id"], "seg-rec")
+        with self.assertRaises(Conflict) as blocked:
+            self.engine.batch("s1")
+        self.assertEqual(blocked.exception.code, RECOVERY_REQUIRED)
+        # Staging reused: wrong undo_id still blocked by scoped gate.
+        with self.assertRaises(Conflict) as wrong:
+            self.payloads.commit_undo({**commit, "undo_id": "wrong-id"})
+        self.assertEqual(wrong.exception.code, RECOVERY_REQUIRED)
+        # Same session may re-ACK the staged part while recovering.
+        self.payloads.part({
+            "session_id": "s1", "request_id": "u-rec", "kind": "undo", "index": 0, "text": text,
+        })
+        status = self.payloads.commit_undo(commit)
+        self.assertIsNone(self.engine.recovery_error)
+        self.assertIsNone(self.engine.undo_recovery)
+        self.assertTrue(self.engine.ready)
+        self.assertIn("pending", status)
 
     def test_http_segmented_bind_exceeds_direct_body_limit(self):
         engine = Engine(state_path=Path(self.tmpdir.name) / "http-state.json")

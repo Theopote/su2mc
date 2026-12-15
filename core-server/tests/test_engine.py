@@ -913,13 +913,15 @@ class EngineTests(unittest.TestCase):
         self.assertEqual(self.engine.revoke_epoch, 1)
         self.assertEqual(self.engine.desired.get((0, 80, -1)), "minecraft:white_concrete")
         self.assertEqual(self.engine.acknowledged.get((0, 80, -1)), "minecraft:white_concrete")
-        # D5-R11: late stale-epoch undo must not clear a completed newer SET ack.
+        # D5-R14: late stale-epoch undo clears ack (keep desired) so SET redispatches.
         self.engine.undo({"session_id": "session", "positions": [[0, 80, -1]], "epoch": 0, "undo_id": "late-1"})
         self.assertNotIn((0, 80, -1), self.engine.revoked)
         self.assertEqual(self.engine.desired.get((0, 80, -1)), "minecraft:white_concrete")
+        self.assertNotIn((0, 80, -1), self.engine.acknowledged)
+        ops = self.drain()
+        self.assertIn({"pos": [0, 80, -1], "op": "set", "block": "minecraft:white_concrete"}, ops)
         self.assertEqual(self.engine.acknowledged.get((0, 80, -1)), "minecraft:white_concrete")
-        self.assertEqual(self.drain(), [])
-        # Idempotent same undo_id: still no revoke / no redispatch.
+        # Idempotent same undo_id: no further revoke / no second redispath.
         self.engine.undo({"session_id": "session", "positions": [[0, 80, -1]], "epoch": 0, "undo_id": "late-1"})
         self.assertEqual(self.drain(), [])
 
@@ -993,8 +995,10 @@ class EngineTests(unittest.TestCase):
                 "epoch": 0,
                 "undo_id": "persist-retry",
             })
-        self.assertEqual(persisted["n"], 1)
+        # D5-R13: idempotent flush + post-restore ready snapshot.
+        self.assertEqual(persisted["n"], 2)
         self.assertIsNone(self.engine.recovery_error)
+        self.assertTrue(self.engine.ready)
         self.assertIn("pending", status)
 
     def test_incremental_matches_fresh_for_rotation_scaling_and_delete(self):

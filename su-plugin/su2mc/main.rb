@@ -16,7 +16,7 @@ require_relative 'document_lifecycle'
 module SU2MC
   METERS = 0.0254
   IDENTITY = Geom::Transformation.new
-  VERSION = '0.10.55'
+  VERSION = '0.10.56'
 
   class Changes < Sketchup::ModelObserver
     def onTransactionCommit(model); SU2MC.observe_model_event(model) { SU2MC.changed }; end
@@ -280,8 +280,8 @@ module SU2MC
       if DocumentLifecycle.pending_manual_resume_blocking?(auto_pause_reasons)
         @pending_mode = :manual_resume_required
       elsif @pending_mode == :manual_resume_required
-        # Manual gate lifted — allow authorized continuation until next reconcile.
-        @pending_mode = :ready_to_resume
+        # D5-R16: manual auth ≠ Core continuation — requery before send_pending.
+        @pending_mode = :wait_reconcile
       end
     end
 
@@ -1030,8 +1030,9 @@ module SU2MC
       if scope == 'selection'
         manual_update(:selection)
       else
+        # D5-R15: mutate scope/baselines only after bind/handoff succeeds.
+        return unless switch_or_rebind_document!(Sketchup.active_model, reason: :scope)
         @scope = 'model'
-        switch_or_rebind_document!(Sketchup.active_model, reason: :scope)
         @color_hashes = {}; @mesh_hashes = {}; @instance_hashes = {}
         changed
         report('同步范围：整个模型，包括散面和新建对象。')
@@ -1736,7 +1737,8 @@ module SU2MC
       return report('请先选择至少一个组或组件；散面请先成组。') if roots.empty?
       # Preserve manual job across rebind reset (D4-R18).
       saved_job = @sync_job
-      switch_or_rebind_document!(model, reason: :roots)
+      # D5-R15: do not inherit new roots/scope/hashes while handoff/bind is pending.
+      return unless switch_or_rebind_document!(model, reason: :roots)
       if saved_job && %i[manual_full manual_selection].include?(saved_job[:intent] || saved_job['intent'])
         @sync_job = SyncJob.begin_job(
           saved_job[:intent] || saved_job['intent'],

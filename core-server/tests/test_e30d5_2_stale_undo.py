@@ -55,15 +55,18 @@ class StaleUndoOwnershipTests(unittest.TestCase):
         })
 
     def _drain_all(self):
+        ops = []
         while True:
             batch = self.engine.batch("session")
             if not batch or not batch.get("operations"):
                 break
+            ops.extend(batch["operations"])
             self.engine.ack_next({
                 "session_id": "session",
                 "batch_id": batch["batch_id"],
                 "results": ["ok"] * len(batch["operations"]),
             })
+        return ops
 
     def test_d5_17_orphan_stale_undo_clears_ack(self):
         """Orphan: ack without desired; late stale-epoch undo must clear ack."""
@@ -88,12 +91,11 @@ class StaleUndoOwnershipTests(unittest.TestCase):
         self.assertNotIn(pos, self.engine.acknowledged)
         self.assertNotIn(pos, self.engine.revoked)
 
-    def test_d5_17_stale_undo_preserves_completed_new_set_ack(self):
-        """D5-R11: late stale-epoch undo must not clear ack for a completed newer SET.
+    def test_d5_17_stale_undo_preserves_desired_clears_ack(self):
+        """D5-R14: late stale-epoch undo keeps desired, clears ack for redispath.
 
-        MC UndoOutstanding blocks applyTick until undo is ACKed, but Core can still
-        see cross-order HTTP (SET ack'd, then delayed stale undo). Contract: keep
-        converged ownership; do not claim 'keeps ownership' while clearing ack.
+        Material equality does not prove a post-undo SET. MC UndoOutstanding
+        isolates apply; Core must not stay converged while the world may be air.
         """
         self._scene("s1")
         self._drain_all()
@@ -103,7 +105,6 @@ class StaleUndoOwnershipTests(unittest.TestCase):
         self._drain_all()
         self.assertEqual(self.engine.desired.get(pos), "minecraft:orange_concrete")
         self.assertEqual(self.engine.acknowledged.get(pos), "minecraft:orange_concrete")
-        ack_seq_before = int(self.engine.acknowledged_seq.get(pos, 0))
         self.engine.undo({
             "session_id": "session",
             "positions": [[0, 80, -1]],
@@ -111,9 +112,14 @@ class StaleUndoOwnershipTests(unittest.TestCase):
             "undo_id": "late-new-set",
         })
         self.assertEqual(self.engine.desired.get(pos), "minecraft:orange_concrete")
-        self.assertEqual(self.engine.acknowledged.get(pos), "minecraft:orange_concrete")
-        self.assertGreaterEqual(int(self.engine.acknowledged_seq.get(pos, 0)), ack_seq_before)
+        self.assertNotIn(pos, self.engine.acknowledged)
         self.assertNotIn(pos, self.engine.revoked)
+        ops = self._drain_all()
+        self.assertTrue(any(
+            op.get("op") == "set" and op.get("block") == "minecraft:orange_concrete"
+            for op in ops
+        ))
+        self.assertEqual(self.engine.acknowledged.get(pos), "minecraft:orange_concrete")
 
     def test_d5_17_restart_after_orphan_clear(self):
         self._scene("s1")
