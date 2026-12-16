@@ -2783,6 +2783,19 @@ public final class PanelGameTest implements FabricClientGameTest {
                 waitForServer(c,world.getServer(),server->!busy(distant[0]),100);
                 world.getServer().runOnServer(server->{
                     var bridge=distant[0];
+                    // Isolate from undoReload leftovers (disk busy / soft-hold / unacked notice).
+                    SmokeReflect.setField(bridge, "busy", false);
+                    SmokeReflect.setField(bridge, "persistenceBlocked", false);
+                    SmokeReflect.setField(bridge, "lifecycleHold", com.su2mc.SyncBridge.LifecycleHoldReason.NONE);
+                    SmokeReflect.setField(bridge, "creativeParked", false);
+                    SmokeReflect.setUndo(bridge, "pendingUndoWalBytes", null);
+                    SmokeReflect.setUndo(bridge, "undoForceOnlyPending", false);
+                    SmokeReflect.setUndo(bridge, "undoRunning", false);
+                    SmokeReflect.setUndo(bridge, "undoNotice", null);
+                    @SuppressWarnings({"unchecked", "rawtypes"})
+                    Enum idlePhase = Enum.valueOf(
+                            (Class) SmokeReflect.undoField("undoExecPhase").getType(), "IDLE");
+                    SmokeReflect.setUndo(bridge, "undoExecPhase", idlePhase);
                     for(String name:new String[]{"reverseScanning","bindCleanupPending","nextBindCleanup","nextPoll","nextHeartbeat","undoRequested","pendingCount"}) {
                         SmokeReflect.setField(bridge, name, switch(name) {
                             case "reverseScanning" -> false;

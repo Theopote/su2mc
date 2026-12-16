@@ -170,8 +170,32 @@ public final class UndoEngine {
         return undoWalSubmitCount;
     }
 
+    /**
+     * Consume undoRequested when the only outcome is a status refusal (no world writes / no new WAL).
+     * Must run before soft-hold and disk-busy early returns so bindCleanupPending ticks cannot starve
+     * the flag (CI GameTest: pending cleanup blocked undo tick).
+     *
+     * @return true if the request was refused and cleared
+     */
+    private boolean acceptRefuseOnlyUndoRequest() {
+        if (!undoRequested || bridge.busy) return false;
+        if (undoNotice != null && undoExecPhase != UndoExecPhase.IDLE) {
+            undoRequested = false;
+            undoStatus = bridge.status = "请等待上一份撤销确认后再继续";
+            return true;
+        }
+        if (bridge.batch != null || bridge.ack != null || bridge.pendingCount > 0) {
+            undoRequested = false;
+            undoStatus = bridge.status = "有新的生成任务，请完成后再撤销";
+            return true;
+        }
+        return false;
+    }
+
     void undoTick() {
         long undoTickStarted = System.nanoTime();
+        // Refuse-only first: pendingCount / unacked notice must clear even under Soft Hold or disk busy.
+        acceptRefuseOnlyUndoRequest();
         // E30-D3.2 / D3-R08: disk drain is independent of world-mutation admission.
         // bridge.userPaused alone must not block — undoImport sets it while Undo is in progress.
         if (!bridge.allowsPersistenceDrain() && !bridge.allowsUndoWorldMutation()) {
