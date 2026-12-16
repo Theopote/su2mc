@@ -87,7 +87,7 @@ public class MouseHandlerMixin {
 
         boolean uiHandled=SyncPanelOverlay.onMouseClick(mouseX,mouseY,button,action);
         if(uiHandled) {
-            if(action==0 && button==0) SyncPanelOverlay.onMouseReleased(mouseX,mouseY,button);
+            if(action==0) SyncPanelOverlay.onMouseReleased(mouseX,mouseY,button);
             ci.cancel();
             return;
         }
@@ -99,7 +99,7 @@ public class MouseHandlerMixin {
         }
 
         // Outside UI: do not cancel — vanilla handles attack/use (FormaCraft).
-        if(action==0 && button==0) SyncPanelOverlay.onMouseReleased(mouseX,mouseY,button);
+        if(action==0) SyncPanelOverlay.onMouseReleased(mouseX,mouseY,button);
     }
 
     @Inject(method="onMouseScroll",at=@At("HEAD"),cancellable=true)

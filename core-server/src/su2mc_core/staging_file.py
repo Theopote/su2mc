@@ -37,6 +37,8 @@ class StagingFile:
         self.corrupt = False
 
     def truncate_to(self, prior: int) -> None:
+        if prior == 0 and not self.path.exists():
+            return
         with self.path.open("r+b") as stream:
             stream.truncate(prior)
             stream.flush()

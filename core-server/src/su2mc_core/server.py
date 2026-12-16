@@ -96,7 +96,10 @@ def handler_factory(engine, token):
                             "code": "PAYLOAD_TOO_LARGE",
                         })
                         return
-                    data = json.loads(self.rfile.read(size))
+                    def _reject_constant(token_value):
+                        raise ValueError(f"Non-finite JSON constant not allowed: {token_value}")
+
+                    data = json.loads(self.rfile.read(size), parse_constant=_reject_constant)
                     routes = {
                         "/v1/scene/part": uploads.part,
                         "/v1/scene/commit": uploads.commit,
@@ -168,7 +171,16 @@ def main():
     args.data_dir.mkdir(parents=True, exist_ok=True)
     log_path = configure_logging(args.data_dir)
     config_file = args.data_dir / "connection.json"
-    token = json.loads(config_file.read_text("utf-8"))["token"] if config_file.exists() else secrets.token_hex(24)
+    token = None
+    if config_file.exists():
+        try:
+            raw_cfg = json.loads(config_file.read_text("utf-8"))
+            if isinstance(raw_cfg, dict) and isinstance(raw_cfg.get("token"), str) and raw_cfg["token"]:
+                token = raw_cfg["token"]
+        except (OSError, ValueError, TypeError) as exc:
+            logging.warning("Existing connection.json is unreadable (%s); generating a fresh token", exc)
+    if not token:
+        token = secrets.token_hex(24)
     if not 1 <= args.port <= 65535:
         parser.error('--port must be between 1 and 65535')
     engine = Engine(state_path=args.data_dir / "core-state.json")

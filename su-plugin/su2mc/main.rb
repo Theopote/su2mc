@@ -5,7 +5,6 @@ require 'digest'
 require 'securerandom'
 require 'fileutils'
 require 'set'
-require 'set'
 require_relative 'service'
 require_relative 'reverse'
 require_relative 'incremental'
@@ -403,10 +402,11 @@ module SU2MC
     end
 
     def leave_bound_document!(active_model)
+      was_exporting = !!@exporting
       action = DocumentLifecycle.pending_action_on_document_switch(pending_stage_now, handoff: false)
       apply_pending_switch_action!(action, document_pause: true)
       # D4-R21: aborted export must remain unsynced.
-      @dirty = true if @exporting || (@generation.to_i != @accepted_generation.to_i)
+      @dirty = true if was_exporting || (@generation.to_i != @accepted_generation.to_i)
       state = DocumentLifecycle.on_leave_bound_document(
         {
           auto_wanted: @auto_wanted,
@@ -598,7 +598,7 @@ module SU2MC
     end
 
     def cancellable?
-      !!(@exporting || @pending || @processing_job)
+      !!(@exporting || @pending || @processing_job || @handoff_in_progress)
     end
 
     def cancel_and_restart
@@ -643,6 +643,13 @@ module SU2MC
         @color_hashes = reset[:color_hashes]
         @replace = reset[:replace]
         @pending = nil
+        @pending_mode = nil
+        @pending_document_token = nil
+        @pending_generation = nil
+        @export_model = nil
+        @handoff_in_progress = false
+        @handoff_target_model = nil
+        @handoff_reason = nil
         @upload_id = nil
         @upload_text = nil
         @upload_index = 0
@@ -760,16 +767,15 @@ module SU2MC
     end
 
     def toggle_auto
-      return report('正在处理，请稍候。') if @busy || @exporting || @starting
+      return report('正在处理，请稍候。') if @busy || @exporting || @starting || @handoff_in_progress
       return unless @auto_wanted || confirm_update('开启自动同步（后续模型变化将自动提交）')
       @auto_wanted = !@auto_wanted
       @paused_auto_for_document = false if @auto_wanted
       show_panel if @auto_wanted
       bind_model(Sketchup.active_model) unless @model
       recompute_auto_effective!
-      changed
+      changed if @auto_wanted
       report(@auto_wanted ? '自动同步已开启；建模操作完成后自动更新。' : '自动同步已关闭。')
-      refresh
     end
 
     # D4-R26/R28: same-doc rebind preserves replace; cross-doc waits Core terminal.
@@ -791,7 +797,6 @@ module SU2MC
       attach_model_observers!(model) if first_bind || switching
       @model = model
       @document_token = DocumentLifecycle.document_token(model)
-      watch_geometry
       ensure_observers!
       # D4-R28: only first bind, true switch, or scope/roots force full replace.
       if first_bind || switching || reason == :scope || reason == :roots
@@ -821,6 +826,15 @@ module SU2MC
       @handoff_reason = reason
       @timer_generation = (@timer_generation || 0) + 1
       abort_export_timer!(reason: :document_pause)
+      @request_epoch = @request_epoch.to_i + 1
+      if @request
+        begin
+          @request.cancel
+        rescue StandardError
+        end
+        @request = nil
+      end
+      @busy = false
       finish = proc do
         complete_document_handoff!
       end
@@ -834,9 +848,11 @@ module SU2MC
         request('/v1/scene/cancel', body, failure: proc { |_error|
           # Still wait status / force-complete after cancel transport failure.
           report('文档交接：取消请求未确认，等待核心终态…')
+          @next_health = Time.at(0)
           schedule_continuation(0.2) { poll_health }
         }) do |_data|
           report('文档交接：已请求取消旧事务，等待核心终态…')
+          @next_health = Time.at(0)
           schedule_continuation(0.05) { poll_health }
         end
       else
@@ -860,7 +876,6 @@ module SU2MC
       attach_model_observers!(target)
       @model = target
       @document_token = DocumentLifecycle.document_token(target)
-      watch_geometry
       ensure_observers!
       @replace = true
       report('文档绑定已切换；旧事务已安全终止。')
@@ -947,7 +962,7 @@ module SU2MC
         rescue StandardError
         end
       end
-      @watched_entities = []
+      @watched_entities = Set.new
       @observer_attach = { model: false, materials: false, layers: false, entities: false }
     end
 
@@ -960,13 +975,17 @@ module SU2MC
       # After handoff cancel, ensure no orphan pending under new identity.
       if handoff
         @pending = nil
+        @pending_mode = nil
         @pending_document_token = nil
+        @pending_generation = nil
         @upload_id = nil
         @upload_text = nil
         @upload_index = 0
         @processing_job = nil
         @document_paused = false
       end
+      @material_paint_cache = nil
+      @material_paint_cache_epoch = nil
       @mesh_cache = reset[:mesh_cache]
       @mesh_hashes = reset[:mesh_hashes]
       @instance_hashes = reset[:instance_hashes]
@@ -995,7 +1014,8 @@ module SU2MC
 
     def watch_geometry
       return { live: 0, watched: 0, complete: false } unless @model
-      live = []
+      @watched_entities = @watched_entities.is_a?(Set) ? @watched_entities : Set.new(@watched_entities || [])
+      live = Set.new
       ([@model.entities] + @model.definitions.map(&:entities)).each do |entities|
         next unless entities
         begin
@@ -1004,12 +1024,12 @@ module SU2MC
           valid = false
         end
         next unless valid
-        live << entities
+        live.add(entities)
         next if @watched_entities.include?(entities)
         begin
           ok = observer_attach_ok?(entities.add_observer(@geometry_observer))
           if ok
-            @watched_entities << entities
+            @watched_entities.add(entities)
           else
             @observer_attach[:entities] = false
           end
@@ -1018,8 +1038,8 @@ module SU2MC
         end
       end
       # Prune stale Entities references after long modeling sessions.
-      @watched_entities.select! { |entities| live.include?(entities) }
-      complete = !live.empty? && live.all? { |e| @watched_entities.include?(e) }
+      @watched_entities.keep_if { |entities| live.include?(entities) }
+      complete = !live.empty? && live.subset?(@watched_entities)
       @observer_attach[:entities] = complete
       { live: live.length, watched: @watched_entities.length, complete: complete }
     end
@@ -1155,11 +1175,15 @@ module SU2MC
       epoch = @request_epoch.to_i
       finished = false
       timeout_timer = nil
-      timeout = path == '/v1/scene' ? 60 : (path == '/v1/status' ? 4 : 10)
+      timeout = (path == '/v1/scene/commit' || path.start_with?('/v1/reverse')) ? 60 : (path == '/v1/status' ? 4 : 10)
       timeout_timer = UI.start_timer(timeout, false) do
         unless finished
           finished = true
-          req.cancel
+          begin
+            req.cancel
+          rescue StandardError
+          end
+          @request = nil if @request.equal?(req)
           next if epoch != @request_epoch.to_i
           @busy = false
           set_core_disconnected!
@@ -1177,13 +1201,31 @@ module SU2MC
         next if finished
         finished = true
         UI.stop_timer(timeout_timer) if timeout_timer
+        @request = nil if @request.equal?(req)
         # R8-08: cancelled/replaced generation — ignore late callback entirely.
         next if epoch != @request_epoch.to_i
         @busy = false
+        body = nil
+        status_code = nil
         begin
           raise '核心服务尚未响应' unless response && response.status_code >= 100
+          status_code = response.status_code
           body = JSON.parse(response.body.to_s)
-          if response.status_code == 200
+        rescue StandardError => e
+          set_core_disconnected!
+          if failure
+            failure.call(SceneUploadRecovery.http_failure(message: e.message))
+            refresh if epoch == @request_epoch.to_i
+            next
+          end
+          # Timeout / transport: keep valid request identity (@pending).
+          @dirty = true; @retry_at = Time.now + 5
+          report("连接中断: #{e.message}。点击立即同步可重试同一请求。")
+          refresh if epoch == @request_epoch.to_i
+          next
+        end
+        begin
+          if status_code == 200
             callback.call(body)
           else
             code = body['code'].to_s
@@ -1226,12 +1268,14 @@ module SU2MC
             elsif response.status_code == 409
               @session = nil
               @pending = nil
+              @pending_mode = nil
             elsif [400, 413].include?(response.status_code)
               @pending = nil
+              @pending_mode = nil
               @dirty = true
             end
             if response.status_code == 403 && detail.include?('Browser requests')
-              @session = nil; @pending = nil
+              @session = nil; @pending = nil; @pending_mode = nil
               set_core_disconnected!
               @dirty = true
               @retry_at = Time.now + 5
@@ -1247,14 +1291,7 @@ module SU2MC
             end
           end
         rescue StandardError => e
-          set_core_disconnected!
-          if failure
-            failure.call(SceneUploadRecovery.http_failure(message: e.message))
-            next
-          end
-          # Timeout / transport: keep valid request identity (@pending).
-          @dirty = true; @retry_at = Time.now + 5
-          report("连接中断: #{e.message}。点击立即同步可重试同一请求。")
+          report("插件处理响应异常: #{e.message}")
         ensure
           refresh if epoch == @request_epoch.to_i
         end
@@ -1414,6 +1451,7 @@ module SU2MC
       @mesh_hashes = {}
       @instance_hashes = {}
       @pending = nil
+      @pending_mode = nil
       @replace = true
       @last_clip_report_revision = nil
     end
@@ -1440,6 +1478,7 @@ module SU2MC
       pause_auto!(:storage_fault)
       unless keep_pending
         @pending = nil
+        @pending_mode = nil
         @pending_document_token = nil
       end
       refresh_core_ready!
@@ -1503,7 +1542,7 @@ module SU2MC
           @minecraft_anchor = nil
           @build_min_y = nil
           @build_max_y = nil
-          @session = nil; @pending = nil; @processing_job = nil; @tracking_import = false; @progress = nil
+          @session = nil; @pending = nil; @pending_mode = nil; @processing_job = nil; @tracking_import = false; @progress = nil
           # Keep storage_fault when Core still reports recovery/WAL block without a binding.
           @storage_fault = fault_from_status
           @scene_ready = false
@@ -1673,10 +1712,12 @@ module SU2MC
       case decision[:action]
       when :resume_pending
         # E30-D-R10: keep Pending; do not re-enable Auto Sync or start a timer.
-        report(
-          SceneUploadRecovery.resume_pending_notice(reason: decision[:reason]),
-          sticky_seconds: sticky
-        )
+        if auto_pause_reasons.include?(:storage_resume_required)
+          report(
+            SceneUploadRecovery.resume_pending_notice(reason: decision[:reason]),
+            sticky_seconds: sticky
+          )
+        end
       when :wait_computing
         @processing_job = (@pending && @pending[0].is_a?(Hash)) ? @pending[0]['request_id'] : @processing_job
         enter_sync_stage('compute') unless @sync_stage == 'compute'
@@ -1953,12 +1994,13 @@ module SU2MC
             vertices << [p.x*METERS, p.y*METERS, p.z*METERS]
             yield_export if (index % 256).zero?
           end
+          material = face.material || face.back_material
+          paint = material_paint(material)
           mesh.polygons.each_with_index do |polygon, index|
             raise '遇到非三角网格' unless polygon.length == 3
-            triangles << polygon.map { |index| offset + index.abs - 1 }
-            material = face.material || face.back_material
+            triangles << polygon.map { |vi| offset + vi.abs - 1 }
             materials << material
-            colors << material_paint(material)
+            colors << paint
             yield_export if (index % 256).zero?
           end
           @face_count += 1
@@ -2072,9 +2114,17 @@ module SU2MC
 
     def material_paint(material)
       return nil unless material
+      epoch = @material_epoch || 0
+      if @material_paint_cache_epoch != epoch || !@material_paint_cache
+        @material_paint_cache = {}
+        @material_paint_cache_epoch = epoch
+      end
+      oid = material.object_id
+      return @material_paint_cache[oid] if @material_paint_cache.key?(oid)
       block = material_block(material)
-      return block if block
-      material_rgb(material)
+      result = block || material_rgb(material)
+      @material_paint_cache[oid] = result
+      result
     end
 
     # Prefer the texture's average colour. SketchUp Material#color is often white
@@ -2172,6 +2222,7 @@ module SU2MC
                   'instances' => changed_instances, 'deleted' => deleted,
                   'document_token' => @document_token }
       @pending_document_token = @document_token
+      @pending_mode = nil
       @pending = [payload, mesh_hashes, instance_hashes, color_hashes]
       send_pending
     end
@@ -2301,11 +2352,11 @@ module SU2MC
         return report('上传已暂停：请切回已绑定的 SketchUp 文档后继续。')
       end
       pending = @pending
-      pending_token = @pending_document_token || (@pending[0].is_a?(Hash) ? @pending[0]['document_token'] : nil)
-      if @upload_id != pending[0]['request_id'] || @upload_text.nil?
+      id_changed = @upload_id != pending[0]['request_id']
+      if id_changed || @upload_text.nil?
         @upload_id = pending[0]['request_id']
         @upload_text = JSON.generate(pending[0])
-        @upload_index = 0 if @upload_id != pending[0]['request_id'] || @upload_index.nil?
+        @upload_index = 0 if id_changed || @upload_index.nil?
       end
       chunk_size = 256 * 1024
       parts = (@upload_text.length.to_f / chunk_size).ceil

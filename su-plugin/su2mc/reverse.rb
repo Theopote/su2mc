@@ -1,4 +1,5 @@
 # frozen_string_literal: true
+require 'uri'
 module SU2MC
   class << self
     def receive_reverse(job_id)
@@ -18,7 +19,7 @@ module SU2MC
         report('Minecraft 导入待接收：请先退出组 / 组件编辑。')
         return
       end
-      request("/v1/reverse?session=#{@session}") do |data|
+      request("/v1/reverse?session=#{URI.encode_www_form_component(@session.to_s)}") do |data|
         next unless data['job_id'] == job_id
         unless DocumentLifecycle.reverse_import_allowed?(
           @document_token, DocumentLifecycle.document_token(Sketchup.active_model)
@@ -81,6 +82,7 @@ module SU2MC
           # MC X,Y,Z -> SU X,-Z,Y; this rotation preserves outward winding.
           points = entry['points'].map { |x,y,z| Geom::Point3d.new(x*unit, -z*unit, y*unit) }
           face = builder.add_face(points)
+          next unless face
           face.material = materials.fetch(entry['block'])
           face.back_material = face.material
         end

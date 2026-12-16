@@ -2,6 +2,7 @@
 import hashlib
 import logging
 import os
+import re
 import time
 import json
 import sqlite3
@@ -27,6 +28,10 @@ SCENE_UPLOAD_RESTARTED = "SCENE_UPLOAD_RESTARTED"
 SCENE_SEGMENT_OUT_OF_ORDER = "SCENE_SEGMENT_OUT_OF_ORDER"
 SCENE_UPLOAD_EXPIRED = "SCENE_UPLOAD_EXPIRED"
 SCENE_UPLOAD_INCOMPLETE = "SCENE_UPLOAD_INCOMPLETE"
+
+
+_JSON_STRUCT_RE = re.compile(r'["\\{}\[\]]')
+_JSON_STR_RE = re.compile(r'["\\]')
 
 
 def _check_cancel(cancel):
@@ -80,11 +85,25 @@ class StreamJsonReader:
             quoted = False
             escaped = False
             while depth:
-                char = self.take()
-                if not char:
+                if not self._fill():
                     raise ValueError("Incomplete scene JSON")
-                pieces.write(char)
+                buf = self.buffer
+                pos = self.offset
+                pattern = _JSON_STR_RE if quoted else _JSON_STRUCT_RE
+                match = pattern.search(buf, pos)
+                if match is None:
+                    pieces.write(buf[pos:])
+                    self.offset = len(buf)
+                    if quoted:
+                        escaped = False
+                    continue
+                idx = match.start()
+                char = buf[idx]
+                pieces.write(buf[pos:idx + 1])
+                self.offset = idx + 1
                 if quoted:
+                    if idx > pos:
+                        escaped = False
                     if escaped:
                         escaped = False
                     elif char == "\\":
@@ -103,10 +122,22 @@ class StreamJsonReader:
             pieces.write(self.take())
             escaped = False
             while True:
-                char = self.take()
-                if not char:
+                if not self._fill():
                     raise ValueError("Incomplete JSON string")
-                pieces.write(char)
+                buf = self.buffer
+                pos = self.offset
+                match = _JSON_STR_RE.search(buf, pos)
+                if match is None:
+                    pieces.write(buf[pos:])
+                    self.offset = len(buf)
+                    escaped = False
+                    continue
+                idx = match.start()
+                char = buf[idx]
+                pieces.write(buf[pos:idx + 1])
+                self.offset = idx + 1
+                if idx > pos:
+                    escaped = False
                 if escaped:
                     escaped = False
                 elif char == "\\":
@@ -344,6 +375,7 @@ class SceneUploads:
         self.cancel_event=threading.Event()
         self.staging_corrupt=False
         self._staging=StagingFile(self.path)
+        self._active_readers=0
 
     def close(self):
         self._cleanup()
@@ -412,7 +444,7 @@ class SceneUploads:
 
     def _scene_computing(self):
         job = self.engine.scene_job
-        return bool(job and job.get("state") == "computing")
+        return bool((job and job.get("state") == "computing") or self._active_readers > 0)
 
     def _scene_complete_for(self, identity):
         job = self.engine.scene_job
@@ -458,11 +490,11 @@ class SceneUploads:
                 self._reset_receiving(identity)
             self._require_writable()
             self.last_activity=time.monotonic()
-            fingerprint=hashlib.sha256(text.encode('utf-8')).hexdigest()
+            encoded = text.encode('utf-8')
+            fingerprint = hashlib.sha256(encoded).hexdigest()
             if index<len(self.hashes):
                 if fingerprint!=self.hashes[index]: raise Conflict('Scene segment changed')
             elif index==len(self.hashes) and not self.started:
-                encoded=text.encode('utf-8')
                 if self.total_bytes+len(encoded)>MAX_UPLOAD_BYTES:
                     raise ValueError(f'Scene upload exceeds {MAX_UPLOAD_BYTES//1024//1024} MiB')
                 if len(self.hashes)>=MAX_UPLOAD_PARTS:
@@ -641,6 +673,8 @@ class SceneUploads:
     def compute(self, identity, cancel, bind_generation=None, worker_token=None):
         if bind_generation is None:
             bind_generation = self.engine.bind_generation
+        with self.lock:
+            self._active_readers += 1
         try:
             with self.path.open(encoding='utf-8') as stream, StagedScene(stream, cancel) as data:
                 if (data['session_id'], data['request_id']) != identity:
@@ -655,6 +689,9 @@ class SceneUploads:
             state = {'state': 'complete'}
         except Exception as error:
             state = {'state': 'failed', 'error': str(error)}
+        finally:
+            with self.lock:
+                self._active_readers = max(0, self._active_readers - 1)
         receipt_durable = False
         with self.engine.lock:
             # E30-A01/A02: publish only if this worker still owns computing; else recovery.

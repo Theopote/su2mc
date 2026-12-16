@@ -137,9 +137,10 @@ public final class SyncScreen extends Screen {
         syncReferenceFields();
         g.enableScissor(0,VIEW_TOP,panelWidth,Math.max(VIEW_TOP,height-BOTTOM_SPACE));
         super.render(g,mx,my,delta);
-        String message= null;
+        String message = "";
         if (client != null) {
-            message = client.getServer()==null?"仅支持本机单人世界": SU2MC.BRIDGE.status();
+            String raw = client.getServer()==null?"仅支持本机单人世界": SU2MC.BRIDGE.status();
+            message = raw != null ? raw : "";
         }
         text(g,message,0,2,SU2MC.BRIDGE.connected()?0xFF8DE2C5:0xFFFF8A8A);
         text(g,SU2MC.BRIDGE.anchorDescription(),30,2,0xFFFFFFFF);

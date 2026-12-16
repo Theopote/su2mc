@@ -203,7 +203,6 @@ public final class BatchEngine {
             }
             if (bridge.persistBackpressured || (bridge.persistenceWorker != null && bridge.persistenceWorker.queueFull())) {
                 bridge.persistBackpressured = true;
-                bridge.busy = true;
                 bridge.status = "持久化队列已满，暂缓接收新批次";
                 return false;
             }
@@ -801,7 +800,7 @@ public final class BatchEngine {
             bridge.perf.recordNanos(McPerfStats.WORLD_READ, System.nanoTime() - readStarted);
             // Recheck prepare evidence — mismatch is conflict/skip, not a prepare rewrite.
             if (!release && (air != currentlyAir || ownedHere != currentlyOwned
-                    || (air && !beforeId.equals(actualId)))) {
+                    || (!air && !beforeId.equals(actualId)))) {
                 long buildStarted = System.nanoTime();
                 setOpState(index, SyncBridge.OP_SKIPPED);
                 String result = currentlyAir ? "conflict" : "skipped";
@@ -1266,7 +1265,6 @@ public final class BatchEngine {
                 // J-07: Worker still owns the path when the queue is full — sync
                 // doForceBatchWal would hit bridge.requireDiskExclusive and fail. Back off only.
                 bridge.persistBackpressured = true;
-                bridge.busy = true;
                 bridge.status = "持久化队列已满，已暂停接收";
                 return;
             }
@@ -1294,7 +1292,6 @@ public final class BatchEngine {
                 if (result.forceExecuted()) bridge.perf.addBatchWalForceCall(result.diskNanos());
                 if (bridge.persistBackpressured) {
                     bridge.persistBackpressured = false;
-                    bridge.busy = false;
                 }
             } else {
                 bridge.blockPersistence(SyncBridge.PersistenceBlockReason.WAL_FORCE, "异步刷盘失败：" + SyncBridge.concise(result.error() != null ? result.error() : new IOException("force failed")));
@@ -1316,19 +1313,7 @@ public final class BatchEngine {
         if (bridge.commitWalPhase == CommitWalPhase.DURABLE) return true;
         if (pending.has("commit_durable") && pending.get("commit_durable").getAsBoolean()) return true;
         if (pending.has("commit_appended") && pending.get("commit_appended").getAsBoolean()) return false;
-        try {
-            Path journal = bridge.batchWalFile();
-            if (!Files.isRegularFile(journal)) return false;
-            BatchRecovery.WalGrouping grouping = BatchRecovery.groupWalTransactions(
-                    BatchRecovery.parseWalLines(
-                            Files.readAllLines(journal, StandardCharsets.UTF_8), bridge.ownedCheckpointLsn));
-            if (!grouping.ok()) return false;
-            // WAL batch_commit alone is not enough unless phase is already DURABLE (force done).
-            return bridge.commitWalPhase == CommitWalPhase.DURABLE
-                    && "batch_commit".equals(BatchRecovery.terminalTypeForPending(grouping, pending));
-        } catch (Exception e) {
-            return false;
-        }
+        return false;
     }
 
     /** Close an open recovered bridge.batch without claiming a full successful commit (T03). Idempotent. */

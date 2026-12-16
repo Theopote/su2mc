@@ -19,7 +19,10 @@ class VoxelGrid:
     def __setitem__(self,p,value):
         if value not in self.ids:
             self.ids[value]=len(self.palette); self.palette.append(value)
-        self.codes[self.index(p)]=self.ids[value]; self.count+=1
+        idx = self.index(p)
+        if self.codes[idx] == 0:
+            self.count += 1
+        self.codes[idx] = self.ids[value]
     def get(self,p):
         if any(abs(v)>self.radius for v in p): return None
         return self.palette[self.codes[self.index(p)]]

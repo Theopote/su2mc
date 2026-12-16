@@ -333,12 +333,12 @@ class PayloadUploads:
                 self._reset(identity)
             self._require_staging_writable()
             self.last_activity = time.monotonic()
-            fingerprint = hashlib.sha256(text.encode("utf-8")).hexdigest()
+            encoded = text.encode("utf-8")
+            fingerprint = hashlib.sha256(encoded).hexdigest()
             if index < len(self.hashes):
                 if fingerprint != self.hashes[index]:
                     raise Conflict("Payload segment changed", code=PAYLOAD_SEGMENT_CHANGED)
             elif index == len(self.hashes):
-                encoded = text.encode("utf-8")
                 if self.total_bytes + len(encoded) > MAX_PAYLOAD_BYTES:
                     raise Conflict(
                         f"Payload upload exceeds {MAX_PAYLOAD_BYTES // 1024 // 1024} MiB",
@@ -487,6 +487,7 @@ class PayloadUploads:
                 except Conflict:
                     pass
                 return entry["result"]
+            expected = self.staging_bind_generation
             undo_data = {
                 "session_id": data["session_id"],
                 "positions": positions,
@@ -495,7 +496,7 @@ class PayloadUploads:
                 "world_id": data.get("world_id"),
                 "dimension": data.get("dimension"),
             }
-            result = self.engine.undo(undo_data)
+            result = self.engine.undo(undo_data, expected_generation=expected)
             self._remember_receipt(key, fingerprint, meta_fp, result)
             try:
                 self._clear_staging()

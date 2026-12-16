@@ -59,7 +59,7 @@ public final class SyncBridge {
         if (!ALLOWED.equals(expected)) throw new ExceptionInInitializerError("Unsafe or missing block allowlist entry");
     }
     final CoreHttpClient coreHttp = new CoreHttpClient();
-    final ExecutorService io = Executors.newSingleThreadExecutor(r -> {
+    final ExecutorService io = Executors.newFixedThreadPool(3, r -> {
         Thread t = new Thread(r, "su2mc-http"); t.setDaemon(true); return t;
     });
     final UndoEngine undo = new UndoEngine(this);
@@ -146,7 +146,11 @@ public final class SyncBridge {
 
     public String undoStatus() { return undo.undoStatus; }
     public boolean canStartUndo() { return undo.canStartUndo(); }
-    public boolean canUndo() { return undo.canUndo(); }
+    public boolean canUndo() {
+        MinecraftServer s = server;
+        if (s != null && !s.isOnThread()) return canUndoSnapshot;
+        return undo.canUndo();
+    }
     public void undoImport(MinecraftServer target, UUID playerId) { undo.undoImport(target, playerId); }
     public long undoWalSubmitCountForTest() { return undo.undoWalSubmitCountForTest(); }
 
@@ -346,6 +350,7 @@ public final class SyncBridge {
     private long compactWaitBudgetNanos = TimeUnit.MILLISECONDS.toNanos(5_000L);
     private static final int MAX_PERSISTENCE_HOPS = 64;
     private final ConcurrentLinkedQueue<PersistenceHop> pendingPersistenceHops = new ConcurrentLinkedQueue<>();
+    private final java.util.concurrent.atomic.AtomicInteger pendingPersistenceHopCount = new java.util.concurrent.atomic.AtomicInteger();
     private record PersistenceHop(
             MinecraftServer target,
             PersistenceContext context,
@@ -355,8 +360,10 @@ public final class SyncBridge {
     long nextPersistenceTaskId = 1;
     /** Bumped on every WAL append; async FORCE callback only clears dirty if unchanged. */
     long walAppendEpoch;
-    /** Backpressure when the persistence queue rejects submit. */
-    boolean persistBackpressured;
+    /** Backpressure when the persistence queue rejects submit (kept separate from HTTP busy). */
+    volatile boolean persistBackpressured;
+    /** Render-thread-safe snapshot of canUndo() published from the server thread. */
+    private volatile boolean canUndoSnapshot;
     Path pairingFile;
     String worldId, session, token;
     int port, generation, cursor;
@@ -944,8 +951,16 @@ public final class SyncBridge {
         }
         Path nextState = target.getSavePath(WorldSavePath.ROOT).resolve("su2mc-state.json");
         // D3-R19: switching archives (or re-entering after a partial stop) must drop prior continuations.
-        if (stateFile == null || !Objects.equals(stateFile, nextState))
+        if (stateFile == null || !Objects.equals(stateFile, nextState)) {
             clearArchiveDeferredContinuations();
+            walRecoveryBlocked = false;
+            walRecoveryError = null;
+            walQuarantinePath = null;
+            ownedCheckpointBlocked = false;
+            undo.undoNotice = null;
+            undo.undoReconcilePending = false;
+            undo.lastConfirmedUndoId = null;
+        }
         server=target; level=player.getEntityWorld(); bindChunkScheduler(); anchorDimension=dimension();
         stateFile=nextState;
         // E03/G02: non-blocking idle check before reading WAL / ownership.
@@ -1418,6 +1433,7 @@ public final class SyncBridge {
         undo.openUndoPrepareKeys.clear();
         undo.pendingOpenPrepareKeys = null;
         undo.pendingOpenResultKeys = null;
+        canUndoSnapshot = false;
         status = "世界已关闭 · 重新进入后连接";
     }
 
@@ -1541,6 +1557,7 @@ public final class SyncBridge {
         try {
             tickBody(target);
         } finally {
+            canUndoSnapshot = undo.canUndo();
             long elapsed = System.nanoTime() - bridgeTickStarted;
             perf.recordNanos(McPerfStats.BRIDGE_TICK, elapsed);
             double ms = elapsed / 1_000_000.0;
@@ -2017,14 +2034,14 @@ public final class SyncBridge {
             return;
         }
         // D3-R20: Worker only enqueues; Server thread consumes. No peek/poll/run eviction races.
-        if (pendingPersistenceHops.size() >= MAX_PERSISTENCE_HOPS) {
+        int depth = pendingPersistenceHopCount.incrementAndGet();
+        if (depth >= MAX_PERSISTENCE_HOPS) {
             persistBackpressured = true;
             SU2MC.LOGGER.warn(
-                    "SU2MC persistence hop queue at capacity; retaining live completion and backpressuring new disk work");
+                    "SU2MC persistence hop queue at capacity ({}); retaining live completion and backpressuring new disk work",
+                    depth);
         }
         pendingPersistenceHops.offer(incoming);
-        if (pendingPersistenceHops.size() < MAX_PERSISTENCE_HOPS / 2)
-            persistBackpressured = false;
         target.execute(() -> flushPendingPersistenceCallback(target));
     }
 
@@ -2040,6 +2057,7 @@ public final class SyncBridge {
         List<PersistenceHop> deferred = new ArrayList<>();
         PersistenceHop hop;
         while ((hop = pendingPersistenceHops.poll()) != null) {
+            pendingPersistenceHopCount.decrementAndGet();
             MinecraftServer hopServer = hop.target();
             // D3-R20: foreign server — discard without business side effects; clear matching Active Handle only.
             if (hopServer != null && hopServer != server) {
@@ -2058,9 +2076,11 @@ public final class SyncBridge {
             }
             hop.command().run();
         }
-        for (PersistenceHop keep : deferred)
+        for (PersistenceHop keep : deferred) {
+            pendingPersistenceHopCount.incrementAndGet();
             pendingPersistenceHops.offer(keep);
-        if (pendingPersistenceHops.size() < MAX_PERSISTENCE_HOPS / 2)
+        }
+        if (pendingPersistenceHopCount.get() < MAX_PERSISTENCE_HOPS / 2)
             persistBackpressured = false;
     }
 
@@ -2844,7 +2864,7 @@ public final class SyncBridge {
         String payload = JSON.toJson(value);
         perf.recordNanos(McPerfStats.STATE_JSON_ENCODE, System.nanoTime() - encodeStarted);
         long writeStarted = System.nanoTime();
-        Files.writeString(temp, payload, StandardCharsets.UTF_8);
+        WalDisk.writeAndForce(temp, payload.getBytes(StandardCharsets.UTF_8));
         perf.recordNanos(McPerfStats.STATE_FILE_WRITE, System.nanoTime() - writeStarted);
         long replaceStarted = System.nanoTime();
         try { Files.move(temp,stateFile,StandardCopyOption.ATOMIC_MOVE,StandardCopyOption.REPLACE_EXISTING); }
@@ -2929,11 +2949,15 @@ public final class SyncBridge {
         }, command -> dispatchPersistenceCallback(target, handle, command));
     }
     void request(String path, JsonObject body, Consumer<JsonObject> success) {
+        MinecraftServer executor = server;
+        if (executor == null) {
+            busy = false;
+            return;
+        }
         busy = true;
         long ticket=++requestSerial;
         requestTicket=ticket;
         int requestGeneration = generation;
-        MinecraftServer executor = server;
         String requestToken = token;
         URI uri = URI.create("http://127.0.0.1:"+port+path);
         // Use "/v1/payload/part".equals(path) here so the recovery-priority source guard

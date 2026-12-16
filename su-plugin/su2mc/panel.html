@@ -12,12 +12,12 @@
 <button class="primary action" onclick="applyThen('select')">同步所选组 / 组件</button>
 <div class="row"><button class="action" onclick="applyThen('sync')">立即同步</button><button id="auto" class="action" onclick="applyThen('auto')">自动同步：关</button></div>
 <div id="summary" class="summary">尚未绑定模型</div><label>同步范围<select id="scope" class="action" onchange="sketchup.scope(this.value)"><option value="model">整个模型 · 包含新建对象</option><option value="selection">所选组 / 组件</option></select></label>
-<div class="row"><label>比例 · 方块 / 米<input id="scale" type="number" min="0.01" max="100" step="0.25" value="1"></label>
-<label>单色 / 未着色回退方块<select id="block"><option value="minecraft:white_concrete">白色混凝土</option><option value="minecraft:light_gray_concrete">淡灰色混凝土</option><option value="minecraft:gray_concrete">灰色混凝土</option><option value="minecraft:stone">石头</option><option value="minecraft:bricks">红砖块</option><option value="minecraft:quartz_block">石英块</option><option value="minecraft:white_wool">白色羊毛</option></select></label></div>
-<div class="row"><label>输出模式<select id="mode" onchange="sketchup.settings(...settingsArgs())"><option value="single">单一方块</option><option value="color">材质颜色映射</option></select></label><label>颜色候选<select id="palette" onchange="sketchup.settings(...settingsArgs())"><option value="stable">稳定建筑方块</option><option value="all">全部建筑方块</option><option value="full_cube">完整建筑方块</option><option value="concrete">混凝土 · 16 色</option><option value="wool">羊毛 · 16 色</option><option value="glazed_terracotta">带釉陶瓦 · 16 色</option><option value="stone">石材与矿石</option><option value="wood">木材与木制品</option><option value="earth">自然地表</option><option value="terracotta">陶瓦</option><option value="glass">玻璃与透明材质</option><option value="metal">金属与宝石</option></select></label></div>
+<div class="row"><label>比例 · 方块 / 米<input id="scale" class="action" type="number" min="0.01" max="100" step="0.25" value="1"></label>
+<label>单色 / 未着色回退方块<select id="block" class="action"><option value="minecraft:white_concrete">白色混凝土</option><option value="minecraft:light_gray_concrete">淡灰色混凝土</option><option value="minecraft:gray_concrete">灰色混凝土</option><option value="minecraft:stone">石头</option><option value="minecraft:bricks">红砖块</option><option value="minecraft:quartz_block">石英块</option><option value="minecraft:white_wool">白色羊毛</option></select></label></div>
+<div class="row"><label>输出模式<select id="mode" class="action" onchange="sketchup.settings(...settingsArgs())"><option value="single">单一方块</option><option value="color">材质颜色映射</option></select></label><label>颜色候选<select id="palette" class="action" onchange="sketchup.settings(...settingsArgs())"><option value="stable">稳定建筑方块</option><option value="all">全部建筑方块</option><option value="full_cube">完整建筑方块</option><option value="concrete">混凝土 · 16 色</option><option value="wool">羊毛 · 16 色</option><option value="glazed_terracotta">带釉陶瓦 · 16 色</option><option value="stone">石材与矿石</option><option value="wood">木材与木制品</option><option value="earth">自然地表</option><option value="terracotta">陶瓦</option><option value="glass">玻璃与透明材质</option><option value="metal">金属与宝石</option></select></label></div>
 <div class="checks">
-<label><input id="exclude-falling" type="checkbox" checked onchange="sketchup.settings(...settingsArgs())">排除重力方块（沙 / 沙砾 / 粉末等）</label>
-<label><input id="exclude-fluid" type="checkbox" checked onchange="sketchup.settings(...settingsArgs())">排除液体与含水方块（水 / 岩浆等）</label>
+<label><input id="exclude-falling" class="action" type="checkbox" checked onchange="sketchup.settings(...settingsArgs())">排除重力方块（沙 / 沙砾 / 粉末等）</label>
+<label><input id="exclude-fluid" class="action" type="checkbox" checked onchange="sketchup.settings(...settingsArgs())">排除液体与含水方块（水 / 岩浆等）</label>
 </div>
 <button class="action" style="width:100%" onclick="sketchup.settings(...settingsArgs())">保存设置</button>
 <p class="hint">颜色模式：面正面材质优先，其次背面、组/组件继承材质。带纹理材质取纹理平均色（含着色）；纯色取 Material 颜色。材质浏览器中的「SU2MC / Stable」纯色色板按材质名精确对应方块；其它材质仍按颜色近似。排除勾选会从近似候选中去掉重力 / 液体方块（默认开启）。切换后点同步即可；自动同步开启时也会自动应用。</p>
@@ -53,9 +53,11 @@ const signature=JSON.stringify(s.palette_categories||[]);
 if((s.palette_categories||[]).length && signature!==categorySignature){
  const select=document.getElementById('palette'), selected=initialized?select.value:s.palette;
  select.replaceChildren(...s.palette_categories.map(c=>{const o=document.createElement('option');o.value=c.id;o.textContent=c.label+' · '+c.count+' 种';return o;}));
- select.value=selected||'stable';categorySignature=signature;
+ select.value=selected||'stable';
+ if(!select.value && select.options.length){ select.value=select.options[0].value; }
+ categorySignature=signature;
 }
-document.getElementById('matches').textContent=(s.color_matches||[]).slice(0,6).map(m=>m.source==='material_id'?m.block+'（精确）':'RGB '+m.rgb.join(',')+' → '+m.block+' (ΔE '+m.delta_e+')').join('；');
+document.getElementById('matches').textContent=(s.color_matches||[]).slice(0,6).map(m=>m.source==='material_id'?m.block+'（精确）':'RGB '+(Array.isArray(m.rgb)?m.rgb.join(','):'')+' → '+m.block+' (ΔE '+m.delta_e+')').join('；');
 document.getElementById('materials-library').textContent=s.materials_library||'';
 const connected=s.core_connected!==undefined?!!s.core_connected:!!s.core_ready;
 const fault=!!s.storage_fault;

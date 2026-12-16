@@ -243,42 +243,80 @@ class Engine:
             self._material_match_cache.move_to_end(key)
         return hit
 
-    def _resolve_material_color(self, color, families, exclude, mode, block, matches):
+    def _resolve_material_color(
+        self, color, families, exclude, mode, block, matches,
+        *, cache_snapshot=None, new_cache_entries=None, cache_stats=None,
+    ):
         """Map one triangle/instance color; uses cross-scene material LRU cache."""
         if color is None:
             return block
         if isinstance(color, str):
             mapped = color_or_block(color, BLOCKS)
             cache_key = ("id", mapped, families, exclude, mode, block, PALETTE_VERSION)
+            if cache_snapshot is not None:
+                hit = cache_snapshot.get(cache_key)
+                if hit is None:
+                    hit = {
+                        "rgb": list(PALETTE.get(mapped, (0, 0, 0))),
+                        "block": mapped,
+                        "delta_e": 0.0,
+                        "source": "material_id",
+                    }
+                    cache_snapshot[cache_key] = hit
+                    if new_cache_entries is not None:
+                        new_cache_entries[cache_key] = hit
+                    if cache_stats is not None:
+                        cache_stats[1] += 1
+                elif cache_stats is not None:
+                    cache_stats[0] += 1
+            else:
+                hit = self._material_cache_get(cache_key)
+                if hit is None:
+                    hit = {
+                        "rgb": list(PALETTE.get(mapped, (0, 0, 0))),
+                        "block": mapped,
+                        "delta_e": 0.0,
+                        "source": "material_id",
+                    }
+                    self._remember_material_match(cache_key, hit)
+                    self.metrics["material_cache_misses"] = int(self.metrics.get("material_cache_misses", 0)) + 1
+                else:
+                    self.metrics["material_cache_hits"] = int(self.metrics.get("material_cache_hits", 0)) + 1
+            matches[mapped] = hit
+            return mapped
+        source = rgb(color)
+        cache_key = ("rgb", source, families, exclude, mode, block, PALETTE_VERSION)
+        if cache_snapshot is not None:
+            hit = cache_snapshot.get(cache_key)
+            if hit is None:
+                mapped, distance = nearest(source, families, exclude)
+                hit = {
+                    "rgb": list(source),
+                    "block": mapped,
+                    "delta_e": round(distance, 3),
+                    "source": CATALOG[mapped]["source"],
+                }
+                cache_snapshot[cache_key] = hit
+                if new_cache_entries is not None:
+                    new_cache_entries[cache_key] = hit
+                if cache_stats is not None:
+                    cache_stats[1] += 1
+            elif cache_stats is not None:
+                cache_stats[0] += 1
+        else:
             hit = self._material_cache_get(cache_key)
             if hit is None:
+                mapped, distance = nearest(source, families, exclude)
                 hit = {
-                    "rgb": list(PALETTE.get(mapped, (0, 0, 0))),
+                    "rgb": list(source),
                     "block": mapped,
-                    "delta_e": 0.0,
-                    "source": "material_id",
+                    "delta_e": round(distance, 3),
+                    "source": CATALOG[mapped]["source"],
                 }
                 self._remember_material_match(cache_key, hit)
                 self.metrics["material_cache_misses"] = int(self.metrics.get("material_cache_misses", 0)) + 1
             else:
                 self.metrics["material_cache_hits"] = int(self.metrics.get("material_cache_hits", 0)) + 1
-            matches[mapped] = hit
-            return mapped
-        source = rgb(color)
-        cache_key = ("rgb", source, families, exclude, mode, block, PALETTE_VERSION)
-        hit = self._material_cache_get(cache_key)
-        if hit is None:
-            mapped, distance = nearest(source, families, exclude)
-            hit = {
-                "rgb": list(source),
-                "block": mapped,
-                "delta_e": round(distance, 3),
-                "source": CATALOG[mapped]["source"],
-            }
-            self._remember_material_match(cache_key, hit)
-            self.metrics["material_cache_misses"] = int(self.metrics.get("material_cache_misses", 0)) + 1
-        else:
-            self.metrics["material_cache_hits"] = int(self.metrics.get("material_cache_hits", 0)) + 1
         matches[source] = hit
         return hit["block"]
 
@@ -569,7 +607,9 @@ class Engine:
 
     def _durable_checkpoint(self, *, preserve_backup: bool = False, promote_bak: bool = False):
         """Write snapshot at last_applied_lsn and compact. Optionally promote bak via copy."""
-        stats = self._write_full_snapshot(compact=True, preserve_backup=preserve_backup) or {}
+        # When promote_bak=True, preserve existing .bak during primary replace to avoid
+        # a wasted old-primary -> .bak copy+fsync that promote_primary_to_bak immediately overwrites.
+        stats = self._write_full_snapshot(compact=True, preserve_backup=preserve_backup or promote_bak) or {}
         if promote_bak and self.state_path:
             # C-16: promote bak by copying primary — avoid a second full encode/compact cycle.
             self._sync_store()
@@ -601,7 +641,7 @@ class Engine:
     def _mark_applied(self, lsn):
         self.last_applied_lsn = max(self.last_applied_lsn, int(lsn))
 
-    def _enter_recovery_failure(self, error, *, undo_recovery=None):
+    def _enter_recovery_failure(self, error, *, undo_recovery=None, preserve_backup: bool = False):
         """Keep durable files; block dispatch until the user rebinds/resyncs."""
         message = str(error)
         logging.error("Core recovery refused (files retained): %s", message)
@@ -642,7 +682,10 @@ class Engine:
         # (ready=false + recovery_error/undo_recovery). Secondary persist errors keep memory gate.
         if self.state_path:
             try:
-                self._durable_checkpoint(promote_bak=True)
+                self._durable_checkpoint(
+                    preserve_backup=preserve_backup,
+                    promote_bak=not preserve_backup,
+                )
             except Exception as persist_error:
                 logging.error(
                     "Recovery gate could not be flushed after enter (memory gate retained): %s",
@@ -1837,7 +1880,8 @@ class Engine:
                         self.bind_generation = previous_generation
                         self.build_min_y, self.build_max_y = previous_min_y, previous_max_y
                         self._enter_recovery_failure(
-                            f"Bind checkpoint failed after partial in-memory update: {persist_error}"
+                            f"Bind checkpoint failed after partial in-memory update: {persist_error}",
+                            preserve_backup=True,
                         )
                         raise Conflict(
                             f"Core recovery failed; rebind and synchronize selection ({self.recovery_error})",
@@ -1883,6 +1927,7 @@ class Engine:
             if not same_target:
                 self.revoke_epoch = 0
             self.dispatch_order.clear()
+            self._in_dispatch.clear()
             self.color_matches, self.color_count = [], 0
             self.exclude = ()
             # Sequence reset above; Owned floors start at 0 for the new session.
@@ -1901,7 +1946,8 @@ class Engine:
                     self.bind_generation = previous_generation
                     self.build_min_y, self.build_max_y = previous_min_y, previous_max_y
                     self._enter_recovery_failure(
-                        f"Bind checkpoint failed after partial in-memory update: {persist_error}"
+                        f"Bind checkpoint failed after partial in-memory update: {persist_error}",
+                        preserve_backup=True,
                     )
                     raise Conflict(
                         f"Core recovery failed; rebind and synchronize selection ({self.recovery_error})",
@@ -2028,6 +2074,11 @@ class Engine:
             old_meshes = self.meshes
             old_settings = self.settings
             anchor = self.binding["anchor"]
+            committed_hashes = dict(self.mesh_geometry_hashes)
+            old_unit_maps = dict(self._instance_unit_maps)
+            material_cache_snapshot = dict(self._material_match_cache)
+            new_material_cache_entries = {}
+            material_cache_stats = [0, 0]
         scene_started = time.perf_counter()
         voxelize_ms = 0.0
         scene_validate_ms = 0.0
@@ -2083,7 +2134,6 @@ class Engine:
             used_meshes = {}
             geometry_hashes = {}
             next_hashes = {}
-            committed_hashes = dict(self.mesh_geometry_hashes)
             geometry_hash_hits = 0
             geometry_hash_computes = 0
             geometry_hash_changed = 0
@@ -2108,8 +2158,6 @@ class Engine:
             recomputed = 0
             contribution_count = 0
             deadline = time.monotonic() + MAX_SCENE_SECONDS
-            material_hits_before = int(self.metrics.get("material_cache_hits", 0))
-            material_misses_before = int(self.metrics.get("material_cache_misses", 0))
 
             for key, instance in sorted(instances.items()):
                 mesh_id = instance["mesh_id"]
@@ -2180,7 +2228,7 @@ class Engine:
                 mesh = meshes[instance['mesh_id']]
                 # E29-P03: reuse unit map when contribution geometry object was cached.
                 cached_units = (
-                    self._instance_unit_maps.get(key)
+                    old_unit_maps.get(key)
                     if key in previous and contributions[key] is previous[key]
                     else None
                 )
@@ -2203,7 +2251,12 @@ class Engine:
                     for color in mesh.get('colors', [None] * len(mesh['triangles'])):
                         color = color if color is not None else instance.get('color')
                         triangle_blocks.append(
-                            self._resolve_material_color(color, families, exclude, mode, block, matches)
+                            self._resolve_material_color(
+                                color, families, exclude, mode, block, matches,
+                                cache_snapshot=material_cache_snapshot,
+                                new_cache_entries=new_material_cache_entries,
+                                cache_stats=material_cache_stats,
+                            )
                         )
                     material_map_ms += (time.perf_counter() - material_started) * 1000.0
                     merge_started = time.perf_counter()
@@ -2347,12 +2400,16 @@ class Engine:
                 self.perf["geometry_hash_computes"] = geometry_hash_computes
                 self.perf["geometry_hash_changed"] = geometry_hash_changed
                 self.perf["voxel_probe_cells"] = probes[0]
-                self.perf["material_cache_hits"] = int(
+                for cache_key, cache_val in new_material_cache_entries.items():
+                    self._remember_material_match(cache_key, cache_val)
+                self.metrics["material_cache_hits"] = int(
                     self.metrics.get("material_cache_hits", 0)
-                ) - material_hits_before
-                self.perf["material_cache_misses"] = int(
+                ) + material_cache_stats[0]
+                self.metrics["material_cache_misses"] = int(
                     self.metrics.get("material_cache_misses", 0)
-                ) - material_misses_before
+                ) + material_cache_stats[1]
+                self.perf["material_cache_hits"] = material_cache_stats[0]
+                self.perf["material_cache_misses"] = material_cache_stats[1]
                 storage_started = time.perf_counter()
                 if heavy_unchanged:
                     scene_storage_ms = 0.0
@@ -2387,7 +2444,8 @@ class Engine:
                             self.inflight = previous_inflight
                         self.ready = False
                         self._enter_recovery_failure(
-                            f"Scene checkpoint failed after partial in-memory update: {persist_error}"
+                            f"Scene checkpoint failed after partial in-memory update: {persist_error}",
+                            preserve_backup=True,
                         )
                         raise Conflict(
                             f"Core recovery failed; rebind and synchronize selection ({self.recovery_error})",
@@ -2430,8 +2488,13 @@ class Engine:
             old = self.processed_undo_order.popleft()
             self.processed_undo_ids.pop(old, None)
 
-    def undo(self, data):
+    def undo(self, data, *, expected_generation=None):
         with self.lock:
+            if expected_generation is not None and expected_generation != self.bind_generation:
+                raise Conflict(
+                    "Payload upload superseded by a newer binding",
+                    code="PAYLOAD_SUPERSEDED",
+                )
             positions = data.get("positions")
             if not isinstance(positions, list) or not positions:
                 raise ValueError("Undo positions must be a non-empty list")
@@ -2552,10 +2615,11 @@ class Engine:
             except Exception as persist_error:
                 self._enter_recovery_failure(
                     f"Undo checkpoint failed after partial in-memory update: {persist_error}",
-                    undo_recovery={
-                        "session_id": session_id,
-                        "undo_id": undo_id if isinstance(undo_id, str) else "",
-                    },
+                    undo_recovery=(
+                        {"session_id": session_id, "undo_id": undo_id}
+                        if isinstance(undo_id, str) and undo_id
+                        else None
+                    ),
                 )
                 raise Conflict(
                     f"Core recovery failed; rebind and synchronize selection ({self.recovery_error})",
@@ -2826,7 +2890,11 @@ class Engine:
                     raise Conflict('Export job ID reused with different data')
                 return {'job_id': job_id, 'stats': self.reverse_receipt['stats']}
             if self.reverse_job and self.reverse_job['session_id'] == session:
-                if self.reverse_job['job_id'] == job_id:
+                if (
+                    self.reverse_job['job_id'] == job_id
+                    and self.reverse_receipt
+                    and self.reverse_receipt.get('digest') == fingerprint
+                ):
                     return {'job_id': job_id, 'stats': self.reverse_job['stats']}
                 raise Conflict('A reverse import is awaiting SketchUp receipt')
             binding = dict(self.binding)
@@ -2841,7 +2909,11 @@ class Engine:
                         raise Conflict('Export job ID reused with different data')
                     return {'job_id': job_id, 'stats': self.reverse_receipt['stats']}
                 if self.reverse_job:
-                    if self.reverse_job['job_id'] != job_id or self.reverse_receipt['digest'] != fingerprint:
+                    if (
+                        self.reverse_job['job_id'] != job_id
+                        or not self.reverse_receipt
+                        or self.reverse_receipt.get('digest') != fingerprint
+                    ):
                         raise Conflict('A reverse import is awaiting SketchUp receipt')
                     return {'job_id': job_id, 'stats': self.reverse_job['stats']}
                 self.reverse_job = {**result, 'job_id': job_id, 'session_id': session,
@@ -2879,7 +2951,11 @@ class Engine:
             # R8-02: cache counts across ack/status polls until ownership maps change.
             orphan_blocks, matched_blocks, owned_total = self._ownership_stats_tuple()
             return {"protocol": 1, "binding": self.binding, "revision": self.revision,
-                    "reverse_pending": self.reverse_job['job_id'] if self.reverse_job and self.reverse_job['session_id'] == self.binding['session_id'] else None,
+                    "reverse_pending": (
+                        self.reverse_job['job_id']
+                        if self.reverse_job and self.binding and self.reverse_job.get('session_id') == self.binding.get('session_id')
+                        else None
+                    ),
                     "minecraft_online": self.last_mc_seen is not None and self.clock()-self.last_mc_seen <= 15,
                     "ready": self.ready, "computing": self.computing.locked() or bool(self.scene_job and self.scene_job["state"] == "computing"), "scene_job": self.scene_job,
                     "target_blocks": len(self.desired), "owned_blocks": owned_total,

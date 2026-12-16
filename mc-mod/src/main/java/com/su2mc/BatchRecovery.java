@@ -167,12 +167,13 @@ public final class BatchRecovery {
         return rows;
     }
 
+    private static final java.util.regex.Pattern LSN_PATTERN =
+            java.util.regex.Pattern.compile("\"lsn\"\\s*:\\s*(\\d+)");
+
     /** Best-effort LSN extract from a corrupt JSON line ({@code "lsn": N}). */
     static Long peekLsn(String line) {
         if (line == null) return null;
-        java.util.regex.Matcher matcher = java.util.regex.Pattern
-                .compile("\"lsn\"\\s*:\\s*(\\d+)")
-                .matcher(line);
+        java.util.regex.Matcher matcher = LSN_PATTERN.matcher(line);
         if (!matcher.find()) return null;
         try { return Long.parseLong(matcher.group(1)); }
         catch (NumberFormatException e) { return null; }
@@ -594,18 +595,19 @@ public final class BatchRecovery {
     public static List<JsonObject> durableUndoResultsForRebuild(List<JsonObject> rows, long checkpointLsn) {
         if (rows == null || rows.isEmpty()) return List.of();
         Map<String, Boolean> committedComplete = new LinkedHashMap<>();
-        Map<String, Integer> openCount = new LinkedHashMap<>();
+        Map<String, Set<String>> openKeysByUndo = new LinkedHashMap<>();
         for (JsonObject row : rows) {
             if (!row.has("type") || !row.has("undo_id")) continue;
             String type = row.get("type").getAsString();
             String undoId = row.get("undo_id").getAsString();
-            if ("undo_prepare".equals(type))
-                openCount.merge(undoId, 1, Integer::sum);
-            else if ("undo_result".equals(type))
-                openCount.merge(undoId, -1, Integer::sum);
-            else if ("undo_commit".equals(type)) {
-                int left = openCount.getOrDefault(undoId, 0);
-                if (left <= 0) committedComplete.put(undoId, Boolean.TRUE);
+            if ("undo_prepare".equals(type) && row.has("pos")) {
+                openKeysByUndo.computeIfAbsent(undoId, k -> new java.util.LinkedHashSet<>()).add(row.get("pos").toString());
+            } else if ("undo_result".equals(type) && row.has("pos")) {
+                Set<String> open = openKeysByUndo.get(undoId);
+                if (open != null) open.remove(row.get("pos").toString());
+            } else if ("undo_commit".equals(type)) {
+                Set<String> open = openKeysByUndo.get(undoId);
+                if (open == null || open.isEmpty()) committedComplete.put(undoId, Boolean.TRUE);
             }
         }
         List<JsonObject> out = new ArrayList<>();

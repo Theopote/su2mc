@@ -152,14 +152,13 @@ public final class PersistenceWorker {
         long deadlineNanos = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(budgetMs);
         executor.shutdown();
         try {
-            long remaining = Math.max(1L, remainingMs(deadlineNanos));
+            long gracefulBudget = budgetMs >= 100L ? Math.max(1L, (budgetMs * 85L) / 100L) : budgetMs;
+            long remaining = Math.min(gracefulBudget, Math.max(1L, remainingMs(deadlineNanos)));
             if (!executor.awaitTermination(remaining, TimeUnit.MILLISECONDS)) {
                 List<Runnable> leftover = executor.shutdownNow();
                 failLeftover(leftover, new IOException("PersistenceWorker shutdown cancelled"));
-                remaining = remainingMs(deadlineNanos);
-                if (remaining > 0L) {
-                    executor.awaitTermination(remaining, TimeUnit.MILLISECONDS);
-                }
+                long postCancelBudget = Math.max(50L, remainingMs(deadlineNanos));
+                executor.awaitTermination(postCancelBudget, TimeUnit.MILLISECONDS);
             }
         } catch (InterruptedException e) {
             List<Runnable> leftover = executor.shutdownNow();

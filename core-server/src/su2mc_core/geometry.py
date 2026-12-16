@@ -76,21 +76,52 @@ def cross(a, b):
     return (a[1]*b[2]-a[2]*b[1], a[2]*b[0]-a[0]*b[2], a[0]*b[1]-a[1]*b[0])
 
 
-def intersects(triangle, cell):
-    """Triangle/unit box SAT (box axes, triangle normal, nine cross axes)."""
-    points = [sub(p, tuple(c + 0.5 for c in cell)) for p in triangle]
-    edges = [sub(points[(i+1) % 3], points[i]) for i in range(3)]
-    basis = [(1, 0, 0), (0, 1, 0), (0, 0, 1)]
-    axes = basis + [cross(edges[0], edges[1])]
-    axes += [cross(e, axis) for e in edges for axis in basis]
-    for axis in axes:
-        if dot(axis, axis) < 1e-24:
+def _prepare_triangle_sat(triangle):
+    """Precompute triangle-invariant SAT axes and half-box radii."""
+    p0, p1, p2 = triangle
+    e0 = (p1[0] - p0[0], p1[1] - p0[1], p1[2] - p0[2])
+    e1 = (p2[0] - p1[0], p2[1] - p1[1], p2[2] - p1[2])
+    e2 = (p0[0] - p2[0], p0[1] - p2[1], p0[2] - p2[2])
+    normal = cross(e0, e1)
+    raw_axes = [
+        (1.0, 0.0, 0.0), (0.0, 1.0, 0.0), (0.0, 0.0, 1.0),
+        normal,
+        (0.0, -e0[2], e0[1]), (e0[2], 0.0, -e0[0]), (-e0[1], e0[0], 0.0),
+        (0.0, -e1[2], e1[1]), (e1[2], 0.0, -e1[0]), (-e1[1], e1[0], 0.0),
+        (0.0, -e2[2], e2[1]), (e2[2], 0.0, -e2[0]), (-e2[1], e2[0], 0.0),
+    ]
+    prepared = []
+    for ax, ay, az in raw_axes:
+        if ax * ax + ay * ay + az * az < 1e-24:
             continue
-        projections = [dot(p, axis) for p in points]
-        radius = 0.5 * sum(abs(v) for v in axis)
-        if min(projections) > radius + 1e-10 or max(projections) < -radius - 1e-10:
+        radius = 0.5 * (abs(ax) + abs(ay) + abs(az)) + 1e-10
+        d0 = p0[0] * ax + p0[1] * ay + p0[2] * az
+        d1 = p1[0] * ax + p1[1] * ay + p1[2] * az
+        d2 = p2[0] * ax + p2[1] * ay + p2[2] * az
+        lo = d0 if d0 < d1 else d1
+        if d2 < lo:
+            lo = d2
+        hi = d0 if d0 > d1 else d1
+        if d2 > hi:
+            hi = d2
+        prepared.append((ax, ay, az, lo - radius, hi + radius))
+    return prepared
+
+
+def _intersects_prepared(prepared, cell):
+    cx = cell[0] + 0.5
+    cy = cell[1] + 0.5
+    cz = cell[2] + 0.5
+    for ax, ay, az, lo_minus_r, hi_plus_r in prepared:
+        center_proj = cx * ax + cy * ay + cz * az
+        if lo_minus_r > center_proj or hi_plus_r < center_proj:
             return False
     return True
+
+
+def intersects(triangle, cell):
+    """Triangle/unit box SAT (box axes, triangle normal, nine cross axes)."""
+    return _intersects_prepared(_prepare_triangle_sat(triangle), cell)
 
 
 def transformed_points(mesh, matrix, scale, origin, anchor):
@@ -132,7 +163,8 @@ def voxelize(mesh, matrix, scale, origin, anchor, budget=None, with_triangles=Fa
         # D9P-01: cancel/budget/deadline before per-triangle span work (not only innermost z).
         _interrupt_voxel()
         tri = [points[i] for i in indices]
-        if dot(cross(sub(tri[1], tri[0]), sub(tri[2], tri[0])), cross(sub(tri[1], tri[0]), sub(tri[2], tri[0]))) < 1e-20:
+        normal = cross(sub(tri[1], tri[0]), sub(tri[2], tri[0]))
+        if normal[0] * normal[0] + normal[1] * normal[1] + normal[2] * normal[2] < 1e-20:
             continue
         ranges = []
         for i in range(3):
@@ -141,10 +173,10 @@ def voxelize(mesh, matrix, scale, origin, anchor, budget=None, with_triangles=Fa
             ranges.append(range(first, last+1))
         # Project along the dominant normal: visit a thin plane slab rather
         # than the whole 3D bounding box of a large sloping triangle.
-        normal = cross(sub(tri[1],tri[0]), sub(tri[2],tri[0]))
         axis = max(range(3), key=lambda i: abs(normal[i]))
         u,v = (axis+1)%3,(axis+2)%3
         constant = dot(normal,tri[0])
+        prepared_sat = _prepare_triangle_sat(tri)
         # Nested ranges avoid itertools.product materializing large span caches.
         for x in ranges[u]:
             for y in ranges[v]:
@@ -156,7 +188,7 @@ def voxelize(mesh, matrix, scale, origin, anchor, budget=None, with_triangles=Fa
                 for z in range(first,last+1):
                     _interrupt_voxel()
                     cell = [0,0,0]; cell[u]=x; cell[v]=y; cell[axis]=z; cell=tuple(cell)
-                    if cell not in occupied and intersects(tri,cell):
+                    if cell not in occupied and _intersects_prepared(prepared_sat, cell):
                         if with_triangles: occupied[cell]=triangle_index
                         else: occupied.add(cell)
     return occupied

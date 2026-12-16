@@ -98,12 +98,20 @@ public final class OwnedCheckpoint {
         }
     }
 
-    /** Peek LSN from a checkpoint file without requiring a full owned map rebuild. */
+    /** Peek LSN from a checkpoint file by streaming JSON without building a full DOM. */
     public static long readLsn(Path file) throws IOException {
         if (!Files.isRegularFile(file)) return -1;
-        try {
-            JsonObject root = JsonParser.parseString(Files.readString(file, StandardCharsets.UTF_8)).getAsJsonObject();
-            return root.has("lsn") ? root.get("lsn").getAsLong() : 0;
+        try (var reader = new com.google.gson.stream.JsonReader(Files.newBufferedReader(file, StandardCharsets.UTF_8))) {
+            reader.beginObject();
+            while (reader.hasNext()) {
+                String name = reader.nextName();
+                if ("lsn".equals(name)) {
+                    return reader.nextLong();
+                }
+                reader.skipValue();
+            }
+            reader.endObject();
+            return 0;
         } catch (RuntimeException e) {
             throw new IOException("cannot read checkpoint lsn: " + file, e);
         }

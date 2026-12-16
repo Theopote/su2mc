@@ -40,8 +40,17 @@ def main():
         raise SystemExit("SketchUp extension version mismatch")
     with zipfile.ZipFile(OUTPUT / f"su2mc-{VERSION}.rbz", "w", zipfile.ZIP_DEFLATED) as archive:
         for file in sorted(plugin.rglob("*")):
-            if file.is_file():
-                archive.write(file, file.relative_to(plugin).as_posix())
+            if not file.is_file():
+                continue
+            rel = file.relative_to(plugin)
+            parts = rel.parts
+            if any(p.startswith(".") or p == "__pycache__" for p in parts):
+                continue
+            if len(parts) >= 2 and parts[0] == "su2mc" and parts[1] == "core":
+                continue
+            if file.name in ("Thumbs.db", ".DS_Store") or file.suffix == ".pyc":
+                continue
+            archive.write(file, rel.as_posix())
         for file in sorted((ROOT / "core-server" / "src").rglob("*.py")):
             archive.write(file, 'su2mc/core/' + file.relative_to(ROOT / "core-server" / "src").as_posix())
     with zipfile.ZipFile(OUTPUT / f"su2mc-core-{VERSION}.zip", "w", zipfile.ZIP_DEFLATED) as archive:

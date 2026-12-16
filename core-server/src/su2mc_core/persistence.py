@@ -129,12 +129,13 @@ def write_snapshot(path: Path, value: dict, preserve_backup: bool = False) -> di
     encode_started = time.perf_counter()
     path.parent.mkdir(parents=True, exist_ok=True)
     payload = json.dumps(value, ensure_ascii=False, allow_nan=False, separators=(",", ":"))
-    payload_bytes = len(payload.encode("utf-8"))
+    encoded = payload.encode("utf-8")
+    payload_bytes = len(encoded)
     encode_ms = (time.perf_counter() - encode_started) * 1000.0
     temporary = path.with_suffix(path.suffix + ".tmp")
     write_started = time.perf_counter()
-    with temporary.open("w", encoding="utf-8") as stream:
-        stream.write(payload)
+    with temporary.open("wb") as stream:
+        stream.write(encoded)
         stream.flush()
         write_only_ms = (time.perf_counter() - write_started) * 1000.0
         fsync_started = time.perf_counter()
@@ -169,6 +170,7 @@ def write_snapshot(path: Path, value: dict, preserve_backup: bool = False) -> di
                 os.fsync(target.fileno())
             backup_bytes = path.stat().st_size
             replace_snapshot_file(backup_temporary, backup)
+            _fsync_directory(backup)
             backup_ms = (time.perf_counter() - backup_started) * 1000.0
 
     replace_started = time.perf_counter()

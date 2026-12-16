@@ -241,6 +241,11 @@ public final class UndoEngine {
         }
         // BEGIN / COMMIT are persistence wrap-up — keep retrying under Soft Hold.
         if (undoExecPhase == UndoExecPhase.BEGIN_PENDING) {
+            if (undoNotice == null || !undoNotice.has("undo_id")) {
+                undoExecPhase = UndoExecPhase.IDLE;
+                finishUndoTick(undoTickStarted);
+                return;
+            }
             try {
                 JsonObject begin = new JsonObject();
                 begin.addProperty("type", "undo_begin");
@@ -282,8 +287,6 @@ public final class UndoEngine {
                 return;
             }
         }
-        if (undoExecPhase == UndoExecPhase.COMMIT_PENDING)
-            maybeAdvanceUndoPersistAfterWork();
         maybeAdvanceUndoPersistAfterWork();
         // --- World mutation requires undo admission ---
         if (!bridge.allowsUndoWorldMutation()) {
@@ -331,6 +334,11 @@ public final class UndoEngine {
         }
         // Same-tick BEGIN when admission allows starting Undo (disk drain already ran above).
         if (undoExecPhase == UndoExecPhase.BEGIN_PENDING) {
+            if (undoNotice == null || !undoNotice.has("undo_id")) {
+                undoExecPhase = UndoExecPhase.IDLE;
+                finishUndoTick(undoTickStarted);
+                return;
+            }
             try {
                 JsonObject begin = new JsonObject();
                 begin.addProperty("type", "undo_begin");
@@ -417,12 +425,10 @@ public final class UndoEngine {
                 return;
             }
         }
-        if (undoExecPhase == UndoExecPhase.COMMIT_PENDING)
-            maybeAdvanceUndoPersistAfterWork();
+        maybeAdvanceUndoPersistAfterWork();
         if (!undoRunning && !undoRecoveryActive && undoExecPhase != UndoExecPhase.COMMIT_PENDING
                 && undoExecPhase != UndoExecPhase.READY_TO_SEND && undoExecPhase != UndoExecPhase.ACKED)
             bridge.releaseImportChunk();
-        maybeAdvanceUndoPersistAfterWork();
         if (undoRunning || undoExecPhase == UndoExecPhase.PREPARE_PENDING
                 || undoExecPhase == UndoExecPhase.WORLD_REMOVE_READY
                 || undoExecPhase == UndoExecPhase.RESULT_PENDING) {
@@ -1795,6 +1801,10 @@ public final class UndoEngine {
         undoEpochResync = false;
         // Keep generation blocked until Core confirms a later successful undo.
         undoReconcilePending = true;
+        // Reset execution/persist phases so a later undo can actually start to reconcile with Core.
+        undoExecPhase = UndoExecPhase.IDLE;
+        undoCommitPhase = UndoCommitPhase.NOT_WRITTEN;
+        undoPersistPhase = UndoPersistPhase.IDLE;
         if (journal != null && Files.isRegularFile(journal)) {
             try {
                 Path isolated = journal.resolveSibling("su2mc-undo-notice.quarantine." + System.currentTimeMillis() + ".jsonl");

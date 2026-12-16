@@ -292,10 +292,6 @@ public final class ChunkImportScheduler {
                 loadLatencyListener.accept(ms);
             }
         }
-        if (h.prefetch && !h.prefetchConsumed && isChunkLoaded(chunk)) {
-            // Prefetch hit counted on first ensure/window consumption of a ready prefetch ticket.
-            // Actual hit signal is raised from consumePrefetchHit when used as focus/work.
-        }
     }
 
     private void consumePrefetchHit(ChunkPos chunk) {

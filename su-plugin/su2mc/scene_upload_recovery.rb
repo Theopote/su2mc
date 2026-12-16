@@ -473,7 +473,7 @@ module SU2MC
       end
       job_session = job['session_id'] || job[:session_id]
       job_request = job['request_id'] || job[:request_id]
-      job_state = (job['state'] || job[:state]).to_s
+      job_state = (job['state'] || job[:state]).to_s.downcase
       job_error = job['error'] || job[:error]
       if job_session.to_s != session_id.to_s
         # Foreign session job: still keep if our staging upload is receiving.
@@ -484,7 +484,7 @@ module SU2MC
         return { action: :keep, outcome: :still_receiving } if receiving
         return { action: :clear, outcome: :other_job }
       end
-      return { action: :keep, outcome: :still_computing } if job_state == 'computing'
+      return { action: :keep, outcome: :still_computing } if %w[computing cancelling].include?(job_state)
       if job_state == 'failed' && user_cancelled_error?(job_error)
         return { action: :clear, outcome: :cancelled }
       end

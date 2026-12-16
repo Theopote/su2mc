@@ -20,6 +20,9 @@ def main():
         with zipfile.ZipFile(ROOT / 'dist' / f'su2mc-{VERSION}.rbz') as archive:
             for name in ('su2mc.rb', 'su2mc/main.rb', 'su2mc/service.rb',
                          'su2mc/sync_job.rb', 'su2mc/scene_upload_recovery.rb',
+                         'su2mc/document_lifecycle.rb', 'su2mc/incremental.rb',
+                         'su2mc/reverse.rb', 'su2mc/panel.html',
+                         'su2mc/materials/stable_swatches.json',
                          'su2mc/core/su2mc_core/server.py'):
                 archive.getinfo(name)
             main_rb = archive.read('su2mc/main.rb').decode('utf-8')

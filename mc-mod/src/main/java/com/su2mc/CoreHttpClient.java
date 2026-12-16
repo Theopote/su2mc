@@ -118,6 +118,7 @@ final class CoreHttpClient {
             return Path.of(override, ".su2mc", "connection.json").toString();
         String home = System.getenv("USERPROFILE");
         if (home == null || home.isBlank()) home = System.getProperty("user.home");
+        if (home == null || home.isBlank()) home = ".";
         return Path.of(home, ".su2mc", "connection.json").toString();
     }
 }

@@ -52,4 +52,17 @@ public final class WalDisk {
             channel.force(true);
         }
     }
+
+    /** Write all bytes to {@code target} and fsync before atomic rename. */
+    public static void writeAndForce(Path target, byte[] bytes) throws IOException {
+        try (FileChannel channel = FileChannel.open(target,
+                StandardOpenOption.CREATE, StandardOpenOption.WRITE, StandardOpenOption.TRUNCATE_EXISTING)) {
+            ByteBuffer buffer = ByteBuffer.wrap(bytes);
+            while (buffer.hasRemaining()) {
+                int written = channel.write(buffer);
+                if (written < 0) throw new IOException("Channel closed during write: " + target);
+            }
+            channel.force(true);
+        }
+    }
 }

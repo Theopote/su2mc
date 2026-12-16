@@ -7,9 +7,9 @@ module SU2MC
   module Service
     def self.available_port
       socket = TCPServer.new('127.0.0.1', 0)
-      port = socket.addr[1]
-      socket.close
-      port
+      socket.addr[1]
+    ensure
+      socket&.close
     end
     def self.port_available?(port)
       socket = TCPServer.new('127.0.0.1', port)
@@ -27,7 +27,7 @@ module SU2MC
     end
 
     def self.python
-      chosen = Sketchup.read_default('SU2MC', 'python', '')
+      chosen = Sketchup.read_default('SU2MC', 'python', '').to_s
       candidates = [chosen, File.expand_path('../../venv/Scripts/pythonw.exe', __dir__)]
       local = ENV['LOCALAPPDATA']
       candidates << File.join(local, 'Programs', 'Python', 'Python312', 'pythonw.exe') if local
@@ -42,6 +42,9 @@ module SU2MC
       directory ||= File.join(ENV.fetch('USERPROFILE', Dir.home), '.su2mc')
       FileUtils.mkdir_p(directory)
       log = File.join(directory, 'core.log')
+      if File.file?(log) && File.size(log) > 5 * 1024 * 1024
+        File.truncate(log, 0) rescue nil
+      end
       pid = Process.spawn({'PYTHONPATH' => source, 'PYTHONUNBUFFERED' => '1'}, *python,
                           '-m', 'su2mc_core.server', '--port', port.to_s, '--data-dir', directory,
                           '--parent-pid', Process.pid.to_s,
@@ -49,7 +52,7 @@ module SU2MC
                           chdir: source, new_pgroup: true)
       Process.detach(pid)
       {pid: pid, log: log}
-    rescue Errno::ENOENT
+    rescue Errno::ENOENT, Errno::EACCES, Errno::ENOEXEC
       raise '未找到 Python 3.12。在高级设置中选择 Python312 的 pythonw.exe，再重试。'
     end
   end

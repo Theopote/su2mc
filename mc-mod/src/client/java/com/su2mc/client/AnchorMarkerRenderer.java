@@ -13,6 +13,7 @@ import net.minecraft.util.math.Vec3d;
 
 /** Persistent, full-world-height marker for the model coordinate origin. */
 public final class AnchorMarkerRenderer {
+    private static final float[] BEAM_OFFSETS = {-0.035f, 0.0f, 0.035f};
     private static volatile int markerFrames;
     private AnchorMarkerRenderer() {}
     public static boolean renderedThisRun() { return markerFrames>0; }
@@ -41,7 +42,7 @@ public final class AnchorMarkerRenderer {
             float z=(float)(anchor.getZ()+0.5-camera.z);
             float bottom=(float)(client.world.getBottomY()-camera.y);
             float top=(float)(client.world.getTopYInclusive()+1-camera.y);
-            for(float offset:new float[]{-0.035f,0.0f,0.035f}) {
+            for(float offset : BEAM_OFFSETS) {
                 lines.vertex(matrices.peek(),x+offset,bottom,z).color(red,green,blue,1.0f).normal(matrices.peek(),0,1,0);
                 lines.vertex(matrices.peek(),x+offset,top,z).color(red,green,blue,1.0f).normal(matrices.peek(),0,1,0);
             }

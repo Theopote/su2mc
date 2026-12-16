@@ -814,12 +814,19 @@ class HashCommitSafetyTests(unittest.TestCase):
             except Exception as exc:
                 errors.append(exc)
 
-        thread = threading.Thread(target=worker)
-        thread.start()
-        # Let geometry hashing start, then cancel during voxelize.
-        time.sleep(0.02)
-        cancel.set()
-        thread.join(timeout=30)
+        # Trigger cancel deterministically once geometry hashing finishes and voxelize starts.
+        from unittest.mock import patch
+        import su2mc_core.engine as engine_mod
+        orig_voxelize = engine_mod.voxelize
+
+        def cancelling_voxelize(*args, **kwargs):
+            cancel.set()
+            return orig_voxelize(*args, **kwargs)
+
+        with patch.object(engine_mod, "voxelize", side_effect=cancelling_voxelize):
+            thread = threading.Thread(target=worker)
+            thread.start()
+            thread.join(timeout=30)
         self.assertFalse(thread.is_alive())
         self.assertTrue(errors)
         self.assertRegex(str(errors[0]), "cancelled|work limit|timed out")
