@@ -641,7 +641,9 @@ class Engine:
     def _mark_applied(self, lsn):
         self.last_applied_lsn = max(self.last_applied_lsn, int(lsn))
 
-    def _enter_recovery_failure(self, error, *, undo_recovery=None, preserve_backup: bool = False):
+    def _enter_recovery_failure(
+        self, error, *, undo_recovery=None, preserve_backup: bool = False, persist_gate: bool = True
+    ):
         """Keep durable files; block dispatch until the user rebinds/resyncs."""
         message = str(error)
         logging.error("Core recovery refused (files retained): %s", message)
@@ -678,9 +680,9 @@ class Engine:
         self.dispatch_order.clear()
         self._in_dispatch.clear()
         self.scene_job = None
-        # R9-01: best-effort flush so first checkpoint failure still leaves a durable gate
-        # (ready=false + recovery_error/undo_recovery). Secondary persist errors keep memory gate.
-        if self.state_path:
+        # R9-01 / R10-01: flush durable gate for runtime checkpoint failures only;
+        # startup/bootstrap/restore failures must NOT overwrite primary/bak/WAL evidence.
+        if persist_gate and self.state_path:
             try:
                 self._durable_checkpoint(
                     preserve_backup=preserve_backup,
@@ -1014,11 +1016,12 @@ class Engine:
                 try:
                     self.store.repair_wal_tail()
                 except PersistenceError as error:
-                    self._enter_recovery_failure(error)
+                    self._enter_recovery_failure(error, persist_gate=False)
                     return
                 # Orphan WAL without a snapshot base is not a clean empty start.
                 self._enter_recovery_failure(
-                    PersistenceError(f"Orphan WAL without snapshot: {wal}")
+                    PersistenceError(f"Orphan WAL without snapshot: {wal}"),
+                    persist_gate=False,
                 )
             return
         if primary.exists():
@@ -1132,7 +1135,7 @@ class Engine:
                 self.state_path = primary
                 self.store = Persistence(self.state_path, repair=False)
         # Do not unlink or blank-reinit: retain primary/bak/WAL and require explicit rebind.
-        self._enter_recovery_failure(error)
+        self._enter_recovery_failure(error, persist_gate=False)
 
     def restore(self):
         restore_started = time.perf_counter()
@@ -1336,7 +1339,7 @@ class Engine:
                 self.undo_recovery = None
         except PersistenceError as wal_error:
             # Keep snapshot memory; refuse silent apply of mismatched/corrupt WAL.
-            self._enter_recovery_failure(wal_error)
+            self._enter_recovery_failure(wal_error, persist_gate=False)
         self.metrics["restore_ms"] = round(
             self.metrics.get("restore_ms", 0.0) + (time.perf_counter() - restore_started) * 1000.0,
             3,

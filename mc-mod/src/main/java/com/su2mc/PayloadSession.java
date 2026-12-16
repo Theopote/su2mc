@@ -124,7 +124,7 @@ final class PayloadSession {
         clearPayloadContext();
         if (snap == null) return;
         SyncBridge.PayloadCancelIdentity cancelSnap = snap;
-        CompletableFuture.runAsync(() -> postCancelHttp(reason, cancelSnap), bridge.io);
+        CompletableFuture.runAsync(() -> postCancelHttp(reason, cancelSnap), bridge.cancelIo);
     }
 
     void postCancelHttp(String reason, SyncBridge.PayloadCancelIdentity snap) {
@@ -180,7 +180,7 @@ final class PayloadSession {
             Exception fail = error;
             if (executor == null) return;
             executor.execute(() -> onPayloadCancelHttpDone(ticket, cancelGeneration, cancelSnap, fail));
-        }, bridge.io);
+        }, bridge.cancelIo);
     }
 
     void onPayloadCancelHttpDone(

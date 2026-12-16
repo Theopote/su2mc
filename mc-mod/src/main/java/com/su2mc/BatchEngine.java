@@ -1362,56 +1362,64 @@ public final class BatchEngine {
             throw new IOException(bridge.status, e);
         }
         if (rows.isEmpty()) return;
-        bridge.nextWalLsn = Math.max(bridge.nextWalLsn, BatchRecovery.maxLsn(rows) + 1);
-
-        BatchRecovery.WalGrouping grouping = BatchRecovery.groupWalTransactions(rows);
-        if (!grouping.ok()) {
-            quarantineBatchWal(grouping.error);
-            bridge.blockWalRecovery("批次日志结构异常，已隔离：" + grouping.error);
-            return;
-        }
-
-        for (BatchRecovery.WalGroup group : grouping.committed) {
-            String validation = BatchRecovery.validateWalGroup(group);
-            if (validation != null) {
-                quarantineBatchWal(validation);
-                bridge.blockWalRecovery("批次日志内容校验失败，已隔离：" + validation);
-                return;
-            }
-        }
-        if (grouping.open != null && pending != null) {
-            String pendingId = pending.has("batch_id") ? pending.get("batch_id").getAsString() : null;
-            String pendingSession = pending.has("session_id") ? pending.get("session_id").getAsString() : null;
-            if (pendingId == null || !pendingId.equals(grouping.open.batchId)
-                    || pendingSession == null || !pendingSession.equals(grouping.open.sessionId)) {
-                quarantineBatchWal("open WAL batch does not match pending");
-                bridge.blockWalRecovery("批次日志与快照不一致，已隔离保留日志");
-                return;
-            }
-        }
-
-        // T01: ownership events follow original WAL order (bridge.batch result interleaved with undo deltas).
         Map<BlockPos, String> deltaSets = new LinkedHashMap<>();
         List<BlockPos> deltaRemoves = new ArrayList<>();
-        BatchRecovery.collectOwnedDeltasInWalOrder(rows, bridge.ownedCheckpointLsn, SyncBridge.ALLOWED::contains, deltaSets, deltaRemoves);
+        try {
+            bridge.nextWalLsn = Math.max(bridge.nextWalLsn, BatchRecovery.maxLsn(rows) + 1);
 
-        if (pending != null) {
-            List<JsonObject> pendingRows = BatchRecovery.rowsForPending(grouping, pending);
-            if (pendingRows.isEmpty() && grouping.open == null && !rows.isEmpty()
-                    && grouping.ownershipDeltas.isEmpty()) {
-                // No rows for this pending identity among multi-bridge.batch history — quarantine.
-                quarantineBatchWal("pending batch absent from WAL groups");
-                bridge.blockWalRecovery("批次日志与快照不一致，已隔离保留日志");
+            BatchRecovery.WalGrouping grouping = BatchRecovery.groupWalTransactions(rows);
+            if (!grouping.ok()) {
+                quarantineBatchWal(grouping.error);
+                bridge.blockWalRecovery("批次日志结构异常，已隔离：" + grouping.error);
                 return;
             }
-            if (!pendingRows.isEmpty()) {
-                BatchRecovery.WalMerge merge = BatchRecovery.mergeWalIntoPending(pending, pendingRows);
-                if (merge.identityMismatch) {
-                    quarantineBatchWal(merge.message);
+
+            for (BatchRecovery.WalGroup group : grouping.committed) {
+                String validation = BatchRecovery.validateWalGroup(group);
+                if (validation != null) {
+                    quarantineBatchWal(validation);
+                    bridge.blockWalRecovery("批次日志内容校验失败，已隔离：" + validation);
+                    return;
+                }
+            }
+            if (grouping.open != null && pending != null) {
+                String pendingId = pending.has("batch_id") ? pending.get("batch_id").getAsString() : null;
+                String pendingSession = pending.has("session_id") ? pending.get("session_id").getAsString() : null;
+                if (pendingId == null || !pendingId.equals(grouping.open.batchId)
+                        || pendingSession == null || !pendingSession.equals(grouping.open.sessionId)) {
+                    quarantineBatchWal("open WAL batch does not match pending");
                     bridge.blockWalRecovery("批次日志与快照不一致，已隔离保留日志");
                     return;
                 }
             }
+
+            // T01: ownership events follow original WAL order (bridge.batch result interleaved with undo deltas).
+            BatchRecovery.collectOwnedDeltasInWalOrder(rows, bridge.ownedCheckpointLsn, SyncBridge.ALLOWED::contains, deltaSets, deltaRemoves);
+
+            if (pending != null) {
+                List<JsonObject> pendingRows = BatchRecovery.rowsForPending(grouping, pending);
+                if (pendingRows.isEmpty() && grouping.open == null && !rows.isEmpty()
+                        && grouping.ownershipDeltas.isEmpty()) {
+                    // No rows for this pending identity among multi-bridge.batch history — quarantine.
+                    quarantineBatchWal("pending batch absent from WAL groups");
+                    bridge.blockWalRecovery("批次日志与快照不一致，已隔离保留日志");
+                    return;
+                }
+                if (!pendingRows.isEmpty()) {
+                    BatchRecovery.WalMerge merge = BatchRecovery.mergeWalIntoPending(pending, pendingRows);
+                    if (merge.identityMismatch) {
+                        quarantineBatchWal(merge.message);
+                        bridge.blockWalRecovery("批次日志与快照不一致，已隔离保留日志");
+                        return;
+                    }
+                }
+            }
+        } catch (RuntimeException e) {
+            // D10-02: semantically malformed WAL rows (bad pos shape / wrong field types / short arrays)
+            // must quarantine and fail closed instead of crashing prepareWorld() in a loop.
+            quarantineBatchWal("malformed WAL row: " + SyncBridge.concise(e));
+            bridge.blockWalRecovery("批次日志结构异常，已隔离：" + SyncBridge.concise(e));
+            return;
         }
 
         // Validate-then-commit: apply ownership deltas only after structure + identity checks.

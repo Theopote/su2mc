@@ -376,6 +376,7 @@ class SceneUploads:
         self.staging_corrupt=False
         self._staging=StagingFile(self.path)
         self._active_readers=0
+        self.commit_bind_generation=None
 
     def close(self):
         self._cleanup()
@@ -433,6 +434,7 @@ class SceneUploads:
         self.hashes = []
         self.total_bytes = 0
         self.started = False
+        self.commit_bind_generation = None
 
     def _reset_receiving(self, identity):
         """Wipe disk first; only then adopt a new upload identity."""
@@ -441,6 +443,7 @@ class SceneUploads:
         self.hashes = []
         self.total_bytes = 0
         self.started = False
+        self.commit_bind_generation = None
 
     def _scene_computing(self):
         job = self.engine.scene_job
@@ -529,8 +532,16 @@ class SceneUploads:
             self.engine.check(identity[0])
             parts = data.get('parts')
             parts_ok = type(parts) is int and parts == len(self.hashes) and bool(self.hashes)
-            # E27-R02/R07: COMPLETE receipt replay — still validate commit metadata.
+            # E27-R02/R07 + R7-14: COMPLETE receipt replay only within the same bind_generation.
             if self._scene_complete_for(identity) and self.started and self.identity == identity:
+                if (
+                    self.commit_bind_generation is not None
+                    and self.commit_bind_generation != self.engine.bind_generation
+                ):
+                    raise Conflict(
+                        'Scene upload superseded by rebind; resend from segment zero',
+                        code=SCENE_UPLOAD_RESTARTED,
+                    )
                 if not parts_ok:
                     raise Conflict('Scene upload incomplete', code=SCENE_UPLOAD_INCOMPLETE)
                 return self.engine.status()
@@ -579,6 +590,7 @@ class SceneUploads:
                         code=SCENE_WRITE_FAILED,
                     ) from persist_error
                 self.started = True
+                self.commit_bind_generation = worker_generation
                 self.cancel_event = cancel_event
                 try:
                     threading.Thread(

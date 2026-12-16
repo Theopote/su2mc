@@ -254,6 +254,7 @@ class Persistence:
         self.next_lsn = 1
         self.valid_end_offset = 0
         self.append_blocked = False
+        self._unreconciled_wal_offset = None
         self._cached_primary_lsn = None
         self._cached_bak_lsn = None
         self.metrics = {
@@ -442,16 +443,43 @@ class Persistence:
         return records, offset, False
 
     def clear_append_block(self):
-        """C-06: clear append lock after a successful repair/rebind path."""
+        """C-06 / R10-02: clear append lock only after any unreconciled WAL tail is removed."""
+        if self._unreconciled_wal_offset is not None and self.wal_path and self.wal_path.exists():
+            if self.wal_path.stat().st_size > self._unreconciled_wal_offset:
+                self.repair_wal_tail()
+                return
+        self._unreconciled_wal_offset = None
         self.append_blocked = False
 
     def repair_wal_tail(self):
-        """Truncate incomplete trailing record; refuse mid-file / complete-record corruption."""
+        """Truncate incomplete/unreconciled trailing record; refuse mid-file corruption."""
         if not self.wal_path or not self.wal_path.exists():
             self.valid_end_offset = 0
             self.next_lsn = max(self.next_lsn, self.checkpoint_lsn + 1)
+            self._unreconciled_wal_offset = None
             self.append_blocked = False
             return
+        # R10-02: if a prior append failed after write and rollback truncate also failed,
+        # physically truncate back to the pre-append offset before unlatching so unapplied
+        # records cannot remain in the WAL and break restart replay.
+        if self._unreconciled_wal_offset is not None:
+            target = self._unreconciled_wal_offset
+            try:
+                if self.wal_path.stat().st_size > target:
+                    logging.warning(
+                        "Truncating unreconciled failed-append WAL tail in %s to %s bytes",
+                        self.wal_path, target,
+                    )
+                    with self.wal_path.open("r+b") as stream:
+                        stream.truncate(target)
+                        stream.flush()
+                        os.fsync(stream.fileno())
+                    _fsync_directory(self.wal_path)
+            except OSError as exc:
+                raise PersistenceError(
+                    f"Could not truncate unreconciled WAL tail in {self.wal_path}: {exc}"
+                ) from exc
+            self._unreconciled_wal_offset = None
         scan_started = time.perf_counter()
         raw = self.wal_path.read_bytes()
         self._record_scan_stats(len(raw), scan_started)
@@ -697,8 +725,18 @@ class Persistence:
                         os.fsync(stream.fileno())
                     if self.wal_path.stat().st_size != pre_len:
                         self.append_blocked = True
+                        self._unreconciled_wal_offset = (
+                            pre_len
+                            if self._unreconciled_wal_offset is None
+                            else min(self._unreconciled_wal_offset, pre_len)
+                        )
                 except OSError:
                     self.append_blocked = True
+                    self._unreconciled_wal_offset = (
+                        pre_len
+                        if self._unreconciled_wal_offset is None
+                        else min(self._unreconciled_wal_offset, pre_len)
+                    )
             raise
         self.next_lsn = lsn + 1
         self.valid_end_offset = pre_len + len(encoded)

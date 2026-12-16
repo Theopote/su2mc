@@ -77,9 +77,10 @@ public final class OwnedCheckpoint {
             }
         }
         if (primaryError != null) {
-            // Primary alone corrupt and no bak — quarantine primary, empty start is safe.
+            // D10-01: primary alone corrupt with no valid bak — fail closed (do not silently start empty
+            // or revive stale legacy owned from su2mc-state.json).
             quarantineCorrupt(primary, primaryError);
-            return new Loaded(0, new LinkedHashMap<>(), null, false);
+            return new Loaded(0, new LinkedHashMap<>(), null, true);
         }
         return new Loaded(0, new LinkedHashMap<>(), null, false);
     }

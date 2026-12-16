@@ -147,11 +147,14 @@ def voxelize(mesh, matrix, scale, origin, anchor, budget=None, with_triangles=Fa
     low = [floor(min(p[i] for p in points) + 1e-9) for i in range(3)]
     high = [max(low[i], ceil(max(p[i] for p in points) - 1e-9)-1) for i in range(3)]
     occupied = {} if with_triangles else set()
-    def _interrupt_voxel():
+    def _check_cancel_deadline():
         if cancel is not None and cancel.is_set():
             raise ValueError("Voxel computation cancelled")
         if deadline is not None and time.monotonic() >= deadline:
             raise TimeoutError("Voxel computation timed out; reduce the model size or scale")
+
+    def _charge_budget():
+        _check_cancel_deadline()
         if probes is not None:
             probes[0] += 1
         if budget is not None:
@@ -161,7 +164,7 @@ def voxelize(mesh, matrix, scale, origin, anchor, budget=None, with_triangles=Fa
 
     for triangle_index, indices in enumerate(mesh["triangles"]):
         # D9P-01: cancel/budget/deadline before per-triangle span work (not only innermost z).
-        _interrupt_voxel()
+        _charge_budget()
         tri = [points[i] for i in indices]
         normal = cross(sub(tri[1], tri[0]), sub(tri[2], tri[0]))
         if normal[0] * normal[0] + normal[1] * normal[1] + normal[2] * normal[2] < 1e-20:
@@ -180,13 +183,17 @@ def voxelize(mesh, matrix, scale, origin, anchor, budget=None, with_triangles=Fa
         # Nested ranges avoid itertools.product materializing large span caches.
         for x in ranges[u]:
             for y in ranges[v]:
-                _interrupt_voxel()
+                _check_cancel_deadline()
                 heights = [(constant-normal[u]*xx-normal[v]*yy)/normal[axis]
                            for xx in (x,x+1) for yy in (y,y+1)]
                 first = max(ranges[axis].start, floor(min(heights)-1e-9))
                 last = min(ranges[axis].stop-1, floor(max(heights)+1e-9))
+                # R10-05: avoid double-counting budget on non-empty z spans; still charge empty columns.
+                if first > last:
+                    _charge_budget()
+                    continue
                 for z in range(first,last+1):
-                    _interrupt_voxel()
+                    _charge_budget()
                     cell = [0,0,0]; cell[u]=x; cell[v]=y; cell[axis]=z; cell=tuple(cell)
                     if cell not in occupied and _intersects_prepared(prepared_sat, cell):
                         if with_triangles: occupied[cell]=triangle_index

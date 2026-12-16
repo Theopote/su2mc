@@ -1887,18 +1887,24 @@ module SU2MC
           @sync_quiet_s = 0.35
           @mesh_cache.delete_if { |cache_key, _| !@used_cache_keys.key?(cache_key) }
           meshes, instances = result
-          # D9R-01: deleted/hidden selection roots must not silently upload an empty scene.
+          # D9R-01 / R10-03 / R10-04: deleted/hidden roots or all-hidden faces must not
+          # silently upload an empty scene, nor spin-retry auto sync without backoff.
           if @scope == 'selection'
+            total_roots = Array(@roots).length
             @roots = Array(@roots).select { |root| root && root.respond_to?(:valid?) && root.valid? }
-            if @roots.empty? || (meshes.empty? && instances.empty?)
-              @dirty = true
+            dropped_roots = total_roots - @roots.length
+            if @roots.empty? || instances.empty?
+              @dirty = false
+              @retry_at = Time.now + 5
               clear_sync_stage
               clear_sync_job
               report('所选组/组件已删除或不可见，已取消同步（未提交空场景）。')
               next
             end
-          elsif meshes.empty? && instances.empty?
-            @dirty = true
+            report("已跳过 #{dropped_roots} 个已删除对象，继续同步剩余 #{@roots.length} 个所选对象。") if dropped_roots > 0
+          elsif instances.empty?
+            @dirty = false
+            @retry_at = Time.now + 5
             clear_sync_stage
             clear_sync_job
             report('当前模型无可同步几何，已取消同步（未提交空场景）。')

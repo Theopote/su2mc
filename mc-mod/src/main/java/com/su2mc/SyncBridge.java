@@ -59,8 +59,14 @@ public final class SyncBridge {
         if (!ALLOWED.equals(expected)) throw new ExceptionInInitializerError("Unsafe or missing block allowlist entry");
     }
     final CoreHttpClient coreHttp = new CoreHttpClient();
-    final ExecutorService io = Executors.newFixedThreadPool(3, r -> {
+    // R10-08: keep normal HTTP requests (incl. /v1/bind) strictly FIFO on one thread so rapid
+    // world switches cannot reorder binds at Core; isolate /v1/payload/cancel on cancelIo so
+    // cancels are never head-of-line blocked by slow /v1/reverse or /v1/payload/part calls.
+    final ExecutorService io = Executors.newSingleThreadExecutor(r -> {
         Thread t = new Thread(r, "su2mc-http"); t.setDaemon(true); return t;
+    });
+    final ExecutorService cancelIo = Executors.newSingleThreadExecutor(r -> {
+        Thread t = new Thread(r, "su2mc-http-cancel"); t.setDaemon(true); return t;
     });
     final UndoEngine undo = new UndoEngine(this);
     final BatchEngine batchEngine = new BatchEngine(this);
