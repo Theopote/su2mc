@@ -165,9 +165,7 @@ module SU2MC
       commands = [
         ['设置与连接', 'panel', proc { show_panel }],
         ['启动并连接', 'connect', proc { start_service }],
-        ['同步所选组 / 组件', 'selection', proc { manual_update(:selection) }],
-        ['立即同步', 'sync', proc { manual_update(:model) }],
-        ['自动同步 开 / 关', 'auto_off', proc { toggle_auto }]
+        ['同步到 Minecraft', 'sync', proc { manual_sync_active! }]
       ]
       menu = UI.menu('Extensions').add_submenu('SU2MC')
       @toolbar = UI::Toolbar.new('SU2MC')
@@ -179,20 +177,15 @@ module SU2MC
         command.small_icon = File.join(__dir__, 'icons', "#{icon}.svg")
         command.large_icon = command.small_icon
         @commands[icon] = command
-        if icon == 'auto_off'
-          @auto_command = command
-          command.set_validation_proc { @auto_wanted ? MF_CHECKED : MF_UNCHECKED }
-        end
         menu.add_item(command)
         @toolbar.add_item(command)
       end
-      update_auto_command
       @toolbar.get_last_state == TB_NEVER_SHOWN ? @toolbar.show : @toolbar.restore
       @health_timer = start_timer!(1, true) do
         check_sync_stall!
         poll_health
       end
-      @timer = start_timer!(0.35, true) { auto_sync_tick! }
+      @timer = nil
       load_stable_swatches
       install_stable_materials
     end
@@ -667,6 +660,16 @@ module SU2MC
       )
     end
 
+    def manual_sync_active!
+      model = Sketchup.active_model
+      return report('请先打开一个 SketchUp 模型。') unless model
+      return manual_update(:model) if @pending
+      has_sel = model.active_path.nil? && model.selection.any? do |entity|
+        entity.is_a?(Sketchup::Group) || entity.is_a?(Sketchup::ComponentInstance) || entity.is_a?(Sketchup::Face)
+      end
+      manual_update(has_sel ? :selection : :model)
+    end
+
     def manual_update(kind)
       return report('正在处理当前模型，请稍候。') if @busy || @exporting || @starting || @handoff_in_progress
       model = Sketchup.active_model
@@ -676,16 +679,19 @@ module SU2MC
         return report('正在处理当前模型，请稍候。')
       end
       if kind == :selection
-        return report('请退出组/组件编辑后，选择顶层组或组件。') unless model.active_path.nil?
-        return report('请先选择至少一个组或组件。') unless model.selection.any? { |entity| entity.is_a?(Sketchup::Group) || entity.is_a?(Sketchup::ComponentInstance) }
+        return report('请退出组/组件编辑后再同步所选对象。') unless model.active_path.nil?
+        has_sel = model.selection.any? do |entity|
+          entity.is_a?(Sketchup::Group) || entity.is_a?(Sketchup::ComponentInstance) || entity.is_a?(Sketchup::Face)
+        end
+        return report('请先选中要同步的对象（支持组、组件或面）。') unless has_sel
       end
       # D4-R26: confirm before bind/handoff so cancel leaves old binding intact.
       return unless confirm_update(
-        kind == :selection ? '同步所选组 / 组件' : '更新当前同步范围到 Minecraft',
+        kind == :selection ? '同步当前所选对象到 Minecraft' : '同步整个模型到 Minecraft',
         selection: kind == :selection
       )
       return unless ensure_bound_document!(model, reason: :bind)
-      # Manual continue clears recovery / storage-resume gates (not auto inheritance).
+      # Manual continue clears recovery / storage-resume gates.
       apply_recovery_budget_reset!
       clear_auto_pause!(:recovery_budget_exhausted)
       clear_auto_pause!(:storage_resume_required)
@@ -695,7 +701,16 @@ module SU2MC
       show_panel
       set_progress('正在提取模型')
       begin_sync_job(kind == :selection ? :manual_selection : :manual_full)
-      kind == :selection ? select_roots : sync_now(job: @sync_job)
+      if kind == :selection
+        select_roots
+      else
+        unless @pending
+          @scope = 'model'
+          @roots = []
+          @selected_faces = []
+        end
+        sync_now(job: @sync_job)
+      end
     end
 
     def begin_sync_job(intent)
@@ -1178,8 +1193,9 @@ module SU2MC
         @dialog.bring_to_front
         return
       end
-      @dialog = UI::HtmlDialog.new(dialog_title: 'SU2MC · 模型同步', preferences_key: 'SU2MC.compact.v03',
-                                   scrollable: true, resizable: true, width: 400, height: 490,
+      @dialog = UI::HtmlDialog.new(dialog_title: 'SU2MC · 模型同步', preferences_key: 'SU2MC.compact.v05',
+                                   scrollable: true, resizable: true, width: 400, height: 470,
+                                   min_width: 350, min_height: 400,
                                    style: UI::HtmlDialog::STYLE_DIALOG)
       @dialog.set_file(File.join(__dir__, 'panel.html'))
       @dialog.add_action_callback('ready') { |_ctx| refresh }
@@ -1195,19 +1211,10 @@ module SU2MC
         @pairing_path = chosen if chosen
         connect if chosen
       end
-      @dialog.add_action_callback('select') { |_ctx, scale, block, mode, palette, exclude_falling, exclude_fluid|
-        apply_settings(scale, block, mode, palette, exclude_falling, exclude_fluid, announce: false)
-        manual_update(:selection)
-      }
       @dialog.add_action_callback('sync') { |_ctx, scale, block, mode, palette, exclude_falling, exclude_fluid|
         apply_settings(scale, block, mode, palette, exclude_falling, exclude_fluid, announce: false)
-        manual_update(:model)
+        manual_sync_active!
       }
-      @dialog.add_action_callback('auto') { |_ctx, scale, block, mode, palette, exclude_falling, exclude_fluid|
-        apply_settings(scale, block, mode, palette, exclude_falling, exclude_fluid, announce: false)
-        toggle_auto
-      }
-      @dialog.add_action_callback('scope') { |_ctx, scope| set_scope(scope) }
       @dialog.add_action_callback('settings') do |_ctx, scale, block, mode, palette, exclude_falling, exclude_fluid|
         next report('正在处理，请稍候再修改设置。') if @busy || @exporting
         apply_settings(scale, block, mode, palette, exclude_falling, exclude_fluid, announce: true)
@@ -1231,15 +1238,30 @@ module SU2MC
       UI.refresh_toolbars
     end
 
+    def bound_document_label
+      return nil unless @model
+      return nil if @model.respond_to?(:valid?) && !@model.valid?
+      path = @model.respond_to?(:path) ? @model.path.to_s : ''
+      return File.basename(path) unless path.empty?
+      title = @model.respond_to?(:title) ? @model.title.to_s : ''
+      title.empty? ? '未命名模型' : title
+    rescue StandardError
+      nil
+    end
+
     def refresh
       update_auto_command
       return unless @dialog && @dialog.visible?
       pause_list = auto_pause_reasons.to_a.map(&:to_s)
-      data = { status: @status, auto: !!@auto_wanted, auto_effective: !!@auto,
+      data = { version: VERSION,
+               status: @status, auto: !!@auto_wanted, auto_effective: !!@auto,
                auto_pause_reasons: pause_list,
+               document_name: bound_document_label,
                scale: @scale, block: @block, mode: @mode, palette: @palette,
                exclude_falling: !!@exclude_falling, exclude_fluid: !!@exclude_fluid,
-               roots: @roots.length, revision: @revision, busy: !!(@busy || @exporting || @starting),
+               roots: @roots.length, revision: @revision,
+               busy: !!(@busy || @exporting || @starting),
+               starting: !!@starting, exporting: !!@exporting,
                cancellable: cancellable?,
                anchor: @minecraft_anchor, origin: @origin,
                core_ready: @core_connected && !@storage_fault,
@@ -1968,9 +1990,10 @@ module SU2MC
       return report('正在处理，请稍候。') if @busy || @exporting || @handoff_in_progress
       return report('当前有待继续的上传事务，请等待完成或先点击「取消并重来」后再切换所选对象。') if @pending
       model = Sketchup.active_model
-      return report('请退出组/组件编辑模式，再选择顶层组或组件。') unless model.active_path.nil?
+      return report('请退出组/组件编辑后再同步所选对象。') unless model.active_path.nil?
       roots = model.selection.select { |e| e.is_a?(Sketchup::Group) || e.is_a?(Sketchup::ComponentInstance) }
-      return report('请先选择至少一个组或组件；散面请先成组。') if roots.empty?
+      selected_faces = model.selection.grep(Sketchup::Face)
+      return report('请先选择至少一个组、组件或面。') if roots.empty? && selected_faces.empty?
       # Preserve manual job across rebind reset (D4-R18).
       saved_job = @sync_job
       # D5-R15: do not inherit new roots/scope/hashes while handoff/bind is pending.
@@ -1983,7 +2006,7 @@ module SU2MC
           job_id: saved_job[:job_id] || saved_job['job_id']
         )
       end
-      @roots = roots; @scope = 'selection'
+      @roots = roots; @selected_faces = selected_faces; @scope = 'selection'
       # The global model origin is fixed; never re-center on the selected bounds.
       @origin = [0.0, 0.0, 0.0]
       @color_hashes = {}; @mesh_hashes = {}; @instance_hashes = {}
@@ -2048,6 +2071,7 @@ module SU2MC
             collect_definition(@model, IDENTITY, ['model'], meshes, instances)
           else
             @roots.each { |root| collect(root, IDENTITY, [], meshes, instances) if root.valid? }
+            collect_selected_faces(@selected_faces, meshes, instances) if @selected_faces && !@selected_faces.empty?
           end
           raise '已取消导出' if @sync_abort
           { stage: :collected, meshes: meshes, instances: instances }
@@ -2097,8 +2121,9 @@ module SU2MC
           if @scope == 'selection'
             total_roots = Array(@roots).length
             @roots = Array(@roots).select { |root| root && root.respond_to?(:valid?) && root.valid? }
+            @selected_faces = Array(@selected_faces).select { |face| face && face.respond_to?(:valid?) && face.valid? }
             dropped_roots = total_roots - @roots.length
-            if @roots.empty? || instances.empty?
+            if (@roots.empty? && @selected_faces.empty?) || instances.empty?
               @exporting = false
               @dirty = false
               @retry_at = Time.now + 5
@@ -2106,12 +2131,12 @@ module SU2MC
               clear_sync_stage
               clear_sync_job
               # D9R-01: sticky so a later success/status line does not instantly wipe the cancel reason.
-              report('所选组/组件已删除或不可见，已取消同步（未提交空场景）。', sticky_seconds: 8)
+              report('所选对象已删除或不可见，已取消同步（未提交空场景）。', sticky_seconds: 8)
               next
             end
             # R11-03: do not sticky-then-plain-report; carry note into first upload status.
             @skip_roots_note = if dropped_roots > 0
-              "已跳过 #{dropped_roots} 个已删除对象，继续同步剩余 #{@roots.length} 个所选对象"
+              "已跳过 #{dropped_roots} 个已删除对象，继续同步剩余 #{@roots.length + @selected_faces.length} 个所选对象"
             end
           elsif instances.empty?
             @exporting = false
@@ -2214,6 +2239,40 @@ module SU2MC
       return { **cached, material_epoch: @material_epoch || 0 } if colors == cached[:mesh]['colors']
       { **cached, mesh: { **cached[:mesh], 'colors' => colors }, material_epoch: @material_epoch || 0,
         color_hash: Digest::SHA256.hexdigest(JSON.generate(colors)) }
+    end
+
+    def collect_selected_faces(faces, meshes, instances)
+      valid_faces = Array(faces).select do |face|
+        face && face.respond_to?(:valid?) && face.valid? && !face.hidden? && layer_visible?(face.layer)
+      end.sort_by(&:persistent_id)
+      return if valid_faces.empty?
+      vertices = []; triangles = []; colors = []
+      valid_faces.each do |face|
+        mesh = face.mesh(0)
+        offset = vertices.length
+        mesh.points.each_with_index do |point, index|
+          vertices << [point.x * METERS, point.y * METERS, point.z * METERS]
+          yield_export if (index % 256).zero?
+        end
+        material = face.material || face.back_material
+        paint = material_paint(material)
+        mesh.polygons.each_with_index do |polygon, index|
+          raise '遇到非三角网格' unless polygon.length == 3
+          triangles << polygon.map { |vi| offset + vi.abs - 1 }
+          colors << paint
+          yield_export if (index % 256).zero?
+        end
+        @face_count += 1
+        yield_export
+      end
+      return if triangles.empty?
+      key = 'selected-faces'
+      meshes[key] = { 'vertices' => vertices, 'triangles' => triangles, 'colors' => colors }
+      instances[key] = {
+        'mesh_id' => key,
+        'transform' => [1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0],
+        'color' => nil
+      }
     end
 
     def collect(entity, parent_transform, path, meshes, instances, adjustment = IDENTITY, inherited = nil)

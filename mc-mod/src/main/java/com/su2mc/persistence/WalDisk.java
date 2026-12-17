@@ -65,4 +65,24 @@ public final class WalDisk {
             channel.force(true);
         }
     }
+
+    /** Remove persisted session files so the next world entry or reference starts completely fresh. */
+    public static void deleteArchiveFilesForFreshSession(Path statePath) {
+        if (statePath == null) return;
+        Path[] files = {
+                statePath.resolveSibling("su2mc-owned.json"),
+                statePath.resolveSibling("su2mc-owned.json.bak"),
+                statePath.resolveSibling("su2mc-batch.jsonl"),
+                statePath.resolveSibling("su2mc-undo.jsonl"),
+                statePath.resolveSibling("su2mc-undo-notice.jsonl"),
+                statePath
+        };
+        for (Path file : files) {
+            try {
+                Files.deleteIfExists(file);
+            } catch (IOException ignored) {
+                // Best-effort cleanup; remaining files do not crash teardown.
+            }
+        }
+    }
 }

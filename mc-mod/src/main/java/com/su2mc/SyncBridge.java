@@ -785,12 +785,19 @@ public final class SyncBridge {
         // R16-01: refuse gates that would abort AFTER demote must run BEFORE tearing down connected.
         if (undo.undoRunning || undo.undoRequested) { status="请等待撤销完成"; return; }
         if (target.isDedicated()) { status = "预览版只支持本机单人世界"; return; }
-        // Lag backlog / multi-click: do not remint session while a segmented bind is live.
+        // Allow manual reconnect to abandon a stuck/dead segmented bind upload (never drop undo).
         if (payloadParts != null) {
-            status = "分段上传进行中，请稍候…";
-            reconnectPlayerId = playerId;
-            userConnectWanted = true;
-            return;
+            if ("bind".equals(payloadKind)) {
+                cancelActivePayload("manual-reconnect");
+                busy = false;
+                requestTicket = ++requestSerial;
+                transportFailures = 0;
+            } else {
+                status = "撤销分段上传进行中，请稍候…";
+                reconnectPlayerId = playerId;
+                userConnectWanted = true;
+                return;
+            }
         }
         if (reconnectPhase == ReconnectPhase.RECONNECT_REQUESTED
                 || reconnectPhase == ReconnectPhase.REQUEST_BIND
@@ -1372,12 +1379,6 @@ public final class SyncBridge {
             String oldToken = token;
             anchor = null;
             anchorLocked = false;
-            try { saveWorldMetadata(); }
-            catch (IOException e) {
-                anchor = previous;
-                anchorLocked = previousLocked;
-                throw e;
-            }
             stopBackgroundHeartbeat();
             connected = false;
             reachable = false;
@@ -1387,16 +1388,39 @@ public final class SyncBridge {
             bindAfterRecovery = false;
             bindCleanupPending = false;
             reverseSentId = null;
+            reverseRetryCount = 0;
             reconnectPhase = ReconnectPhase.IDLE;
             clearConfirmedPairingSnapshot();
             pendingCount = 0;
             conflictCount = 0;
             skippedCount = 0;
+            transportFailures = 0;
             requestTicket = ++requestSerial;
             releaseImportChunk();
             generation++;
             invalidateActivePersistence();
             busy = false;
+            // Clear historical owned/undo/WAL state so the next reference starts 100% fresh
+            // (blocks already placed in the world remain untouched and protected as non-air).
+            owned.clear();
+            ownedCount = 0;
+            ownedCheckpointLsn = 0;
+            durableAppliedLsn = 0;
+            nextWalLsn = 1;
+            completedBatchesSinceCheckpoint = 0;
+            walBytesSinceCheckpoint = 0;
+            batchWalDirty = false;
+            pendingBatch = null;
+            pendingRecovered = false;
+            undo.undoBlocks.clear();
+            undo.undoCount = 0;
+            undo.undoLogPending.clear();
+            undo.resetUndoLog = false;
+            undo.undoStamp = null;
+            worldId = UUID.randomUUID().toString();
+            if (stateFile != null) {
+                WalDisk.deleteArchiveFilesForFreshSession(stateFile);
+            }
             updateAnchorDescription();
             // R17-02 / R18-01: bounded retry notify Core so SketchUp does not see stale binding/anchor.
             if (oldSession != null && oldPort > 0 && oldToken != null) {
@@ -1424,7 +1448,7 @@ public final class SyncBridge {
                             concise(lastError));
                 }, cancelIo);
             }
-            status = "参考点已清除；请重新设置后再连接 SketchUp";
+            status = "参考点与历史记录已清除（世界已有方块保留）；请重新设点后连接";
             notifyReference(player, status);
         } catch (Exception e) {
             status = "参考点清除失败：" + concise(e);
@@ -1616,6 +1640,24 @@ public final class SyncBridge {
 
     public void stop(MinecraftServer target) {
         if (target != server) return;
+        // Option A: if the previous sync finished cleanly (no unfinished batch/undo/fault),
+        // reset persisted session files on exit so restarting the game starts 100% fresh.
+        boolean cleanFinishedSession = stateFile != null
+                && !walRecoveryBlocked
+                && !ownedCheckpointBlocked
+                && !archiveWriteBlocked
+                && batch == null
+                && ack == null
+                && pendingBatch == null
+                && undo.undoNotice == null
+                && !undo.undoRunning
+                && !undo.undoRequested
+                && !undo.undoReconcilePending
+                && undo.undoRecoveryQueue.isEmpty();
+        Path exitStateFile = stateFile;
+        String exitSession = session;
+        int exitPort = port;
+        String exitToken = token;
         releaseImportChunk();
         reverseScanning=false; reverseBlocks=null; reverseUpload=null; reverseSentId=null;
         // C08/D01/D02: bump generation, invalidate active handle, drain worker Futures.
@@ -1628,10 +1670,12 @@ public final class SyncBridge {
         pendingApplyResultRows = null;
         // EC-R01: on world exit, shut down the worker and free the archive gate.
         // Do not create a replacement Worker or re-acquire the same save — prepareWorld owns that.
+        boolean workerStopped = true;
         if (persistenceWorker != null) {
             PersistenceWorker old = persistenceWorker;
             Path gatePath = stateFile;
             boolean stopped = old.shutdownGracefully(2000);
+            workerStopped = stopped;
             if (!stopped) {
                 SU2MC.LOGGER.warn("PersistenceWorker did not terminate within timeout; keeping archive gate until exit");
                 // E04: do not hand the archive to a new Worker while the old one may still write.
@@ -1642,6 +1686,21 @@ public final class SyncBridge {
                 archiveWriteBlocked = false;
             }
             persistenceWorker = null;
+        }
+        if (cleanFinishedSession && workerStopped) {
+            WalDisk.deleteArchiveFilesForFreshSession(exitStateFile);
+            if (exitSession != null && exitPort > 0 && exitToken != null) {
+                JsonObject unbindBody = new JsonObject();
+                unbindBody.addProperty("session_id", exitSession);
+                CompletableFuture.runAsync(() -> {
+                    try {
+                        sendHttp(URI.create("http://127.0.0.1:" + exitPort + "/v1/unbind"),
+                                exitToken, unbindBody, 2, true);
+                    } catch (Exception ignored) {
+                        // World is closing; Core may already be offline.
+                    }
+                }, cancelIo);
+            }
         }
         stopBackgroundHeartbeat();
         connected = false; reachable = false; busy = false; userPaused = false; persistenceBlocked = false; persistenceBlockReason=PersistenceBlockReason.NONE; checkpointMaintenancePending=false; checkpointMaintenanceError=null; bindCleanupPending=false; pendingRecovered=false; bindAfterRecovery=false; recoveryWalReplayed=false; recoveryFocusChunk=null; transportFailures=0;
@@ -3551,9 +3610,19 @@ public final class SyncBridge {
                         terminatePayloadSend(detail);
                         return;
                     }
-                    // timeout / 5xx / other: keep payload context for tick-driven retry
+                    // Abandon dead segmented bind after 3 consecutive transport failures (e.g. ClosedChannelException)
+                    // instead of looping forever every 2s against an offline/restarted Core.
+                    if ("bind".equals(payloadKind) && transportFailures >= 3) {
+                        cancelActivePayload("core-unreachable");
+                        connected = false;
+                        automaticConnect = false;
+                        userConnectWanted = false;
+                        reconnectPhase = ReconnectPhase.IDLE;
+                        status = "无法连接核心服务，请在 SketchUp 启动并连接后再点重新连接";
+                        return;
+                    }
+                    // timeout / 5xx / other: keep payload context for tick-driven retry (preserve exponential backoff).
                     status = "分段上传暂时失败，将自动重试: " + detail;
-                    nextPoll = System.currentTimeMillis() + 2000;
                     return;
                 }
                 if(detail.startsWith("HTTP 409") || detail.startsWith("HTTP 401")) {

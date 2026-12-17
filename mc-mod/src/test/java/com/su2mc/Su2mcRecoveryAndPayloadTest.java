@@ -95,6 +95,30 @@ class Su2mcRecoveryAndPayloadTest {
         assertTrue(worker.isShutdown());
     }
 
+    @Test
+    void deleteArchiveFilesForFreshSessionClearsAllSessionFiles(@TempDir Path dir) throws Exception {
+        Path state = dir.resolve("su2mc-state.json");
+        Path owned = dir.resolve("su2mc-owned.json");
+        Path ownedBak = dir.resolve("su2mc-owned.json.bak");
+        Path wal = dir.resolve("su2mc-batch.jsonl");
+        Path undo = dir.resolve("su2mc-undo.jsonl");
+        Path undoNotice = dir.resolve("su2mc-undo-notice.jsonl");
+        Path unrelated = dir.resolve("level.dat");
+        for (Path p : List.of(state, owned, ownedBak, wal, undo, undoNotice, unrelated)) {
+            Files.writeString(p, "{}", StandardCharsets.UTF_8);
+        }
+
+        WalDisk.deleteArchiveFilesForFreshSession(state);
+
+        assertFalse(Files.exists(state));
+        assertFalse(Files.exists(owned));
+        assertFalse(Files.exists(ownedBak));
+        assertFalse(Files.exists(wal));
+        assertFalse(Files.exists(undo));
+        assertFalse(Files.exists(undoNotice));
+        assertTrue(Files.exists(unrelated), "unrelated world save files must remain untouched");
+    }
+
     private static JsonObject undoRow(String type, String undoId, int x, int y, int z) {
         JsonObject row = new JsonObject();
         row.addProperty("type", type);

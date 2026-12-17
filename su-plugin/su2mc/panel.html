@@ -1,92 +1,626 @@
 <!doctype html>
-<html lang="zh-CN"><head><meta charset="UTF-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
 <style>
-:root{font-family:"Microsoft YaHei",sans-serif;color:#e9eef5;background:#171e28;font-size:13px}*{box-sizing:border-box}body{margin:0;padding:16px}header{display:flex;align-items:center;justify-content:space-between;margin-bottom:12px}h1{font-size:20px;margin:0}.badge{font-size:11px;color:#94a5b8}.status{font-size:12px;line-height:1.6;color:#a9ead6;overflow-wrap:anywhere;min-height:38px}button{font:inherit;border:1px solid #425268;border-radius:6px;padding:8px 10px;background:#2b3a4d;color:#fff;cursor:pointer}button:hover{background:#354b63}button:disabled{opacity:.5;cursor:wait}.primary{background:#287b66;border-color:#429c83;width:100%;font-weight:bold}.row{display:flex;gap:8px;margin:8px 0}.row>*{flex:1;min-width:0}.reference{padding:10px 12px;background:#202c39;border:1px solid #354254;border-radius:7px;margin:10px 0}.reference strong{font-size:12px;color:#9be3cf}.hint{font-size:11px;color:#aab8c9;line-height:1.6}.summary{font-size:11px;color:#aab8c9;margin:6px 0 10px}label{font-size:12px;color:#b9c7d7;display:block}input,select{display:block;width:100%;margin-top:5px;padding:7px;border:1px solid #405166;border-radius:5px;color:#fff;background:#151e29;font:inherit}input[type=checkbox]{display:inline-block;width:auto;margin:0 6px 0 0;padding:0;vertical-align:middle}.checks{display:flex;flex-wrap:wrap;gap:10px 16px;margin:8px 0}.checks label{display:flex;align-items:center;gap:0;cursor:pointer;color:#c5d2e0}details{margin-top:12px;border-top:1px solid #354254;padding-top:8px}summary{cursor:pointer;color:#aab8c9;font-size:12px}#auto.active{border-color:#7ee2ba;color:#7ee2ba}p{margin:8px 0}a{color:#9be3cf}
-</style></head><body>
-<header><h1>SU2MC</h1><span class="badge" id="badge">尚未连接</span></header>
-<div id="status" class="status" role="status" aria-live="polite">正在加载…</div>
-<div id="progress-box" hidden style="margin:8px 0"><label id="progress-label"></label><progress id="progress" style="width:100%;accent-color:#7ee2ba"></progress>
-<button id="cancel-restart" type="button" hidden style="width:100%;margin-top:8px;border-color:#a86a6a;background:#5a3030" onclick="sketchup.cancel_restart()">取消并重来</button></div>
-<button id="start-connect" class="primary" onclick="sketchup.start()">启动并连接</button>
-<div class="reference"><strong id="anchor">模型参考点：等待游戏设点</strong><div class="hint">对应 SketchUp 全局原点 (0, 0, 0)</div></div>
-<button class="primary action" onclick="applyThen('select')">同步所选组 / 组件</button>
-<div class="row"><button class="action" onclick="applyThen('sync')">立即同步</button><button id="auto" class="action" onclick="applyThen('auto')">自动同步：关</button></div>
-<div id="summary" class="summary">尚未绑定模型</div><label>同步范围<select id="scope" class="action" onchange="sketchup.scope(this.value)"><option value="model">整个模型 · 包含新建对象</option><option value="selection">所选组 / 组件</option></select></label>
-<div class="row"><label>比例 · 方块 / 米<input id="scale" class="action" type="number" min="0.01" max="100" step="0.25" value="1"></label>
-<label>单色 / 未着色回退方块<select id="block" class="action"><option value="minecraft:white_concrete">白色混凝土</option><option value="minecraft:light_gray_concrete">淡灰色混凝土</option><option value="minecraft:gray_concrete">灰色混凝土</option><option value="minecraft:stone">石头</option><option value="minecraft:bricks">红砖块</option><option value="minecraft:quartz_block">石英块</option><option value="minecraft:white_wool">白色羊毛</option></select></label></div>
-<div class="row"><label>输出模式<select id="mode" class="action" onchange="sketchup.settings(...settingsArgs())"><option value="single">单一方块</option><option value="color">材质颜色映射</option></select></label><label>颜色候选<select id="palette" class="action" onchange="sketchup.settings(...settingsArgs())"><option value="stable">稳定建筑方块</option><option value="all">全部建筑方块</option><option value="full_cube">完整建筑方块</option><option value="concrete">混凝土 · 16 色</option><option value="wool">羊毛 · 16 色</option><option value="glazed_terracotta">带釉陶瓦 · 16 色</option><option value="stone">石材与矿石</option><option value="wood">木材与木制品</option><option value="earth">自然地表</option><option value="terracotta">陶瓦</option><option value="glass">玻璃与透明材质</option><option value="metal">金属与宝石</option></select></label></div>
-<div class="checks">
-<label><input id="exclude-falling" class="action" type="checkbox" checked onchange="sketchup.settings(...settingsArgs())">排除重力方块（沙 / 沙砾 / 粉末等）</label>
-<label><input id="exclude-fluid" class="action" type="checkbox" checked onchange="sketchup.settings(...settingsArgs())">排除液体与含水方块（水 / 岩浆等）</label>
-</div>
-<button class="action" style="width:100%" onclick="sketchup.settings(...settingsArgs())">保存设置</button>
-<p class="hint">颜色模式：面正面材质优先，其次背面、组/组件继承材质。带纹理材质取纹理平均色（含着色）；纯色取 Material 颜色。材质浏览器中的「SU2MC / Stable」纯色色板按材质名精确对应方块；其它材质仍按颜色近似。排除勾选会从近似候选中去掉重力 / 液体方块（默认开启）。切换后点同步即可；自动同步开启时也会自动应用。</p>
-<p class="hint" id="materials-library"></p>
-<details><summary>高级设置与说明</summary><p class="hint">正向提交：每次发送完整范围，仅补游戏中的空气位置；移动、删除或改色不会覆盖旧建筑。</p><p class="hint">反向导入：游戏 K 面板设置半径并点击“导入到 SketchUp”。退出组编辑后自动接收为独立组，可整次撤销。每次导入创建独立组；重复范围允许重叠。可见组也能完整提交回游戏，已有方块一律跳过。比例沿用方块 / 米，特殊形状按体素近似。</p><div id="matches" class="hint"></div><div class="row"><button class="action" onclick="sketchup.connect()">刷新连接</button><button class="action" onclick="sketchup.pairing()">配对文件</button></div><button class="action" style="width:100%" onclick="sketchup.python()">选择 Python 3.12</button>
-<p class="hint">游戏中手持同步工具，右键方块直接设点；右键空气或 K 打开面板。模型保留相对原点的位置。SU +X → MC +X，SU +Z → MC +Y，SU +Y → MC -Z。修改显示坐标轴不改变全局原点。</p>
-<p class="hint">表面壳体 · 大模型分段上传并后台计算。完成绘制、推拉等操作后自动更新，支持组内编辑。启动问题日志：用户目录 .su2mc/core.log。旧服务将自动切换到匹配版本。</p></details>
-<script>
-let initialized=false,categorySignature="";
-function settingsArgs(){
- return [
-  document.getElementById('scale').value,
-  document.getElementById('block').value,
-  document.getElementById('mode').value,
-  document.getElementById('palette').value,
-  document.getElementById('exclude-falling').checked ? '1' : '0',
-  document.getElementById('exclude-fluid').checked ? '1' : '0'
- ];
-}
-function applyThen(action){ sketchup[action](...settingsArgs()); }
-window.update=function(s){
-document.getElementById('status').textContent=s.status;
-const p=s.progress, bar=document.getElementById('progress');
-document.getElementById('progress-box').hidden=!p && !s.cancellable;
-if(p){document.getElementById('progress-label').textContent=p.label;
-if(p.total!=null&&p.value!=null){bar.max=p.total;bar.value=p.value;}else{bar.removeAttribute('value');}}
-else{document.getElementById('progress-label').textContent=s.cancellable?'正在处理…':'';}
-const cancelBtn=document.getElementById('cancel-restart');
-cancelBtn.hidden=!s.cancellable;
-cancelBtn.disabled=!s.cancellable;
+  :root {
+    --bg: #121821;
+    --card: #1a2330;
+    --card-2: #202c3b;
+    --border: #2c3b4e;
+    --border-strong: #3d516a;
+    --text: #eaf0f7;
+    --muted: #98a9bd;
+    --accent: #2da583;
+    --accent-hover: #35bb95;
+    --accent-soft: rgba(45, 165, 131, 0.14);
+    --warn: #f0b849;
+    --warn-soft: rgba(240, 184, 73, 0.14);
+    --err: #ef6b6b;
+    --err-soft: rgba(239, 107, 107, 0.14);
+    --btn: #253345;
+    --btn-hover: #304258;
+    --input: #121a24;
+    font-family: "Microsoft YaHei", "Segoe UI", sans-serif;
+    color: var(--text);
+    background: var(--bg);
+    font-size: 12.5px;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0;
+    padding: 12px 14px 16px;
+    line-height: 1.45;
+  }
 
-const signature=JSON.stringify(s.palette_categories||[]);
-if((s.palette_categories||[]).length && signature!==categorySignature){
- const select=document.getElementById('palette'), selected=initialized?select.value:s.palette;
- select.replaceChildren(...s.palette_categories.map(c=>{const o=document.createElement('option');o.value=c.id;o.textContent=c.label+' · '+c.count+' 种';return o;}));
- select.value=selected||'stable';
- if(!select.value && select.options.length){ select.value=select.options[0].value; }
- categorySignature=signature;
+  header {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    margin-bottom: 10px;
+  }
+  .brand {
+    display: flex;
+    align-items: baseline;
+    gap: 6px;
+  }
+  h1 {
+    font-size: 17px;
+    font-weight: 700;
+    letter-spacing: 0.4px;
+    margin: 0;
+  }
+  .ver {
+    font-size: 10.5px;
+    color: var(--muted);
+    background: var(--card);
+    border: 1px solid var(--border);
+    border-radius: 4px;
+    padding: 1px 5px;
+  }
+  .badge {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    font-size: 11px;
+    font-weight: 600;
+    padding: 3px 9px;
+    border-radius: 999px;
+    border: 1px solid var(--border);
+    background: var(--card);
+    color: var(--muted);
+    white-space: nowrap;
+  }
+  .badge::before {
+    content: "";
+    width: 7px;
+    height: 7px;
+    border-radius: 50%;
+    background: currentColor;
+    flex-shrink: 0;
+  }
+  .badge.ok { color: #7ee2ba; border-color: rgba(126, 226, 186, 0.35); background: var(--accent-soft); }
+  .badge.warn { color: var(--warn); border-color: rgba(240, 184, 73, 0.35); background: var(--warn-soft); }
+  .badge.err { color: var(--err); border-color: rgba(239, 107, 107, 0.35); background: var(--err-soft); }
+
+  .card {
+    background: var(--card);
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    padding: 10px 11px;
+    margin-bottom: 10px;
+  }
+  .section-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    margin-bottom: 7px;
+  }
+  .section-title {
+    font-size: 11px;
+    font-weight: 600;
+    color: var(--muted);
+    letter-spacing: 0.3px;
+  }
+
+  .status-card {
+    background: var(--card);
+    border: 1px solid var(--border);
+    border-left: 3px solid var(--accent);
+    border-radius: 7px;
+    padding: 8px 10px;
+    margin-bottom: 10px;
+  }
+  .status-card.warn { border-left-color: var(--warn); }
+  .status-card.err { border-left-color: var(--err); }
+  .status {
+    font-size: 12px;
+    line-height: 1.5;
+    color: var(--text);
+    overflow-wrap: anywhere;
+    min-height: 18px;
+  }
+  .progress-wrap {
+    margin-top: 8px;
+    padding-top: 8px;
+    border-top: 1px solid var(--border);
+  }
+  .progress-wrap label {
+    font-size: 11px;
+    color: var(--muted);
+    margin-bottom: 4px;
+  }
+  progress {
+    width: 100%;
+    height: 7px;
+    accent-color: var(--accent);
+    display: block;
+  }
+
+  .ref-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+  }
+  .ref-main { min-width: 0; }
+  .ref-title {
+    font-size: 12.5px;
+    font-weight: 600;
+    color: #9be3cf;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  .ref-meta {
+    font-size: 11px;
+    color: var(--muted);
+    margin-top: 2px;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  button {
+    font: inherit;
+    font-size: 12.5px;
+    border: 1px solid var(--border-strong);
+    border-radius: 6px;
+    padding: 7px 10px;
+    background: var(--btn);
+    color: var(--text);
+    cursor: pointer;
+    transition: background 0.12s ease, border-color 0.12s ease, opacity 0.12s ease;
+  }
+  button:hover:not(:disabled) { background: var(--btn-hover); border-color: #536c8c; }
+  button:active:not(:disabled) { transform: translateY(0.5px); }
+  button:disabled { opacity: 0.48; cursor: not-allowed; }
+  .primary {
+    background: var(--accent);
+    border-color: #3cc09b;
+    color: #fff;
+    width: 100%;
+    font-weight: 600;
+    padding: 9px 12px;
+  }
+  .primary:hover:not(:disabled) { background: var(--accent-hover); border-color: #58d4b0; }
+  .btn-compact {
+    padding: 4px 9px;
+    font-size: 11.5px;
+    flex-shrink: 0;
+  }
+  .btn-danger {
+    width: 100%;
+    margin-top: 7px;
+    border-color: #a65252;
+    background: #52292d;
+    color: #ffd6d6;
+    font-size: 12px;
+    padding: 6px 10px;
+  }
+  .btn-danger:hover:not(:disabled) { background: #693338; border-color: #c96565; }
+
+  .row {
+    display: flex;
+    gap: 8px;
+    margin-top: 8px;
+  }
+  .row:first-child { margin-top: 0; }
+  .row > * { flex: 1; min-width: 0; }
+  label {
+    font-size: 11.5px;
+    color: var(--muted);
+    display: block;
+  }
+  input, select {
+    display: block;
+    width: 100%;
+    margin-top: 4px;
+    padding: 6px 8px;
+    border: 1px solid var(--border-strong);
+    border-radius: 5px;
+    color: var(--text);
+    background: var(--input);
+    font: inherit;
+    font-size: 12px;
+  }
+  input:focus, select:focus {
+    outline: none;
+    border-color: var(--accent);
+  }
+  input:disabled, select:disabled { opacity: 0.55; }
+
+  .color-box {
+    margin-top: 8px;
+    padding-top: 8px;
+    border-top: 1px dashed var(--border);
+  }
+  .checks {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px 14px;
+    margin-top: 8px;
+  }
+  .checks label {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    cursor: pointer;
+    color: #c8d5e4;
+    font-size: 11.5px;
+  }
+  input[type="checkbox"] {
+    width: auto;
+    margin: 0;
+    padding: 0;
+    accent-color: var(--accent);
+  }
+
+  .swatches {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 5px;
+    margin-top: 7px;
+  }
+  .swatch-chip {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    padding: 2px 6px;
+    border-radius: 4px;
+    background: var(--card-2);
+    border: 1px solid var(--border);
+    font-size: 10.5px;
+    color: #c9d6e4;
+    max-width: 100%;
+  }
+  .swatch-dot {
+    width: 10px;
+    height: 10px;
+    border-radius: 2px;
+    border: 1px solid rgba(255, 255, 255, 0.25);
+    flex-shrink: 0;
+  }
+  .swatch-de { color: var(--muted); font-size: 10px; }
+
+  .hint {
+    font-size: 11px;
+    color: var(--muted);
+    line-height: 1.5;
+    margin: 6px 0 0;
+  }
+  .summary {
+    font-size: 11px;
+    color: var(--muted);
+  }
+
+  details {
+    background: var(--card);
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    padding: 8px 11px;
+  }
+  summary {
+    cursor: pointer;
+    color: var(--muted);
+    font-size: 12px;
+    font-weight: 600;
+    user-select: none;
+  }
+  details[open] summary { margin-bottom: 8px; color: var(--text); }
+  .details-body p { margin: 6px 0 0; }
+</style>
+</head>
+<body>
+
+<header>
+  <div class="brand">
+    <h1>SU2MC</h1>
+    <span class="ver" id="version">v0.10.65</span>
+  </div>
+  <span class="badge" id="badge">等待连接</span>
+</header>
+
+<div id="status-card" class="status-card">
+  <div id="status" class="status" role="status" aria-live="polite">正在加载…</div>
+  <div id="progress-box" class="progress-wrap" hidden>
+    <label id="progress-label"></label>
+    <progress id="progress"></progress>
+    <button id="cancel-restart" class="btn-danger" type="button" hidden onclick="sketchup.cancel_restart()">取消并重来</button>
+  </div>
+</div>
+
+<div id="connect-cta" style="margin-bottom:10px">
+  <button id="start-connect" class="primary" type="button" onclick="sketchup.start()">启动并连接</button>
+</div>
+
+<div class="card">
+  <div class="ref-row">
+    <div class="ref-main">
+      <div class="ref-title" id="anchor">模型参考点：等待游戏设点</div>
+      <div class="ref-meta" id="ref-meta">对应 SketchUp 全局原点 (0, 0, 0)</div>
+    </div>
+    <button id="reconnect-compact" class="btn-compact" type="button" hidden onclick="sketchup.start()">重连</button>
+  </div>
+</div>
+
+<div class="card">
+  <button class="primary action" type="button" onclick="applyThen('sync')">同步到 Minecraft</button>
+  <p class="hint">已选中对象时仅同步所选（支持组、组件与散面）；未选中时同步整个模型。</p>
+</div>
+
+<div class="card">
+  <div class="section-head">
+    <span class="section-title">同步设置</span>
+    <span id="summary" class="summary">尚未同步</span>
+  </div>
+
+  <div class="row">
+    <label>输出模式
+      <select id="mode" class="action" onchange="onModeChange()">
+        <option value="single">单一方块</option>
+        <option value="color">材质颜色映射</option>
+      </select>
+    </label>
+    <label>比例 · 方块 / 米
+      <input id="scale" class="action" type="number" min="0.01" max="100" step="0.25" value="1" onchange="saveSettings()">
+    </label>
+  </div>
+
+  <div class="row">
+    <label><span id="block-label">目标方块</span>
+      <select id="block" class="action" onchange="saveSettings()">
+        <option value="minecraft:white_concrete">白色混凝土</option>
+        <option value="minecraft:light_gray_concrete">淡灰色混凝土</option>
+        <option value="minecraft:gray_concrete">灰色混凝土</option>
+        <option value="minecraft:stone">石头</option>
+        <option value="minecraft:bricks">红砖块</option>
+        <option value="minecraft:quartz_block">石英块</option>
+        <option value="minecraft:white_wool">白色羊毛</option>
+      </select>
+    </label>
+  </div>
+
+  <div id="color-section" class="color-box" hidden>
+    <label>颜色候选
+      <select id="palette" class="action" onchange="saveSettings()">
+        <option value="stable">稳定建筑方块</option>
+        <option value="all">全部建筑方块</option>
+        <option value="full_cube">完整建筑方块</option>
+        <option value="concrete">混凝土 · 16 色</option>
+        <option value="wool">羊毛 · 16 色</option>
+        <option value="glazed_terracotta">带釉陶瓦 · 16 色</option>
+        <option value="stone">石材与矿石</option>
+        <option value="wood">木材与木制品</option>
+        <option value="earth">自然地表</option>
+        <option value="terracotta">陶瓦</option>
+        <option value="glass">玻璃与透明材质</option>
+        <option value="metal">金属与宝石</option>
+        <option value="plants">植物与自然方块</option>
+        <option value="lighting">光源方块</option>
+        <option value="functional">功能方块</option>
+        <option value="partial">半砖 / 阶梯等异形</option>
+        <option value="fluids">液体</option>
+      </select>
+    </label>
+    <div class="checks">
+      <label><input id="exclude-falling" class="action" type="checkbox" checked onchange="saveSettings()">排除重力方块</label>
+      <label><input id="exclude-fluid" class="action" type="checkbox" checked onchange="saveSettings()">排除液体与含水方块</label>
+    </div>
+    <div id="matches" class="swatches" hidden></div>
+    <p id="materials-library" class="hint" hidden></p>
+  </div>
+</div>
+
+<details>
+  <summary>高级工具与说明</summary>
+  <div class="details-body">
+    <div class="row">
+      <button class="action" type="button" onclick="sketchup.connect()">刷新连接</button>
+      <button class="action" type="button" onclick="sketchup.pairing()">配对文件</button>
+      <button class="action" type="button" onclick="sketchup.python()">Python 路径</button>
+    </div>
+    <p class="hint"><strong>颜色模式：</strong>面正面材质优先，其次背面与组/组件继承材质；纹理取平均色。「SU2MC / Stable」色板按材质名精确对应方块，其余材质按 CIELAB 近似匹配。</p>
+    <p class="hint"><strong>正向与反向：</strong>正向同步不覆盖玩家已有建筑；游戏内 K 面板可反向导入区域，退出组编辑后自动接收为独立组。</p>
+    <p class="hint"><strong>坐标系与日志：</strong>SU +X → MC +X，SU +Z → MC +Y，SU +Y → MC -Z。日志位于用户目录 <code>.su2mc/core.log</code>。</p>
+  </div>
+</details>
+
+<script>
+let initialized = false;
+let categorySignature = "";
+
+function settingsArgs() {
+  return [
+    document.getElementById("scale").value,
+    document.getElementById("block").value,
+    document.getElementById("mode").value,
+    document.getElementById("palette").value,
+    document.getElementById("exclude-falling").checked ? "1" : "0",
+    document.getElementById("exclude-fluid").checked ? "1" : "0"
+  ];
 }
-document.getElementById('matches').textContent=(s.color_matches||[]).slice(0,6).map(m=>m.source==='material_id'?m.block+'（精确）':'RGB '+(Array.isArray(m.rgb)?m.rgb.join(','):'')+' → '+m.block+' (ΔE '+m.delta_e+')').join('；');
-document.getElementById('materials-library').textContent=s.materials_library||'';
-const connected=s.core_connected!==undefined?!!s.core_connected:!!s.core_ready;
-const fault=!!s.storage_fault;
-const computing=!!s.computing;
-let badge='等待连接';
-if(fault) badge='存储异常 · 需要恢复';
-else if(!connected) badge='服务未连接';
-else if(!s.anchor) badge='已连接 · 等待设点';
-else if(computing) badge='正在同步建筑';
-else if(!s.minecraft_online) badge='游戏离线';
-else badge='游戏在线 · 可以同步';
-document.getElementById('badge').textContent=badge;
-document.getElementById('badge').style.color=(fault||!connected||!s.minecraft_online)?'#ff8a8a':'#a9ead6';
-document.getElementById('anchor').textContent=s.anchor?'模型参考点：('+s.anchor.join(', ')+')':'模型参考点：等待游戏设点';
-document.getElementById('auto').textContent='自动同步：'+(s.auto?'开':'关');
-document.getElementById('auto').classList.toggle('active',s.auto);
-document.getElementById('summary').textContent=(s.scope==='model'?'整个模型':'已选 '+s.roots+' 个根对象')+' · 场景版本 '+s.revision+(s.candidate_count?' · 候选 '+s.candidate_count+' 种':''); document.getElementById('scope').value=s.scope || 'model';
-document.querySelectorAll('.action').forEach(b=>b.disabled=s.busy);
-const startBtn=document.getElementById('start-connect');
-if(startBtn) startBtn.disabled=!!(s.starting||s.exporting);
-if(!initialized){
- document.getElementById('scale').value=s.scale;
- document.getElementById('block').value=s.block;
- document.getElementById('mode').value=s.mode||'single';
- document.getElementById('palette').value=s.palette||'stable';
- document.getElementById('exclude-falling').checked=s.exclude_falling!==false;
- document.getElementById('exclude-fluid').checked=s.exclude_fluid!==false;
- initialized=true;
+
+function saveSettings() {
+  sketchup.settings(...settingsArgs());
 }
+
+function applyModeVisibility(mode) {
+  const isColor = mode === "color";
+  document.getElementById("color-section").hidden = !isColor;
+  document.getElementById("block-label").textContent = isColor ? "未着色回退方块" : "目标方块";
+}
+
+function onModeChange() {
+  applyModeVisibility(document.getElementById("mode").value);
+  saveSettings();
+}
+
+function applyThen(action) {
+  sketchup[action](...settingsArgs());
+}
+
+function setControlValueIfIdle(id, value) {
+  const el = document.getElementById(id);
+  if (!el) return;
+  if (document.activeElement === el) return;
+  if (el.type === "checkbox") {
+    el.checked = !!value;
+  } else {
+    const str = value == null ? "" : String(value);
+    if (el.value !== str) el.value = str;
+  }
+}
+
+function renderSwatches(matches) {
+  const container = document.getElementById("matches");
+  container.replaceChildren();
+  const list = Array.isArray(matches) ? matches.slice(0, 6) : [];
+  if (!list.length) {
+    container.hidden = true;
+    return;
+  }
+  container.hidden = false;
+  list.forEach((m) => {
+    const chip = document.createElement("span");
+    chip.className = "swatch-chip";
+    const dot = document.createElement("span");
+    dot.className = "swatch-dot";
+    if (Array.isArray(m.rgb) && m.rgb.length >= 3) {
+      const r = Math.max(0, Math.min(255, Number(m.rgb[0]) || 0));
+      const g = Math.max(0, Math.min(255, Number(m.rgb[1]) || 0));
+      const b = Math.max(0, Math.min(255, Number(m.rgb[2]) || 0));
+      dot.style.backgroundColor = "rgb(" + r + "," + g + "," + b + ")";
+    } else {
+      dot.style.backgroundColor = "#4e637a";
+    }
+    const name = document.createElement("span");
+    const shortBlock = String(m.block || "").replace(/^minecraft:/, "");
+    name.textContent = shortBlock;
+    const tag = document.createElement("span");
+    tag.className = "swatch-de";
+    tag.textContent = m.source === "material_id" ? "精确" : "ΔE " + m.delta_e;
+    chip.appendChild(dot);
+    chip.appendChild(name);
+    chip.appendChild(tag);
+    container.appendChild(chip);
+  });
+}
+
+window.update = function (s) {
+  if (s.version) {
+    document.getElementById("version").textContent = "v" + s.version;
+  }
+  document.getElementById("status").textContent = s.status || "";
+
+  const p = s.progress;
+  const bar = document.getElementById("progress");
+  document.getElementById("progress-box").hidden = !p && !s.cancellable;
+  if (p) {
+    document.getElementById("progress-label").textContent = p.label || "";
+    if (p.total != null && p.value != null) {
+      bar.max = p.total;
+      bar.value = p.value;
+    } else {
+      bar.removeAttribute("value");
+    }
+  } else {
+    document.getElementById("progress-label").textContent = s.cancellable ? "正在处理…" : "";
+    bar.removeAttribute("value");
+  }
+  const cancelBtn = document.getElementById("cancel-restart");
+  cancelBtn.hidden = !s.cancellable;
+  cancelBtn.disabled = !s.cancellable;
+
+  const categories = Array.isArray(s.palette_categories) ? s.palette_categories : [];
+  const signature = JSON.stringify(categories);
+  if (categories.length && signature !== categorySignature) {
+    const select = document.getElementById("palette");
+    const selected = initialized ? select.value : s.palette;
+    select.replaceChildren(...categories.map((c) => {
+      const opt = document.createElement("option");
+      opt.value = c.id;
+      opt.textContent = c.label + " · " + c.count + " 种";
+      return opt;
+    }));
+    select.value = selected || "stable";
+    if (!select.value && select.options.length) {
+      select.value = select.options[0].value;
+    }
+    categorySignature = signature;
+  }
+
+  const connected = s.core_connected !== undefined ? !!s.core_connected : !!s.core_ready;
+  const fault = !!s.storage_fault;
+  const computing = !!s.computing;
+  const badge = document.getElementById("badge");
+  const statusCard = document.getElementById("status-card");
+  let badgeText = "等待连接";
+  let tone = "warn";
+  if (fault) {
+    badgeText = "存储异常 · 需恢复";
+    tone = "err";
+  } else if (!connected) {
+    badgeText = "服务未连接";
+    tone = "err";
+  } else if (!s.anchor) {
+    badgeText = "已连接 · 等待设点";
+    tone = "warn";
+  } else if (computing) {
+    badgeText = "正在同步建筑";
+    tone = "ok";
+  } else if (!s.minecraft_online) {
+    badgeText = "游戏离线";
+    tone = "err";
+  } else {
+    badgeText = "游戏在线 · 可同步";
+    tone = "ok";
+  }
+  badge.textContent = badgeText;
+  badge.className = "badge " + tone;
+  statusCard.className = "status-card" + (tone === "err" ? " err" : (tone === "warn" ? " warn" : ""));
+
+  const showPrimaryConnect = !connected || fault;
+  document.getElementById("connect-cta").hidden = !showPrimaryConnect;
+  document.getElementById("reconnect-compact").hidden = showPrimaryConnect;
+  const startDisabled = !!(s.starting || s.exporting);
+  document.getElementById("start-connect").disabled = startDisabled;
+  document.getElementById("reconnect-compact").disabled = startDisabled;
+
+  document.getElementById("anchor").textContent = s.anchor
+    ? "模型参考点：(" + s.anchor.join(", ") + ")"
+    : "模型参考点：等待游戏设点";
+  const docPart = s.document_name ? "绑定文档：" + s.document_name + " · " : "";
+  document.getElementById("ref-meta").textContent = docPart + "对应原点 (0, 0, 0)";
+
+  document.getElementById("summary").textContent =
+    "版本 " + s.revision + (s.candidate_count ? " · 候选 " + s.candidate_count + " 种" : "");
+  document.querySelectorAll(".action").forEach((el) => { el.disabled = !!s.busy; });
+
+  const mode = s.mode || "single";
+  setControlValueIfIdle("scale", s.scale);
+  setControlValueIfIdle("block", s.block);
+  setControlValueIfIdle("mode", mode);
+  setControlValueIfIdle("palette", s.palette || "stable");
+  setControlValueIfIdle("exclude-falling", s.exclude_falling !== false);
+  setControlValueIfIdle("exclude-fluid", s.exclude_fluid !== false);
+  applyModeVisibility(document.getElementById("mode").value || mode);
+  initialized = true;
+
+  renderSwatches(s.color_matches);
+  const libEl = document.getElementById("materials-library");
+  if (s.materials_library) {
+    libEl.textContent = s.materials_library;
+    libEl.hidden = false;
+  } else {
+    libEl.hidden = true;
+  }
 };
-document.addEventListener('DOMContentLoaded',()=>sketchup.ready());
-</script></body></html>
+
+document.addEventListener("DOMContentLoaded", () => sketchup.ready());
+</script>
+</body>
+</html>
