@@ -1640,21 +1640,9 @@ public final class SyncBridge {
 
     public void stop(MinecraftServer target) {
         if (target != server) return;
-        // Option A: if the previous sync finished cleanly (no unfinished batch/undo/fault),
-        // reset persisted session files on exit so restarting the game starts 100% fresh.
-        boolean cleanFinishedSession = stateFile != null
-                && !walRecoveryBlocked
-                && !ownedCheckpointBlocked
-                && !archiveWriteBlocked
-                && batch == null
-                && ack == null
-                && pendingBatch == null
-                && undo.undoNotice == null
-                && !undo.undoRunning
-                && !undo.undoRequested
-                && !undo.undoReconcilePending
-                && undo.undoRecoveryQueue.isEmpty();
-        Path exitStateFile = stateFile;
+        // Best-effort Core unbind only — never delete owned/state/WAL here.
+        // Deleting the archive on clean exit broke E25-10 (and real re-enter): prepareWorld
+        // must restore ownership after leave/rejoin. Fresh wipe stays on clearReference.
         String exitSession = session;
         int exitPort = port;
         String exitToken = token;
@@ -1670,12 +1658,10 @@ public final class SyncBridge {
         pendingApplyResultRows = null;
         // EC-R01: on world exit, shut down the worker and free the archive gate.
         // Do not create a replacement Worker or re-acquire the same save — prepareWorld owns that.
-        boolean workerStopped = true;
         if (persistenceWorker != null) {
             PersistenceWorker old = persistenceWorker;
             Path gatePath = stateFile;
             boolean stopped = old.shutdownGracefully(2000);
-            workerStopped = stopped;
             if (!stopped) {
                 SU2MC.LOGGER.warn("PersistenceWorker did not terminate within timeout; keeping archive gate until exit");
                 // E04: do not hand the archive to a new Worker while the old one may still write.
@@ -1687,20 +1673,17 @@ public final class SyncBridge {
             }
             persistenceWorker = null;
         }
-        if (cleanFinishedSession && workerStopped) {
-            WalDisk.deleteArchiveFilesForFreshSession(exitStateFile);
-            if (exitSession != null && exitPort > 0 && exitToken != null) {
-                JsonObject unbindBody = new JsonObject();
-                unbindBody.addProperty("session_id", exitSession);
-                CompletableFuture.runAsync(() -> {
-                    try {
-                        sendHttp(URI.create("http://127.0.0.1:" + exitPort + "/v1/unbind"),
-                                exitToken, unbindBody, 2, true);
-                    } catch (Exception ignored) {
-                        // World is closing; Core may already be offline.
-                    }
-                }, cancelIo);
-            }
+        if (exitSession != null && exitPort > 0 && exitToken != null) {
+            JsonObject unbindBody = new JsonObject();
+            unbindBody.addProperty("session_id", exitSession);
+            CompletableFuture.runAsync(() -> {
+                try {
+                    sendHttp(URI.create("http://127.0.0.1:" + exitPort + "/v1/unbind"),
+                            exitToken, unbindBody, 2, true);
+                } catch (Exception ignored) {
+                    // World is closing; Core may already be offline.
+                }
+            }, cancelIo);
         }
         stopBackgroundHeartbeat();
         connected = false; reachable = false; busy = false; userPaused = false; persistenceBlocked = false; persistenceBlockReason=PersistenceBlockReason.NONE; checkpointMaintenancePending=false; checkpointMaintenanceError=null; bindCleanupPending=false; pendingRecovered=false; bindAfterRecovery=false; recoveryWalReplayed=false; recoveryFocusChunk=null; transportFailures=0;
