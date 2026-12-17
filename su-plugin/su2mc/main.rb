@@ -15,7 +15,7 @@ require_relative 'document_lifecycle'
 module SU2MC
   METERS = 0.0254
   IDENTITY = Geom::Transformation.new
-  VERSION = '0.10.59'
+  VERSION = '0.10.60'
 
   class Changes < Sketchup::ModelObserver
     def onTransactionCommit(model); SU2MC.observe_model_event(model) { SU2MC.changed }; end
