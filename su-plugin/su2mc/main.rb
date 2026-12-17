@@ -15,7 +15,7 @@ require_relative 'document_lifecycle'
 module SU2MC
   METERS = 0.0254
   IDENTITY = Geom::Transformation.new
-  VERSION = '0.10.60'
+  VERSION = '0.10.61'
 
   class Changes < Sketchup::ModelObserver
     def onTransactionCommit(model); SU2MC.observe_model_event(model) { SU2MC.changed }; end
@@ -1918,18 +1918,26 @@ module SU2MC
       enter_sync_stage('export')
       set_progress('正在提取模型')
       report('正在提取模型…')
+      # Keep hashing + JSON.generate inside the Fiber. Doing them on the timer
+      # callback after Fiber ends freezes SketchUp (and can crash) on large models.
       fiber = Fiber.new do
-        meshes = {}; instances = {}
-        @face_count = 0
-        @export_hashes = {}
-        @used_cache_keys = {}
-        @export_metrics = { built: 0, reused: 0 }
-        if @scope == 'model'
-          collect_definition(@model, IDENTITY, ['model'], meshes, instances)
-        else
-          @roots.each { |root| collect(root, IDENTITY, [], meshes, instances) if root.valid? }
+        @export_fiber_active = true
+        begin
+          meshes = {}; instances = {}
+          @face_count = 0
+          @export_hashes = {}
+          @used_cache_keys = {}
+          @export_metrics = { built: 0, reused: 0 }
+          if @scope == 'model'
+            collect_definition(@model, IDENTITY, ['model'], meshes, instances)
+          else
+            @roots.each { |root| collect(root, IDENTITY, [], meshes, instances) if root.valid? }
+          end
+          raise '已取消导出' if @sync_abort
+          { stage: :collected, meshes: meshes, instances: instances }
+        ensure
+          @export_fiber_active = false
         end
-        [meshes, instances]
       end
       @export_timer = UI.start_timer(0.01, true) do
         begin
@@ -1937,6 +1945,7 @@ module SU2MC
             UI.stop_timer(@export_timer) if @export_timer
             @export_timer = nil
             @exporting = false
+            @export_fiber_active = false
             clear_sync_stage
             next
           end
@@ -1946,6 +1955,7 @@ module SU2MC
             UI.stop_timer(@export_timer) if @export_timer
             @export_timer = nil
             @exporting = false
+            @export_fiber_active = false
             @dirty = true
             @export_abort_streak = (@export_abort_streak || 0) + 1
             @sync_quiet_s = DocumentLifecycle.sync_quiet_seconds(abort_streak: @export_abort_streak)
@@ -1960,12 +1970,12 @@ module SU2MC
           next if fiber.alive?
           UI.stop_timer(@export_timer) if @export_timer
           @export_timer = nil
-          @exporting = false
           next if @sync_abort
           @export_abort_streak = 0
           @sync_quiet_s = 0.35
           @mesh_cache.delete_if { |cache_key, _| !@used_cache_keys.key?(cache_key) }
-          meshes, instances = result
+          meshes = result[:meshes]
+          instances = result[:instances]
           # D9R-01 / R10-03 / R10-04: deleted/hidden roots or all-hidden faces must not
           # silently upload an empty scene, nor spin-retry auto sync without backoff.
           if @scope == 'selection'
@@ -1973,6 +1983,7 @@ module SU2MC
             @roots = Array(@roots).select { |root| root && root.respond_to?(:valid?) && root.valid? }
             dropped_roots = total_roots - @roots.length
             if @roots.empty? || instances.empty?
+              @exporting = false
               @dirty = false
               @retry_at = Time.now + 5
               @skip_roots_note = nil
@@ -1987,6 +1998,7 @@ module SU2MC
               "已跳过 #{dropped_roots} 个已删除对象，继续同步剩余 #{@roots.length} 个所选对象"
             end
           elsif instances.empty?
+            @exporting = false
             @dirty = false
             @retry_at = Time.now + 5
             @skip_roots_note = nil
@@ -1995,11 +2007,13 @@ module SU2MC
             report('当前模型无可同步几何，已取消同步（未提交空场景）。', sticky_seconds: 8)
             next
           end
-          prepare_payload(meshes, instances, job)
+          # Continue cooperative packing on a second Fiber so SketchUp keeps painting.
+          start_payload_fiber!(meshes, instances, job)
         rescue StandardError => e
           UI.stop_timer(@export_timer) if @export_timer
           @export_timer = nil
           @exporting = false
+          @export_fiber_active = false
           @dirty = true
           @skip_roots_note = nil
           pause_auto!(:export_failed)
@@ -2010,11 +2024,55 @@ module SU2MC
       end
     end
 
+    def start_payload_fiber!(meshes, instances, job)
+      set_progress('正在打包模型…')
+      report('正在打包模型（大模型会分片进行，请勿强制结束 SketchUp）…')
+      fiber = Fiber.new do
+        @export_fiber_active = true
+        begin
+          prepare_payload(meshes, instances, job)
+          :uploaded
+        ensure
+          @export_fiber_active = false
+        end
+      end
+      @export_timer = UI.start_timer(0.01, true) do
+        begin
+          if @sync_abort
+            UI.stop_timer(@export_timer) if @export_timer
+            @export_timer = nil
+            @exporting = false
+            @export_fiber_active = false
+            clear_sync_stage
+            next
+          end
+          @slice_deadline = monotonic + 0.004
+          fiber.resume
+          note_sync_progress("pack:#{@face_count.to_i}")
+          next if fiber.alive?
+          UI.stop_timer(@export_timer) if @export_timer
+          @export_timer = nil
+          @exporting = false
+        rescue StandardError => e
+          UI.stop_timer(@export_timer) if @export_timer
+          @export_timer = nil
+          @exporting = false
+          @export_fiber_active = false
+          @dirty = true
+          pause_auto!(:export_failed)
+          clear_sync_stage
+          clear_sync_job
+          report("打包失败: #{e.message}")
+        end
+      end
+    end
+
     def monotonic
       Process.clock_gettime(Process::CLOCK_MONOTONIC)
     end
 
     def yield_export
+      return unless @export_fiber_active
       @slice_deadline ||= monotonic + 0.004
       return if monotonic < @slice_deadline
       Fiber.yield
@@ -2077,7 +2135,15 @@ module SU2MC
       unless meshes.key?(key)
         faces_before = @face_count
         vertices = []; triangles = []; colors = []; materials = []
-        definition.entities.grep(Sketchup::Face).sort_by(&:persistent_id).each do |face|
+        # Avoid entities.grep(...).sort_by on huge definitions — that alone freezes SketchUp.
+        faces = []
+        definition.entities.each_with_index do |entity, index|
+          yield_export if (index % 256).zero?
+          faces << entity if entity.is_a?(Sketchup::Face)
+        end
+        faces.sort_by!(&:persistent_id)
+        yield_export
+        faces.each do |face|
           next if face.hidden? || !layer_visible?(face.layer)
           mesh = face.mesh(0)
           offset = vertices.length
@@ -2099,10 +2165,15 @@ module SU2MC
           yield_export
         end
         meshes[key] = { 'vertices' => vertices, 'triangles' => triangles, 'colors' => colors }
+        yield_export
+        geometry_hash = Digest::SHA256.hexdigest(JSON.generate({ 'vertices' => vertices, 'triangles' => triangles }))
+        yield_export
+        color_hash = Digest::SHA256.hexdigest(JSON.generate(colors))
+        yield_export
         cached = { mesh: meshes[key], materials: materials, material_epoch: @material_epoch || 0, faces: @face_count - faces_before,
                    color_source: COLOR_SOURCE_VERSION,
-                   geometry_hash: Digest::SHA256.hexdigest(JSON.generate({ 'vertices' => vertices, 'triangles' => triangles })),
-                   color_hash: Digest::SHA256.hexdigest(JSON.generate(colors)) }
+                   geometry_hash: geometry_hash,
+                   color_hash: color_hash }
         @mesh_cache[key] = cached unless force_full
         @export_hashes[key] = cached
         @export_metrics[:built] += 1
@@ -2281,9 +2352,28 @@ module SU2MC
     end
 
     def prepare_payload(meshes, instances, job = @sync_job)
-      mesh_hashes = meshes.to_h { |k, v| [k, cached_hash(k, v, :geometry_hash) { Digest::SHA256.hexdigest(JSON.generate(v.reject { |field, _| field == 'colors' })) }] }
-      color_hashes = meshes.to_h { |k, v| [k, cached_hash(k, v, :color_hash) { Digest::SHA256.hexdigest(JSON.generate(v['colors'])) }] }
-      instance_hashes = instances.transform_values { |v| Digest::SHA256.hexdigest(JSON.generate(v)) }
+      mesh_hashes = {}
+      meshes.each_with_index do |(k, v), index|
+        yield_export if (index % 8).zero?
+        mesh_hashes[k] = cached_hash(k, v, :geometry_hash) {
+          Digest::SHA256.hexdigest(JSON.generate(v.reject { |field, _| field == 'colors' }))
+        }
+      end
+      yield_export
+      color_hashes = {}
+      meshes.each_with_index do |(k, v), index|
+        yield_export if (index % 8).zero?
+        color_hashes[k] = cached_hash(k, v, :color_hash) {
+          Digest::SHA256.hexdigest(JSON.generate(v['colors']))
+        }
+      end
+      yield_export
+      instance_hashes = {}
+      instances.each_with_index do |(k, v), index|
+        yield_export if (index % 32).zero?
+        instance_hashes[k] = Digest::SHA256.hexdigest(JSON.generate(v))
+      end
+      yield_export
       replace = !!@replace
       # Authorization is bound to this job only; failures clear the job so auto
       # sync cannot inherit a leftover manual clear_revoked grant.
@@ -2301,6 +2391,7 @@ module SU2MC
         meshes, instances, mesh_hashes, color_hashes, instance_hashes,
         @mesh_hashes, @color_hashes, @instance_hashes, replace: replace
       )
+      yield_export
       # E27-R09: new independent Scene export gets a fresh recovery budget.
       # Remint of an existing pending must never call this path.
       apply_recovery_budget_reset!
@@ -2316,6 +2407,7 @@ module SU2MC
       @pending_document_token = @document_token
       @pending_mode = nil
       @pending = [payload, mesh_hashes, instance_hashes, color_hashes]
+      yield_export
       send_pending
     end
 
@@ -2447,7 +2539,21 @@ module SU2MC
       id_changed = @upload_id != pending[0]['request_id']
       if id_changed || @upload_text.nil?
         @upload_id = pending[0]['request_id']
-        @upload_text = JSON.generate(pending[0])
+        # Large scenes: JSON.generate can take many seconds and freeze SketchUp if done
+        # on the main fiber without interruption. Build on a helper thread and yield.
+        set_progress('正在序列化上传数据…') if @export_fiber_active
+        payload_body = pending[0]
+        if @export_fiber_active
+          builder = Thread.new { JSON.generate(payload_body) }
+          until builder.join(0.004)
+            Fiber.yield
+            raise '已取消导出' if @sync_abort
+          end
+          @upload_text = builder.value
+        else
+          @upload_text = JSON.generate(payload_body)
+        end
+        yield_export if @export_fiber_active
         @upload_index = 0 if id_changed || @upload_index.nil?
       end
       chunk_size = 256 * 1024

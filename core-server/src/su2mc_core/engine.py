@@ -1445,6 +1445,13 @@ class Engine:
             3,
         )
         self.perf["restore_ms"] = round((time.perf_counter() - restore_started) * 1000.0, 3)
+        logging.info(
+            "Core state restore finished in %.0f ms (ack=%s desired=%s scene_job=%s)",
+            self.perf.get("restore_ms", 0.0),
+            len(self.acknowledged),
+            len(self.desired),
+            (self.scene_job or {}).get("state"),
+        )
 
     def _replay_wal(self):
         if not self.state_path:
