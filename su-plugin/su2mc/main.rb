@@ -15,7 +15,7 @@ require_relative 'document_lifecycle'
 module SU2MC
   METERS = 0.0254
   IDENTITY = Geom::Transformation.new
-  VERSION = '0.10.64'
+  VERSION = '0.10.65'
   EXTENSION_NAME = 'SU2MC'
 
   class Changes < Sketchup::ModelObserver
@@ -1424,9 +1424,11 @@ module SU2MC
     rescue StandardError => e
       stop_timer_id!(timeout_timer) if defined?(timeout_timer) && timeout_timer
       @busy = false
+      # D16-01: synchronous transport/setup errors must still advance failure streak.
+      note_core_transport_failure!(soft: !!status_probe, message: e.message)
       return failure.call(SceneUploadRecovery.http_failure(message: e.message)) if failure
-      @dirty = true; @retry_at = Time.now + 5
-      set_core_disconnected!
+      @dirty = true unless status_probe
+      @retry_at = Time.now + 5
       report("连接失败: #{e.message}。点击启动并连接重试。")
     end
 

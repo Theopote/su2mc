@@ -113,6 +113,7 @@ def handler_factory(engine, token):
                         "/v1/bind/commit": payloads.commit_bind,
                         "/v1/undo/commit": payloads.commit_undo,
                         "/v1/bind": engine.bind,
+                        "/v1/unbind": engine.unbind,
                         "/v1/scene": engine.scene_direct,
                         "/v1/ack": engine.ack,
                         "/v1/ack-next": engine.ack_next,

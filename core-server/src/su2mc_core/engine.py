@@ -2992,6 +2992,52 @@ class Engine:
         self.perf["requeue_ms"] = round(elapsed_ms, 3)
         self.perf["requeue_changed"] = len(changed)
 
+    def unbind(self, data):
+        """R17-02: explicitly release Core binding when Minecraft clears its reference point."""
+        session = data.get("session_id")
+        if not isinstance(session, str) or not session:
+            raise ValueError("session_id must be a non-empty string")
+        with self.lock:
+            if self.recovery_error:
+                return self.status()
+            if not self.binding or self.binding.get("session_id") != session:
+                return self.status()
+            if self.computing.locked() or (self.scene_job and self.scene_job.get("state") == "computing"):
+                raise Conflict("Scene computing; retry unbind shortly")
+            self.binding = None
+            self.reverse_job = None
+            self.reverse_receipt = None
+            self.revision = 0
+            self.meshes, self.instances, self.contributions = {}, {}, {}
+            self.mesh_geometry_hashes.clear()
+            self._material_match_cache.clear()
+            self._instance_unit_maps.clear()
+            self.settings, self.last_request, self.last_ack = None, None, None
+            self.desired, self.desired_units, self.conflicts = {}, {}, {}
+            self.scene_target, self.scene_target_units = {}, {}
+            self._unit_rank = {}
+            self.inflight, self.sequence, self.ready = None, 0, False
+            self.retired.clear()
+            self.retired_acks.clear()
+            self.forced.clear()
+            self.remaining, self.skipped = set(), 0
+            self.clipped_out_of_world = 0
+            self.blocked.clear()
+            self.dispatch_order.clear()
+            self._in_dispatch.clear()
+            self.scene_job = None
+            self.acknowledged = {}
+            self.acknowledged_seq = {}
+            self._invalidate_ownership_stats()
+            self.bind_generation += 1
+            self.last_mc_seen = None
+            if self.state_path:
+                try:
+                    self._durable_checkpoint(promote_bak=True)
+                except Exception as persist_error:
+                    logging.warning("Unbind checkpoint failed: %s", persist_error)
+            return self.status()
+
     def reverse_upload(self, data):
         session = data['session_id']
         job_id = data['job_id']
@@ -3011,10 +3057,10 @@ class Engine:
                     and self.reverse_receipt.get('digest') == fingerprint
                 ):
                     return {'job_id': job_id, 'stats': self.reverse_job['stats']}
-                raise Conflict('A reverse import is awaiting SketchUp receipt')
+                raise Conflict('A reverse import is awaiting SketchUp receipt', code='REVERSE_AWAITING_RECEIPT')
             binding = dict(self.binding)
         if not self.reverse_computing.acquire(blocking=False):
-            raise Conflict('Reverse export computing; retry')
+            raise Conflict('Reverse export computing; retry', code='REVERSE_COMPUTING')
         try:
             result = mesh_area(data)
             with self.lock:
@@ -3029,7 +3075,7 @@ class Engine:
                         or not self.reverse_receipt
                         or self.reverse_receipt.get('digest') != fingerprint
                     ):
-                        raise Conflict('A reverse import is awaiting SketchUp receipt')
+                        raise Conflict('A reverse import is awaiting SketchUp receipt', code='REVERSE_AWAITING_RECEIPT')
                     return {'job_id': job_id, 'stats': self.reverse_job['stats']}
                 self.reverse_job = {**result, 'job_id': job_id, 'session_id': session,
                                     'anchor': binding['anchor'], 'dimension': binding['dimension']}

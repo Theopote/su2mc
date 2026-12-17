@@ -269,6 +269,81 @@ class DeepAuditCoreTests(unittest.TestCase):
             })
             self.assertNotIn(pos, engine.acknowledged)
 
+    def test_r17_02_unbind_clears_binding_and_is_idempotent(self):
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
+            engine = Engine(state_path=Path(tmp) / "core-state.json")
+            engine.bind({
+                "session_id": "s1",
+                "world_id": "w1",
+                "dimension": "minecraft:overworld",
+                "anchor": [0, 80, 0],
+            })
+            gen_before = engine.bind_generation
+            status = engine.unbind({"session_id": "s1"})
+            self.assertIsNone(status["binding"])
+            self.assertFalse(status["ready"])
+            self.assertGreater(engine.bind_generation, gen_before)
+            # Idempotent on repeat or foreign session.
+            again = engine.unbind({"session_id": "s1"})
+            self.assertIsNone(again["binding"])
+
+    def test_d14_01_content_sha256_rejects_cleared_staging_content_swap(self):
+        import hashlib
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
+            engine = Engine(state_path=Path(tmp) / "core-state.json")
+            payloads = PayloadUploads(engine)
+            try:
+                body_a = json.dumps([{"pos": [0, 80, 0], "block": "minecraft:stone"}], separators=(",", ":"))
+                sha_a = hashlib.sha256(body_a.encode("utf-8")).hexdigest()
+                sha_b = hashlib.sha256(b"different-body").hexdigest()
+                payloads.part({
+                    "session_id": "s1", "request_id": "r-sha", "kind": "bind", "index": 0, "text": body_a,
+                })
+                commit_a = {
+                    "session_id": "s1", "request_id": "r-sha", "parts": 1,
+                    "world_id": "w1", "dimension": "minecraft:overworld", "anchor": [0, 80, 0],
+                    "content_sha256": sha_a,
+                }
+                payloads.commit_bind(commit_a)
+                # Staging is now cleared; replay with same content_sha256 succeeds, different rejects.
+                self.assertEqual(payloads.commit_bind(commit_a)["binding"]["session_id"], "s1")
+                with self.assertRaises(Conflict) as ctx:
+                    payloads.commit_bind({**commit_a, "content_sha256": sha_b})
+                self.assertEqual(ctx.exception.code, "PAYLOAD_COMMIT_CHANGED")
+            finally:
+                payloads.close()
+
+    def test_d17_01_reverse_upload_emits_structured_conflict_codes(self):
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
+            engine = Engine(state_path=Path(tmp) / "core-state.json")
+            engine.bind({
+                "session_id": "s1",
+                "world_id": "w1",
+                "dimension": "minecraft:overworld",
+                "anchor": [0, 80, 0],
+            })
+            base_payload = {
+                "session_id": "s1",
+                "job_id": "rev-1",
+                "radius": 1,
+                "blocks": [{"pos": [0, 0, 0], "block": "minecraft:stone", "opaque": True}],
+            }
+            engine.reverse_upload(base_payload)
+            with self.assertRaises(Conflict) as ctx:
+                engine.reverse_upload({**base_payload, "job_id": "rev-2"})
+            self.assertEqual(ctx.exception.code, "REVERSE_AWAITING_RECEIPT")
+
+            # Simulate concurrent reverse_computing lock held.
+            engine.reverse_job = None
+            engine.reverse_receipt = None
+            engine.reverse_computing.acquire()
+            try:
+                with self.assertRaises(Conflict) as ctx2:
+                    engine.reverse_upload({**base_payload, "job_id": "rev-3"})
+                self.assertEqual(ctx2.exception.code, "REVERSE_COMPUTING")
+            finally:
+                engine.reverse_computing.release()
+
 
 if __name__ == "__main__":
     unittest.main()

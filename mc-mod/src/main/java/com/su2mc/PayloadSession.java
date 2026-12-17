@@ -33,7 +33,8 @@ final class PayloadSession {
                     : "分段上传已终止，保留记录等待处理";
             return;
         }
-        int bytes = assembledJson.getBytes(StandardCharsets.UTF_8).length;
+        byte[] utf8 = assembledJson.getBytes(StandardCharsets.UTF_8);
+        int bytes = utf8.length;
         if (bytes > SyncBridge.MAX_PAYLOAD_BYTES) {
             clearPayloadContext();
             bridge.payloadOversized = true;
@@ -47,6 +48,10 @@ final class PayloadSession {
             bridge.status = "模型数据超过 " + (SyncBridge.MAX_PAYLOAD_BYTES / 1024 / 1024) + " MiB 上限，已停止自动重试";
             return;
         }
+        // D14-01: pin assembled body hash into commit metadata so cleared-staging replay cannot swap content.
+        if (commitMeta != null) {
+            commitMeta.addProperty("content_sha256", sha256Hex(utf8));
+        }
         bridge.payloadOversized = false;
         bridge.payloadKind = kind;
         bridge.payloadRequestId = UUID.randomUUID().toString();
@@ -56,6 +61,17 @@ final class PayloadSession {
         capturePayloadCancelIdentity();
         bridge.status = kind.equals("bind") ? "正在分段上传所有权…" : "正在分段提交撤销…";
         sendNextPayloadPart();
+    }
+
+    static String sha256Hex(byte[] data) {
+        try {
+            byte[] hash = java.security.MessageDigest.getInstance("SHA-256").digest(data);
+            StringBuilder sb = new StringBuilder(hash.length * 2);
+            for (byte b : hash) sb.append(Character.forDigit((b >> 4) & 0xF, 16)).append(Character.forDigit(b & 0xF, 16));
+            return sb.toString();
+        } catch (java.security.NoSuchAlgorithmException e) {
+            throw new IllegalStateException("SHA-256 unavailable", e);
+        }
     }
 
     void terminatePayloadSend(String detail) {

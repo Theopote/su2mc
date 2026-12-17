@@ -193,6 +193,8 @@ class PayloadUploads:
                 # R8-05: height bounds change bind semantics; include for replay mismatch.
                 "build_min_y": data.get("build_min_y"),
                 "build_max_y": data.get("build_max_y"),
+                # D14-01: optional client-supplied content_sha256 pins body across cleared-staging replay.
+                "content_sha256": data.get("content_sha256"),
             },
             separators=(",", ":"),
             ensure_ascii=False,
@@ -210,6 +212,8 @@ class PayloadUploads:
                 "epoch": data.get("epoch"),
                 "world_id": data.get("world_id"),
                 "dimension": data.get("dimension"),
+                # D14-01: optional client-supplied content_sha256 pins body across cleared-staging replay.
+                "content_sha256": data.get("content_sha256"),
             },
             separators=(",", ":"),
             ensure_ascii=False,
@@ -444,6 +448,14 @@ class PayloadUploads:
                 code=PAYLOAD_STAGING_CORRUPT,
             )
         raw = self.path.read_bytes()
+        expected_sha = data.get("content_sha256")
+        if expected_sha is not None:
+            actual_sha = hashlib.sha256(raw).hexdigest()
+            if not isinstance(expected_sha, str) or actual_sha != expected_sha.lower():
+                raise Conflict(
+                    "Assembled payload content_sha256 does not match commit metadata",
+                    code=PAYLOAD_COMMIT_CHANGED,
+                )
         try:
             parsed = json.loads(raw.decode("utf-8"))
         except json.JSONDecodeError as exc:

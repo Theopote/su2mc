@@ -1,0 +1,107 @@
+package com.su2mc;
+
+import com.google.gson.JsonArray;
+import com.google.gson.JsonObject;
+import com.su2mc.persistence.PersistenceWorker;
+import com.su2mc.persistence.WalDisk;
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
+
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.util.List;
+
+import static org.junit.jupiter.api.Assertions.*;
+
+/** Pure JUnit regression tests for mc-mod persistence, recovery, and payload helpers. */
+class Su2mcRecoveryAndPayloadTest {
+
+    @Test
+    void ownedCheckpointSinglePrimaryCorruptFailsClosed(@TempDir Path dir) throws Exception {
+        Path state = dir.resolve("su2mc-state.json");
+        OwnedCheckpoint cp = new OwnedCheckpoint(state);
+        Files.writeString(cp.primary, "{corrupt-primary-json", StandardCharsets.UTF_8);
+        assertFalse(Files.exists(cp.backup));
+
+        OwnedCheckpoint.Loaded loaded = cp.load();
+        assertTrue(loaded.dualCorruptQuarantined(), "D10-01: single corrupt primary with no bak must fail closed");
+        assertTrue(loaded.owned().isEmpty());
+        assertNull(loaded.source());
+        assertFalse(Files.exists(cp.primary), "corrupt primary should be quarantined");
+    }
+
+    @Test
+    void ownedCheckpointReadLsnStreamsWithoutFullDom(@TempDir Path dir) throws Exception {
+        Path state = dir.resolve("su2mc-state.json");
+        OwnedCheckpoint cp = new OwnedCheckpoint(state);
+        JsonArray entries = new JsonArray();
+        JsonObject row = new JsonObject();
+        JsonArray pos = new JsonArray();
+        pos.add(1); pos.add(80); pos.add(2);
+        row.add("pos", pos);
+        row.addProperty("block", "minecraft:stone");
+        entries.add(row);
+        cp.save(42L, entries);
+
+        assertEquals(42L, OwnedCheckpoint.readLsn(cp.primary));
+        OwnedCheckpoint.Loaded loaded = cp.load();
+        assertFalse(loaded.dualCorruptQuarantined());
+        assertEquals(42L, loaded.lsn());
+        assertEquals(1, loaded.owned().size());
+    }
+
+    @Test
+    void durableUndoResultsForRebuildUsesPerPositionKeys() {
+        JsonObject p1 = undoRow("undo_prepare", "u1", 1, 80, 1);
+        JsonObject p1Dup = undoRow("undo_prepare", "u1", 1, 80, 1);
+        JsonObject r1 = undoRow("undo_result", "u1", 1, 80, 1);
+        JsonObject c1 = new JsonObject();
+        c1.addProperty("type", "undo_commit");
+        c1.addProperty("undo_id", "u1");
+
+        // Duplicate prepare for the same pos + single result + commit = fully committed (0 open keys).
+        List<JsonObject> rebuild = BatchRecovery.durableUndoResultsForRebuild(List.of(p1, p1Dup, r1, c1), 0L);
+        assertTrue(rebuild.isEmpty(), "committed undo with duplicate prepare for same pos should not stay open");
+    }
+
+    @Test
+    void payloadSessionSha256HexAndSplitRoundTrip() {
+        assertEquals(
+                "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+                PayloadSession.sha256Hex(new byte[0]));
+        assertEquals(
+                "2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824",
+                PayloadSession.sha256Hex("hello".getBytes(StandardCharsets.UTF_8)));
+
+        String big = "a".repeat(SyncBridge.PAYLOAD_PART_CHARS * 2 + 17);
+        List<String> parts = PayloadSession.splitPayloadText(big);
+        assertEquals(3, parts.size());
+        assertEquals(big, String.join("", parts));
+    }
+
+    @Test
+    void walDiskWriteAndForcePersistsBytes(@TempDir Path dir) throws Exception {
+        Path target = dir.resolve("test-state.json.tmp");
+        byte[] payload = "{\"ok\":true}".getBytes(StandardCharsets.UTF_8);
+        WalDisk.writeAndForce(target, payload);
+        assertArrayEquals(payload, Files.readAllBytes(target));
+    }
+
+    @Test
+    void persistenceWorkerShutdownGracefullyTerminatesCleanly() {
+        PersistenceWorker worker = new PersistenceWorker();
+        assertTrue(worker.shutdownGracefully(500));
+        assertTrue(worker.isShutdown());
+    }
+
+    private static JsonObject undoRow(String type, String undoId, int x, int y, int z) {
+        JsonObject row = new JsonObject();
+        row.addProperty("type", type);
+        row.addProperty("undo_id", undoId);
+        JsonArray pos = new JsonArray();
+        pos.add(x); pos.add(y); pos.add(z);
+        row.add("pos", pos);
+        return row;
+    }
+}

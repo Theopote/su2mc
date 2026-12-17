@@ -496,6 +496,7 @@ public final class SyncBridge {
         if (target != server || !connected() || anchor == null) { reverseStatus="请先设置参考点并连接服务"; return; }
         var player=target.getPlayerManager().getPlayer(playerId);
         if (player==null || player.getEntityWorld()!=level) { reverseStatus="请回到已绑定维度"; return; }
+        if (reverseSentId != null) { reverseStatus="上一份导出仍在等待 SketchUp 接收，请先接收后再导出"; return; }
         if (undo.undoRunning || undo.undoRequested || reverseScanning || reverseUpload!=null || busy || batch!=null || ack!=null || pendingCount>0) { reverseStatus="正在处理，请等待生成或上次导出完成"; return; }
         if (radius<1 || radius>64) { reverseStatus="导出半径必须为 1–64 格"; return; }
         reverseRadius=radius; reverseCursor=0; reverseBlocks=new JsonArray(); reversePalette=new JsonArray(); reversePaletteIds.clear(); reverseRun=null; reverseScanning=true;
@@ -1344,14 +1345,17 @@ public final class SyncBridge {
                 return;
             }
             if (anchorLocked) throw new IOException("参考点已锁定，请先解锁");
-            if (undo.undoNotice != null) throw new IOException("请等待上一份撤销确认后再清除参考点");
+            // R17-01: all rejection gates BEFORE cancelling any active payload; never cancel segmented undo.
+            if (undo.undoNotice != null || "undo".equals(payloadKind) || payloadUndoNotice != null)
+                throw new IOException("请等待上一份撤销确认后再清除参考点");
             if (undo.undoRunning || undo.undoRequested || batch != null || ack != null
                     || reverseScanning || reverseUpload != null)
                 throw new IOException("当前批次尚未完成，请稍后重试");
             if (forceInFlight() || batchPersistPhase != BatchEngine.BatchPersistPhase.IDLE)
                 throw new IOException("当前磁盘持久化尚未完成，请稍后重试");
-            // Explicit user clear abandons a stuck segmented bind so the panel can recover.
-            if (payloadParts != null) cancelActivePayload("clear-reference");
+            if (busy && connected) throw new IOException("当前请求尚未完成，请稍后重试");
+            // Explicit user clear abandons only a stuck segmented bind (never undo).
+            if (payloadParts != null && "bind".equals(payloadKind)) cancelActivePayload("clear-reference");
             if (busy && !connected) {
                 requestTicket = ++requestSerial;
                 busy = false;
@@ -1359,6 +1363,9 @@ public final class SyncBridge {
             if (busy) throw new IOException("当前请求尚未完成，请稍后重试");
             BlockPos previous = anchor;
             boolean previousLocked = anchorLocked;
+            String oldSession = session;
+            int oldPort = port;
+            String oldToken = token;
             anchor = null;
             anchorLocked = false;
             try { saveWorldMetadata(); }
@@ -1375,6 +1382,7 @@ public final class SyncBridge {
             parkedWantedConnect = false;
             bindAfterRecovery = false;
             bindCleanupPending = false;
+            reverseSentId = null;
             reconnectPhase = ReconnectPhase.IDLE;
             clearConfirmedPairingSnapshot();
             pendingCount = 0;
@@ -1386,6 +1394,19 @@ public final class SyncBridge {
             invalidateActivePersistence();
             busy = false;
             updateAnchorDescription();
+            // R17-02: best-effort notify Core so SketchUp no longer sees a stale binding/anchor.
+            if (oldSession != null && oldPort > 0 && oldToken != null) {
+                JsonObject unbindBody = new JsonObject();
+                unbindBody.addProperty("session_id", oldSession);
+                CompletableFuture.runAsync(() -> {
+                    try {
+                        sendHttp(URI.create("http://127.0.0.1:" + oldPort + "/v1/unbind"),
+                                oldToken, unbindBody, 5, true);
+                    } catch (Exception ignored) {
+                        // Local clear already persisted; offline Core is harmless.
+                    }
+                }, cancelIo);
+            }
             status = "参考点已清除；请重新设置后再连接 SketchUp";
             notifyReference(player, status);
         } catch (Exception e) {
@@ -1403,20 +1424,25 @@ public final class SyncBridge {
             if (!connected) { automaticConnect=true; referencePlayer=player.getUuid(); nextConnect=0; }
             return;
         }
-        if (undo.undoNotice != null) throw new IOException("请等待上一份撤销确认后再移动参考点");
-        // Explicit set abandons a stuck segmented upload (lag/reconnect storms leave payloadParts latched).
-        if (payloadParts != null) cancelActivePayload("set-reference");
-        if (busy && !connected) {
-            requestTicket = ++requestSerial;
-            busy = false;
-        }
-        if (undo.undoRunning || undo.undoRequested || busy || batch!=null || ack!=null
+        // R17-01: all rejection gates BEFORE cancelling any active payload; never cancel segmented undo.
+        if (undo.undoNotice != null || "undo".equals(payloadKind) || payloadUndoNotice != null)
+            throw new IOException("请等待上一份撤销确认后再移动参考点");
+        if (undo.undoRunning || undo.undoRequested || batch != null || ack != null
                 || reverseScanning || reverseUpload != null)
             throw new IOException("当前批次尚未完成，请稍后重试");
         if (forceInFlight() || batchPersistPhase != BatchEngine.BatchPersistPhase.IDLE)
             throw new IOException("当前磁盘持久化尚未完成，请稍后重试");
+        if (busy && connected) throw new IOException("当前批次尚未完成，请稍后重试");
+        // Explicit set abandons only a stuck segmented bind (never undo).
+        if (payloadParts != null && "bind".equals(payloadKind)) cancelActivePayload("set-reference");
+        if (busy && !connected) {
+            requestTicket = ++requestSerial;
+            busy = false;
+        }
+        if (busy) throw new IOException("当前批次尚未完成，请稍后重试");
         BlockPos previous=anchor; anchor=selected.toImmutable();
         try { saveWorldMetadata(); } catch(IOException e) { anchor=previous; throw e; }
+        reverseSentId = null;
         connected=false; generation++; invalidateActivePersistence(); busy=false; updateAnchorDescription();
         referencePlayer=player.getUuid(); automaticConnect=true; nextConnect=0;
         status="模型参考点已确定："+format(selected);
@@ -3369,6 +3395,14 @@ public final class SyncBridge {
                     return;
                 }
                 if (path.equals("/v1/reverse") && (detail.startsWith("HTTP 400") || detail.startsWith("HTTP 413") || detail.startsWith("HTTP 409"))) {
+                    // D17-01: transient REVERSE_COMPUTING keeps reverseUpload for automatic retry.
+                    String revCode = payloadErrorCode(error, detail);
+                    if (detail.startsWith("HTTP 409") && ("REVERSE_COMPUTING".equals(revCode) || detail.contains("Reverse export computing"))) {
+                        reverseStatus = "核心正在处理导出，稍后自动重试…";
+                        reachable = true;
+                        nextPoll = System.currentTimeMillis() + 2000;
+                        return;
+                    }
                     reverseUpload=null; reverseStatus="导出被拒绝："+detail; reachable=true; return;
                 }
                 if ((path.equals("/v1/undo") || path.equals("/v1/undo/commit")) && detail.startsWith("HTTP 400")) {
