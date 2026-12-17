@@ -121,6 +121,19 @@ class SceneUploadsSafetyTests(unittest.TestCase):
             self.upload.commit({"session_id": "s", "request_id": "r3", "parts": 1})
         self.assertEqual(raised.exception.code, SCENE_STAGING_CORRUPT)
 
+    def test_d14_03_commit_rejects_truncated_staging(self):
+        """D14-03: external truncate after successful parts must not start voxelize."""
+        text = json.dumps(scene_body("trunc"))
+        self.upload.part({
+            "session_id": "s", "request_id": "trunc", "index": 0, "text": text,
+        })
+        self.assertGreater(self.upload.total_bytes, 0)
+        self.upload.path.write_bytes(b"")
+        with self.assertRaises(Conflict) as raised:
+            self.upload.commit({"session_id": "s", "request_id": "trunc", "parts": 1})
+        self.assertEqual(raised.exception.code, SCENE_STAGING_CORRUPT)
+        self.assertTrue(self.upload.staging_corrupt)
+
     def test_r7_03_restart_order_expired_codes(self):
         """R7-03: restart / out-of-order / expired Conflicts carry machine codes."""
         text = json.dumps(scene_body("r7-03"))

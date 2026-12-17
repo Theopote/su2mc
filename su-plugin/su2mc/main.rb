@@ -1253,6 +1253,7 @@ module SU2MC
               next
             end
             # E27-R03/R06 + R7-03: structured scene codes — never blanket-clear pending on every 409.
+            # D14-02: reverse get/ack faults must not wipe the live scene session/pending.
             scene_busy = code == 'SCENE_BUSY' || detail.start_with?('Scene computing; retry')
             restart_zero = response.status_code == 409 &&
                            SceneUploadRecovery.restart_from_zero?(code: code, detail: detail)
@@ -1268,13 +1269,15 @@ module SU2MC
             elsif response.status_code == 409 && scene_busy
               @dirty = true
               @retry_at = Time.now + 2
-            elsif response.status_code == 409
+            elsif response.status_code == 409 && SceneUploadRecovery.clears_scene_session_on_409?(path)
               @session = nil
               @pending = nil
               @pending_mode = nil
             elsif [400, 413].include?(response.status_code)
-              @pending = nil
-              @pending_mode = nil
+              if SceneUploadRecovery.clears_scene_pending_on_client_error?(path)
+                @pending = nil
+                @pending_mode = nil
+              end
               @dirty = true
             end
             if response.status_code == 403 && detail.include?('Browser requests')

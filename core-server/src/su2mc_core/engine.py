@@ -1115,6 +1115,30 @@ class Engine:
                 code=RECOVERY_REQUIRED,
             ) from persist_error
 
+    # D14-04: dual-corrupt boots must not accumulate unbounded forensic copies.
+    MAX_CORRUPT_SNAPSHOT_COPIES = 3
+
+    def _prune_corrupt_snapshots(self, primary):
+        """Keep only the newest MAX_CORRUPT_SNAPSHOT_COPIES ``*.corrupt-*`` siblings."""
+        if primary is None:
+            return
+        prefix = primary.name + ".corrupt-"
+        parent = primary.parent
+        try:
+            copies = [
+                path for path in parent.iterdir()
+                if path.is_file() and path.name.startswith(prefix)
+            ]
+        except OSError as list_error:
+            logging.warning("Cannot list corrupt snapshot copies under %s: %s", parent, list_error)
+            return
+        copies.sort(key=lambda path: path.stat().st_mtime_ns if path.exists() else 0, reverse=True)
+        for old in copies[self.MAX_CORRUPT_SNAPSHOT_COPIES:]:
+            try:
+                old.unlink()
+            except OSError as unlink_error:
+                logging.warning("Cannot prune old corrupt snapshot %s: %s", old, unlink_error)
+
     def _recover_invalid_snapshot(self, error):
         primary = self.state_path
         bak = primary.with_name(primary.name + ".bak") if primary else None
@@ -1126,6 +1150,8 @@ class Engine:
                 shutil.copy2(primary, backup_path)
             except OSError as backup_error:
                 logging.error("Cannot back up invalid core state %s: %s", primary, backup_error)
+            else:
+                self._prune_corrupt_snapshots(primary)
         # C-12: keep the real primary path (do not hardcode core-state.json).
         if bak and bak.exists():
             try:

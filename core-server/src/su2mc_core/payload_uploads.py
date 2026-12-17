@@ -399,6 +399,21 @@ class PayloadUploads:
                 "Payload upload superseded by a newer binding",
                 code=PAYLOAD_SUPERSEDED,
             )
+        # D14-03: refuse assemble when staging was truncated/isolated under us.
+        try:
+            size = self.path.stat().st_size
+        except OSError as exc:
+            self.staging_corrupt = True
+            raise Conflict(
+                "Payload staging unreadable; cancel then resend from segment zero",
+                code=PAYLOAD_STAGING_CORRUPT,
+            ) from exc
+        if size != self.total_bytes:
+            self.staging_corrupt = True
+            raise Conflict(
+                "Payload staging file size mismatch; cancel then resend from segment zero",
+                code=PAYLOAD_STAGING_CORRUPT,
+            )
         raw = self.path.read_bytes()
         try:
             parsed = json.loads(raw.decode("utf-8"))

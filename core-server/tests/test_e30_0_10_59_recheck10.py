@@ -75,6 +75,22 @@ class Recheck10Tests(unittest.TestCase):
             self.assertEqual(bak.read_text(encoding="utf-8"), "{corrupt-bak")
             self.assertEqual(wal.read_text(encoding="utf-8"), '{"lsn":1,"type":"batch_issued"}\n')
 
+    def test_d14_04_dual_corrupt_caps_forensic_copies(self):
+        """D14-04: repeated dual-corrupt boots must not accumulate unbounded .corrupt-* files."""
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
+            primary = Path(tmp) / "core-state.json"
+            bak = Path(tmp) / "core-state.json.bak"
+            primary.write_text("{corrupt-primary", encoding="utf-8")
+            bak.write_text("{corrupt-bak", encoding="utf-8")
+            for _ in range(Engine.MAX_CORRUPT_SNAPSHOT_COPIES + 3):
+                engine = Engine(state_path=primary)
+                self.assertIsNotNone(engine.recovery_error)
+            copies = list(Path(tmp).glob("core-state.json.corrupt-*"))
+            self.assertLessEqual(len(copies), Engine.MAX_CORRUPT_SNAPSHOT_COPIES)
+            # Forensic primary/bak still intact.
+            self.assertEqual(primary.read_text(encoding="utf-8"), "{corrupt-primary")
+            self.assertEqual(bak.read_text(encoding="utf-8"), "{corrupt-bak")
+
     def test_r10_01_orphan_wal_startup_does_not_write_snapshot(self):
         with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
             primary = Path(tmp) / "core-state.json"

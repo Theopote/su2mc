@@ -109,6 +109,15 @@ check(timeout[:status].nil?, 'timeout has nil status')
 check(decide_cancel_remint(timeout) == :keep_identity, 'cancel timeout keeps identity')
 check(R.failure_text(timeout).include?('超时'), 'timeout failure text')
 
+# D14-02: reverse HTTP errors must not clear scene session/pending.
+check(R.reverse_http_path?('/v1/reverse?session=s'), 'reverse get is reverse path')
+check(R.reverse_http_path?('/v1/reverse/ack'), 'reverse ack is reverse path')
+check(!R.reverse_http_path?('/v1/status'), 'status is not reverse path')
+check(!R.clears_scene_session_on_409?('/v1/reverse'), 'reverse 409 keeps session')
+check(R.clears_scene_session_on_409?('/v1/scene/commit'), 'scene 409 may clear session')
+check(!R.clears_scene_pending_on_client_error?('/v1/reverse/ack'), 'reverse 400 keeps pending')
+check(R.clears_scene_pending_on_client_error?('/v1/bind'), 'bind 400 may clear pending')
+
 # Fake transport sequence driving cancel → remint decisions (production wiring shape).
 class FakeCancelTransport
   def initialize(responses)

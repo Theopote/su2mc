@@ -600,6 +600,33 @@ class SceneUploads:
             message="Scene staging corrupt; cancel then resend from segment zero",
         )
 
+    def _verify_staging_integrity(self):
+        """D14-03: commit must fail closed if staging bytes were truncated/isolated."""
+        self._sync_staging_flag()
+        if self.staging_corrupt:
+            raise Conflict(
+                "Scene staging corrupt; cancel then resend from segment zero",
+                code=SCENE_STAGING_CORRUPT,
+            )
+        try:
+            size = self.path.stat().st_size
+        except OSError as exc:
+            self.staging_corrupt = True
+            if hasattr(self, "_staging"):
+                self._staging.corrupt = True
+            raise Conflict(
+                "Scene staging unreadable; cancel then resend from segment zero",
+                code=SCENE_STAGING_CORRUPT,
+            ) from exc
+        if size != self.total_bytes:
+            self.staging_corrupt = True
+            if hasattr(self, "_staging"):
+                self._staging.corrupt = True
+            raise Conflict(
+                "Scene staging file size mismatch; cancel then resend from segment zero",
+                code=SCENE_STAGING_CORRUPT,
+            )
+
     def part(self, data):
         identity=(data['session_id'],data['request_id'])
         index=data['index']; text=data['text']
@@ -710,6 +737,8 @@ class SceneUploads:
                 and job.get('session_id')==identity[0]
                 and job.get('request_id')==identity[1]
             ):
+                # D14-03: re-check disk size vs remembered bytes before starting voxelize.
+                self._verify_staging_integrity()
                 if self.engine.computing.locked() or (job and job.get('state')=='computing'):
                     self._busy_conflict()
                 # R11-01 / E30-A-R02: durable Computing WAL + runtime worker_token.

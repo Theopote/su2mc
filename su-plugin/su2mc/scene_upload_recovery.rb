@@ -262,6 +262,21 @@ module SU2MC
       end
     end
 
+    # D14-02: reverse HTTP faults must not wipe the live scene session/pending.
+    def reverse_http_path?(path)
+      path.to_s.start_with?('/v1/reverse')
+    end
+
+    # Generic 409 clears scene session unless the request is reverse-scoped.
+    def clears_scene_session_on_409?(path)
+      !reverse_http_path?(path)
+    end
+
+    # Generic 400/413 clears pending unless the request is reverse-scoped.
+    def clears_scene_pending_on_client_error?(path)
+      !reverse_http_path?(path)
+    end
+
     # Structured failure payload for request(..., failure:). Timeouts omit status.
     def http_failure(status: nil, code: nil, message: nil)
       code = code.to_s

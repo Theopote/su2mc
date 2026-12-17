@@ -531,6 +531,26 @@ class PayloadUploadTests(unittest.TestCase):
         self.assertEqual(len(self.payloads.hashes), 1)
         self.assertEqual(self.payloads.path.stat().st_size, 8)
 
+    def test_d14_03_commit_rejects_truncated_payload_staging(self):
+        """D14-03: truncated payload staging must not assemble/apply."""
+        text = json.dumps(owned_entries(2), separators=(",", ":"))
+        self.payloads.part({
+            "session_id": "s1", "request_id": "trunc", "kind": "bind", "index": 0, "text": text,
+        })
+        self.assertGreater(self.payloads.total_bytes, 0)
+        self.payloads.path.write_bytes(b"")
+        with self.assertRaises(Conflict) as raised:
+            self.payloads.commit_bind({
+                "session_id": "s1",
+                "request_id": "trunc",
+                "parts": 1,
+                "world_id": "w",
+                "dimension": "minecraft:overworld",
+                "anchor": [0, 80, 0],
+            })
+        self.assertEqual(raised.exception.code, "PAYLOAD_STAGING_CORRUPT")
+        self.assertTrue(self.payloads.staging_corrupt)
+
     def test_ec_r06_truncate_failure_blocks_staging(self):
         """EC-R06: rollback failure sets staging_corrupt and blocks further writes."""
         text = json.dumps(owned_entries(1), separators=(",", ":"))

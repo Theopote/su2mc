@@ -19,7 +19,15 @@ module SU2MC
         report('Minecraft 导入待接收：请先退出组 / 组件编辑。')
         return
       end
-      request("/v1/reverse?session=#{URI.encode_www_form_component(@session.to_s)}") do |data|
+      # D14-02: scoped failure — never fall through to generic 409/400 session clear.
+      reverse_failure = proc { |error|
+        text = error.is_a?(Hash) ? (error[:text] || error[:message]).to_s : error.to_s
+        report("Minecraft 导入失败：#{text.empty? ? '服务拒绝' : text}；数据保留，可稍后重试。")
+      }
+      request(
+        "/v1/reverse?session=#{URI.encode_www_form_component(@session.to_s)}",
+        failure: reverse_failure
+      ) do |data|
         next unless data['job_id'] == job_id
         unless DocumentLifecycle.reverse_import_allowed?(
           @document_token, DocumentLifecycle.document_token(Sketchup.active_model)
@@ -31,7 +39,7 @@ module SU2MC
           request('/v1/reverse/ack', {
             'session_id' => @session,
             'job_id' => job_id
-          }) do |_reply|
+          }, failure: reverse_failure) do |_reply|
             report("Minecraft 导入完成：#{data['stats']['blocks']} 方块 → #{data['faces'].length} 个合并面。")
           end
         rescue StandardError => error
