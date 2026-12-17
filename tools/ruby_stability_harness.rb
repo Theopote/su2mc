@@ -124,6 +124,7 @@ module Sketchup
   class << self
     attr_accessor :active_model, :status_text
     def add_observer(_); end
+    def remove_observer(_); end
     def read_default(*_); nil; end
     def write_default(*_); end
   end
@@ -158,6 +159,7 @@ module UI
     def set_file(_); end
     def add_action_callback(*_); end
     def show; end
+    def close; end
     def visible?; false; end
     def bring_to_front; end
     def execute_script(_); end
@@ -425,6 +427,15 @@ SU2MC.accept_status({
 }, quiet: true)
 check(FakeHttp.count == before || FakeHttp.count('/v1/scene/part') == before,
       'status-only archive stub must not upload')
+
+# Unload safety: disable/uninstall must stop timers so SketchUp does not keep ticking.
+SU2MC.shutdown!
+check(SU2MC.shut_down?, 'shutdown flag set')
+check((UI.timers || {}).empty?, 'shutdown clears UI timers')
+FakeClock.advance(2.0)
+check((UI.timers || {}).empty?, 'no timer revival after shutdown')
+SU2MC.auto_sync_tick!
+SU2MC.poll_health
 
 puts 'ruby_stability_harness: ok'
 puts "cycles=#{cycles} parts=#{FakeHttp.count('/v1/scene/part')} commits=#{FakeHttp.count('/v1/scene/commit')}"

@@ -15,7 +15,8 @@ require_relative 'document_lifecycle'
 module SU2MC
   METERS = 0.0254
   IDENTITY = Geom::Transformation.new
-  VERSION = '0.10.61'
+  VERSION = '0.10.62'
+  EXTENSION_NAME = 'SU2MC'
 
   class Changes < Sketchup::ModelObserver
     def onTransactionCommit(model); SU2MC.observe_model_event(model) { SU2MC.changed }; end
@@ -58,10 +59,21 @@ module SU2MC
     def onNewModel(model); SU2MC.handle_app_document_event(:new, model); end
     def onOpenModel(model); SU2MC.handle_app_document_event(:open, model); end
     def onActivateModel(model); SU2MC.handle_app_document_event(:activate, model); end
+
+    def onUnloadExtension(extension_name)
+      return unless extension_name.to_s == EXTENSION_NAME
+      SU2MC.shutdown!
+    end
+
+    def onQuit
+      SU2MC.shutdown!
+    end
   end
 
   class << self
     def boot
+      @shutdown = false
+      @timer_ids = []
       @status = '点击启动并连接，再用游戏中的同步工具右键设置参考点。'
       @auto_wanted = false
       @auto = false
@@ -175,13 +187,98 @@ module SU2MC
       end
       update_auto_command
       @toolbar.get_last_state == TB_NEVER_SHOWN ? @toolbar.show : @toolbar.restore
-      @health_timer = UI.start_timer(1, true) do
+      @health_timer = start_timer!(1, true) do
         check_sync_stall!
         poll_health
       end
-      @timer = UI.start_timer(0.35, true) { auto_sync_tick! }
+      @timer = start_timer!(0.35, true) { auto_sync_tick! }
       load_stable_swatches
       install_stable_materials
+    end
+
+    # Extension disable/uninstall/quit: stop timers and detach observers so SketchUp
+    # does not keep invoking Ruby after the RBZ is torn down (common BugSplat cause).
+    def shutdown!
+      return if @shutdown
+      @shutdown = true
+      @connection_wanted = false
+      @auto_wanted = false
+      @auto = false
+      @starting = false
+      @exporting = false
+      @busy = false
+      @handoff_in_progress = false
+      @timer_generation = (@timer_generation || 0) + 1
+      @request_epoch = @request_epoch.to_i + 1
+      begin
+        @request.cancel if @request
+      rescue StandardError
+      end
+      @request = nil
+      stop_all_timers!
+      begin
+        abort_export_timer!(reason: :user_cancel)
+      rescue StandardError
+      end
+      begin
+        unbind_model_observers(@model) if @model
+      rescue StandardError
+      end
+      begin
+        Sketchup.remove_observer(@app_observer) if @app_observer
+      rescue StandardError
+      end
+      begin
+        @dialog.close if @dialog
+      rescue StandardError
+      end
+      @dialog = nil
+      # Leave Core running: Minecraft may still hold the same pairing.
+      nil
+    end
+
+    def shut_down?
+      !!@shutdown
+    end
+
+    def start_timer!(seconds, repeat = false, &block)
+      return nil if @shutdown
+      id = UI.start_timer(seconds, repeat) do
+        next if @shutdown
+        block.call
+      end
+      (@timer_ids ||= []) << id if id
+      id
+    rescue StandardError
+      nil
+    end
+
+    def stop_timer_id!(id)
+      return nil if id.nil?
+      begin
+        UI.stop_timer(id)
+      rescue StandardError
+      end
+      @timer_ids&.delete(id)
+      nil
+    end
+
+    def stop_all_timers!
+      ids = []
+      ids << @health_timer if @health_timer
+      ids << @timer if @timer
+      ids << @export_timer if @export_timer
+      ids.concat(Array(@timer_ids))
+      ids.compact.uniq.each do |id|
+        begin
+          UI.stop_timer(id)
+        rescue StandardError
+        end
+      end
+      @health_timer = nil
+      @timer = nil
+      @export_timer = nil
+      @timer_ids = []
     end
 
     def material_changed
@@ -196,6 +293,7 @@ module SU2MC
     end
 
     def geometry_changed(entities, entity = nil)
+      return if @shutdown
       return if @importing
       begin
         parent = entities&.parent
@@ -248,6 +346,7 @@ module SU2MC
 
     # D4-R25: production timer + harness share this body.
     def auto_sync_tick!
+      return if @shutdown
       return if @handoff_in_progress
       return if @processing_job || @busy || @exporting || @starting
       return unless @model && @model.equal?(Sketchup.active_model)
@@ -342,8 +441,9 @@ module SU2MC
     end
 
     def schedule_continuation(delay, snap = nil, &block)
+      return if @shutdown
       snap ||= capture_continuation_id
-      UI.start_timer(delay, false) do
+      start_timer!(delay, false) do
         next unless continuation_current?(snap)
         block.call
       end
@@ -378,11 +478,13 @@ module SU2MC
     end
 
     def observe_model_event(model)
+      return if @shutdown
       return unless DocumentLifecycle.observer_event_allowed?(@document_token, DocumentLifecycle.document_token(model))
       yield
     end
 
     def observe_materials_event(materials)
+      return if @shutdown
       model = @model
       return unless model && materials.equal?(model.materials)
       return unless DocumentLifecycle.observer_event_allowed?(@document_token, DocumentLifecycle.document_token(model))
@@ -390,6 +492,7 @@ module SU2MC
     end
 
     def observe_layers_event(layers)
+      return if @shutdown
       model = @model
       return unless model && layers.equal?(model.layers)
       return unless DocumentLifecycle.observer_event_allowed?(@document_token, DocumentLifecycle.document_token(model))
@@ -397,6 +500,7 @@ module SU2MC
     end
 
     def handle_app_document_event(_kind, model)
+      return if @shutdown
       return if model.nil?
       token = DocumentLifecycle.document_token(model)
       if @document_token && token != @document_token
@@ -457,7 +561,7 @@ module SU2MC
     def abort_export_timer!(reason: :user_cancel)
       was_exporting = !!@exporting
       if @export_timer
-        UI.stop_timer(@export_timer) rescue nil
+        stop_timer_id!(@export_timer)
         @export_timer = nil
       end
       @exporting = false
@@ -619,7 +723,7 @@ module SU2MC
       # R8-08: invalidate in-flight HTTP callbacks/timeouts so they cannot re-dirty after cancel.
       @request_epoch = @request_epoch.to_i + 1
       if @export_timer
-        UI.stop_timer(@export_timer) rescue nil
+        stop_timer_id!(@export_timer)
         @export_timer = nil
       end
       @exporting = false
@@ -762,6 +866,7 @@ module SU2MC
     end
 
     def check_sync_stall!
+      return if @shutdown
       hit = SceneUploadRecovery.stall_check(
         stage: @sync_stage,
         last_progress_at: @sync_last_progress_at,
@@ -1166,6 +1271,7 @@ module SU2MC
     end
 
     def request(path, payload = nil, failure: nil, &callback)
+      return if @shutdown
       raise '配对文件尚未生成' unless File.file?(@pairing_path)
       pairing = JSON.parse(File.read(@pairing_path, encoding: 'UTF-8'))
       port = Integer(pairing.fetch('port'))
@@ -1186,7 +1292,7 @@ module SU2MC
       status_probe = (path == '/v1/status')
       # Status can wait on Core bind/checkpoint under load; 4s was aborting live polls.
       timeout = (path == '/v1/scene/commit' || path.start_with?('/v1/reverse')) ? 60 : (status_probe ? 15 : 10)
-      timeout_timer = UI.start_timer(timeout, false) do
+      timeout_timer = start_timer!(timeout, false) do
         unless finished
           finished = true
           begin
@@ -1214,7 +1320,7 @@ module SU2MC
       req.start do |_request, response|
         next if finished
         finished = true
-        UI.stop_timer(timeout_timer) if timeout_timer
+        stop_timer_id!(timeout_timer) if timeout_timer
         @request = nil if @request.equal?(req)
         # R8-08: cancelled/replaced generation — ignore late callback entirely.
         next if epoch != @request_epoch.to_i
@@ -1298,7 +1404,7 @@ module SU2MC
               @dirty = true
               @retry_at = Time.now + 5
               report('检测到旧核心服务，正在切换到新版…')
-              UI.start_timer(0.1, false) { start_service }
+              start_timer!(0.1, false) { start_service }
             else
               scene_retry = response.status_code == 409 && scene_busy
               @dirty = true
@@ -1315,7 +1421,7 @@ module SU2MC
         end
       end
     rescue StandardError => e
-      UI.stop_timer(timeout_timer) if defined?(timeout_timer) && timeout_timer
+      stop_timer_id!(timeout_timer) if defined?(timeout_timer) && timeout_timer
       @busy = false
       return failure.call(SceneUploadRecovery.http_failure(message: e.message)) if failure
       @dirty = true; @retry_at = Time.now + 5
@@ -1324,6 +1430,7 @@ module SU2MC
     end
 
     def poll_health
+      return if @shutdown
       # Storage fault / reconcile pending: allow lightweight status; never remint from poll.
       return unless @connection_wanted
       return unless DocumentLifecycle.health_poll_allowed?(
@@ -1475,7 +1582,8 @@ module SU2MC
     end
 
     def wait_for_service
-      UI.start_timer(0.5, false) do
+      return if @shutdown
+      start_timer!(0.5, false) do
         request('/v1/status', failure: proc { |error|
           if Time.now < @startup_deadline
             wait_for_service
@@ -1939,10 +2047,10 @@ module SU2MC
           @export_fiber_active = false
         end
       end
-      @export_timer = UI.start_timer(0.01, true) do
+      @export_timer = start_timer!(0.01, true) do
         begin
           if @sync_abort
-            UI.stop_timer(@export_timer) if @export_timer
+            stop_timer_id!(@export_timer) if @export_timer
             @export_timer = nil
             @exporting = false
             @export_fiber_active = false
@@ -1952,7 +2060,7 @@ module SU2MC
           if generation != @generation || !@model.equal?(Sketchup.active_model) ||
              !DocumentLifecycle.same_document?(export_document_token, Sketchup.active_model) ||
              active_path != (@model.active_path || []).map(&:persistent_id)
-            UI.stop_timer(@export_timer) if @export_timer
+            stop_timer_id!(@export_timer) if @export_timer
             @export_timer = nil
             @exporting = false
             @export_fiber_active = false
@@ -1968,7 +2076,7 @@ module SU2MC
           result = fiber.resume
           note_sync_progress("export:#{@face_count.to_i}")
           next if fiber.alive?
-          UI.stop_timer(@export_timer) if @export_timer
+          stop_timer_id!(@export_timer) if @export_timer
           @export_timer = nil
           next if @sync_abort
           @export_abort_streak = 0
@@ -2010,7 +2118,7 @@ module SU2MC
           # Continue cooperative packing on a second Fiber so SketchUp keeps painting.
           start_payload_fiber!(meshes, instances, job)
         rescue StandardError => e
-          UI.stop_timer(@export_timer) if @export_timer
+          stop_timer_id!(@export_timer) if @export_timer
           @export_timer = nil
           @exporting = false
           @export_fiber_active = false
@@ -2036,10 +2144,10 @@ module SU2MC
           @export_fiber_active = false
         end
       end
-      @export_timer = UI.start_timer(0.01, true) do
+      @export_timer = start_timer!(0.01, true) do
         begin
           if @sync_abort
-            UI.stop_timer(@export_timer) if @export_timer
+            stop_timer_id!(@export_timer) if @export_timer
             @export_timer = nil
             @exporting = false
             @export_fiber_active = false
@@ -2050,11 +2158,11 @@ module SU2MC
           fiber.resume
           note_sync_progress("pack:#{@face_count.to_i}")
           next if fiber.alive?
-          UI.stop_timer(@export_timer) if @export_timer
+          stop_timer_id!(@export_timer) if @export_timer
           @export_timer = nil
           @exporting = false
         rescue StandardError => e
-          UI.stop_timer(@export_timer) if @export_timer
+          stop_timer_id!(@export_timer) if @export_timer
           @export_timer = nil
           @exporting = false
           @export_fiber_active = false
