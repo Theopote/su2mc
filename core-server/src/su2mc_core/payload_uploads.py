@@ -236,7 +236,7 @@ class PayloadUploads:
                 code=PAYLOAD_BINDING_CHANGED,
             )
 
-    def _replay_receipt(self, key, meta_fingerprint):
+    def _replay_receipt(self, key, meta_fingerprint, content_fingerprint=None):
         entry = self.receipts.get(key)
         if entry is None:
             raise Conflict(
@@ -248,9 +248,28 @@ class PayloadUploads:
                 "Payload commit changed for the same request_id",
                 code=PAYLOAD_COMMIT_CHANGED,
             )
+        # D14-01 last mile: when staging still has bytes (or caller supplied a hash),
+        # refuse silent success if content diverged under the same request_id/meta.
+        if content_fingerprint is not None and entry.get("fingerprint") != content_fingerprint:
+            raise Conflict(
+                "Payload commit changed for the same request_id",
+                code=PAYLOAD_COMMIT_CHANGED,
+            )
         self._receipt_gates(key, entry)
         # Live status — never return a frozen commit-time snapshot after rebind/progress.
         return self.engine.status()
+
+    def _staging_content_fingerprint(self, meta_fingerprint):
+        """Best-effort content hash when staging bytes remain after a failed assemble."""
+        try:
+            if not self.path.is_file():
+                return None
+            raw = self.path.read_bytes()
+            if not raw:
+                return None
+            return self._payload_fingerprint(raw, meta_fingerprint)
+        except OSError:
+            return None
 
     def _staging_superseded(self) -> bool:
         """ED-00A: generation bump supersedes both kinds; session mismatch only for undo.
@@ -438,7 +457,9 @@ class PayloadUploads:
                     or "incomplete" in message
                     or "expired" in message
                 ):
-                    return self._replay_receipt(key, meta_fp)
+                    return self._replay_receipt(
+                        key, meta_fp, self._staging_content_fingerprint(meta_fp)
+                    )
                 raise
             if not isinstance(owned, list):
                 raise ValueError("Assembled bind payload must be a JSON array of owned entries")
@@ -502,7 +523,9 @@ class PayloadUploads:
                     or "expired" in message
                     or "binding changed" in message
                 ):
-                    return self._replay_receipt(key, meta_fp)
+                    return self._replay_receipt(
+                        key, meta_fp, self._staging_content_fingerprint(meta_fp)
+                    )
                 raise
             if not isinstance(positions, list):
                 raise ValueError("Assembled undo payload must be a JSON array of positions")

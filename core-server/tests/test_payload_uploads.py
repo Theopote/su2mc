@@ -313,6 +313,38 @@ class PayloadUploadTests(unittest.TestCase):
             self.payloads.commit_bind(commit)
         self.assertEqual(raised.exception.code, "PAYLOAD_SUPERSEDED")
 
+    def test_d14_01_receipt_replay_rejects_content_change_same_meta(self):
+        """D14-01 last mile: same request_id/meta with different staging body must not replay."""
+        text_a = json.dumps(owned_entries(2), separators=(",", ":"))
+        self.payloads.part({
+            "session_id": "s1", "request_id": "body-chg", "kind": "bind", "index": 0, "text": text_a,
+        })
+        commit = {
+            "session_id": "s1",
+            "request_id": "body-chg",
+            "parts": 1,
+            "world_id": "w",
+            "dimension": "minecraft:overworld",
+            "anchor": [0, 80, 0],
+        }
+        self.payloads.commit_bind(commit)
+        # Re-upload different owned under the same identity; assemble succeeds → fingerprint gate.
+        text_b = json.dumps(owned_entries(3, block="minecraft:stone"), separators=(",", ":"))
+        self.payloads.part({
+            "session_id": "s1", "request_id": "body-chg", "kind": "bind", "index": 0, "text": text_b,
+        })
+        with self.assertRaises(Conflict) as raised:
+            self.payloads.commit_bind(commit)
+        self.assertEqual(raised.exception.code, "PAYLOAD_COMMIT_CHANGED")
+        # Incomplete assemble with leftover different bytes must also refuse silent replay.
+        self.payloads.path.write_bytes(text_b.encode("utf-8"))
+        self.payloads.identity = None
+        self.payloads.hashes = []
+        self.payloads.total_bytes = 0
+        with self.assertRaises(Conflict) as raised2:
+            self.payloads.commit_bind(commit)
+        self.assertEqual(raised2.exception.code, "PAYLOAD_COMMIT_CHANGED")
+
     def test_d14_01_undo_receipt_requires_binding(self):
         """D14-01: undo receipt replay must reject when binding session changes."""
         self.engine.bind({

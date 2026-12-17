@@ -15,7 +15,7 @@ require_relative 'document_lifecycle'
 module SU2MC
   METERS = 0.0254
   IDENTITY = Geom::Transformation.new
-  VERSION = '0.10.63'
+  VERSION = '0.10.64'
   EXTENSION_NAME = 'SU2MC'
 
   class Changes < Sketchup::ModelObserver
@@ -153,7 +153,8 @@ module SU2MC
       @app_observer = AppLifecycle.new
       @document_token = nil
       @pending_document_token = nil
-      @pending_mode = nil # D5-R10: :ready_to_resume / :wait_reconcile / :wait_computing / :manual_resume_required
+      # D5-R10 / D15-01: nil fail-closed; send only when :ready_to_resume (or recovery sets wait_*).
+      @pending_mode = nil
       @paused_auto_for_document = false
       @pairing_path = File.join(ENV.fetch('USERPROFILE', Dir.home), '.su2mc', 'connection.json')
       begin
@@ -2513,7 +2514,8 @@ module SU2MC
                   'instances' => changed_instances, 'deleted' => deleted,
                   'document_token' => @document_token }
       @pending_document_token = @document_token
-      @pending_mode = nil
+      # D15-01: fresh authorized payload is ready to send (nil would fail-closed).
+      @pending_mode = :ready_to_resume
       @pending = [payload, mesh_hashes, instance_hashes, color_hashes]
       yield_export
       send_pending
@@ -2547,6 +2549,8 @@ module SU2MC
         @upload_text = nil
       end
       @upload_index = 0
+      # D15-01: remint keeps pending — authorize send (nil would fail-closed).
+      @pending_mode = :ready_to_resume unless decision[:pause_auto]
       @dirty = true
       @retry_at = Time.now + decision[:retry_seconds]
       if decision[:pause_auto]
@@ -2571,6 +2575,7 @@ module SU2MC
         pause_auto!(:recovery_budget_exhausted)
         report("场景写入失败已达恢复上限 (#{labeled})。数据已保留；点击立即同步可重新开放预算。")
       else
+        @pending_mode = :ready_to_resume
         report("场景写入失败 (#{labeled})；保留分段并稍后重试（#{@scene_write_fail_cycles}/#{SceneUploadRecovery::MAX_CYCLES}）。")
         delay = decision[:retry_seconds]
         schedule_continuation(delay) {
@@ -2628,6 +2633,7 @@ module SU2MC
         pause_auto!(:recovery_budget_exhausted)
         report("场景暂存已换新身份，但恢复预算已用尽 (#{labeled})。点击立即同步继续。")
       else
+        @pending_mode = :ready_to_resume
         report("场景暂存已清理并换新请求；从第零段重传（#{@scene_corrupt_cycles}/#{SceneUploadRecovery::MAX_CYCLES}）。")
         schedule_continuation(0.05) { send_pending if @pending && pending_continuation_ok? }
       end

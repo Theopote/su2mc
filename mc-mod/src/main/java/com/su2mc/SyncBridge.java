@@ -747,7 +747,14 @@ public final class SyncBridge {
             retryFailedPayloadCancelRecovery();
             return;
         }
-        if (connected && !reachable && !busy) { nextPoll=0; nextHeartbeat=0; status="正在重试连接，保留当前批次…"; return; }
+        if (connected && !reachable && !busy) {
+            // R15-01: unreachable-but-connected is a soft demote — allow force rebind.
+            stopBackgroundHeartbeat();
+            connected = false;
+            nextPoll = 0;
+            nextHeartbeat = 0;
+            status = "核心暂不可达，正在强制重连…";
+        }
         if (undo.undoRunning || undo.undoRequested) { status="请等待撤销完成"; return; }
         // Force reconnect: clear a stuck busy ticket when not yet connected.
         if (busy && !connected) {
@@ -2015,6 +2022,9 @@ public final class SyncBridge {
         if (task != null) task.cancel(false);
     }
 
+    /** Soft demote after this many consecutive background heartbeat failures (R15-01). */
+    static final int HEARTBEAT_FAIL_DEMOTE = 3;
+
     /** Independent of SyncBridge.busy / applyTick — keeps minecraft_online lease alive. */
     public void backgroundHeartbeatTick() {
         if (!connected) return;
@@ -2042,7 +2052,18 @@ public final class SyncBridge {
                 }
             });
         } catch (Exception e) {
-            SU2MC.LOGGER.debug("SU2MC background heartbeat failed: {}", concise(e));
+            // R15-01: do not swallow — demote reachable so UI/reconnect see Core as unreachable.
+            SU2MC.LOGGER.warn("SU2MC background heartbeat failed: {}", concise(e));
+            if (executor != null) {
+                executor.execute(() -> {
+                    if (snapGeneration != generation || !connected) return;
+                    transportFailures = Math.min(transportFailures + 1, 6);
+                    if (transportFailures >= HEARTBEAT_FAIL_DEMOTE) {
+                        reachable = false;
+                        status = "核心心跳失败，游戏侧暂不可达；可点连接重试";
+                    }
+                });
+            }
         }
     }
 

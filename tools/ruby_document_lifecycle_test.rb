@@ -54,17 +54,17 @@ check(D.pending_action_on_document_switch(:uploading, handoff: false) == :stop_s
 check(D.pending_continuation_ok?(
   bound_token: token_a, pending_token: token_a, active_token: token_a,
   user_cancel: false, document_pause: false, storage_fault: false,
-  pause_reasons: Set.new
+  pause_reasons: Set.new, pending_mode: :ready_to_resume
 ), 'pending ok without auto')
 check(!D.pending_continuation_ok?(
   bound_token: token_a, pending_token: token_a, active_token: token_a,
   user_cancel: false, document_pause: false, storage_fault: false,
-  pause_reasons: Set[:storage_resume_required]
+  pause_reasons: Set[:storage_resume_required], pending_mode: :ready_to_resume
 ), 'storage resume blocks pending')
 check(!D.pending_continuation_ok?(
   bound_token: token_a, pending_token: token_a, active_token: token_a,
   user_cancel: false, document_pause: false, storage_fault: false,
-  pause_reasons: Set[:recovery_budget_exhausted]
+  pause_reasons: Set[:recovery_budget_exhausted], pending_mode: :ready_to_resume
 ), 'budget blocks pending')
 
 # D5-R10: pending_mode gates
@@ -75,6 +75,7 @@ check(D.pending_mode_from_decision(:wait_computing) == :wait_computing, 'wait_co
 check(D.pending_mode_from_decision(:requery, pause_reasons: Set[:recovery_budget_exhausted]) == :manual_resume_required,
       'budget overrides to manual_resume')
 check(D.pending_mode_allows_send?(:ready_to_resume), 'ready allows send')
+check(!D.pending_mode_allows_send?(nil), 'D15-01 nil fails closed')
 check(!D.pending_mode_allows_send?(:wait_reconcile), 'requery blocks send')
 check(!D.pending_mode_allows_send?(:wait_computing), 'computing blocks send')
 check(D.pending_mode_status_readonly?(:manual_resume_required), 'manual is status-readonly')
@@ -83,6 +84,16 @@ check(!D.pending_continuation_ok?(
   user_cancel: false, document_pause: false, storage_fault: false,
   pause_reasons: Set.new, pending_mode: :wait_reconcile
 ), 'wait_reconcile blocks continuation')
+check(!D.pending_continuation_ok?(
+  bound_token: token_a, pending_token: token_a, active_token: token_a,
+  user_cancel: false, document_pause: false, storage_fault: false,
+  pause_reasons: Set.new, pending_mode: nil
+), 'D15-01 nil mode blocks continuation')
+check(D.pending_continuation_ok?(
+  bound_token: token_a, pending_token: token_a, active_token: token_a,
+  user_cancel: false, document_pause: false, storage_fault: false,
+  pause_reasons: Set.new, pending_mode: :ready_to_resume
+), 'ready_to_resume allows continuation')
 
 # Quiet window grows with abort streak
 q0 = D.sync_quiet_seconds(abort_streak: 0)

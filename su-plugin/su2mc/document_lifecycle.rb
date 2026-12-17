@@ -146,8 +146,9 @@ module SU2MC
       end
     end
 
+    # D15-01: nil = unknown/unreconciled — fail closed. Fresh payloads must set :ready_to_resume.
     def pending_mode_allows_send?(mode)
-      mode.nil? || mode == :ready_to_resume
+      mode == :ready_to_resume
     end
 
     # Status-poll under manual_resume: do not remint / restart / burn cycles.
