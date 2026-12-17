@@ -51,6 +51,10 @@ final class E30D3PersistenceChecks {
             ownedPrimaryCorruptFailClosed(bridge, dir);
             malformedWalQuarantines(bridge, dir);
             ownedBlockedDoesNotUpgradeToWalRecovery(bridge);
+            ownedCorruptClassifierDoesNotSwallowOtherIo(bridge);
+            idlePreservesOwnedCorruptStatus(bridge);
+            malformedUndoWalQuarantines(bridge, dir);
+            recoverRejectsMismatchedOpStates(bridge);
         } finally {
             try {
                 if (bridge != null) bridge.stop(server);
@@ -358,6 +362,108 @@ final class E30D3PersistenceChecks {
         check((boolean) field(bridge, "walRecoveryBlocked"),
                 "D10-02: malformed WAL did not block recovery");
         check(!Files.isRegularFile(wal), "D10-02: malformed WAL was not quarantined");
+        setField(bridge, "walRecoveryBlocked", false);
+    }
+
+    /** R12-01: only typed owned-corrupt messages map to CHECKPOINT; other IO must still surface. */
+    private static void ownedCorruptClassifierDoesNotSwallowOtherIo(SyncBridge bridge) throws Exception {
+        Method classify = SyncBridge.class.getDeclaredMethod(
+                "isOwnedCheckpointCorruptFailure", java.io.IOException.class);
+        classify.setAccessible(true);
+        check((boolean) classify.invoke(null,
+                        new java.io.IOException(com.su2mc.OwnedCheckpoint.CORRUPT_STATUS)),
+                "R12-01: CORRUPT_STATUS not recognized as owned corrupt");
+        check(!(boolean) classify.invoke(null, new java.io.IOException("磁盘已满")),
+                "R12-01: disk-full IOException misclassified as owned corrupt");
+        check(!(boolean) classify.invoke(null, new java.io.IOException("批次日志结构异常")),
+                "R12-01: WAL fault misclassified as owned corrupt");
+        // Discriminate: owned flag alone must not rewrite a WAL/structural fault into CHECKPOINT.
+        setField(bridge, "ownedCheckpointBlocked", true);
+        setField(bridge, "walRecoveryBlocked", false);
+        setField(bridge, "persistenceBlocked", false);
+        setField(bridge, "persistenceBlockReason", SyncBridge.PersistenceBlockReason.NONE);
+        Method blockWal = SyncBridge.class.getDeclaredMethod("blockWalRecovery", String.class);
+        blockWal.setAccessible(true);
+        blockWal.invoke(bridge, "所有权恢复失败，已暂停：磁盘已满");
+        check((boolean) field(bridge, "walRecoveryBlocked"),
+                "R12-01: non-corrupt fault did not set walRecoveryBlocked");
+        check(field(bridge, "persistenceBlockReason") == SyncBridge.PersistenceBlockReason.STRUCTURAL,
+                "R12-01: WAL fault while owned-blocked should arm STRUCTURAL, not CHECKPOINT");
+        check(String.valueOf(bridge.status()).contains("磁盘已满"),
+                "R12-01: WAL fault status rewritten away from disk-full");
+        setField(bridge, "ownedCheckpointBlocked", false);
+        setField(bridge, "walRecoveryBlocked", false);
+        setField(bridge, "persistenceBlocked", false);
+        setField(bridge, "persistenceBlockReason", SyncBridge.PersistenceBlockReason.NONE);
+    }
+
+    /** R12-04: idle must keep owned corrupt status instead of generic pause text. */
+    private static void idlePreservesOwnedCorruptStatus(SyncBridge bridge) throws Exception {
+        setField(bridge, "ownedCheckpointBlocked", true);
+        setField(bridge, "persistenceBlocked", true);
+        setField(bridge, "persistenceBlockReason", SyncBridge.PersistenceBlockReason.CHECKPOINT);
+        setField(bridge, "walRecoveryBlocked", false);
+        setField(bridge, "status", com.su2mc.OwnedCheckpoint.CORRUPT_STATUS);
+        JsonObject idle = new JsonObject();
+        idle.addProperty("type", "idle");
+        idle.addProperty("pending", 0);
+        idle.addProperty("conflicts", 0);
+        idle.addProperty("skipped", 0);
+        Method accept = SyncBridge.class.getDeclaredMethod("acceptBatch", JsonObject.class);
+        accept.setAccessible(true);
+        check((boolean) accept.invoke(bridge, idle), "R12-04: idle accept failed");
+        check(String.valueOf(bridge.status()).contains("损坏"),
+                "R12-04: idle wiped owned corrupt status to: " + bridge.status());
+        check(!String.valueOf(bridge.status()).equals("生成已暂停"),
+                "R12-04: idle replaced corrupt status with generic pause");
+        setField(bridge, "ownedCheckpointBlocked", false);
+        setField(bridge, "persistenceBlocked", false);
+        setField(bridge, "persistenceBlockReason", SyncBridge.PersistenceBlockReason.NONE);
+    }
+
+    /** D12-02: malformed undo WAL row quarantines instead of crashing seed. */
+    private static void malformedUndoWalQuarantines(SyncBridge bridge, Path dir) throws Exception {
+        Path wal = dir.resolve("su2mc-batch.jsonl");
+        // JSON-legal undo_result with short pos → SyncBridge.pos throws at rebuild/finish.
+        Files.writeString(wal,
+                "{\"type\":\"undo_result\",\"undo_id\":\"u1\",\"pos\":[1,2],\"state\":\"REMOVED\","
+                        + "\"expected\":\"minecraft:stone\",\"lsn\":1}\n");
+        setField(bridge, "walRecoveryBlocked", false);
+        setField(bridge, "ownedCheckpointLsn", 0L);
+        Method seed = com.su2mc.UndoEngine.class.getDeclaredMethod("seedUndoRecoveryFromWal");
+        seed.setAccessible(true);
+        seed.invoke(SmokeReflect.undo(bridge));
+        check((boolean) field(bridge, "walRecoveryBlocked"),
+                "D12-02: malformed undo WAL did not block recovery");
+        check(!Files.isRegularFile(wal), "D12-02: malformed undo WAL was not quarantined");
+        setField(bridge, "walRecoveryBlocked", false);
+    }
+
+    /** D12-03: mismatched op_states length must fail closed without IndexOutOfBounds. */
+    private static void recoverRejectsMismatchedOpStates(SyncBridge bridge) throws Exception {
+        JsonObject pending = new JsonObject();
+        JsonArray ops = new JsonArray();
+        JsonObject op = new JsonObject();
+        op.addProperty("op", "set");
+        op.addProperty("block", "minecraft:stone");
+        JsonArray pos = new JsonArray();
+        pos.add(0);
+        pos.add(80);
+        pos.add(0);
+        op.add("pos", pos);
+        ops.add(op);
+        ops.add(op.deepCopy());
+        pending.add("operations", ops);
+        JsonArray states = new JsonArray();
+        states.add("APPLIED"); // length 1 != ops 2
+        pending.add("op_states", states);
+        setField(bridge, "walRecoveryBlocked", false);
+        Method recover = SyncBridge.class.getDeclaredMethod("recover", JsonObject.class);
+        recover.setAccessible(true);
+        boolean complete = (boolean) recover.invoke(bridge, pending);
+        check(!complete, "D12-03: mismatched op_states reported complete");
+        check((boolean) field(bridge, "walRecoveryBlocked"),
+                "D12-03: mismatched op_states did not block WAL recovery");
         setField(bridge, "walRecoveryBlocked", false);
     }
 

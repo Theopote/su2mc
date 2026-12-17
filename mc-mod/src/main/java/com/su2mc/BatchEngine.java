@@ -247,7 +247,15 @@ public final class BatchEngine {
                 return false;
             }
         } else {
-            bridge.status = bridge.paused() ? "生成已暂停" : (reply.get("pending").getAsInt() == 0 ? "已连接 · 等待模型变化" : "正在同步…");
+            // R12-04: idle must not wipe owned/WAL fail-closed reasons into a generic pause line.
+            if (bridge.ownedCheckpointBlocked)
+                bridge.status = OwnedCheckpoint.CORRUPT_STATUS;
+            else if (bridge.walRecoveryBlocked)
+                bridge.status = bridge.walRecoveryError != null && !bridge.walRecoveryError.isBlank()
+                        ? bridge.walRecoveryError : "所有权日志恢复失败，已暂停生成";
+            else
+                bridge.status = bridge.paused() ? "生成已暂停"
+                        : (reply.get("pending").getAsInt() == 0 ? "已连接 · 等待模型变化" : "正在同步…");
             bridge.readCounts(reply);
             return true;
         }
@@ -1541,6 +1549,15 @@ public final class BatchEngine {
         if (pending.has("op_states")) {
             JsonArray states = pending.getAsJsonArray("op_states");
             JsonArray beforeAir = pending.getAsJsonArray("before_air");
+            // D12-03: length mismatch must fail closed — IndexOutOfBounds is not IOException.
+            if (states == null || states.size() != ops.size()) {
+                bridge.blockWalRecovery("pending op_states 长度与 operations 不一致");
+                return false;
+            }
+            if (beforeAir != null && beforeAir.size() != ops.size()) {
+                bridge.blockWalRecovery("pending before_air 长度与 operations 不一致");
+                return false;
+            }
         for (int i = 0; i < ops.size(); i++) {
                 if (done.get(i).getAsBoolean()) continue;
                 JsonObject op = ops.get(i).getAsJsonObject();

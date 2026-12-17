@@ -274,6 +274,28 @@ class Recheck10Tests(unittest.TestCase):
             store.wal_path.write_bytes(applied_line)
             store.valid_end_offset = len(applied_line)
             store.next_lsn = 2
+            # Legitimate post-retain row that must survive compact (R10-02 / R11-02).
+            keep = {
+                "type": "batch_issued",
+                "batch_id": "b-keep",
+                "session_id": "s1",
+                "revision": 0,
+                "bind_generation": 1,
+                "lsn": 2,
+                "operations": [
+                    {"op": "set", "pos": [0, 81, 0], "block": "minecraft:stone"}
+                ],
+            }
+            keep["checksum"] = record_checksum(
+                {k: v for k, v in keep.items() if k != "checksum"}
+            )
+            keep_line = (
+                json.dumps(keep, ensure_ascii=False, separators=(",", ":")) + "\n"
+            ).encode("utf-8")
+            with store.wal_path.open("ab") as stream:
+                stream.write(keep_line)
+            store.valid_end_offset = len(applied_line) + len(keep_line)
+            store.next_lsn = 3
             ghost = _plant_unreconciled_ghost(store, "b-ghost", bind_generation=1)
             stale_offset = store._unreconciled_wal_offset
             self.assertGreater(stale_offset, 0)
@@ -283,6 +305,8 @@ class Recheck10Tests(unittest.TestCase):
             # Pre-compact repair must drop the ghost; applied prefix is also dropped by retain.
             wal = store.wal_path.read_bytes() if store.wal_path.exists() else b""
             self.assertNotIn(b"b-ghost", wal)
+            self.assertNotIn(b"b-applied", wal)
+            self.assertIn(b"b-keep", wal)
             self.assertIsNone(store._unreconciled_wal_offset)
             self.assertFalse(store.append_blocked)
             # Guard: rewritten size must be well below the old offset (stale geometry).

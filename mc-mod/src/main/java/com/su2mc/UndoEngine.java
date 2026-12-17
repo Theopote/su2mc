@@ -1207,66 +1207,78 @@ public final class UndoEngine {
             bridge.blockWalRecovery("批次 WAL 损坏，原文件已保留：" + SyncBridge.concise(e));
             throw new IOException(bridge.status, e);
         }
-        BatchRecovery.UndoOpenScan scan = BatchRecovery.scanOpenUndo(rows);
-        if (scan.incompleteCommitError != null) {
-            bridge.blockWalRecovery("撤销事务不完整，已阻断：" + scan.incompleteCommitError);
-            return;
-        }
-        // U48: rebuild open-PREPARE index from WAL only on seed/recovery.
-        rebuildOpenUndoPrepareKeys(scan.openPrepares);
-        LinkedHashSet<String> openIds = new LinkedHashSet<>();
-        for (JsonObject prep : scan.openPrepares) {
-            if (prep.has("undo_id")) openIds.add(prep.get("undo_id").getAsString());
-        }
-        List<JsonObject> rebuildRows = BatchRecovery.durableUndoResultsForRebuild(rows, bridge.ownedCheckpointLsn);
-        for (JsonObject row : rebuildRows) {
-            if (row.has("undo_id")) openIds.add(row.get("undo_id").getAsString());
-        }
-        if (openIds.size() > 1) {
-            bridge.blockWalRecovery("多个未完成撤销事务，已阻断：" + openIds);
-            return;
-        }
-        rebuildUndoFromDurableResults(rows);
-        if (bridge.walRecoveryBlocked) return;
-        undoRecoveryQueue.clear();
-        undoRecoveryQueue.addAll(scan.openPrepares);
-        // U08: recovery shares chunk-ordered windowing with live undo.
-        rebuildUndoChunkOrderFromRecovery();
-        undoRecoveryActive = !undoRecoveryQueue.isEmpty();
-        if (undoRecoveryActive) {
-            undoExecPhase = UndoExecPhase.WORLD_REMOVE_READY;
-            String resumeUndoId = undoRecoveryQueue.peek().has("undo_id")
-                    ? undoRecoveryQueue.peek().get("undo_id").getAsString() : null;
-            if (resumeUndoId != null) {
-                if (undoNotice == null) {
-                    ensureUndoNoticeTransaction();
-                    undoNotice.addProperty("undo_id", resumeUndoId);
-                } else if (!resumeUndoId.equals(undoNotice.get("undo_id").getAsString())) {
-                    bridge.blockWalRecovery("撤销恢复 undo_id 与 Notice 不一致，已阻断");
-                    undoRecoveryQueue.clear();
-                    undoRemainingByChunk.clear();
-                    undoChunkOrder.clear();
-                    undoRecoveryActive = false;
-                    return;
-                }
-                if (undoRecoveryQueue.peek().has("group_id"))
-                    undoGroupId = undoRecoveryQueue.peek().get("group_id").getAsString();
-                // U40: if WAL already has COMMIT for this id, never re-append.
-                if (walHasUndoCommit(rows, resumeUndoId))
-                    undoCommitPhase = UndoCommitPhase.DURABLE;
+        try {
+            BatchRecovery.UndoOpenScan scan = BatchRecovery.scanOpenUndo(rows);
+            if (scan.incompleteCommitError != null) {
+                bridge.blockWalRecovery("撤销事务不完整，已阻断：" + scan.incompleteCommitError);
+                return;
             }
-            undoStatus = bridge.status = "撤销恢复进行中：待处理 " + undoRecoveryQueue.size();
-        } else if (undoNotice != null && undoReconcilePending) {
-            undoExecPhase = UndoExecPhase.COMMIT_PENDING;
-            if (undoNotice.has("undo_id") && walHasUndoCommit(rows, undoNotice.get("undo_id").getAsString()))
+            // U48: rebuild open-PREPARE index from WAL only on seed/recovery.
+            rebuildOpenUndoPrepareKeys(scan.openPrepares);
+            LinkedHashSet<String> openIds = new LinkedHashSet<>();
+            for (JsonObject prep : scan.openPrepares) {
+                if (prep.has("undo_id")) openIds.add(prep.get("undo_id").getAsString());
+            }
+            List<JsonObject> rebuildRows = BatchRecovery.durableUndoResultsForRebuild(rows, bridge.ownedCheckpointLsn);
+            for (JsonObject row : rebuildRows) {
+                if (row.has("undo_id")) openIds.add(row.get("undo_id").getAsString());
+            }
+            if (openIds.size() > 1) {
+                bridge.blockWalRecovery("多个未完成撤销事务，已阻断：" + openIds);
+                return;
+            }
+            rebuildUndoFromDurableResults(rows);
+            if (bridge.walRecoveryBlocked) return;
+            undoRecoveryQueue.clear();
+            undoRecoveryQueue.addAll(scan.openPrepares);
+            // U08: recovery shares chunk-ordered windowing with live undo.
+            rebuildUndoChunkOrderFromRecovery();
+            undoRecoveryActive = !undoRecoveryQueue.isEmpty();
+            if (undoRecoveryActive) {
+                undoExecPhase = UndoExecPhase.WORLD_REMOVE_READY;
+                String resumeUndoId = undoRecoveryQueue.peek().has("undo_id")
+                        ? undoRecoveryQueue.peek().get("undo_id").getAsString() : null;
+                if (resumeUndoId != null) {
+                    if (undoNotice == null) {
+                        ensureUndoNoticeTransaction();
+                        undoNotice.addProperty("undo_id", resumeUndoId);
+                    } else if (!resumeUndoId.equals(undoNotice.get("undo_id").getAsString())) {
+                        bridge.blockWalRecovery("撤销恢复 undo_id 与 Notice 不一致，已阻断");
+                        clearUndoRecoveryState();
+                        return;
+                    }
+                    if (undoRecoveryQueue.peek().has("group_id"))
+                        undoGroupId = undoRecoveryQueue.peek().get("group_id").getAsString();
+                    // U40: if WAL already has COMMIT for this id, never re-append.
+                    if (walHasUndoCommit(rows, resumeUndoId))
+                        undoCommitPhase = UndoCommitPhase.DURABLE;
+                }
+                undoStatus = bridge.status = "撤销恢复进行中：待处理 " + undoRecoveryQueue.size();
+            } else if (undoNotice != null && undoReconcilePending) {
+                undoExecPhase = UndoExecPhase.COMMIT_PENDING;
+                if (undoNotice.has("undo_id") && walHasUndoCommit(rows, undoNotice.get("undo_id").getAsString()))
+                    undoCommitPhase = UndoCommitPhase.DURABLE;
+                if (undoPersistPhase == UndoPersistPhase.IDLE)
+                    undoPersistPhase = UndoPersistPhase.OWNED_WAL_PENDING;
+            } else if (undoNotice != null && undoNotice.has("undo_id")
+                    && walHasUndoCommit(rows, undoNotice.get("undo_id").getAsString())) {
+                // U40: notice pending with durable COMMIT — skip re-append.
                 undoCommitPhase = UndoCommitPhase.DURABLE;
-            if (undoPersistPhase == UndoPersistPhase.IDLE)
-                undoPersistPhase = UndoPersistPhase.OWNED_WAL_PENDING;
-        } else if (undoNotice != null && undoNotice.has("undo_id")
-                && walHasUndoCommit(rows, undoNotice.get("undo_id").getAsString())) {
-            // U40: notice pending with durable COMMIT — skip re-append.
-            undoCommitPhase = UndoCommitPhase.DURABLE;
+            }
+        } catch (RuntimeException e) {
+            // D12-02: JSON-legal but semantically malformed undo rows must quarantine like D10-02,
+            // not crash prepareWorld on every world entry.
+            clearUndoRecoveryState();
+            bridge.quarantineBatchWal("malformed undo WAL row: " + SyncBridge.concise(e));
+            bridge.blockWalRecovery("撤销日志结构异常，已隔离：" + SyncBridge.concise(e));
         }
+    }
+
+    private void clearUndoRecoveryState() {
+        undoRecoveryQueue.clear();
+        undoRemainingByChunk.clear();
+        undoChunkOrder.clear();
+        undoRecoveryActive = false;
     }
 
     /** U40: durable undo_commit present for undo_id. */

@@ -456,6 +456,8 @@ module SU2MC
       end
       @exporting = false
       @export_model = nil
+      # R12-02: cancel/pause must not leave a skip-roots note for the next sync.
+      @skip_roots_note = nil
       if was_exporting || @pending
         if reason == :document_pause
           @document_paused = true
@@ -1896,6 +1898,7 @@ module SU2MC
             if @roots.empty? || instances.empty?
               @dirty = false
               @retry_at = Time.now + 5
+              @skip_roots_note = nil
               clear_sync_stage
               clear_sync_job
               # D9R-01: sticky so a later success/status line does not instantly wipe the cancel reason.
@@ -1909,6 +1912,7 @@ module SU2MC
           elsif instances.empty?
             @dirty = false
             @retry_at = Time.now + 5
+            @skip_roots_note = nil
             clear_sync_stage
             clear_sync_job
             report('当前模型无可同步几何，已取消同步（未提交空场景）。', sticky_seconds: 8)
@@ -1920,6 +1924,7 @@ module SU2MC
           @export_timer = nil
           @exporting = false
           @dirty = true
+          @skip_roots_note = nil
           pause_auto!(:export_failed)
           clear_sync_stage
           clear_sync_job
@@ -2415,7 +2420,8 @@ module SU2MC
           revision: data['revision'],
           hashes: [pending[1], pending[2], pending[3]]
         )
-        report('模型上传完成，正在后台计算体素，可继续建模。')
+        # R12-02: keep skip-roots sticky visible through short commit round-trips.
+        report_unless_sticky('模型上传完成，正在后台计算体素，可继续建模。')
       end
     end
   end

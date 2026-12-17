@@ -311,7 +311,7 @@ public final class SyncBridge {
     boolean walRecoveryBlocked;
     /** J-03: both owned checkpoint files quarantined — pause until operator rebuilds ownership. */
     boolean ownedCheckpointBlocked;
-    private String walRecoveryError;
+    String walRecoveryError;
     String walQuarantinePath;
     BatchEngine.CommitWalPhase commitWalPhase = BatchEngine.CommitWalPhase.NOT_WRITTEN;
     boolean batchCommitMetaDurable;
@@ -1937,8 +1937,9 @@ public final class SyncBridge {
                 blockPersistence(PersistenceBlockReason.OTHER, concise(e));
                 return;
             }
-            // R11-01: owned-checkpoint refusal is not a WAL structural fault.
-            if (ownedCheckpointBlocked || isOwnedCheckpointCorruptFailure(e)) {
+            // R12-01: only typed owned-corrupt refusals map to CHECKPOINT — never any IOException
+            // while ownedCheckpointBlocked (disk full / WAL faults must still surface).
+            if (isOwnedCheckpointCorruptFailure(e)) {
                 blockPersistence(PersistenceBlockReason.CHECKPOINT, OwnedCheckpoint.CORRUPT_STATUS);
                 return;
             }
@@ -2468,8 +2469,8 @@ public final class SyncBridge {
             pendingBatch = null; bindCleanupPending = false; pendingRecovered = false;
             finishBindCleanupOwnedCheckpoint();
         } catch(IOException e) {
-            // R11-01/R11-04: owned fail-closed is terminal for this cleanup — do not claim retry.
-            if (ownedCheckpointBlocked || isOwnedCheckpointCorruptFailure(e)) {
+            // R12-01/R11-04: only typed owned-corrupt is terminal; other IO still retries.
+            if (isOwnedCheckpointCorruptFailure(e)) {
                 bindCleanupPending = false;
                 blockPersistence(PersistenceBlockReason.CHECKPOINT, OwnedCheckpoint.CORRUPT_STATUS);
                 status = OwnedCheckpoint.CORRUPT_STATUS;
