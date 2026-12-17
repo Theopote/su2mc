@@ -164,10 +164,12 @@ class PayloadUploads:
     def _receipt_key(session_id, request_id, kind):
         return (session_id, request_id, kind)
 
-    def _remember_receipt(self, key, fingerprint, meta_fingerprint, result):
+    def _remember_receipt(self, key, fingerprint, meta_fingerprint, result, bind_generation):
         self.receipts[key] = {
             "fingerprint": fingerprint,
             "meta_fingerprint": meta_fingerprint,
+            # D14-01: gate idempotent replay across same-session rebind.
+            "bind_generation": int(bind_generation),
             "result": result,
             "session_id": key[0],
             "kind": key[2],
@@ -219,6 +221,21 @@ class PayloadUploads:
         digest.update(meta_fingerprint.encode("ascii"))
         return digest.hexdigest()
 
+    def _receipt_gates(self, key, entry):
+        """D14-01: bind/undo replay must match generation and current binding session."""
+        receipt_gen = entry.get("bind_generation")
+        if receipt_gen is not None and int(receipt_gen) != int(self.engine.bind_generation):
+            raise Conflict(
+                "Payload upload superseded by a newer binding",
+                code=PAYLOAD_SUPERSEDED,
+            )
+        binding = self.engine.binding
+        if not binding or binding.get("session_id") != key[0]:
+            raise Conflict(
+                "Minecraft binding changed; reconnect and synchronize selection",
+                code=PAYLOAD_BINDING_CHANGED,
+            )
+
     def _replay_receipt(self, key, meta_fingerprint):
         entry = self.receipts.get(key)
         if entry is None:
@@ -231,14 +248,9 @@ class PayloadUploads:
                 "Payload commit changed for the same request_id",
                 code=PAYLOAD_COMMIT_CHANGED,
             )
-        if key[2] == "bind":
-            binding = self.engine.binding
-            if not binding or binding.get("session_id") != key[0]:
-                raise Conflict(
-                    "Minecraft binding changed; reconnect and synchronize selection",
-                    code=PAYLOAD_BINDING_CHANGED,
-                )
-        return entry["result"]
+        self._receipt_gates(key, entry)
+        # Live status — never return a frozen commit-time snapshot after rebind/progress.
+        return self.engine.status()
 
     def _staging_superseded(self) -> bool:
         """ED-00A: generation bump supersedes both kinds; session mismatch only for undo.
@@ -423,18 +435,13 @@ class PayloadUploads:
                         "Payload commit changed for the same request_id",
                         code=PAYLOAD_COMMIT_CHANGED,
                     )
-                binding = self.engine.binding
-                if not binding or binding.get("session_id") != key[0]:
-                    raise Conflict(
-                        "Minecraft binding changed; reconnect and synchronize selection",
-                        code=PAYLOAD_BINDING_CHANGED,
-                    )
+                self._receipt_gates(key, entry)
                 try:
                     self._clear_staging()
                 except Conflict:
                     # Receipt already remembered — clear failure must not undo success.
                     pass
-                return entry["result"]
+                return self.engine.status()
             expected = self.staging_bind_generation
             bind_data = {
                 "session_id": data["session_id"],
@@ -448,7 +455,9 @@ class PayloadUploads:
             if "build_max_y" in data:
                 bind_data["build_max_y"] = data["build_max_y"]
             result = self.engine.bind(bind_data, expected_generation=expected)
-            self._remember_receipt(key, fingerprint, meta_fp, result)
+            self._remember_receipt(
+                key, fingerprint, meta_fp, result, self.engine.bind_generation
+            )
             try:
                 self._clear_staging()
             except Conflict:
@@ -463,12 +472,20 @@ class PayloadUploads:
                 positions, raw = self._assembled_unlocked(data, "undo")
             except Conflict as exc:
                 # R7-13: replay only with a remembered receipt (same as commit_bind).
+                # D14-01: binding/session check can fire before INCOMPLETE when staging
+                # was cleared — still allow gated receipt replay (rejects wrong gen/session).
                 code = getattr(exc, "code", None)
                 message = str(exc).lower()
                 if key in self.receipts and (
-                    code in (PAYLOAD_INCOMPLETE, PAYLOAD_EXPIRED, PAYLOAD_STAGING_CORRUPT)
+                    code in (
+                        PAYLOAD_INCOMPLETE,
+                        PAYLOAD_EXPIRED,
+                        PAYLOAD_STAGING_CORRUPT,
+                        PAYLOAD_BINDING_CHANGED,
+                    )
                     or "incomplete" in message
                     or "expired" in message
+                    or "binding changed" in message
                 ):
                     return self._replay_receipt(key, meta_fp)
                 raise
@@ -482,11 +499,12 @@ class PayloadUploads:
                         "Payload commit changed for the same request_id",
                         code=PAYLOAD_COMMIT_CHANGED,
                     )
+                self._receipt_gates(key, entry)
                 try:
                     self._clear_staging()
                 except Conflict:
                     pass
-                return entry["result"]
+                return self.engine.status()
             expected = self.staging_bind_generation
             undo_data = {
                 "session_id": data["session_id"],
@@ -497,7 +515,9 @@ class PayloadUploads:
                 "dimension": data.get("dimension"),
             }
             result = self.engine.undo(undo_data, expected_generation=expected)
-            self._remember_receipt(key, fingerprint, meta_fp, result)
+            self._remember_receipt(
+                key, fingerprint, meta_fp, result, self.engine.bind_generation
+            )
             try:
                 self._clear_staging()
             except Conflict:

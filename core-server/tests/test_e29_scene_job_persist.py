@@ -165,6 +165,37 @@ class SceneJobPersistTests(unittest.TestCase):
         self.assertEqual(again.scene_job["state"], "failed")
         self.assertIn("restarted", again.scene_job["error"])
 
+    def test_r14_01_restore_demote_preserves_recovery_gate(self):
+        """R14-01: durable demote must not wipe recovery_error via mid-restore checkpoint."""
+        self.engine.recovery_error = "simulated disk full"
+        self.engine.ready = False
+        self.engine.persist()
+        self.engine.persist_scene_job({
+            "session_id": "s",
+            "request_id": "comp-rec",
+            "state": "computing",
+        })
+        seen = {}
+        real = Engine.persist_scene_job
+
+        def tracking(self, job=None, *, checkpoint=True):
+            if job is not None and job.get("state") == "failed":
+                seen["recovery"] = self.recovery_error
+                seen["checkpoint"] = checkpoint
+            return real(self, job, checkpoint=checkpoint)
+
+        with patch.object(Engine, "persist_scene_job", tracking):
+            restored = Engine(state_path=self.state_path)
+        self.assertEqual(seen.get("recovery"), "simulated disk full")
+        self.assertIs(seen.get("checkpoint"), False)
+        self.assertEqual(restored.recovery_error, "simulated disk full")
+        self.assertFalse(restored.ready)
+        self.assertEqual(restored.scene_job["state"], "failed")
+        # Second restore must still see the recovery gate (not a None-gate snapshot).
+        again = Engine(state_path=self.state_path)
+        self.assertEqual(again.recovery_error, "simulated disk full")
+        self.assertEqual(again.scene_job["state"], "failed")
+
     def test_restart_after_scene_before_complete_wal(self):
         """Scene checkpoint landed; complete job WAL not yet written."""
         self._upload(scene_body("seed"))

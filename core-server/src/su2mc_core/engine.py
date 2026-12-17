@@ -521,11 +521,13 @@ class Engine:
         """Full snapshot write (undo / reverse / failed-scene). Advances LSN; no compact."""
         self._write_full_snapshot(compact=False)
 
-    def persist_scene_job(self, job=None):
+    def persist_scene_job(self, job=None, *, checkpoint=True):
         """Lightweight WAL record for scene job lifecycle. No full snapshot.
 
         R11-01: publish memory only after WAL append succeeds. Periodic checkpoint
         failure after append leaves the durable job in place (do not roll back LSN).
+        R14-01: restore-time demote passes checkpoint=False so a mid-restore
+        compact cannot snapshot recovery gates as None.
         """
         pending = job if job is not None else self.scene_job
         if pending is None:
@@ -552,6 +554,8 @@ class Engine:
         self._mark_applied(body["lsn"])
         # Publish only after durable append — never leave a memory-only Computing.
         self.scene_job = published
+        if not checkpoint:
+            return
         try:
             self._maybe_checkpoint()
         except Exception as checkpoint_error:
@@ -591,7 +595,8 @@ class Engine:
         self._active_worker_token = None
         if durable and self.state_path:
             try:
-                self.persist_scene_job(failed)
+                # R14-01: WAL-only — never checkpoint during restore demote.
+                self.persist_scene_job(failed, checkpoint=False)
                 return
             except Exception:
                 logging.exception(
@@ -1340,9 +1345,8 @@ class Engine:
         # Replay WAL after snapshot, then rebuild queue once.
         try:
             self._replay_wal()
-            # WAL may restore a computing job written after the last checkpoint.
-            # Persist failed so the next restart does not keep a durable computing slot.
-            self._demote_interrupted_scene_job(durable=True)
+            # R14-01: restore recovery gates BEFORE any restore-time persist so a
+            # demote/checkpoint cannot snapshot gates as None.
             if isinstance(saved_recovery, str) and saved_recovery:
                 self.recovery_error = saved_recovery
                 self.ready = False
@@ -1352,7 +1356,6 @@ class Engine:
                 self._in_dispatch.clear()
             else:
                 self.recovery_error = None
-                self.requeue()
             if isinstance(saved_undo_recovery, dict) and saved_undo_recovery.get("undo_id"):
                 self.undo_recovery = {
                     "session_id": str(saved_undo_recovery.get("session_id", "")),
@@ -1362,6 +1365,11 @@ class Engine:
                 }
             else:
                 self.undo_recovery = None
+            # WAL may restore a computing job written after the last checkpoint.
+            # Persist failed (WAL-only) so the next restart does not keep computing.
+            self._demote_interrupted_scene_job(durable=True)
+            if not self.recovery_error:
+                self.requeue()
         except PersistenceError as wal_error:
             # Keep snapshot memory; refuse silent apply of mismatched/corrupt WAL.
             self._enter_recovery_failure(wal_error, persist_gate=False)

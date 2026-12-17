@@ -497,6 +497,26 @@ class SceneUploadsSafetyTests(unittest.TestCase):
         self.assertEqual(self.engine.scene_job["state"], "failed")
         self.assertIn("handle lost", self.engine.scene_job["error"])
 
+    def test_r14_03_reap_skips_live_scene_direct(self):
+        """R14-03: orphan reap must not demote an in-flight scene_direct job."""
+        with self.engine.lock:
+            self.engine.persist_scene_job({
+                "session_id": "s",
+                "request_id": "direct-live",
+                "state": "computing",
+            })
+            self.engine._active_worker_token = "direct-token"
+            self.engine.direct_cancel_events[("s", "direct-live")] = threading.Event()
+        demoted = self.upload.reap_stale_computing()
+        self.assertFalse(demoted)
+        self.assertEqual(self.engine.scene_job["state"], "computing")
+        self.engine.direct_cancel_events.clear()
+
+    def test_compute_stale_seconds_rejects_invalid_env(self):
+        """Invalid SU2MC_COMPUTE_TIMEOUT_SEC must not crash import."""
+        with patch.dict("os.environ", {"SU2MC_COMPUTE_TIMEOUT_SEC": "not-a-number"}):
+            self.assertEqual(uploads_mod._compute_stale_seconds(), 900)
+
     def test_reap_timeout_signals_cancel_then_force_demotes(self):
         """Hung-alive worker: first reap cancels; second force-demotes after stale window."""
         text = json.dumps(scene_body("hung-worker"))

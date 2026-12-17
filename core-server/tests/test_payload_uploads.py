@@ -284,6 +284,71 @@ class PayloadUploadTests(unittest.TestCase):
         with self.assertRaises(Conflict):
             self.payloads.commit_bind({**commit, "anchor": [1, 80, 0]})
 
+    def test_d14_01_receipt_replay_rejects_rebind_generation(self):
+        """D14-01: same request_id after rebind must not silently succeed."""
+        text = json.dumps(owned_entries(2), separators=(",", ":"))
+        self.payloads.part({
+            "session_id": "s1", "request_id": "old-recv", "kind": "bind", "index": 0, "text": text,
+        })
+        commit = {
+            "session_id": "s1",
+            "request_id": "old-recv",
+            "parts": 1,
+            "world_id": "w",
+            "dimension": "minecraft:overworld",
+            "anchor": [0, 80, 0],
+        }
+        self.payloads.commit_bind(commit)
+        gen_before = self.engine.bind_generation
+        # Same-session rebind bumps generation; old receipt must not apply.
+        self.engine.bind({
+            "session_id": "s1",
+            "world_id": "w",
+            "dimension": "minecraft:overworld",
+            "anchor": [0, 80, 0],
+            "owned": owned_entries(1, block="minecraft:orange_concrete"),
+        })
+        self.assertGreater(self.engine.bind_generation, gen_before)
+        with self.assertRaises(Conflict) as raised:
+            self.payloads.commit_bind(commit)
+        self.assertEqual(raised.exception.code, "PAYLOAD_SUPERSEDED")
+
+    def test_d14_01_undo_receipt_requires_binding(self):
+        """D14-01: undo receipt replay must reject when binding session changes."""
+        self.engine.bind({
+            "session_id": "s1",
+            "world_id": "w",
+            "dimension": "minecraft:overworld",
+            "anchor": [0, 80, 0],
+            "owned": owned_entries(2),
+        })
+        text = json.dumps(positions(1), separators=(",", ":"))
+        self.payloads.part({
+            "session_id": "s1", "request_id": "u1", "kind": "undo", "index": 0, "text": text,
+        })
+        commit = {
+            "session_id": "s1",
+            "request_id": "u1",
+            "parts": 1,
+            "undo_id": "undo-1",
+            "epoch": 0,
+        }
+        self.payloads.commit_undo(commit)
+        # Foreign session binding — old undo receipt must not replay.
+        self.engine.bind({
+            "session_id": "s2",
+            "world_id": "w",
+            "dimension": "minecraft:overworld",
+            "anchor": [0, 80, 0],
+            "owned": [],
+        })
+        with self.assertRaises(Conflict) as raised:
+            self.payloads.commit_undo(commit)
+        self.assertIn(
+            raised.exception.code,
+            ("PAYLOAD_BINDING_CHANGED", "PAYLOAD_SUPERSEDED"),
+        )
+
     def test_r8_05_bind_receipt_rejects_height_change_same_request(self):
         """R8-05: same request_id with different build height must not replay old receipt."""
         text = json.dumps(owned_entries(1), separators=(",", ":"))
@@ -382,7 +447,11 @@ class PayloadUploadTests(unittest.TestCase):
         })
         with self.assertRaises(Conflict) as raised:
             self.payloads.commit_bind(commit)
-        self.assertIn("binding changed", str(raised.exception).lower())
+        # D14-01: generation gate fires first (SUPERSEDED); binding change is equivalent reject.
+        self.assertIn(
+            raised.exception.code,
+            ("PAYLOAD_SUPERSEDED", "PAYLOAD_BINDING_CHANGED"),
+        )
 
     def test_expired_staging_requires_resend_from_zero(self):
         text = json.dumps(owned_entries(2), separators=(",", ":"))

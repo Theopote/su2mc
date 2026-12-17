@@ -22,7 +22,15 @@ MAX_UPLOAD_PARTS = 1024
 UPLOAD_TTL_SECONDS = 300
 # Hung-but-alive voxelize watchdog (dead threads are reaped immediately).
 # Large scenes can take several minutes; override with SU2MC_COMPUTE_TIMEOUT_SEC.
-COMPUTE_STALE_SECONDS = max(60, int(os.environ.get("SU2MC_COMPUTE_TIMEOUT_SEC", "900")))
+def _compute_stale_seconds():
+    raw = os.environ.get("SU2MC_COMPUTE_TIMEOUT_SEC", "900")
+    try:
+        return max(60, int(raw))
+    except (TypeError, ValueError):
+        return 900
+
+
+COMPUTE_STALE_SECONDS = _compute_stale_seconds()
 SCENE_STAGING_CORRUPT = "SCENE_STAGING_CORRUPT"
 SCENE_WRITE_FAILED = "SCENE_WRITE_FAILED"
 SCENE_BUSY = "SCENE_BUSY"
@@ -494,13 +502,18 @@ class SceneUploads:
             now = time.monotonic()
             dead = thread is not None and not thread.is_alive()
             # Upload-path orphan: Computing WAL minted a worker token, but no live
-            # thread/reader/lock remains. Direct-scene tests may set computing without
-            # a token — do not demote those as orphans.
+            # thread/reader/lock remains. Skip live scene_direct (R14-03) and
+            # token-less test/direct stubs.
+            job_identity = (job.get("session_id"), job.get("request_id"))
+            direct_active = job_identity in getattr(
+                self.engine, "direct_cancel_events", {}
+            )
             orphan = (
                 thread is None
                 and self._active_readers == 0
                 and not self.engine.computing.locked()
                 and bool(getattr(self.engine, "_active_worker_token", None))
+                and not direct_active
             )
             timed_out = started is not None and (now - started) >= COMPUTE_STALE_SECONDS
             if not dead and not orphan and not timed_out:
@@ -550,6 +563,14 @@ class SceneUploads:
                 # Poison the active token so a late worker complete cannot overwrite failed.
                 if outcome == "published":
                     self.engine._active_worker_token = f"reaped:{time.monotonic_ns()}"
+                else:
+                    logging.warning(
+                        "Reap finalize did not publish session=%s request=%s "
+                        "outcome=%s; computing may remain stuck",
+                        identity[0],
+                        identity[1],
+                        outcome,
+                    )
             self._clear_voxelize_handle()
             logging.warning(
                 "Reaped stale computing job session=%s request=%s reason=%s outcome=%s",
