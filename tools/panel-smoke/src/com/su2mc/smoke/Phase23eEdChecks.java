@@ -487,6 +487,44 @@ final class Phase23eEdChecks {
         check(sched.heldCount() == 0, "E25-09: residual tickets");
     }
 
+    private static void wipeWorldArchive(Path worldState) throws Exception {
+        // Prior PanelGameTest sections (undoReload / peer heartbeat) share this save path and can
+        // leave undo_notice / reconcile flags that make acceptBatch refuse new batches.
+        String[] siblings = {
+                "su2mc-state.json", "su2mc-state.json.tmp",
+                "su2mc-owned.json", "su2mc-owned.json.bak", "su2mc-owned.json.tmp",
+                "su2mc-undo.jsonl", "su2mc-undo-notice.jsonl", "su2mc-batch.jsonl"
+        };
+        Path root = worldState.getParent();
+        for (String name : siblings)
+            Files.deleteIfExists(root.resolve(name));
+        try (var stream = Files.list(root)) {
+            stream.filter(p -> {
+                String n = p.getFileName().toString();
+                return n.startsWith("su2mc-") && (n.contains("corrupt") || n.contains("quarantine"));
+            }).forEach(p -> {
+                try { Files.deleteIfExists(p); } catch (Exception ignored) {}
+            });
+        }
+    }
+
+    private static void clearUndoBusyForSeed(SyncBridge bridge) throws Exception {
+        SmokeReflect.setUndo(bridge, "undoNotice", null);
+        SmokeReflect.setUndo(bridge, "undoReconcilePending", false);
+        SmokeReflect.setUndo(bridge, "undoRequested", false);
+        SmokeReflect.setUndo(bridge, "undoRunning", false);
+        SmokeReflect.setUndo(bridge, "undoRecoveryActive", false);
+        SmokeReflect.setUndo(bridge, "undoForceOnlyPending", false);
+        SmokeReflect.setUndo(bridge, "pendingUndoWalBytes", null);
+        @SuppressWarnings({"unchecked", "rawtypes"})
+        Enum idle = Enum.valueOf((Class) SmokeReflect.undoField("undoExecPhase").getType(), "IDLE");
+        SmokeReflect.setUndo(bridge, "undoExecPhase", idle);
+        Object queue = SmokeReflect.getUndo(bridge, "undoRecoveryQueue");
+        if (queue instanceof java.util.Collection<?> c) c.clear();
+        Object pending = SmokeReflect.getUndo(bridge, "pendingUndoResultRows");
+        if (pending instanceof java.util.Collection<?> c) c.clear();
+    }
+
     private static void e25_10ExitReenter(
             SyncBridge bridge, MinecraftServer server, ServerWorld level, BlockPos origin, Path dir,
             List<BlockPos> seed, UUID playerId) throws Exception {
@@ -498,6 +536,8 @@ final class Phase23eEdChecks {
 
         Path worldState = server.getSavePath(net.minecraft.util.WorldSavePath.ROOT)
                 .resolve("su2mc-state.json");
+        wipeWorldArchive(worldState);
+        ArchiveDiskGate.clearAllForTest();
         SyncBridge worldBridge = new SyncBridge();
         Method prepare = SyncBridge.class.getDeclaredMethod(
                 "prepareWorld", MinecraftServer.class, UUID.class);
@@ -507,6 +547,7 @@ final class Phase23eEdChecks {
         anchorF.setAccessible(true);
         // First prepare may create empty archive; set anchor then save metadata via fields.
         prepare.invoke(worldBridge, server, playerId);
+        clearUndoBusyForSeed(worldBridge);
         Field session = SyncBridge.class.getDeclaredField("session");
         session.setAccessible(true);
         session.set(worldBridge, "ed25-10-session");
@@ -528,6 +569,7 @@ final class Phase23eEdChecks {
             // Some paths require more state; continue with checkpoint after drain.
         }
         e01ThinBind(worldBridge);
+        clearUndoBusyForSeed(worldBridge);
         preload(level, seed);
         drainBatch(worldBridge, server, seed, "minecraft:white_concrete", "ed25-10", 20);
         Method forceCp = SyncBridge.class.getDeclaredMethod("maybeOwnedCheckpoint", boolean.class);
