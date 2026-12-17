@@ -53,10 +53,18 @@ class StagingFile:
         fail_mid_after: int | None = None,
         fail_next: bool = False,
         truncate_fn=None,
+        expected_offset: int | None = None,
     ) -> None:
         """Append bytes; on OSError truncate to prior size and do not update caller hashes."""
         self.require_writable(code=corrupt_code)
         prior = self.path.stat().st_size if self.path.is_file() else 0
+        # D18-02: reconcile disk length against caller's expected byte offset before appending.
+        if expected_offset is not None and prior != expected_offset:
+            self.corrupt = True
+            raise Conflict(
+                f"Staging file size mismatch on disk ({prior} != {expected_offset}); cancel then resend from segment zero",
+                code=corrupt_code,
+            )
         try:
             with self.path.open("ab") as stream:
                 if isinstance(fail_mid_after, int) and 0 < fail_mid_after < len(encoded):

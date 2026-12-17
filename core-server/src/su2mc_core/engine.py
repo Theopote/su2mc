@@ -2999,7 +2999,10 @@ class Engine:
             raise ValueError("session_id must be a non-empty string")
         with self.lock:
             if self.recovery_error:
-                return self.status()
+                raise Conflict(
+                    f"Core recovery failed; rebind and synchronize selection ({self.recovery_error})",
+                    code=RECOVERY_REQUIRED,
+                )
             if not self.binding or self.binding.get("session_id") != session:
                 return self.status()
             if self.computing.locked() or (self.scene_job and self.scene_job.get("state") == "computing"):

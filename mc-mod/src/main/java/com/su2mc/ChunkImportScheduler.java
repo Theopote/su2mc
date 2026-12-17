@@ -156,6 +156,7 @@ public final class ChunkImportScheduler {
         }
         if (protectedChunks != null) {
             for (ChunkPos c : protectedChunks) {
+                if (mustKeep.size() >= maxTickets) break;
                 if (c != null) mustKeep.add(c);
             }
         }
@@ -167,7 +168,7 @@ public final class ChunkImportScheduler {
                 prefetchTargets.add(c);
             }
         }
-        // desired = protect first, then ahead trimmed to maxTickets.
+        // desired = protect first (capped to maxTickets), then ahead trimmed to maxTickets.
         Set<ChunkPos> desired = new LinkedHashSet<>(mustKeep);
         List<ChunkPos> admittedPrefetch = new ArrayList<>();
         for (ChunkPos c : prefetchTargets) {
@@ -181,7 +182,13 @@ public final class ChunkImportScheduler {
             }
         }
 
-        if (newFocus != null) ensure(newFocus, true);
+        if (newFocus != null) {
+            if (!held.containsKey(newFocus) && !isChunkLoaded(newFocus)) {
+                requestTicket(newFocus, true, mustKeep);
+            } else {
+                noteReady(newFocus);
+            }
+        }
         for (ChunkPos c : admittedPrefetch) {
             if (!held.containsKey(c) && !isChunkLoaded(c)) {
                 requestTicket(c, false, mustKeep);

@@ -1273,6 +1273,8 @@ module SU2MC
 
     def request(path, payload = nil, failure: nil, &callback)
       return if @shutdown
+      status_probe = (path == '/v1/status')
+      local_validation_error = false
       raise '配对文件尚未生成' unless File.file?(@pairing_path)
       pairing = JSON.parse(File.read(@pairing_path, encoding: 'UTF-8'))
       port = Integer(pairing.fetch('port'))
@@ -1283,6 +1285,7 @@ module SU2MC
                       'X-SU2MC-Client' => 'sketchup' }
       req.body = JSON.generate(payload) if payload
       if payload && req.body.bytesize > 8 * 1024 * 1024
+        local_validation_error = true
         raise '单个网络分段过大，请重新提交。'
       end
       @busy = true
@@ -1290,7 +1293,6 @@ module SU2MC
       epoch = @request_epoch.to_i
       finished = false
       timeout_timer = nil
-      status_probe = (path == '/v1/status')
       # Status can wait on Core bind/checkpoint under load; 4s was aborting live polls.
       timeout = (path == '/v1/scene/commit' || path.start_with?('/v1/reverse')) ? 60 : (status_probe ? 15 : 10)
       timeout_timer = start_timer!(timeout, false) do
@@ -1424,12 +1426,13 @@ module SU2MC
     rescue StandardError => e
       stop_timer_id!(timeout_timer) if defined?(timeout_timer) && timeout_timer
       @busy = false
-      # D16-01: synchronous transport/setup errors must still advance failure streak.
-      note_core_transport_failure!(soft: !!status_probe, message: e.message)
+      # D16-01: synchronous transport/setup errors must still advance failure streak
+      # (but local payload-size validation errors must not falsely mark Core disconnected).
+      note_core_transport_failure!(soft: !!status_probe, message: e.message) unless local_validation_error
       return failure.call(SceneUploadRecovery.http_failure(message: e.message)) if failure
-      @dirty = true unless status_probe
+      @dirty = true unless status_probe || local_validation_error
       @retry_at = Time.now + 5
-      report("连接失败: #{e.message}。点击启动并连接重试。")
+      report(local_validation_error ? e.message : "连接失败: #{e.message}。点击启动并连接重试。")
     end
 
     def poll_health

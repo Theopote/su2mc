@@ -344,6 +344,50 @@ class DeepAuditCoreTests(unittest.TestCase):
             finally:
                 engine.reverse_computing.release()
 
+    def test_r18_01_unbind_rejects_under_recovery_error(self):
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
+            engine = Engine(state_path=Path(tmp) / "core-state.json")
+            engine.bind({
+                "session_id": "s1",
+                "world_id": "w1",
+                "dimension": "minecraft:overworld",
+                "anchor": [0, 80, 0],
+            })
+            engine.recovery_error = "simulated recovery fault"
+            with self.assertRaises(Conflict) as ctx:
+                engine.unbind({"session_id": "s1"})
+            self.assertEqual(ctx.exception.code, "RECOVERY_REQUIRED")
+
+    def test_d18_02_staging_append_detects_external_truncation_immediately(self):
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
+            engine = Engine(state_path=Path(tmp) / "core-state.json")
+            engine.bind({
+                "session_id": "s1",
+                "world_id": "w1",
+                "dimension": "minecraft:overworld",
+                "anchor": [0, 80, 0],
+            })
+            uploads = SceneUploads(engine)
+            payloads = PayloadUploads(engine)
+            try:
+                uploads.part({"session_id": "s1", "request_id": "r-trunc", "index": 0, "text": '{"a":1'})
+                # Externally truncate staging file before part 1 arrives.
+                uploads.path.write_bytes(b"")
+                with self.assertRaises(Conflict) as ctx:
+                    uploads.part({"session_id": "s1", "request_id": "r-trunc", "index": 1, "text": "}"})
+                self.assertEqual(ctx.exception.code, "SCENE_STAGING_CORRUPT")
+                self.assertTrue(uploads.staging_corrupt)
+
+                payloads.part({"session_id": "s1", "request_id": "p-trunc", "kind": "bind", "index": 0, "text": "[1,"})
+                payloads.path.write_bytes(b"")
+                with self.assertRaises(Conflict) as ctx2:
+                    payloads.part({"session_id": "s1", "request_id": "p-trunc", "kind": "bind", "index": 1, "text": "2]"})
+                self.assertEqual(ctx2.exception.code, "PAYLOAD_STAGING_CORRUPT")
+                self.assertTrue(payloads.staging_corrupt)
+            finally:
+                uploads.close()
+                payloads.close()
+
 
 if __name__ == "__main__":
     unittest.main()

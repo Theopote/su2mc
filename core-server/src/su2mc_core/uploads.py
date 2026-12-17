@@ -682,6 +682,7 @@ class SceneUploads:
                         corrupt_code=SCENE_STAGING_CORRUPT,
                         fail_mid_after=getattr(self, "_fail_mid_append_after", None),
                         fail_next=bool(getattr(self, "_fail_next_append", False)),
+                        expected_offset=self.total_bytes,
                     )
                 finally:
                     self._sync_staging_flag()

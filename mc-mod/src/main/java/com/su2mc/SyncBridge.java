@@ -490,6 +490,8 @@ public final class SyncBridge {
     private volatile String reverseStatus = "";
     volatile boolean reverseScanning;
     String reverseSentId;
+    int reverseRetryCount;
+    private static final int MAX_REVERSE_COMPUTING_RETRIES = 5;
     public String reverseStatus() { return reverseStatus; }
 
     public void exportArea(MinecraftServer target, UUID playerId, int radius) {
@@ -499,7 +501,7 @@ public final class SyncBridge {
         if (reverseSentId != null) { reverseStatus="上一份导出仍在等待 SketchUp 接收，请先接收后再导出"; return; }
         if (undo.undoRunning || undo.undoRequested || reverseScanning || reverseUpload!=null || busy || batch!=null || ack!=null || pendingCount>0) { reverseStatus="正在处理，请等待生成或上次导出完成"; return; }
         if (radius<1 || radius>64) { reverseStatus="导出半径必须为 1–64 格"; return; }
-        reverseRadius=radius; reverseCursor=0; reverseBlocks=new JsonArray(); reversePalette=new JsonArray(); reversePaletteIds.clear(); reverseRun=null; reverseScanning=true;
+        reverseRadius=radius; reverseCursor=0; reverseRetryCount=0; reverseBlocks=new JsonArray(); reversePalette=new JsonArray(); reversePaletteIds.clear(); reverseRun=null; reverseScanning=true;
         reverseStatus="正在分帧扫描方块…";
     }
 
@@ -1394,17 +1396,30 @@ public final class SyncBridge {
             invalidateActivePersistence();
             busy = false;
             updateAnchorDescription();
-            // R17-02: best-effort notify Core so SketchUp no longer sees a stale binding/anchor.
+            // R17-02 / R18-01: bounded retry notify Core so SketchUp does not see stale binding/anchor.
             if (oldSession != null && oldPort > 0 && oldToken != null) {
                 JsonObject unbindBody = new JsonObject();
                 unbindBody.addProperty("session_id", oldSession);
                 CompletableFuture.runAsync(() -> {
-                    try {
-                        sendHttp(URI.create("http://127.0.0.1:" + oldPort + "/v1/unbind"),
-                                oldToken, unbindBody, 5, true);
-                    } catch (Exception ignored) {
-                        // Local clear already persisted; offline Core is harmless.
+                    Exception lastError = null;
+                    for (int attempt = 0; attempt < 3; attempt++) {
+                        try {
+                            sendHttp(URI.create("http://127.0.0.1:" + oldPort + "/v1/unbind"),
+                                    oldToken, unbindBody, 5, true);
+                            return;
+                        } catch (Exception e) {
+                            lastError = e;
+                            if (attempt < 2) {
+                                try { Thread.sleep(1000L); }
+                                catch (InterruptedException ie) {
+                                    Thread.currentThread().interrupt();
+                                    break;
+                                }
+                            }
+                        }
                     }
+                    SU2MC.LOGGER.warn("SU2MC /v1/unbind failed after 3 attempts (local clear persisted): {}",
+                            concise(lastError));
                 }, cancelIo);
             }
             status = "参考点已清除；请重新设置后再连接 SketchUp";
@@ -2008,6 +2023,7 @@ public final class SyncBridge {
             request("/v1/reverse",reverseUpload,reply->{
                 reverseSentId=reply.get("job_id").getAsString();
                 reverseUpload=null;
+                reverseRetryCount=0;
                 reverseStatus="已发送："+reply.getAsJsonObject("stats").get("merged_faces").getAsInt()+" 个合并面，等待 SketchUp 接收";
             });
             return;
@@ -3395,15 +3411,30 @@ public final class SyncBridge {
                     return;
                 }
                 if (path.equals("/v1/reverse") && (detail.startsWith("HTTP 400") || detail.startsWith("HTTP 413") || detail.startsWith("HTTP 409"))) {
-                    // D17-01: transient REVERSE_COMPUTING keeps reverseUpload for automatic retry.
+                    // D17-01: bounded retry on transient REVERSE_COMPUTING; clear UX on REVERSE_AWAITING_RECEIPT.
                     String revCode = payloadErrorCode(error, detail);
                     if (detail.startsWith("HTTP 409") && ("REVERSE_COMPUTING".equals(revCode) || detail.contains("Reverse export computing"))) {
-                        reverseStatus = "核心正在处理导出，稍后自动重试…";
+                        if (++reverseRetryCount <= MAX_REVERSE_COMPUTING_RETRIES) {
+                            reverseStatus = "核心正在处理导出，稍后自动重试（" + reverseRetryCount + "/" + MAX_REVERSE_COMPUTING_RETRIES + "）…";
+                            reachable = true;
+                            nextPoll = System.currentTimeMillis() + 2000;
+                            return;
+                        }
+                        reverseUpload = null;
+                        reverseRetryCount = 0;
+                        reverseStatus = "核心导出持续忙碌，已停止重试，请稍后再试";
                         reachable = true;
-                        nextPoll = System.currentTimeMillis() + 2000;
                         return;
                     }
-                    reverseUpload=null; reverseStatus="导出被拒绝："+detail; reachable=true; return;
+                    if (detail.startsWith("HTTP 409") && ("REVERSE_AWAITING_RECEIPT".equals(revCode) || detail.contains("awaiting SketchUp receipt"))) {
+                        reverseUpload = null;
+                        reverseRetryCount = 0;
+                        if (reverseSentId == null) reverseSentId = "awaiting";
+                        reverseStatus = "上一份导出仍在等待 SketchUp 接收，请先在 SketchUp 接收后再导出";
+                        reachable = true;
+                        return;
+                    }
+                    reverseUpload=null; reverseRetryCount=0; reverseStatus="导出被拒绝："+detail; reachable=true; return;
                 }
                 if ((path.equals("/v1/undo") || path.equals("/v1/undo/commit")) && detail.startsWith("HTTP 400")) {
                     undo.handleUndoFailure(detail);

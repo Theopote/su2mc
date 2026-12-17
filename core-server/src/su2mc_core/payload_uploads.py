@@ -156,6 +156,7 @@ class PayloadUploads:
                 fail_mid_after=partial if isinstance(partial, int) else None,
                 fail_next=bool(fail_next),
                 truncate_fn=self._truncate_to,
+                expected_offset=self.total_bytes,
             )
         finally:
             self.staging_corrupt = staging.corrupt
