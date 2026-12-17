@@ -55,6 +55,10 @@ final class E30D3PersistenceChecks {
             idlePreservesOwnedCorruptStatus(bridge);
             malformedUndoWalQuarantines(bridge, dir);
             recoverRejectsMismatchedOpStates(bridge);
+            emptyCheckpointDoesNotClaimLsnOne(bridge, dir);
+            idleConflictsDoNotWipeWalBlock(bridge);
+            recoverKeepsWalBlockStatus(bridge);
+            recoverRejectsMismatchedEligible(bridge);
         } finally {
             try {
                 if (bridge != null) bridge.stop(server);
@@ -421,7 +425,7 @@ final class E30D3PersistenceChecks {
         setField(bridge, "persistenceBlockReason", SyncBridge.PersistenceBlockReason.NONE);
     }
 
-    /** D12-02: malformed undo WAL row quarantines instead of crashing seed. */
+    /** D12-02 / R13-01: malformed undo WAL quarantines and freezes notice send. */
     private static void malformedUndoWalQuarantines(SyncBridge bridge, Path dir) throws Exception {
         Path wal = dir.resolve("su2mc-batch.jsonl");
         // JSON-legal undo_result with short pos → SyncBridge.pos throws at rebuild/finish.
@@ -430,13 +434,39 @@ final class E30D3PersistenceChecks {
                         + "\"expected\":\"minecraft:stone\",\"lsn\":1}\n");
         setField(bridge, "walRecoveryBlocked", false);
         setField(bridge, "ownedCheckpointLsn", 0L);
+        Object undo = SmokeReflect.undo(bridge);
+        JsonObject notice = new JsonObject();
+        notice.addProperty("undo_id", "u1");
+        JsonArray positions = new JsonArray();
+        JsonArray p = new JsonArray();
+        p.add(1);
+        p.add(80);
+        p.add(1);
+        positions.add(p);
+        notice.add("positions", positions);
+        Field noticeField = SmokeReflect.undoField("undoNotice");
+        noticeField.set(undo, notice);
+        Field phaseField = SmokeReflect.undoField("undoPersistPhase");
+        Object ready = null;
+        Object idle = null;
+        for (Object ep : phaseField.getType().getEnumConstants()) {
+            if ("READY_TO_SEND".equals(ep.toString())) ready = ep;
+            if ("IDLE".equals(ep.toString())) idle = ep;
+        }
+        phaseField.set(undo, ready);
         Method seed = com.su2mc.UndoEngine.class.getDeclaredMethod("seedUndoRecoveryFromWal");
         seed.setAccessible(true);
-        seed.invoke(SmokeReflect.undo(bridge));
+        seed.invoke(undo);
         check((boolean) field(bridge, "walRecoveryBlocked"),
                 "D12-02: malformed undo WAL did not block recovery");
         check(!Files.isRegularFile(wal), "D12-02: malformed undo WAL was not quarantined");
+        // R13-01: notice kept for forensics, but READY demoted so Core cannot ACK.
+        check(noticeField.get(undo) != null, "R13-01: notice cleared on quarantine");
+        check(phaseField.get(undo) == idle || !"READY_TO_SEND".equals(String.valueOf(phaseField.get(undo))),
+                "R13-01: persist phase still READY_TO_SEND after WAL block");
         setField(bridge, "walRecoveryBlocked", false);
+        phaseField.set(undo, idle);
+        noticeField.set(undo, null);
     }
 
     /** D12-03: mismatched op_states length must fail closed without IndexOutOfBounds. */
@@ -464,6 +494,118 @@ final class E30D3PersistenceChecks {
         check(!complete, "D12-03: mismatched op_states reported complete");
         check((boolean) field(bridge, "walRecoveryBlocked"),
                 "D12-03: mismatched op_states did not block WAL recovery");
+        setField(bridge, "walRecoveryBlocked", false);
+    }
+
+    /** D13-01: empty force checkpoint must not claim coverage of unallocated LSN 1. */
+    private static void emptyCheckpointDoesNotClaimLsnOne(SyncBridge bridge, Path dir) throws Exception {
+        setField(bridge, "ownedCheckpointLsn", 0L);
+        setField(bridge, "durableAppliedLsn", 0L);
+        setField(bridge, "nextWalLsn", 1L);
+        setField(bridge, "walRecoveryBlocked", false);
+        setField(bridge, "ownedCheckpointBlocked", false);
+        Method force = SyncBridge.class.getDeclaredMethod("maybeOwnedCheckpoint", boolean.class);
+        force.setAccessible(true);
+        force.invoke(bridge, true);
+        check((long) field(bridge, "ownedCheckpointLsn") == 0L,
+                "D13-01: empty checkpoint claimed ownedCheckpointLsn=" + field(bridge, "ownedCheckpointLsn"));
+        check((long) field(bridge, "nextWalLsn") == 1L,
+                "D13-01: empty checkpoint advanced nextWalLsn unexpectedly");
+        Path owned = dir.resolve("su2mc-owned.json");
+        if (Files.isRegularFile(owned)) {
+            String body = Files.readString(owned);
+            check(body.contains("\"lsn\":0") || body.contains("\"lsn\": 0"),
+                    "D13-01: owned file did not record lsn 0: " + body);
+        }
+    }
+
+    /** R13-02: conflicts must not wipe WAL fail-closed status on idle. */
+    private static void idleConflictsDoNotWipeWalBlock(SyncBridge bridge) throws Exception {
+        setField(bridge, "ownedCheckpointBlocked", false);
+        setField(bridge, "walRecoveryBlocked", true);
+        setField(bridge, "walRecoveryError", "撤销日志结构异常，已隔离：Invalid position");
+        setField(bridge, "persistenceBlocked", true);
+        setField(bridge, "persistenceBlockReason", SyncBridge.PersistenceBlockReason.STRUCTURAL);
+        setField(bridge, "status", "撤销日志结构异常，已隔离：Invalid position");
+        JsonObject idle = new JsonObject();
+        idle.addProperty("type", "idle");
+        idle.addProperty("pending", 0);
+        idle.addProperty("conflicts", 3);
+        idle.addProperty("skipped", 0);
+        Method accept = SyncBridge.class.getDeclaredMethod("acceptBatch", JsonObject.class);
+        accept.setAccessible(true);
+        check((boolean) accept.invoke(bridge, idle), "R13-02: idle accept failed");
+        check(String.valueOf(bridge.status()).contains("隔离")
+                        || String.valueOf(bridge.status()).contains("撤销日志"),
+                "R13-02: conflicts wiped WAL block status to: " + bridge.status());
+        check(!String.valueOf(bridge.status()).contains("部分位置未加载"),
+                "R13-02: conflict hint overwrote WAL fail-closed status");
+        setField(bridge, "walRecoveryBlocked", false);
+        setField(bridge, "walRecoveryError", null);
+        setField(bridge, "persistenceBlocked", false);
+        setField(bridge, "persistenceBlockReason", SyncBridge.PersistenceBlockReason.NONE);
+    }
+
+    /** R13-03: recoverOwnershipTick must not overwrite blockWalRecovery status with 正在认领. */
+    private static void recoverKeepsWalBlockStatus(SyncBridge bridge) throws Exception {
+        JsonObject pending = new JsonObject();
+        JsonArray ops = new JsonArray();
+        JsonObject op = new JsonObject();
+        op.addProperty("op", "set");
+        op.addProperty("block", "minecraft:stone");
+        JsonArray pos = new JsonArray();
+        pos.add(0);
+        pos.add(80);
+        pos.add(0);
+        op.add("pos", pos);
+        ops.add(op);
+        ops.add(op.deepCopy());
+        pending.add("operations", ops);
+        JsonArray states = new JsonArray();
+        states.add("APPLIED");
+        pending.add("op_states", states);
+        setField(bridge, "pendingBatch", pending);
+        setField(bridge, "batch", null);
+        setField(bridge, "walRecoveryBlocked", false);
+        setField(bridge, "recoveryWalReplayed", true);
+        setField(bridge, "status", "");
+        Method tick = SyncBridge.class.getDeclaredMethod("recoverOwnershipTick");
+        tick.setAccessible(true);
+        tick.invoke(bridge);
+        check((boolean) field(bridge, "walRecoveryBlocked"),
+                "R13-03: recoverOwnershipTick did not block on mismatched op_states");
+        check(!String.valueOf(bridge.status()).contains("正在认领"),
+                "R13-03: status overwritten to 正在认领: " + bridge.status());
+        setField(bridge, "pendingBatch", null);
+        setField(bridge, "walRecoveryBlocked", false);
+        setField(bridge, "recoveryWalReplayed", false);
+    }
+
+    /** R13-05: legacy eligible length mismatch must fail closed. */
+    private static void recoverRejectsMismatchedEligible(SyncBridge bridge) throws Exception {
+        JsonObject pending = new JsonObject();
+        JsonArray ops = new JsonArray();
+        JsonObject op = new JsonObject();
+        op.addProperty("op", "set");
+        op.addProperty("block", "minecraft:stone");
+        JsonArray pos = new JsonArray();
+        pos.add(0);
+        pos.add(80);
+        pos.add(0);
+        op.add("pos", pos);
+        ops.add(op);
+        ops.add(op.deepCopy());
+        pending.add("operations", ops);
+        JsonArray eligible = new JsonArray();
+        eligible.add(true); // length 1 != ops 2
+        pending.add("eligible", eligible);
+        setField(bridge, "walRecoveryBlocked", false);
+        Method recover = SyncBridge.class.getDeclaredMethod("recover", JsonObject.class);
+        recover.setAccessible(true);
+        boolean complete = (boolean) recover.invoke(bridge, pending);
+        check(!complete, "R13-05: mismatched eligible reported complete");
+        check((boolean) field(bridge, "walRecoveryBlocked"),
+                "R13-05: mismatched eligible did not block WAL recovery");
         setField(bridge, "walRecoveryBlocked", false);
     }
 

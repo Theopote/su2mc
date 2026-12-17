@@ -1131,9 +1131,11 @@ public final class SyncBridge {
             if (savedUndoReconcilePending) undo.undoReconcilePending = true;
             // U13/U14: rebuild from durable RESULT; seed cross-tick recovery (no early COMMIT).
             if (!walRecoveryBlocked) undo.seedUndoRecoveryFromWal();
-            // Loaded notice already on disk — allow Core send only when recovery is idle.
+            // R13-01: never promote READY_TO_SEND after WAL fail-closed (seed quarantine path).
+            if (walRecoveryBlocked) undo.freezeUndoNoticeSend();
             if (undo.undoNotice != null && undo.undoPersistPhase == UndoEngine.UndoPersistPhase.IDLE
-                    && !undo.undoRecoveryActive && undo.undoRecoveryQueue.isEmpty())
+                    && !undo.undoRecoveryActive && undo.undoRecoveryQueue.isEmpty()
+                    && !walRecoveryBlocked)
                 undo.undoPersistPhase = UndoEngine.UndoPersistPhase.READY_TO_SEND;
             // Only after pending + WAL + undo recovery: migrate legacy owned / compact history.
             // D10-01: never rewrite a fresh primary while owned checkpoint is fail-closed.
@@ -1784,6 +1786,12 @@ public final class SyncBridge {
             undo.tryRetryUndoNoticeFileCleanup();
         }
         if (undo.undoNotice != null && payloadKind == null && !payloadOversized && !payloadSendTerminal) {
+            // R13-01: WAL fail-closed freezes notice send (Core must not ACK quarantined undo).
+            if (walRecoveryBlocked) {
+                undo.freezeUndoNoticeSend();
+                keepAlive();
+                return;
+            }
             // C02: only READY_TO_SEND may hit /v1/undo — never send while a persist phase is open.
             if (undo.undoPersistPhase != UndoEngine.UndoPersistPhase.READY_TO_SEND
                     && undo.undoPersistPhase != UndoEngine.UndoPersistPhase.IDLE) {
@@ -1919,7 +1927,7 @@ public final class SyncBridge {
                 if (ownedCheckpointBlocked) {
                     blockPersistence(PersistenceBlockReason.CHECKPOINT, OwnedCheckpoint.CORRUPT_STATUS);
                     status = OwnedCheckpoint.CORRUPT_STATUS;
-                } else {
+                } else if (!walRecoveryBlocked) {
                     status = paused() ? "所有权恢复完成（已暂停）" : "所有权恢复完成";
                 }
                 if (bindAfterRecovery && !connected && !busy) {
@@ -1928,7 +1936,8 @@ public final class SyncBridge {
                 } else if (connected && !busy) {
                     requestBind(); // push final owned to Core
                 }
-            } else {
+            } else if (!walRecoveryBlocked) {
+                // R13-03: length/structure block must keep fail-closed text, not 「正在认领」.
                 status = paused() ? "正在认领未完成所有权（已暂停）" : "正在认领未完成所有权";
             }
         } catch (IOException e) {
@@ -1996,7 +2005,9 @@ public final class SyncBridge {
         skippedCount = reply.has("skipped") ? reply.get("skipped").getAsInt() : 0;
         ownedCount = owned.size();
         if (reply.has("revoke_epoch")) revokeEpoch = reply.get("revoke_epoch").getAsInt();
-        if (conflictCount > 0) status = "部分位置未加载或无法放置；靠近后可重新提交。已有方块已跳过";
+        // R13-02: never wipe owned/WAL fail-closed status with a transient conflict hint.
+        if (conflictCount > 0 && !ownedCheckpointBlocked && !walRecoveryBlocked)
+            status = "部分位置未加载或无法放置；靠近后可重新提交。已有方块已跳过";
     }
 
     private static final int WAL_GROUP_DEFAULT = 64;
@@ -2538,8 +2549,8 @@ public final class SyncBridge {
             throw new IOException("所有权日志恢复失败，禁止压缩检查点");
         ownedCheckpoint = new OwnedCheckpoint(stateFile);
         long started = System.nanoTime();
+        // D13-01: empty world must not claim coverage of unallocated LSN 1.
         long coveredLsn = Math.max(ownedCheckpointLsn, durableAppliedLsn);
-        if (coveredLsn < 1) coveredLsn = 1;
         Map<BlockPos, String> ownedSnap = Map.copyOf(owned);
         JsonArray entries = ownedJsonFrom(ownedSnap);
         JsonObject root = new JsonObject();
@@ -2558,7 +2569,8 @@ public final class SyncBridge {
         }
         ownedCheckpointLsn = coveredLsn;
         completedBatchesSinceCheckpoint = 0;
-        if (backupLsn < 0) {
+        // D13-01: coveredLsn 0 means nothing durable to drop — skip compact (avoids validating dirty WAL).
+        if (backupLsn < 0 || coveredLsn < 1) {
             walBytesSinceCheckpoint = Files.isRegularFile(batchWalFile()) ? Files.size(batchWalFile()) : 0;
         } else {
             compactWalThrough(Math.min(coveredLsn, backupLsn));
@@ -2577,8 +2589,8 @@ public final class SyncBridge {
         ownedCheckpoint = new OwnedCheckpoint(stateFile);
         final long started = System.nanoTime();
         // E05: cover only durable/applied LSN — never last-assigned in-flight LSN.
-        long rawCovered = Math.max(ownedCheckpointLsn, durableAppliedLsn);
-        final long coveredLsn = rawCovered < 1 ? 1 : rawCovered;
+        // D13-01: allow coveredLsn=0 on empty world (do not pretend LSN 1 is covered).
+        final long coveredLsn = Math.max(ownedCheckpointLsn, durableAppliedLsn);
         // G06: snapshot on server; sort/JSON encode on Worker.
         Map<BlockPos, String> ownedSnap = Map.copyOf(owned);
         final int ownedCountSnap = ownedSnap.size();
@@ -2648,7 +2660,9 @@ public final class SyncBridge {
         }
         ownedCheckpointLsn = coveredLsn;
         completedBatchesSinceCheckpoint = 0;
-        if (backupLsn < 0) {
+        long compactLsn = Math.min(primaryLsn, backupLsn);
+        // D13-01: no positive coverage yet — do not compact / structure-validate leftover WAL.
+        if (backupLsn < 0 || compactLsn < 1) {
             walBytesSinceCheckpoint = Files.isRegularFile(batchWalFile()) ? Files.size(batchWalFile()) : 0;
             boolean metaOk = true;
             try { writeState(pendingBatch); }
@@ -2666,7 +2680,6 @@ public final class SyncBridge {
             runPendingAckAfterCheckpoint();
             return;
         }
-        long compactLsn = Math.min(primaryLsn, backupLsn);
         compactWalThroughAsync(compactLsn, () -> {
             boolean metaOk = true;
             try {

@@ -1547,10 +1547,22 @@ public final class BatchEngine {
         ChunkPos firstUnloaded = null;
         ChunkPos focusStillUnloaded = null;
         if (pending.has("op_states")) {
+            // R13-05: non-array / length mismatch must fail closed before getAsJsonArray throws.
+            if (!pending.get("op_states").isJsonArray()) {
+                bridge.blockWalRecovery("pending op_states 不是数组");
+                return false;
+            }
             JsonArray states = pending.getAsJsonArray("op_states");
-            JsonArray beforeAir = pending.getAsJsonArray("before_air");
+            JsonArray beforeAir = null;
+            if (pending.has("before_air")) {
+                if (!pending.get("before_air").isJsonArray()) {
+                    bridge.blockWalRecovery("pending before_air 不是数组");
+                    return false;
+                }
+                beforeAir = pending.getAsJsonArray("before_air");
+            }
             // D12-03: length mismatch must fail closed — IndexOutOfBounds is not IOException.
-            if (states == null || states.size() != ops.size()) {
+            if (states.size() != ops.size()) {
                 bridge.blockWalRecovery("pending op_states 长度与 operations 不一致");
                 return false;
             }
@@ -1619,7 +1631,16 @@ public final class BatchEngine {
         }
         // Legacy eligible[] batches: claim only; never enter applyTick.
         if (!pending.has("eligible")) return true;
+        // R13-05: eligible must be an array matching operations length.
+        if (!pending.get("eligible").isJsonArray()) {
+            bridge.blockWalRecovery("pending eligible 不是数组");
+            return false;
+        }
         JsonArray checks = pending.getAsJsonArray("eligible");
+        if (checks.size() != ops.size()) {
+            bridge.blockWalRecovery("pending eligible 长度与 operations 不一致");
+            return false;
+        }
         for (int i = 0; i < ops.size(); i++) {
             if (done.get(i).getAsBoolean()) continue;
             boolean wasEligible = checks.get(i).getAsBoolean();

@@ -1268,9 +1268,17 @@ public final class UndoEngine {
         } catch (RuntimeException e) {
             // D12-02: JSON-legal but semantically malformed undo rows must quarantine like D10-02,
             // not crash prepareWorld on every world entry.
+            // R13-01: freeze notice send before quarantine so Core cannot ACK a quarantined txn.
+            // R13-04: block first — quarantine IOException must not skip fail-closed.
             clearUndoRecoveryState();
-            bridge.quarantineBatchWal("malformed undo WAL row: " + SyncBridge.concise(e));
+            freezeUndoNoticeSend();
             bridge.blockWalRecovery("撤销日志结构异常，已隔离：" + SyncBridge.concise(e));
+            try {
+                bridge.quarantineBatchWal("malformed undo WAL row: " + SyncBridge.concise(e));
+            } catch (IOException quarantineError) {
+                SU2MC.LOGGER.warn("Undo WAL quarantine failed after block: {}",
+                        SyncBridge.concise(quarantineError));
+            }
         }
     }
 
@@ -1279,6 +1287,12 @@ public final class UndoEngine {
         undoRemainingByChunk.clear();
         undoChunkOrder.clear();
         undoRecoveryActive = false;
+    }
+
+    /** R13-01: keep notice for forensics but never promote/send while WAL is fail-closed. */
+    void freezeUndoNoticeSend() {
+        if (undoPersistPhase == UndoPersistPhase.READY_TO_SEND)
+            undoPersistPhase = UndoPersistPhase.IDLE;
     }
 
     /** U40: durable undo_commit present for undo_id. */
