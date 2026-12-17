@@ -11,8 +11,37 @@ from unittest.mock import patch
 
 from su2mc_core.engine import Conflict, Engine
 from su2mc_core.geometry import voxelize
-from su2mc_core.persistence import Persistence
+from su2mc_core.persistence import Persistence, record_checksum
 from su2mc_core.uploads import SCENE_UPLOAD_RESTARTED, SceneUploads
+
+
+def _plant_unreconciled_ghost(store: Persistence, batch_id: str, *, session_id: str = "s1",
+                              bind_generation: int = 1) -> bytes:
+    """Write a complete WAL line that was never applied and latch append_blocked.
+
+    Mirrors append_transaction after a successful write when rollback truncate also fails:
+    bytes remain on disk, next_lsn is not advanced, offset points at pre-append length.
+    """
+    pre_len = store.wal_path.stat().st_size if store.wal_path.exists() else 0
+    body = {
+        "type": "batch_issued",
+        "batch_id": batch_id,
+        "session_id": session_id,
+        "revision": 0,
+        "bind_generation": bind_generation,
+        "lsn": store.next_lsn,
+        "operations": [{"op": "set", "pos": [0, 80, 0], "block": "minecraft:stone"}],
+    }
+    body["checksum"] = record_checksum({k: v for k, v in body.items() if k != "checksum"})
+    raw = (json.dumps(body, ensure_ascii=False, separators=(",", ":")) + "\n").encode("utf-8")
+    store.wal_path.parent.mkdir(parents=True, exist_ok=True)
+    with store.wal_path.open("ab") as stream:
+        stream.write(raw)
+        stream.flush()
+        os.fsync(stream.fileno())
+    store.append_blocked = True
+    store._unreconciled_wal_offset = pre_len
+    return raw
 
 
 def _cube():
@@ -134,20 +163,14 @@ class Recheck10Tests(unittest.TestCase):
                 "anchor": [0, 80, 0],
             })
             store = engine.store
-            rec1 = {
-                "type": "batch_issued",
-                "batch_id": "b-ghost",
-                "session_id": "s1",
-                "revision": 0,
-                "bind_generation": engine.bind_generation,
-                "operations": [{"op": "set", "pos": [0, 80, 0], "block": "minecraft:stone"}],
-            }
-            # Inject fsync failure on append AND on rollback truncate so ghost record stays on disk.
-            with patch.object(os, "fsync", side_effect=OSError("disk full")):
-                with self.assertRaises(OSError):
-                    store.append_transaction(rec1)
+            ghost = _plant_unreconciled_ghost(
+                store, "b-ghost", bind_generation=engine.bind_generation
+            )
             self.assertTrue(store.append_blocked)
             self.assertIsNotNone(store._unreconciled_wal_offset)
+            self.assertGreater(store.wal_path.stat().st_size, store._unreconciled_wal_offset)
+            self.assertIn(b"b-ghost", store.wal_path.read_bytes())
+            self.assertEqual(store.wal_path.read_bytes()[-len(ghost):], ghost)
 
             # Once disk recovers, next append must truncate the unapplied ghost record first.
             rec2 = {
@@ -161,8 +184,50 @@ class Recheck10Tests(unittest.TestCase):
             store.append_transaction(rec2)
             self.assertFalse(store.append_blocked)
             self.assertIsNone(store._unreconciled_wal_offset)
+            self.assertNotIn(b"b-ghost", store.wal_path.read_bytes())
+            self.assertIn(b"b-real", store.wal_path.read_bytes())
 
             # Restart replay must see ONLY b-real, not b-ghost followed by b-real.
+            restarted = Engine(state_path=primary)
+            self.assertIsNone(restarted.recovery_error)
+            self.assertIsNotNone(restarted.inflight)
+            self.assertEqual(restarted.inflight["batch_id"], "b-real")
+
+    def test_r10_02_checkpoint_truncates_ghost_before_compact_clear(self):
+        """Ghost → durable checkpoint (compact + clear_append_block) → append → restart."""
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
+            primary = Path(tmp) / "core-state.json"
+            engine = Engine(state_path=primary)
+            engine.bind({
+                "session_id": "s1",
+                "world_id": "w",
+                "dimension": "minecraft:overworld",
+                "anchor": [0, 80, 0],
+            })
+            # Baseline snapshot + bak so compact has a retain floor and promote path is warm.
+            engine._durable_checkpoint(promote_bak=True)
+            store = engine.store
+            _plant_unreconciled_ghost(
+                store, "b-ghost", bind_generation=engine.bind_generation
+            )
+            self.assertTrue(store.append_blocked)
+            self.assertIn(b"b-ghost", store.wal_path.read_bytes())
+
+            # Old bug: compact rewrote WAL with ghost retained, then clear_append_block saw
+            # size <= stale offset and cleared the latch without truncating.
+            engine._durable_checkpoint(promote_bak=True)
+            self.assertFalse(store.append_blocked)
+            self.assertIsNone(store._unreconciled_wal_offset)
+            self.assertNotIn(b"b-ghost", store.wal_path.read_bytes())
+
+            store.append_transaction({
+                "type": "batch_issued",
+                "batch_id": "b-real",
+                "session_id": "s1",
+                "revision": 0,
+                "bind_generation": engine.bind_generation,
+                "operations": [{"op": "set", "pos": [1, 80, 0], "block": "minecraft:stone"}],
+            })
             restarted = Engine(state_path=primary)
             self.assertIsNone(restarted.recovery_error)
             self.assertIsNotNone(restarted.inflight)

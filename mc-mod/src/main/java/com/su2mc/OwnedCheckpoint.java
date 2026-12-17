@@ -38,8 +38,13 @@ public final class OwnedCheckpoint {
         this.backup = stateFile.resolveSibling("su2mc-owned.json.bak");
     }
 
+    /** User-facing status when owned checkpoint load fail-closes (single or dual corrupt). */
+    public static final String CORRUPT_STATUS =
+            "所有权检查点损坏已隔离，请重新同步后再生成";
+
     /**
-     * @param dualCorruptQuarantined true when both primary and bak were unreadable and isolated (J-03).
+     * @param dualCorruptQuarantined true when primary (and bak if present) were unreadable and
+     *     isolated — fail-closed empty load (J-03 / D10-01). Includes primary-only corrupt with no bak.
      */
     public record Loaded(long lsn, Map<BlockPos, String> owned, Path source, boolean dualCorruptQuarantined) {
         public Loaded(long lsn, Map<BlockPos, String> owned, Path source) {
@@ -49,8 +54,8 @@ public final class OwnedCheckpoint {
 
     /**
      * Load primary; on missing/invalid JSON try bak. Both missing → empty.
-     * Both unreadable → quarantine each file and return empty with {@code dualCorruptQuarantined}
-     * so the caller can pause generation (J-03).
+     * Unreadable primary (with or without bak) → quarantine and return empty with
+     * {@code dualCorruptQuarantined} so the caller can pause generation (J-03 / D10-01).
      */
     public Loaded load() throws IOException {
         IOException primaryError = null;

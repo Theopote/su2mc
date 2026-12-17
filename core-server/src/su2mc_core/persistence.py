@@ -443,12 +443,14 @@ class Persistence:
         return records, offset, False
 
     def clear_append_block(self):
-        """C-06 / R10-02: clear append lock only after any unreconciled WAL tail is removed."""
-        if self._unreconciled_wal_offset is not None and self.wal_path and self.wal_path.exists():
-            if self.wal_path.stat().st_size > self._unreconciled_wal_offset:
-                self.repair_wal_tail()
-                return
-        self._unreconciled_wal_offset = None
+        """C-06 / R10-02: clear append lock only after any unreconciled WAL tail is removed.
+
+        Always repair when an unreconciled offset is set — do not compare size to a possibly
+        stale offset (e.g. after compact rewrote the file) and silently drop the latch.
+        """
+        if self._unreconciled_wal_offset is not None:
+            self.repair_wal_tail()
+            return
         self.append_blocked = False
 
     def repair_wal_tail(self):
@@ -833,6 +835,12 @@ class Persistence:
         """Drop WAL records with lsn <= retain floor after a durable snapshot."""
         if not self.wal_path or not self.state_path:
             return {"compact_ms": 0.0, "compact_bytes": 0}
+        # R10-02: truncate any unreconciled failed-append tail BEFORE rewrite. Otherwise
+        # compact copies the ghost into the new WAL and leaves `_unreconciled_wal_offset`
+        # pointing at a pre-compact byte position (stale). clear_append_block would then
+        # either keep the ghost or truncate legitimate retained rows.
+        if self._unreconciled_wal_offset is not None or self.append_blocked:
+            self.repair_wal_tail()
         started = time.perf_counter()
         up_to_lsn = int(up_to_lsn)
         primary_lsn = self._cached_primary_lsn

@@ -1898,16 +1898,20 @@ module SU2MC
               @retry_at = Time.now + 5
               clear_sync_stage
               clear_sync_job
-              report('所选组/组件已删除或不可见，已取消同步（未提交空场景）。')
+              # D9R-01: sticky so a later success/status line does not instantly wipe the cancel reason.
+              report('所选组/组件已删除或不可见，已取消同步（未提交空场景）。', sticky_seconds: 8)
               next
             end
-            report("已跳过 #{dropped_roots} 个已删除对象，继续同步剩余 #{@roots.length} 个所选对象。") if dropped_roots > 0
+            if dropped_roots > 0
+              report("已跳过 #{dropped_roots} 个已删除对象，继续同步剩余 #{@roots.length} 个所选对象。",
+                     sticky_seconds: 6)
+            end
           elsif instances.empty?
             @dirty = false
             @retry_at = Time.now + 5
             clear_sync_stage
             clear_sync_job
-            report('当前模型无可同步几何，已取消同步（未提交空场景）。')
+            report('当前模型无可同步几何，已取消同步（未提交空场景）。', sticky_seconds: 8)
             next
           end
           prepare_payload(meshes, instances, job)

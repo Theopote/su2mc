@@ -48,6 +48,8 @@ final class E30D3PersistenceChecks {
             hopQueueDoesNotOverwrite(bridge, server);
             appendForceShutdownSemantics();
             compactTimeoutDoesNotClaimSuccess(bridge, dir);
+            ownedPrimaryCorruptFailClosed(bridge, dir);
+            malformedWalQuarantines(bridge, dir);
         } finally {
             try {
                 if (bridge != null) bridge.stop(server);
@@ -280,6 +282,49 @@ final class E30D3PersistenceChecks {
         Object fut = field(bridge, "activePersistenceFuture");
         check(fut == null || ((CompletableFuture<?>) fut).isDone(),
                 "R06: late compact Future still unfinished");
+    }
+
+    /** D10-01: primary-only corrupt fail-closes; maybeOwnedCheckpoint must not rewrite primary. */
+    private static void ownedPrimaryCorruptFailClosed(SyncBridge bridge, Path dir) throws Exception {
+        Path state = dir.resolve("su2mc-state.json");
+        Path owned = dir.resolve("su2mc-owned.json");
+        Files.writeString(owned, "{not-json-owned");
+        var cp = new com.su2mc.OwnedCheckpoint(state);
+        com.su2mc.OwnedCheckpoint.Loaded loaded = cp.load();
+        check(loaded.dualCorruptQuarantined(), "D10-01: primary-only corrupt did not quarantine");
+        check(!Files.isRegularFile(owned), "D10-01: corrupt primary left in place");
+        check(com.su2mc.OwnedCheckpoint.CORRUPT_STATUS.contains("损坏"),
+                "D10-01: corrupt status missing");
+        setField(bridge, "ownedCheckpointBlocked", true);
+        Method force = SyncBridge.class.getDeclaredMethod("maybeOwnedCheckpoint", boolean.class);
+        force.setAccessible(true);
+        try {
+            force.invoke(bridge, true);
+            check(false, "D10-01: maybeOwnedCheckpoint allowed while ownedCheckpointBlocked");
+        } catch (java.lang.reflect.InvocationTargetException e) {
+            check(e.getCause() instanceof java.io.IOException,
+                    "D10-01: expected IOException from maybeOwnedCheckpoint");
+            check(String.valueOf(e.getCause().getMessage()).contains("损坏"),
+                    "D10-01: gate message missing 损坏");
+        }
+        setField(bridge, "ownedCheckpointBlocked", false);
+    }
+
+    /** D10-02: malformed WAL row quarantines and blocks recovery instead of crashing prepare. */
+    private static void malformedWalQuarantines(SyncBridge bridge, Path dir) throws Exception {
+        Path wal = dir.resolve("su2mc-batch.jsonl");
+        // owned_delta with short pos → IndexOutOfBounds inside collectOwnedDeltasInWalOrder.
+        Files.writeString(wal,
+                "{\"type\":\"owned_delta\",\"pos\":[1,2],\"owned_set\":\"minecraft:stone\",\"lsn\":1}\n");
+        setField(bridge, "walRecoveryBlocked", false);
+        Method replay = SyncBridge.class.getDeclaredMethod(
+                "replayBatchWal", com.google.gson.JsonObject.class);
+        replay.setAccessible(true);
+        replay.invoke(bridge, (Object) null);
+        check((boolean) field(bridge, "walRecoveryBlocked"),
+                "D10-02: malformed WAL did not block recovery");
+        check(!Files.isRegularFile(wal), "D10-02: malformed WAL was not quarantined");
+        setField(bridge, "walRecoveryBlocked", false);
     }
 
     private static void bindIdentity(SyncBridge bridge, ServerWorld level, UUID playerId)

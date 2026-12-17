@@ -607,6 +607,12 @@ class Engine:
 
     def _durable_checkpoint(self, *, preserve_backup: bool = False, promote_bak: bool = False):
         """Write snapshot at last_applied_lsn and compact. Optionally promote bak via copy."""
+        # R10-02: drop unreconciled failed-append tail before snapshot+compact so compact cannot
+        # copy ghosts into a rewritten WAL and stale `_unreconciled_wal_offset` cannot mis-truncate.
+        if self.store is not None and (
+            self.store.append_blocked or self.store._unreconciled_wal_offset is not None
+        ):
+            self.store.repair_wal_tail()
         # When promote_bak=True, preserve existing .bak during primary replace to avoid
         # a wasted old-primary -> .bak copy+fsync that promote_primary_to_bak immediately overwrites.
         stats = self._write_full_snapshot(compact=True, preserve_backup=preserve_backup or promote_bak) or {}

@@ -1020,10 +1020,10 @@ public final class SyncBridge {
             boolean legacyOwnedMigration = false;
             OwnedCheckpoint.Loaded loadedCp = ownedCheckpoint.load();
             if (loadedCp.dualCorruptQuarantined()) {
-                // J-03: primary+bak isolated — do not invent ownership; pause generation.
+                // J-03 / D10-01: primary (and bak if present) isolated — do not invent ownership.
                 ownedCheckpointBlocked = true;
-                blockPersistence(PersistenceBlockReason.CHECKPOINT, "所有权检查点主备均损坏已隔离，请重新同步后再生成");
-                SU2MC.LOGGER.error("SU2MC owned checkpoint primary and bak quarantined; generation paused");
+                blockPersistence(PersistenceBlockReason.CHECKPOINT, OwnedCheckpoint.CORRUPT_STATUS);
+                SU2MC.LOGGER.error("SU2MC owned checkpoint quarantined; generation paused");
             } else if (loadedCp.source() != null) {
                 ownedCheckpointLsn = loadedCp.lsn();
                 durableAppliedLsn = Math.max(durableAppliedLsn, ownedCheckpointLsn);
@@ -1067,7 +1067,7 @@ public final class SyncBridge {
                 ownedCheckpointBlocked = true;
                 blockPersistence(PersistenceBlockReason.CHECKPOINT, status);
                 if (status == null || status.isBlank() || "已连接".equals(status))
-                    status = "所有权检查点主备均损坏已隔离，请重新同步后再生成";
+                    status = OwnedCheckpoint.CORRUPT_STATUS;
             }
             boolean needPostLoadCheckpoint = legacyOwnedMigration;
             // Ownership timeline: checkpoint → WAL deltas (incl. undo owned_delta) → undo journal UI/reconcile.
@@ -1130,7 +1130,9 @@ public final class SyncBridge {
                     && !undo.undoRecoveryActive && undo.undoRecoveryQueue.isEmpty())
                 undo.undoPersistPhase = UndoEngine.UndoPersistPhase.READY_TO_SEND;
             // Only after pending + WAL + undo recovery: migrate legacy owned / compact history.
-            if (needPostLoadCheckpoint && !walRecoveryBlocked) maybeOwnedCheckpoint(true);
+            // D10-01: never rewrite a fresh primary while owned checkpoint is fail-closed.
+            if (needPostLoadCheckpoint && !walRecoveryBlocked && !ownedCheckpointBlocked)
+                maybeOwnedCheckpoint(true);
             owned.entrySet().removeIf(e -> hasLoadedChunk(e.getKey())
                     && !Registries.BLOCK.getId(level.getBlockState(e.getKey()).getBlock()).toString()
                     .equals(e.getValue()));
@@ -2467,6 +2469,8 @@ public final class SyncBridge {
     }
 
     void maybeOwnedCheckpoint(boolean force) throws IOException {
+        if (ownedCheckpointBlocked)
+            throw new IOException(OwnedCheckpoint.CORRUPT_STATUS);
         if (batchPersistPhase == BatchEngine.BatchPersistPhase.FORCE_RETRY_PENDING
                 || batchPersistPhase == BatchEngine.BatchPersistPhase.CHECKPOINT_PENDING)
             throw new IOException("持久化重试/检查点进行中，禁止新检查点");
@@ -2482,6 +2486,8 @@ public final class SyncBridge {
     /** Recovery/test path — fully synchronous owned checkpoint + compact. */
     private void writeOwnedCheckpointBlocking() throws IOException {
         if (stateFile == null) return;
+        if (ownedCheckpointBlocked)
+            throw new IOException(OwnedCheckpoint.CORRUPT_STATUS);
         if (walRecoveryBlocked)
             throw new IOException("所有权日志恢复失败，禁止压缩检查点");
         ownedCheckpoint = new OwnedCheckpoint(stateFile);
@@ -2517,6 +2523,8 @@ public final class SyncBridge {
 
     void writeOwnedCheckpoint() throws IOException {
         if (stateFile == null) return;
+        if (ownedCheckpointBlocked)
+            throw new IOException(OwnedCheckpoint.CORRUPT_STATUS);
         if (walRecoveryBlocked)
             throw new IOException("所有权日志恢复失败，禁止压缩检查点");
         // Always derive paths from the current stateFile (tests/rebinds may relocate it).

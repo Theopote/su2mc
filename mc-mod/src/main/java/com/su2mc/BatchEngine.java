@@ -193,7 +193,7 @@ public final class BatchEngine {
                 return false;
             }
             if (bridge.ownedCheckpointBlocked) {
-                bridge.status = "所有权检查点主备均损坏已隔离，请重新同步后再生成";
+                bridge.status = OwnedCheckpoint.CORRUPT_STATUS;
                 return false;
             }
             // U14: unfinished undo recovery must reach a safe boundary before new bridge.generation.
