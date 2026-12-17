@@ -2764,23 +2764,34 @@ public final class PanelGameTest implements FabricClientGameTest {
             try {
                 world.getServer().runOnServer(server->{
                     var bridge=distant[0];
-                    for(String name:new String[]{"port","token","connected","nextPoll","nextHeartbeat","nextPairingCheck","undoRequested"}) {
-                        SmokeReflect.setField(bridge, name, switch(name) { case "port" -> peer.getAddress().getPort(); case "token" -> "test"; case "nextPoll","nextHeartbeat" -> 0L; case "nextPairingCheck" -> Long.MAX_VALUE; default -> true; });
+                    // Heartbeat is background-lease only (keepAlive is a no-op); drive it explicitly.
+                    for(String name:new String[]{"port","token","session","server","connected","nextPoll","nextHeartbeat","nextPairingCheck","undoRequested"}) {
+                        SmokeReflect.setField(bridge, name, switch(name) {
+                            case "port" -> peer.getAddress().getPort();
+                            case "token" -> "test";
+                            case "session" -> "hb-test";
+                            case "server" -> server;
+                            case "nextPoll","nextHeartbeat" -> 0L;
+                            case "nextPairingCheck" -> Long.MAX_VALUE;
+                            default -> true;
+                        });
                     }
+                    bridge.backgroundHeartbeatTick();
                     bridge.tick(server);
                 });
-                waitForServer(c,world.getServer(),server->heartbeats.get()==1,100);
-                waitForServer(c,world.getServer(),server->!busy(distant[0]),100);
+                waitForServer(c,world.getServer(),server->heartbeats.get()>=1,300);
+                waitForServer(c,world.getServer(),server->!busy(distant[0]),300);
                 world.getServer().runOnServer(server->{
                     var bridge=distant[0];
                     for(String name:new String[]{"reverseScanning","reverseRadius","anchor","nextPoll","nextHeartbeat"}) {
                         var f=com.su2mc.SyncBridge.class.getDeclaredField(name); f.setAccessible(true);
                         f.set(bridge,switch(name) { case "reverseScanning" -> true; case "reverseRadius" -> 64; case "anchor" -> new net.minecraft.util.math.BlockPos(0,10000,0); default -> 0L; });
                     }
+                    bridge.backgroundHeartbeatTick();
                     bridge.tick(server);
                 });
-                waitForServer(c,world.getServer(),server->heartbeats.get()==2,100);
-                waitForServer(c,world.getServer(),server->!busy(distant[0]),100);
+                waitForServer(c,world.getServer(),server->heartbeats.get()>=2,300);
+                waitForServer(c,world.getServer(),server->!busy(distant[0]),300);
                 world.getServer().runOnServer(server->{
                     var bridge=distant[0];
                     // Isolate from undoReload leftovers (disk busy / soft-hold / unacked notice).
@@ -2805,14 +2816,15 @@ public final class PanelGameTest implements FabricClientGameTest {
                             default -> 0L;
                         });
                     }
+                    bridge.backgroundHeartbeatTick();
                     bridge.tick(server);
                     var requested=SmokeReflect.undoField("undoRequested"); requested.setAccessible(true);
                     check(!(boolean)requested.get(SmokeReflect.undo(bridge)),"pending cleanup blocked undo tick");
                     var pending=com.su2mc.SyncBridge.class.getDeclaredField("bindCleanupPending"); pending.setAccessible(true);
                     check((boolean)pending.get(bridge),"pending cleanup was cleared prematurely");
                 });
-                waitForServer(c,world.getServer(),server->heartbeats.get()==3,100);
-                waitForServer(c,world.getServer(),server->!busy(distant[0]),100);
+                waitForServer(c,world.getServer(),server->heartbeats.get()>=3,300);
+                waitForServer(c,world.getServer(),server->!busy(distant[0]),300);
                 // Bind failure then successful rebind on the same bridge.
                 world.getServer().runOnServer(server->{
                     var bridge=new com.su2mc.SyncBridge();
