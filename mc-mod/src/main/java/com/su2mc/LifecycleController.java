@@ -46,6 +46,7 @@ final class LifecycleController {
             bridge.reconnectPhase = SyncBridge.ReconnectPhase.RECOVER_OWNERSHIP;
             if (bridge.anchor == null) {
                 bridge.reconnectPhase = SyncBridge.ReconnectPhase.IDLE;
+                bridge.automaticConnect = false;
                 bridge.status = "请先用同步工具右键方块设置模型参考点";
                 return;
             }
@@ -91,8 +92,8 @@ final class LifecycleController {
                     return;
                 }
             }
-            // D5-R07 / ED-00C: cancel with OLD identity before publishing new port/token.
-            bridge.cancelActivePayload("reconnect");
+            // D5-R07 / ED-00C / L16-01: cancel OLD identity and await briefly before reminting session.
+            bridge.cancelActivePayloadAwait("reconnect", 1500L);
             if (fromConfirmed)
                 bridge.clearConfirmedPairingSnapshot();
             bridge.token = newToken;
@@ -103,6 +104,8 @@ final class LifecycleController {
             bridge.invalidateActivePersistence();
             bridge.coreRecoveryFaulted = false;
             bridge.clearPayloadContext();
+            bridge.automaticConnect = true;
+            bridge.userConnectWanted = true;
             bridge.reverseScanning=false; bridge.reverseBlocks=null; bridge.reverseUpload=null; bridge.reverseSentId=null;
             JsonObject unfinished=bridge.batch!=null?bridge.batch:bridge.pendingBatch;
             if(bridge.batch!=null) bridge.pendingRecovered=false;
@@ -119,7 +122,9 @@ final class LifecycleController {
                     bridge.commitWalPhase = BatchEngine.CommitWalPhase.APPENDED;
                     bridge.forceRetryKind = BatchEngine.ForceRetryKind.COMMIT;
                     bridge.batchPersistPhase = BatchEngine.BatchPersistPhase.FORCE_RETRY_PENDING;
-                    bridge.reconnectPhase = SyncBridge.ReconnectPhase.IDLE;
+                    bridge.reconnectPhase = SyncBridge.ReconnectPhase.WAIT_OLD_DISK_TASK;
+                    bridge.automaticConnect = true;
+                    bridge.userConnectWanted = true;
                     bridge.status = "COMMIT 已追加但刷盘未完成，保留未完成批次：" + SyncBridge.concise(forceFail);
                     bridge.pendingBatch = unfinished.deepCopy();
                     // D05: do not continue replay/recover/bind until disk recovers.
@@ -142,6 +147,10 @@ final class LifecycleController {
             bridge.recoveryFocusChunk = null;
             bridge.pendingResultWal.clear();
             if (!bridge.undo.flushPendingUndoOwnedWal()) {
+                // R16-01: session already reminted — keep auto-retry instead of a one-shot dead end.
+                bridge.reconnectPhase = SyncBridge.ReconnectPhase.WAIT_OLD_DISK_TASK;
+                bridge.automaticConnect = true;
+                bridge.userConnectWanted = true;
                 bridge.status = "撤销所有权尚未落盘，暂缓连接：" + bridge.status;
                 return;
             }

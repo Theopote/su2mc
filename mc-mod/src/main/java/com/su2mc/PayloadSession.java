@@ -115,16 +115,40 @@ final class PayloadSession {
     }
 
     void cancelActivePayload(String reason) {
+        SyncBridge.PayloadCancelIdentity snap = captureCancelSnap();
+        clearPayloadContext();
+        if (snap == null) return;
+        SyncBridge.PayloadCancelIdentity cancelSnap = snap;
+        CompletableFuture.runAsync(() -> postCancelHttp(reason, cancelSnap), bridge.cancelIo);
+    }
+
+    /**
+     * L16-01: reconnect path awaits cancel so a reminted part(0) is less likely to race an in-flight
+     * cancel and leave Core staging owned by an orphaned identity (PAYLOAD_UPLOAD_BUSY storm).
+     */
+    void cancelActivePayloadAwait(String reason, long timeoutMs) {
+        SyncBridge.PayloadCancelIdentity snap = captureCancelSnap();
+        clearPayloadContext();
+        if (snap == null) return;
+        long waitMs = Math.max(0L, Math.min(timeoutMs, 3000L));
+        CompletableFuture<Void> future = CompletableFuture.runAsync(
+                () -> postCancelHttp(reason, snap), bridge.cancelIo);
+        try {
+            future.get(waitMs, java.util.concurrent.TimeUnit.MILLISECONDS);
+        } catch (Exception e) {
+            SU2MC.LOGGER.warn("SU2MC payload cancel await ({}) timed out or failed: {}",
+                    reason, SyncBridge.concise(e));
+        }
+    }
+
+    private SyncBridge.PayloadCancelIdentity captureCancelSnap() {
         SyncBridge.PayloadCancelIdentity snap = bridge.payloadCancelIdentity;
         if (snap == null && bridge.payloadRequestId != null && bridge.payloadKind != null
                 && bridge.session != null && bridge.token != null && bridge.port >= 1) {
             snap = new SyncBridge.PayloadCancelIdentity(
                     bridge.session, bridge.payloadRequestId, bridge.payloadKind, bridge.token, bridge.port, bridge.generation);
         }
-        clearPayloadContext();
-        if (snap == null) return;
-        SyncBridge.PayloadCancelIdentity cancelSnap = snap;
-        CompletableFuture.runAsync(() -> postCancelHttp(reason, cancelSnap), bridge.cancelIo);
+        return snap;
     }
 
     void postCancelHttp(String reason, SyncBridge.PayloadCancelIdentity snap) {

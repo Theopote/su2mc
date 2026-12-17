@@ -134,6 +134,10 @@ public final class SyncBridge {
     }
     void clearPayloadContext() { payload.clearPayloadContext(); }
     void cancelActivePayload(String reason) { payload.cancelActivePayload(reason); }
+    /** L16-01: reconnect waits briefly so cancel HTTP races less with the next part(0). */
+    void cancelActivePayloadAwait(String reason, long timeoutMs) {
+        payload.cancelActivePayloadAwait(reason, timeoutMs);
+    }
     void beginAsyncStagingCorruptCancel(String detail) { payload.beginAsyncStagingCorruptCancel(detail); }
     void capturePayloadCancelIdentity() { payload.capturePayloadCancelIdentity(); }
     void remintPayloadAfterCancelOk() { payload.remintPayloadAfterCancelOk(); }
@@ -747,15 +751,9 @@ public final class SyncBridge {
             retryFailedPayloadCancelRecovery();
             return;
         }
-        if (connected && !reachable && !busy) {
-            // R15-01: unreachable-but-connected is a soft demote — allow force rebind.
-            stopBackgroundHeartbeat();
-            connected = false;
-            nextPoll = 0;
-            nextHeartbeat = 0;
-            status = "核心暂不可达，正在强制重连…";
-        }
+        // R16-01: refuse gates that would abort AFTER demote must run BEFORE tearing down connected.
         if (undo.undoRunning || undo.undoRequested) { status="请等待撤销完成"; return; }
+        if (target.isDedicated()) { status = "预览版只支持本机单人世界"; return; }
         // Lag backlog / multi-click: do not remint session while a segmented bind is live.
         if (payloadParts != null) {
             status = "分段上传进行中，请稍候…";
@@ -777,6 +775,15 @@ public final class SyncBridge {
             userConnectWanted = true;
             return;
         }
+        // R15-01 / R16-02: unreachable soft demote — allow force rebind even when busy is stuck.
+        boolean forceRebind = connected && !reachable;
+        if (forceRebind) {
+            if (busy) {
+                requestTicket = ++requestSerial;
+                busy = false;
+            }
+            beginForceRebindDemote("核心暂不可达，正在强制重连…");
+        }
         // Force reconnect: clear a stuck busy ticket when not yet connected.
         if (busy && !connected) {
             requestTicket = ++requestSerial;
@@ -784,16 +791,17 @@ public final class SyncBridge {
             status = "已取消卡住的请求，正在重连…";
         }
         if (connected || busy) { status = "已有连接，请使用暂停/继续"; return; }
-        if (target.isDedicated()) { status = "预览版只支持本机单人世界"; return; }
         try {
             // D3-R15: explicit connect intent survives Soft Hold mid-bind.
             userConnectWanted = true;
+            automaticConnect = true;
             coreRecoveryFaulted = false;
             reconnectPhase = ReconnectPhase.RECONNECT_REQUESTED;
             reconnectPlayerId = playerId;
             prepareWorld(target, playerId);
             if (anchor == null) {
                 reconnectPhase = ReconnectPhase.IDLE;
+                automaticConnect = false;
                 status = "请先设置模型参考点后再连接";
                 return;
             }
@@ -812,9 +820,31 @@ public final class SyncBridge {
             }
             continueConnectAfterDiskIdle(target, playerId);
         } catch (Exception e) {
+            // R16-01: demote already dropped connected — keep auto-retry so the click is not a one-way loss.
             reconnectPhase = ReconnectPhase.IDLE;
-            status = "连接失败：" + concise(e);
+            status = "连接失败，将自动重试：" + concise(e);
+            automaticConnect = true;
+            userConnectWanted = true;
+            if (referencePlayer == null) referencePlayer = playerId;
+            nextConnect = System.currentTimeMillis() + 2000;
         }
+    }
+
+    /**
+     * R16-01/R16-03: tear down a soft-demoted connection only after refuse gates passed.
+     * Bumps generation so stale heartbeat callbacks cannot rewrite reachable on the new attempt.
+     */
+    private void beginForceRebindDemote(String message) {
+        stopBackgroundHeartbeat();
+        connected = false;
+        reachable = false;
+        generation++;
+        requestTicket = ++requestSerial;
+        nextPoll = 0;
+        nextHeartbeat = 0;
+        automaticConnect = true;
+        userConnectWanted = true;
+        status = message;
     }
 
     /**
@@ -1812,9 +1842,13 @@ public final class SyncBridge {
                     // D5-R03: continueConnect consumes confirmed pairing snapshot (do not clear here).
                     continueConnectAfterDiskIdle(server, reconnectPlayerId);
                 } catch (Exception e) {
+                    // R16-01: keep auto-retry after a demoted/reminted connect attempt fails mid-WAIT.
                     reconnectPhase = ReconnectPhase.IDLE;
                     pairingSwitchPending = false;
-                    status = "连接失败：" + concise(e);
+                    automaticConnect = true;
+                    userConnectWanted = true;
+                    nextConnect = System.currentTimeMillis() + 2000;
+                    status = "连接失败，将自动重试：" + concise(e);
                     SU2MC.LOGGER.warn("SU2MC connection preflight failed: {}", status);
                 }
             }
@@ -2102,7 +2136,14 @@ public final class SyncBridge {
 
     void startBackgroundHeartbeat() {
         stopBackgroundHeartbeat();
-        heartbeatTask = heartbeatIo.scheduleAtFixedRate(this::backgroundHeartbeatTick, 2, 5, TimeUnit.SECONDS);
+        // R16-04: never let one tick exception permanently cancel the fixed-rate schedule.
+        heartbeatTask = heartbeatIo.scheduleAtFixedRate(() -> {
+            try {
+                backgroundHeartbeatTick();
+            } catch (Throwable t) {
+                SU2MC.LOGGER.warn("SU2MC background heartbeat schedule guard: {}", concise(t));
+            }
+        }, 2, 5, TimeUnit.SECONDS);
     }
 
     void stopBackgroundHeartbeat() {
@@ -2116,35 +2157,35 @@ public final class SyncBridge {
 
     /** Independent of SyncBridge.busy / applyTick — keeps minecraft_online lease alive. */
     public void backgroundHeartbeatTick() {
-        if (!connected) return;
-        String snapSession = session;
-        String snapToken = token;
-        int snapPort = port;
-        int snapGeneration = generation;
-        MinecraftServer executor = server;
-        if (snapSession == null || snapToken == null || snapPort <= 0 || executor == null) return;
         try {
-            JsonObject body = new JsonObject();
-            body.addProperty("session_id", snapSession);
-            JsonObject reply = coreHttp.sendHttp(
-                    URI.create("http://127.0.0.1:" + snapPort + "/v1/heartbeat"),
-                    snapToken, body, 10, true);
-            executor.execute(() -> {
-                if (snapGeneration != generation || !connected) return;
-                reachable = true;
-                transportFailures = 0;
-                nextHeartbeat = System.currentTimeMillis() + 5000;
-                try {
-                    readCounts(reply);
-                } catch (Exception ignored) {
-                    /* counts are best-effort on keepalive */
-                }
-            });
-        } catch (Exception e) {
-            // R15-01: do not swallow — demote reachable so UI/reconnect see Core as unreachable.
-            SU2MC.LOGGER.warn("SU2MC background heartbeat failed: {}", concise(e));
-            if (executor != null) {
-                executor.execute(() -> {
+            if (!connected) return;
+            String snapSession = session;
+            String snapToken = token;
+            int snapPort = port;
+            int snapGeneration = generation;
+            MinecraftServer executor = server;
+            if (snapSession == null || snapToken == null || snapPort <= 0 || executor == null) return;
+            try {
+                JsonObject body = new JsonObject();
+                body.addProperty("session_id", snapSession);
+                JsonObject reply = coreHttp.sendHttp(
+                        URI.create("http://127.0.0.1:" + snapPort + "/v1/heartbeat"),
+                        snapToken, body, 10, true);
+                runOnServerQuietly(executor, () -> {
+                    if (snapGeneration != generation || !connected) return;
+                    reachable = true;
+                    transportFailures = 0;
+                    nextHeartbeat = System.currentTimeMillis() + 5000;
+                    try {
+                        readCounts(reply);
+                    } catch (Exception ignored) {
+                        /* counts are best-effort on keepalive */
+                    }
+                });
+            } catch (Exception e) {
+                // R15-01: do not swallow — demote reachable so UI/reconnect see Core as unreachable.
+                SU2MC.LOGGER.warn("SU2MC background heartbeat failed: {}", concise(e));
+                runOnServerQuietly(executor, () -> {
                     if (snapGeneration != generation || !connected) return;
                     transportFailures = Math.min(transportFailures + 1, 6);
                     if (transportFailures >= HEARTBEAT_FAIL_DEMOTE) {
@@ -2153,6 +2194,19 @@ public final class SyncBridge {
                     }
                 });
             }
+        } catch (Throwable t) {
+            // R16-04: keep the scheduled executor alive even if unexpected errors escape.
+            SU2MC.LOGGER.warn("SU2MC background heartbeat tick aborted: {}", concise(t));
+        }
+    }
+
+    /** R16-04: server shutdown / reject must not kill the heartbeat scheduler thread. */
+    private static void runOnServerQuietly(MinecraftServer executor, Runnable task) {
+        if (executor == null || task == null) return;
+        try {
+            executor.execute(task);
+        } catch (RejectedExecutionException | IllegalStateException ignored) {
+            /* world unloading */
         }
     }
 
