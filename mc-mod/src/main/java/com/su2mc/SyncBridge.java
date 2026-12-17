@@ -613,6 +613,21 @@ public final class SyncBridge {
     public String status() { return status; }
     static boolean supportsBlock(String id) { return ALLOWED.contains(id); }
     public boolean connected() { return connected && reachable; }
+    /**
+     * True while bind upload, batch apply, undo, reverse export, or pending Core work is active.
+     * Used by the client close-panel confirm dialog.
+     */
+    public boolean syncInProgress() {
+        if (payloadParts != null) return true;
+        if (busy) return true;
+        if (batch != null || ack != null) return true;
+        if (undo.undoRunning || undo.undoRequested) return true;
+        if (reverseScanning || reverseUpload != null) return true;
+        if (bindAfterRecovery || bindCleanupPending) return true;
+        if (payloadCancelPhase != PayloadCancelPhase.IDLE) return true;
+        if (connected && !userPaused && pendingCount > 0) return true;
+        return false;
+    }
     public boolean paused() { return userPaused || persistenceBlocked || lifecycleHold != LifecycleHoldReason.NONE; }
     public boolean userPaused() { return userPaused; }
     public boolean persistenceBlocked() { return persistenceBlocked; }

@@ -80,7 +80,7 @@ public final class SyncPanelOverlay {
         return active() && MinecraftClient.getInstance().isWindowFocused();
     }
 
-    public static void toggle() { if(open) close(true); else open(); }
+    public static void toggle() { if(open) SU2MCClient.requestClosePanel(true); else open(); }
 
     public static void open() {
         var mc=MinecraftClient.getInstance();
@@ -271,7 +271,7 @@ public final class SyncPanelOverlay {
 
         if(!release && (keyCode==InputUtil.GLFW_KEY_ESCAPE || SU2MCClient.isPanelKey(event))) {
             INPUT.suppressKey(keyCode);
-            if(press) close(true);
+            if(press) SU2MCClient.requestClosePanel(true);
             return true;
         }
 

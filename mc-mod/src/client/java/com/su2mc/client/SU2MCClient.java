@@ -41,6 +41,38 @@ public final class SU2MCClient implements ClientModInitializer {
         client.inGameHud.setOverlayMessage(Text.literal("用同步工具右键方块即可设置模型参考点。K 可返回面板。"), false);
     }
 
+    /**
+     * Close the HUD panel. If a model sync is in progress, ask first — closing the panel
+     * does not stop generation (use Pause for that).
+     */
+    public static void requestClosePanel(boolean grab) {
+        var client = MinecraftClient.getInstance();
+        if (!SyncPanelOverlay.isOpen()) return;
+        if (!SU2MC.BRIDGE.syncInProgress()) {
+            SyncPanelOverlay.close(grab);
+            return;
+        }
+        SyncPanelOverlay.close(false);
+        client.setScreen(new ConfirmScreen(
+                confirmed -> {
+                    client.setScreen(null);
+                    if (confirmed) {
+                        if (grab && client.player != null && client.currentScreen == null
+                                && client.getOverlay() == null && client.isWindowFocused()
+                                && !client.mouse.isCursorLocked())
+                            client.mouse.lockCursor();
+                        return;
+                    }
+                    if (client.player != null && client.player.isInCreativeMode())
+                        SyncPanelOverlay.open();
+                },
+                Text.literal("模型正在同步中"),
+                Text.literal("关闭面板不会停止生成，同步会在后台继续。若要暂停施工，请先点「暂停 / 继续」。确认关闭面板？"),
+                Text.literal("确认关闭"),
+                Text.literal("取消")
+        ));
+    }
+
     /** Close the HUD panel and show a confirm dialog before clearing the reference point. */
     public static void requestClearReference() {
         var client = MinecraftClient.getInstance();

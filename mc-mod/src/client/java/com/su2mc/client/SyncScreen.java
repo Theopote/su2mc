@@ -69,7 +69,7 @@ public final class SyncScreen extends Screen {
         });
         explain(button("导入到 SketchUp",248,b->{ int radius=exportRadius; onServer((s,p)->SU2MC.BRIDGE.exportArea(s,p,radius)); }),"导出参考点周围区域，SketchUp 自动接收为独立组。特殊形状按体素近似。");
         undoButton=button("撤销上次导入",270,b->onServer(SU2MC.BRIDGE::undoImport));
-        explain(button("关闭面板",292,b->SyncPanelOverlay.close(true)),"K / Esc 关闭；面板内滚轮翻页；面板外按住中键转视角。");
+        explain(button("关闭面板",292,b->SU2MCClient.requestClosePanel(true)),"K / Esc 关闭；同步中会先弹出确认。面板内滚轮翻页；面板外按住中键转视角。");
         displayedAnchor=null;
         syncReferenceFields();
     }
@@ -217,6 +217,6 @@ public final class SyncScreen extends Screen {
         displayedAnchor=anchor;
     }
 
-    @Override public void close() { SyncPanelOverlay.close(true); }
+    @Override public void close() { SU2MCClient.requestClosePanel(true); }
     @Override public boolean shouldPause() { return false; }
 }
