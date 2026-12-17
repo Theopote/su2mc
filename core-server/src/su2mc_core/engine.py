@@ -574,14 +574,32 @@ class Engine:
             job["error"] = record["error"]
         self.scene_job = job
 
-    def _demote_interrupted_scene_job(self):
-        """After restart, in-flight compute cannot continue — mark failed."""
-        if self.scene_job and self.scene_job.get("state") == "computing":
-            self.scene_job = {
-                **self.scene_job,
-                "state": "failed",
-                "error": "Core restarted during scene computation; submit the scene again",
-            }
+    def _demote_interrupted_scene_job(self, *, durable=False):
+        """After restart, in-flight compute cannot continue — mark failed.
+
+        Memory-only demote is used after snapshot load (WAL may restore computing).
+        After WAL replay, pass durable=True so the failed receipt survives the next restart.
+        """
+        if not self.scene_job or self.scene_job.get("state") != "computing":
+            return
+        failed = {
+            "session_id": self.scene_job["session_id"],
+            "request_id": self.scene_job["request_id"],
+            "state": "failed",
+            "error": "Core restarted during scene computation; submit the scene again",
+        }
+        self._active_worker_token = None
+        if durable and self.state_path:
+            try:
+                self.persist_scene_job(failed)
+                return
+            except Exception:
+                logging.exception(
+                    "Durable demote of interrupted computing job failed session=%s request=%s",
+                    failed["session_id"],
+                    failed["request_id"],
+                )
+        self.scene_job = failed
 
     def _append_durable_transaction(self, record):
         """Append one WAL record before applying memory. No-op store when ephemeral."""
@@ -1323,7 +1341,8 @@ class Engine:
         try:
             self._replay_wal()
             # WAL may restore a computing job written after the last checkpoint.
-            self._demote_interrupted_scene_job()
+            # Persist failed so the next restart does not keep a durable computing slot.
+            self._demote_interrupted_scene_job(durable=True)
             if isinstance(saved_recovery, str) and saved_recovery:
                 self.recovery_error = saved_recovery
                 self.ready = False

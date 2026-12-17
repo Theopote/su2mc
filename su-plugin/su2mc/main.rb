@@ -1177,7 +1177,8 @@ module SU2MC
       epoch = @request_epoch.to_i
       finished = false
       timeout_timer = nil
-      timeout = (path == '/v1/scene/commit' || path.start_with?('/v1/reverse')) ? 60 : (path == '/v1/status' ? 4 : 10)
+      # Status can wait on Core bind/checkpoint under load; 4s was aborting live polls.
+      timeout = (path == '/v1/scene/commit' || path.start_with?('/v1/reverse')) ? 60 : (path == '/v1/status' ? 15 : 10)
       timeout_timer = UI.start_timer(timeout, false) do
         unless finished
           finished = true

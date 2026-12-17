@@ -123,6 +123,9 @@ def handler_factory(engine, token):
                     result = routes[route.path](data)
                 elif route.path in ("/v1/health", "/v1/status"):
                     # Separate locks: never nest uploads.lock inside engine.lock (commit order).
+                    # Reap orphaned/hung computing before surfacing status to clients.
+                    if route.path == "/v1/status":
+                        self.uploads.reap_stale_computing()
                     result = engine.status()
                     upload = self.uploads.summary()
                     result["scene_upload"] = upload
@@ -145,7 +148,8 @@ def handler_factory(engine, token):
                 self.reply(504, {"error": str(exc)})
             except (ValueError, KeyError, TypeError, IndexError, AttributeError) as exc:
                 self.reply(400, {"error": str(exc)})
-            except (BrokenPipeError, ConnectionResetError):
+            except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
+                # Client gone mid-write (common on Windows when SU cancels a slow status).
                 pass
             except Exception:
                 logging.exception("Request failed")

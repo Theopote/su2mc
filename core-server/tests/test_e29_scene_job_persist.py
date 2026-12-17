@@ -145,6 +145,26 @@ class SceneJobPersistTests(unittest.TestCase):
         self.assertEqual(restored.scene_job["state"], "failed")
         self.assertIn("restarted", restored.scene_job["error"])
 
+    def test_restart_demote_persists_failed_wal(self):
+        """Interrupted computing must leave a durable failed receipt, not memory-only."""
+        self.engine.persist_scene_job({
+            "session_id": "s",
+            "request_id": "comp-durable",
+            "state": "computing",
+        })
+        restored = Engine(state_path=self.state_path)
+        self.assertEqual(restored.scene_job["state"], "failed")
+        self.assertIn("restarted", restored.scene_job["error"])
+
+        def no_demote(self, *, durable=False):
+            return None
+
+        with patch.object(Engine, "_demote_interrupted_scene_job", no_demote):
+            again = Engine(state_path=self.state_path)
+        # Without a durable failed WAL, skipping demote would restore computing.
+        self.assertEqual(again.scene_job["state"], "failed")
+        self.assertIn("restarted", again.scene_job["error"])
+
     def test_restart_after_scene_before_complete_wal(self):
         """Scene checkpoint landed; complete job WAL not yet written."""
         self._upload(scene_body("seed"))

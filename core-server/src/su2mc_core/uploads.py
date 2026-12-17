@@ -20,6 +20,9 @@ from .staging_file import StagingFile, STAGING_CORRUPT, STAGING_WRITE_FAILED
 MAX_UPLOAD_BYTES = 64 * 1024 * 1024
 MAX_UPLOAD_PARTS = 1024
 UPLOAD_TTL_SECONDS = 300
+# Hung-but-alive voxelize watchdog (dead threads are reaped immediately).
+# Large scenes can take several minutes; override with SU2MC_COMPUTE_TIMEOUT_SEC.
+COMPUTE_STALE_SECONDS = max(60, int(os.environ.get("SU2MC_COMPUTE_TIMEOUT_SEC", "900")))
 SCENE_STAGING_CORRUPT = "SCENE_STAGING_CORRUPT"
 SCENE_WRITE_FAILED = "SCENE_WRITE_FAILED"
 SCENE_BUSY = "SCENE_BUSY"
@@ -377,6 +380,12 @@ class SceneUploads:
         self._staging=StagingFile(self.path)
         self._active_readers=0
         self.commit_bind_generation=None
+        # R13-stuck: track live voxelize worker so orphaned computing can be reaped.
+        self._voxelize_thread = None
+        self._voxelize_started_at = None
+        self._voxelize_token = None
+        self._voxelize_generation = None
+        self._voxelize_identity = None
 
     def close(self):
         self._cleanup()
@@ -448,6 +457,108 @@ class SceneUploads:
     def _scene_computing(self):
         job = self.engine.scene_job
         return bool((job and job.get("state") == "computing") or self._active_readers > 0)
+
+    def _register_voxelize_thread(self, thread, identity, token, generation):
+        self._voxelize_thread = thread
+        self._voxelize_started_at = time.monotonic()
+        self._voxelize_token = token
+        self._voxelize_generation = generation
+        self._voxelize_identity = identity
+
+    def _clear_voxelize_handle(self):
+        self._voxelize_thread = None
+        self._voxelize_started_at = None
+        self._voxelize_token = None
+        self._voxelize_generation = None
+        self._voxelize_identity = None
+
+    def reap_stale_computing(self):
+        """Fail-closed when computing has no live worker, or exceeds timeout.
+
+        Dead / handle-less workers are demoted immediately. Alive-but-hung workers
+        are cancelled first; a later reap force-demotes after ``COMPUTE_STALE_SECONDS``.
+        Call only when ``uploads.lock`` is not already held (status/commit/cancel entry).
+        Returns True when a job was demoted to failed.
+        """
+        with self.lock:
+            job = self.engine.scene_job
+            if not job or job.get("state") != "computing":
+                if self._voxelize_thread is not None and not self._voxelize_thread.is_alive():
+                    self._clear_voxelize_handle()
+                return False
+            thread = self._voxelize_thread
+            started = self._voxelize_started_at
+            identity = self._voxelize_identity
+            token = self._voxelize_token
+            generation = self._voxelize_generation
+            now = time.monotonic()
+            dead = thread is not None and not thread.is_alive()
+            # Upload-path orphan: Computing WAL minted a worker token, but no live
+            # thread/reader/lock remains. Direct-scene tests may set computing without
+            # a token — do not demote those as orphans.
+            orphan = (
+                thread is None
+                and self._active_readers == 0
+                and not self.engine.computing.locked()
+                and bool(getattr(self.engine, "_active_worker_token", None))
+            )
+            timed_out = started is not None and (now - started) >= COMPUTE_STALE_SECONDS
+            if not dead and not orphan and not timed_out:
+                return False
+            if identity is None:
+                session_id = job.get("session_id")
+                request_id = job.get("request_id")
+                if not session_id or not request_id:
+                    return False
+                identity = (session_id, request_id)
+            # Hung-but-alive: signal cancel once; force-demote only when already cancelled
+            # past the stale window (or dead/orphan). Avoid racing a late complete receipt.
+            if timed_out and not dead and not orphan and thread is not None and thread.is_alive():
+                if self.cancel_event is not None and not self.cancel_event.is_set():
+                    self.cancel_event.set()
+                    logging.warning(
+                        "Signalled cancel for timed-out voxelize session=%s request=%s "
+                        "after %ss",
+                        identity[0],
+                        identity[1],
+                        COMPUTE_STALE_SECONDS,
+                    )
+                    return False
+            if dead:
+                reason = "Voxelize worker exited without finishing; submit the scene again"
+            elif orphan:
+                reason = "Voxelize worker handle lost while computing; submit the scene again"
+            else:
+                reason = (
+                    f"Voxelize worker timed out after {COMPUTE_STALE_SECONDS}s; "
+                    "submit the scene again"
+                )
+            if self.cancel_event is not None:
+                self.cancel_event.set()
+            gen = generation if generation is not None else self.engine.bind_generation
+            with self.engine.lock:
+                job2 = self.engine.scene_job
+                if not job2 or job2.get("state") != "computing":
+                    self._clear_voxelize_handle()
+                    return False
+                outcome = self.engine.finalize_scene_job_after_worker(
+                    identity,
+                    gen,
+                    {"state": "failed", "error": reason},
+                    worker_token=token,
+                )
+                # Poison the active token so a late worker complete cannot overwrite failed.
+                if outcome == "published":
+                    self.engine._active_worker_token = f"reaped:{time.monotonic_ns()}"
+            self._clear_voxelize_handle()
+            logging.warning(
+                "Reaped stale computing job session=%s request=%s reason=%s outcome=%s",
+                identity[0],
+                identity[1],
+                reason,
+                outcome,
+            )
+            return outcome == "published"
 
     def _scene_complete_for(self, identity):
         job = self.engine.scene_job
@@ -527,6 +638,8 @@ class SceneUploads:
             return {'received':index}
 
     def commit(self,data):
+        # Reap before taking locks — watchdog acquires uploads.lock then engine.lock.
+        self.reap_stale_computing()
         identity=(data['session_id'],data['request_id'])
         with self.lock, self.engine.lock:
             self.engine.check(identity[0])
@@ -593,13 +706,18 @@ class SceneUploads:
                 self.commit_bind_generation = worker_generation
                 self.cancel_event = cancel_event
                 try:
-                    threading.Thread(
+                    worker = threading.Thread(
                         target=self.compute,
                         args=(identity, self.cancel_event, worker_generation, worker_token),
                         name='su2mc-voxelize',
                         daemon=True,
-                    ).start()
+                    )
+                    self._register_voxelize_thread(
+                        worker, identity, worker_token, worker_generation
+                    )
+                    worker.start()
                 except Exception as start_error:
+                    self._clear_voxelize_handle()
                     # E30-A01: Worker never ran — still must leave computing if Failed WAL dies.
                     outcome = self.engine.finalize_scene_job_after_worker(
                         identity,
@@ -629,6 +747,8 @@ class SceneUploads:
         staging is wiped; matching computing jobs are signalled. Missing or
         already-finished identities succeed idempotently for SketchUp retry.
         """
+        # Reap before taking locks — watchdog acquires uploads.lock then engine.lock.
+        self.reap_stale_computing()
         identity=(data['session_id'],data['request_id'])
         with self.lock, self.engine.lock:
             self.engine.check(identity[0])
@@ -721,6 +841,8 @@ class SceneUploads:
                 )
         # Wipe staging only after a durable complete receipt (not memory-only).
         with self.lock:
+            if self._voxelize_token == worker_token:
+                self._clear_voxelize_handle()
             self.last_activity = time.monotonic()
             job = self.engine.scene_job
             if (

@@ -16,6 +16,7 @@ from su2mc_core.uploads import (
     SCENE_UPLOAD_RESTARTED, SCENE_SEGMENT_OUT_OF_ORDER, SCENE_UPLOAD_EXPIRED,
     SCENE_UPLOAD_INCOMPLETE,
 )
+import su2mc_core.uploads as uploads_mod
 
 
 def cube():
@@ -445,6 +446,88 @@ class SceneUploadsSafetyTests(unittest.TestCase):
             self.assertEqual(raised.exception.code, SCENE_BUSY)
             hold.set()
             self._wait_job("complete")
+
+    def test_reap_dead_voxelize_thread_demotes_computing(self):
+        """Dead worker handle must demote computing so SU can resubmit."""
+        text = json.dumps(scene_body("dead-worker"))
+        self.upload.part({"session_id": "s", "request_id": "dead-worker", "index": 0, "text": text})
+        hold = threading.Event()
+
+        def slow_scene(*args, **kwargs):
+            hold.wait(timeout=5)
+            return None
+
+        with patch.object(self.engine, "scene", side_effect=slow_scene):
+            self.upload.commit({"session_id": "s", "request_id": "dead-worker", "parts": 1})
+            deadline = time.monotonic() + 2
+            while not self._scene_computing() and time.monotonic() < deadline:
+                time.sleep(0.01)
+            self.assertTrue(self._scene_computing())
+            dead = threading.Thread(target=lambda: None)
+            dead.start()
+            dead.join()
+            with self.upload.lock:
+                self.upload._voxelize_thread = dead
+            demoted = self.upload.reap_stale_computing()
+            self.assertTrue(demoted)
+            self.assertEqual(self.engine.scene_job["state"], "failed")
+            self.assertIn("exited without finishing", self.engine.scene_job["error"])
+            hold.set()
+            # Late worker must not revive computing/complete over the reaped failed receipt.
+            time.sleep(0.05)
+            self.assertEqual(self.engine.scene_job["state"], "failed")
+
+    def test_reap_orphan_computing_without_thread_handle(self):
+        """Computing with no live worker handle is demoted immediately."""
+        with self.engine.lock:
+            self.engine.persist_scene_job({
+                "session_id": "s",
+                "request_id": "orphan-job",
+                "state": "computing",
+            })
+            token = "orphan-token"
+            self.engine._active_worker_token = token
+        self.upload._voxelize_identity = ("s", "orphan-job")
+        self.upload._voxelize_token = token
+        self.upload._voxelize_generation = self.engine.bind_generation
+        self.upload._voxelize_thread = None
+        self.upload._voxelize_started_at = None
+        demoted = self.upload.reap_stale_computing()
+        self.assertTrue(demoted)
+        self.assertEqual(self.engine.scene_job["state"], "failed")
+        self.assertIn("handle lost", self.engine.scene_job["error"])
+
+    def test_reap_timeout_signals_cancel_then_force_demotes(self):
+        """Hung-alive worker: first reap cancels; second force-demotes after stale window."""
+        text = json.dumps(scene_body("hung-worker"))
+        self.upload.part({"session_id": "s", "request_id": "hung-worker", "index": 0, "text": text})
+        hold = threading.Event()
+
+        def slow_scene(*args, **kwargs):
+            hold.wait(timeout=5)
+            return None
+
+        with patch.object(self.engine, "scene", side_effect=slow_scene):
+            with patch.object(uploads_mod, "COMPUTE_STALE_SECONDS", 0):
+                self.upload.commit({"session_id": "s", "request_id": "hung-worker", "parts": 1})
+                deadline = time.monotonic() + 2
+                while not self._scene_computing() and time.monotonic() < deadline:
+                    time.sleep(0.01)
+                self.assertTrue(self._scene_computing())
+                # Force the started clock into the past relative to the patched timeout.
+                with self.upload.lock:
+                    self.upload._voxelize_started_at = time.monotonic() - 1
+                first = self.upload.reap_stale_computing()
+                self.assertFalse(first)
+                self.assertTrue(self.upload.cancel_event.is_set())
+                self.assertEqual(self.engine.scene_job["state"], "computing")
+                second = self.upload.reap_stale_computing()
+                self.assertTrue(second)
+                self.assertEqual(self.engine.scene_job["state"], "failed")
+                self.assertIn("timed out", self.engine.scene_job["error"])
+            hold.set()
+            time.sleep(0.05)
+            self.assertEqual(self.engine.scene_job["state"], "failed")
 
     def _scene_computing(self):
         job = self.engine.scene_job
