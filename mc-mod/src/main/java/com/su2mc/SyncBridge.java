@@ -834,6 +834,8 @@ public final class SyncBridge {
                 reconnectPhase = ReconnectPhase.IDLE;
                 automaticConnect = false;
                 status = "请先设置模型参考点后再连接";
+                ServerPlayerEntity player = target.getPlayerManager().getPlayer(playerId);
+                if (player != null) notifyReference(player, status);
                 return;
             }
             referencePlayer=playerId;

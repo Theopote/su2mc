@@ -24,10 +24,29 @@ public final class SyncPanelOverlay {
     private static boolean open;
     private static boolean collapsed, previousPause, wasActive;
     private static double mouseX, mouseY;
+    /** In-HUD confirm; never uses {@code setScreen} (avoids cursor/input deadlock). */
+    private static PanelConfirm pendingConfirm;
 
     private SyncPanelOverlay() {}
 
     public static boolean isOpen() { return open; }
+    public static boolean hasPendingConfirm() { return pendingConfirm != null; }
+
+    public static void showConfirm(String title, String body, String yesLabel, String noLabel,
+                                   Runnable onYes, Runnable onNo) {
+        if (!open || panel == null) return;
+        pendingConfirm = new PanelConfirm(title, body, yesLabel, noLabel, () -> {
+            pendingConfirm = null;
+            if (onYes != null) onYes.run();
+        }, () -> {
+            pendingConfirm = null;
+            if (onNo != null) onNo.run();
+        });
+    }
+
+    public static void clearConfirm() { pendingConfirm = null; }
+
+    static PanelConfirm pendingConfirm() { return pendingConfirm; }
     /** Only hide vanilla HUD while the sidebar is visible (including unfocused). */
     public static boolean hidesVanillaHud() { return active(); }
     public static boolean collapsed() { return collapsed; }
@@ -92,6 +111,7 @@ public final class SyncPanelOverlay {
         wasActive=mc.isWindowFocused();
         panel=new SyncScreen();
         open=true;
+        pendingConfirm=null;
         resize();
         INPUT.clearAll();
         KeyBinding.unpressAll();
@@ -103,6 +123,7 @@ public final class SyncPanelOverlay {
         if(!open) return;
         open=false;
         panel=null;
+        pendingConfirm=null;
         INPUT.clearAll();
         KeyBinding.unpressAll();
         var mc=MinecraftClient.getInstance();
@@ -201,6 +222,7 @@ public final class SyncPanelOverlay {
         }
 
         if(!inside) {
+            if(pendingConfirm!=null) return true; // block world clicks while confirm is open
             INPUT.button(button,true); // world ownership
             return false;
         }
@@ -271,7 +293,10 @@ public final class SyncPanelOverlay {
 
         if(!release && (keyCode==InputUtil.GLFW_KEY_ESCAPE || SU2MCClient.isPanelKey(event))) {
             INPUT.suppressKey(keyCode);
-            if(press) SU2MCClient.requestClosePanel(true);
+            if(press) {
+                if(pendingConfirm!=null) clearConfirm();
+                else SU2MCClient.requestClosePanel(true);
+            }
             return true;
         }
 
