@@ -379,9 +379,15 @@ public final class SyncBridge {
     volatile boolean persistBackpressured;
     /** Render-thread-safe snapshot of canUndo() published from the server thread. */
     private volatile boolean canUndoSnapshot;
+    /** Client-thread-safe snapshot of syncInProgress() published from the server thread. */
+    private volatile boolean syncInProgressSnapshot;
+    /** Throttle WAIT_OLD_DISK_TASK pairing-drift retries so server thread does not poll disk 20x/s. */
+    private long nextWaitDiskRetryMs;
     Path pairingFile;
-    String worldId, session, token;
-    int port, generation, cursor;
+    String worldId;
+    volatile String session, token;
+    volatile int port, generation;
+    int cursor;
     boolean busy;
     long nextPoll, nextHeartbeat, nextBindCleanup;
     long requestSerial, requestTicket;
@@ -618,6 +624,12 @@ public final class SyncBridge {
      * Used by the client close-panel confirm dialog.
      */
     public boolean syncInProgress() {
+        MinecraftServer s = server;
+        if (s != null && !s.isOnThread()) return syncInProgressSnapshot;
+        return computeSyncInProgress();
+    }
+
+    private boolean computeSyncInProgress() {
         if (payloadParts != null) return true;
         if (busy) return true;
         if (batch != null || ack != null) return true;
@@ -625,7 +637,8 @@ public final class SyncBridge {
         if (reverseScanning || reverseUpload != null) return true;
         if (bindAfterRecovery || bindCleanupPending) return true;
         if (payloadCancelPhase != PayloadCancelPhase.IDLE) return true;
-        if (connected && !userPaused && pendingCount > 0) return true;
+        if (reconnectPhase != ReconnectPhase.IDLE) return true;
+        if (connected && reachable && !userPaused && pendingCount > 0) return true;
         return false;
     }
     public boolean paused() { return userPaused || persistenceBlocked || lifecycleHold != LifecycleHoldReason.NONE; }
@@ -933,6 +946,7 @@ public final class SyncBridge {
     }
 
     void onBindSuccess(JsonObject reply) {
+        reconnectPhase = ReconnectPhase.IDLE;
         // D3-R09: Soft Hold must not be reactivated by a late bind callback.
         if (lifecycleHold != LifecycleHoldReason.NONE || creativeParked) {
             parkedWantedConnect = true;
@@ -1331,8 +1345,11 @@ public final class SyncBridge {
             }
             if (anchorLocked) throw new IOException("参考点已锁定，请先解锁");
             if (undo.undoNotice != null) throw new IOException("请等待上一份撤销确认后再清除参考点");
-            if (undo.undoRunning || undo.undoRequested || batch != null || ack != null)
+            if (undo.undoRunning || undo.undoRequested || batch != null || ack != null
+                    || reverseScanning || reverseUpload != null)
                 throw new IOException("当前批次尚未完成，请稍后重试");
+            if (forceInFlight() || batchPersistPhase != BatchEngine.BatchPersistPhase.IDLE)
+                throw new IOException("当前磁盘持久化尚未完成，请稍后重试");
             // Explicit user clear abandons a stuck segmented bind so the panel can recover.
             if (payloadParts != null) cancelActivePayload("clear-reference");
             if (busy && !connected) {
@@ -1355,6 +1372,16 @@ public final class SyncBridge {
             reachable = false;
             automaticConnect = false;
             userConnectWanted = false;
+            parkedWantedConnect = false;
+            bindAfterRecovery = false;
+            bindCleanupPending = false;
+            reconnectPhase = ReconnectPhase.IDLE;
+            clearConfirmedPairingSnapshot();
+            pendingCount = 0;
+            conflictCount = 0;
+            skippedCount = 0;
+            requestTicket = ++requestSerial;
+            releaseImportChunk();
             generation++;
             invalidateActivePersistence();
             busy = false;
@@ -1383,7 +1410,11 @@ public final class SyncBridge {
             requestTicket = ++requestSerial;
             busy = false;
         }
-        if (undo.undoRunning || undo.undoRequested || busy || batch!=null || ack!=null) throw new IOException("当前批次尚未完成，请稍后重试");
+        if (undo.undoRunning || undo.undoRequested || busy || batch!=null || ack!=null
+                || reverseScanning || reverseUpload != null)
+            throw new IOException("当前批次尚未完成，请稍后重试");
+        if (forceInFlight() || batchPersistPhase != BatchEngine.BatchPersistPhase.IDLE)
+            throw new IOException("当前磁盘持久化尚未完成，请稍后重试");
         BlockPos previous=anchor; anchor=selected.toImmutable();
         try { saveWorldMetadata(); } catch(IOException e) { anchor=previous; throw e; }
         connected=false; generation++; invalidateActivePersistence(); busy=false; updateAnchorDescription();
@@ -1612,7 +1643,11 @@ public final class SyncBridge {
         undo.openUndoPrepareKeys.clear();
         undo.pendingOpenPrepareKeys = null;
         undo.pendingOpenResultKeys = null;
+        pendingCount = 0;
+        conflictCount = 0;
+        skippedCount = 0;
         canUndoSnapshot = false;
+        syncInProgressSnapshot = false;
         status = "世界已关闭 · 重新进入后连接";
     }
 
@@ -1737,6 +1772,7 @@ public final class SyncBridge {
             tickBody(target);
         } finally {
             canUndoSnapshot = undo.canUndo();
+            syncInProgressSnapshot = computeSyncInProgress();
             long elapsed = System.nanoTime() - bridgeTickStarted;
             perf.recordNanos(McPerfStats.BRIDGE_TICK, elapsed);
             double ms = elapsed / 1_000_000.0;
@@ -1844,18 +1880,24 @@ public final class SyncBridge {
                 keepAlive();
                 return;
             }
-            if (diskIdleForReconnect()) {
+            if (diskIdleForReconnect() && System.currentTimeMillis() >= nextWaitDiskRetryMs) {
                 try {
                     // H01 / D5-R02: archive may have been skipped while the old Worker held the disk gate.
                     if (!worldLoaded || archiveWriteBlocked) {
                         prepareWorld(server, reconnectPlayerId);
                         if (!worldLoaded || archiveWriteBlocked) {
+                            nextWaitDiskRetryMs = System.currentTimeMillis() + 500;
                             keepAlive();
                             return;
                         }
                     }
                     // D5-R03: continueConnect consumes confirmed pairing snapshot (do not clear here).
                     continueConnectAfterDiskIdle(server, reconnectPlayerId);
+                    if (reconnectPhase == ReconnectPhase.WAIT_OLD_DISK_TASK) {
+                        nextWaitDiskRetryMs = System.currentTimeMillis() + 500;
+                    } else {
+                        nextWaitDiskRetryMs = 0;
+                    }
                 } catch (Exception e) {
                     // R16-01: keep auto-retry after a demoted/reminted connect attempt fails mid-WAIT.
                     reconnectPhase = ReconnectPhase.IDLE;
@@ -2546,7 +2588,9 @@ public final class SyncBridge {
     void invalidateActivePersistence() {
         activePersistence = null;
         activePersistenceFuture = null;
-        pendingPersistenceHops.clear();
+        while (pendingPersistenceHops.poll() != null) {
+            pendingPersistenceHopCount.decrementAndGet();
+        }
     }
 
     /** D03/E03/E04: refuse sync disk while Worker still owns the save path or archive gate is held. */
@@ -3348,6 +3392,10 @@ public final class SyncBridge {
                         return;
                     }
                     if (detail.startsWith("HTTP 401")) {
+                        if (payloadUndoNotice != null) {
+                            undo.undoNotice = payloadUndoNotice;
+                            payloadUndoNotice = null;
+                        }
                         cancelActivePayload("unauthorized");
                         connected = false;
                         automaticConnect = true;
@@ -3371,6 +3419,10 @@ public final class SyncBridge {
                         return;
                     }
                     if ("PAYLOAD_IDENTITY_CONFLICT".equals(code)) {
+                        if (payloadUndoNotice != null) {
+                            undo.undoNotice = payloadUndoNotice;
+                            payloadUndoNotice = null;
+                        }
                         cancelActivePayload("identity-conflict");
                         connected = false;
                         automaticConnect = true;

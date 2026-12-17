@@ -26,7 +26,7 @@ module SU2MC
     def onEraseAll(model); SU2MC.observe_model_event(model) { SU2MC.changed(invalidate: true) }; end
   end
 
-  PALETTES = %w[all full_cube stable concrete wool glazed_terracotta stone wood earth terracotta glass metal].to_h { |id| [id, [id]] }.freeze
+  PALETTES = %w[all full_cube stable concrete wool glazed_terracotta stone wood earth terracotta glass metal plants lighting functional partial fluids].to_h { |id| [id, [id]] }.freeze
   # Bump when material_rgb sampling changes so cached white texture colours are rebuilt.
   COLOR_SOURCE_VERSION = 3
   SWATCHES_PATH = File.join(__dir__, 'materials', 'stable_swatches.json').freeze
@@ -788,14 +788,14 @@ module SU2MC
         refresh
       end
 
+      # Run local cleanup synchronously BEFORE sending /v1/scene/cancel so interrupting
+      # the cancel HTTP request (e.g. via start_service) can never deadlock @sync_abort = true.
+      finish_local.call
       if session && request_id
         body = SceneUploadRecovery.cancel_body(session_id: session, request_id: request_id)
         request('/v1/scene/cancel', body, failure: proc { |error|
-          finish_local.call
           report("本地已停止；取消核心任务时：#{SceneUploadRecovery.failure_text(error)}。可再次点同步重来。")
-        }) { |_data| finish_local.call }
-      else
-        finish_local.call
+        }) { |_data| nil }
       end
     end
 
@@ -983,7 +983,7 @@ module SU2MC
       @handoff_target_model = nil
       @handoff_reason = nil
       @awaiting_cancel_exit = nil
-      return unless target
+      return unless target && (!target.respond_to?(:valid?) || target.valid?)
       old = @model
       unbind_model_observers(old) if old
       reset_document_local_state!(reason: reason, handoff: true)
@@ -1304,7 +1304,8 @@ module SU2MC
           next if epoch != @request_epoch.to_i
           @busy = false
           note_core_transport_failure!(soft: status_probe, message: '核心服务响应超时')
-          @dirty = true; @retry_at = Time.now + 5
+          @dirty = true unless status_probe
+          @retry_at = Time.now + 5
           if failure
             failure.call(SceneUploadRecovery.http_failure(message: '核心服务响应超时'))
           else
@@ -1390,17 +1391,16 @@ module SU2MC
               @retry_at = Time.now + 2
             elsif response.status_code == 409 && SceneUploadRecovery.clears_scene_session_on_409?(path)
               @session = nil
-              @pending = nil
-              @pending_mode = nil
+              finalize_upload_terminal!(mode: :clear_pending)
             elsif [400, 413].include?(response.status_code)
               if SceneUploadRecovery.clears_scene_pending_on_client_error?(path)
-                @pending = nil
-                @pending_mode = nil
+                finalize_upload_terminal!(mode: :clear_pending)
               end
               @dirty = true
             end
             if response.status_code == 403 && detail.include?('Browser requests')
-              @session = nil; @pending = nil; @pending_mode = nil
+              @session = nil
+              finalize_upload_terminal!(mode: :clear_pending)
               set_core_disconnected!
               @dirty = true
               @retry_at = Time.now + 5
@@ -1699,12 +1699,35 @@ module SU2MC
           auto_pause_reasons.delete(:storage_fault)
           pause_auto!(:storage_resume_required)
         end
+        binding = data['binding']
+        if binding.nil?
+          bump_connection_generation!
+          settle_cancel_wait!(job: nil, session_id: nil)
+          clear_sync_job
+          clear_sync_stage
+          @minecraft_anchor = nil
+          @build_min_y = nil
+          @build_max_y = nil
+          @session = nil
+          finalize_upload_terminal!(mode: :clear_pending)
+          # Keep storage_fault when Core still reports recovery/WAL block without a binding.
+          @storage_fault = fault_from_status
+          @scene_ready = false
+          refresh_core_ready!
+          @retry_at = Time.now + 2
+          if @storage_fault
+            return report('Core 存储异常 · 需要恢复；Minecraft 参考点尚未绑定。')
+          end
+          return report('服务已启动；在 Minecraft 用同步工具右键一个方块设置参考点。')
+        end
+        # Session lifecycle always before pending reconcile & recovery UI (even under storage_fault).
+        apply_binding_session_change!(binding, data)
         # D4-R16/R27: reconcile pending on any status poll (not only after storage fault).
         if @pending && !@handoff_in_progress
           refresh_pending_mode_from_pauses!
           decision = SceneUploadRecovery.pending_safe_after_recovery?(
             pending: @pending,
-            session_id: (data['binding'] && data['binding']['session_id']) || @session,
+            session_id: binding['session_id'] || @session,
             core_revision: data.key?('revision') ? data['revision'] : @revision,
             scene_upload: data['scene_upload'].is_a?(Hash) ? data['scene_upload'] : nil,
             staging_status: data['staging_status'],
@@ -1721,28 +1744,6 @@ module SU2MC
           end
           apply_pending_recovery_decision!(decision)
         end
-        binding = data['binding']
-        if binding.nil?
-          bump_connection_generation!
-          settle_cancel_wait!(job: nil, session_id: nil)
-          clear_sync_job
-          clear_sync_stage
-          @minecraft_anchor = nil
-          @build_min_y = nil
-          @build_max_y = nil
-          @session = nil; @pending = nil; @pending_mode = nil; @processing_job = nil; @tracking_import = false; @progress = nil
-          # Keep storage_fault when Core still reports recovery/WAL block without a binding.
-          @storage_fault = fault_from_status
-          @scene_ready = false
-          refresh_core_ready!
-          @retry_at = Time.now + 2
-          if @storage_fault
-            return report('Core 存储异常 · 需要恢复；Minecraft 参考点尚未绑定。')
-          end
-          return report('服务已启动；在 Minecraft 用同步工具右键一个方块设置参考点。')
-        end
-        # Session lifecycle always before recovery UI (even under storage_fault).
-        apply_binding_session_change!(binding, data)
         if @revision != data['revision'] && @pending.nil? && @session == binding['session_id']
           @color_hashes = {}; @mesh_hashes = {}; @instance_hashes = {}; @replace = true
         end
@@ -1960,6 +1961,7 @@ module SU2MC
 
     def select_roots
       return report('正在处理，请稍候。') if @busy || @exporting || @handoff_in_progress
+      return report('当前有待继续的上传事务，请等待完成或先点击「取消并重来」后再切换所选对象。') if @pending
       model = Sketchup.active_model
       return report('请退出组/组件编辑模式，再选择顶层组或组件。') unless model.active_path.nil?
       roots = model.selection.select { |e| e.is_a?(Sketchup::Group) || e.is_a?(Sketchup::ComponentInstance) }
@@ -2645,8 +2647,17 @@ module SU2MC
       return if sync_blocked_by_storage?
       unless pending_continuation_ok?
         if DocumentLifecycle.pending_manual_resume_blocking?(auto_pause_reasons)
+          @progress = nil
           return report('上传已暂停：请点击立即同步以继续已授权事务。')
         end
+        if @pending_mode == :wait_reconcile || @pending_mode == :wait_computing || @pending_mode.nil?
+          @progress = nil
+          @next_health = Time.at(0)
+          report('正在向核心确认待上传状态，请稍候…')
+          connect { send_pending if @pending && pending_continuation_ok? }
+          return
+        end
+        @progress = nil
         return report('上传已暂停：请切回已绑定的 SketchUp 文档后继续。')
       end
       pending = @pending

@@ -125,7 +125,7 @@ def handler_factory(engine, token):
                         self.reply(404, {"error": "Unknown endpoint"})
                         return
                     # MC-only traffic must also reap stuck computing (SU status may be down).
-                    if route.path in ("/v1/heartbeat", "/v1/ack", "/v1/ack-next"):
+                    if route.path in ("/v1/heartbeat", "/v1/ack", "/v1/ack-next", "/v1/bind", "/v1/bind/commit", "/v1/scene"):
                         self.uploads.reap_stale_computing()
                     result = routes[route.path](data)
                 elif route.path in ("/v1/health", "/v1/status"):
@@ -227,8 +227,11 @@ def main():
         while not stopped.wait(2):
             try:
                 published = json.loads(config_file.read_text('utf-8'))
-                replaced = published.get('port') != args.port or published.get('token') != token
-            except (OSError, ValueError):
+                replaced = isinstance(published, dict) and (
+                    published.get('port') != args.port
+                    or published.get('token') != token
+                )
+            except (OSError, ValueError, TypeError, AttributeError):
                 replaced = False
             if replaced or (args.parent_pid is not None and not process_alive(args.parent_pid)):
                 server.shutdown()

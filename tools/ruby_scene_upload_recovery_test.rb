@@ -435,4 +435,29 @@ resume_notice = R.resume_pending_notice(reason: 'ok')
 check(resume_notice.include?('自动同步仍关闭') && resume_notice.include?('立即同步'),
       'resume pending sticky CTA')
 
+# Deep-audit regressions: corrupt/expired must win over index mismatch; index=0 not-yet-uploaded resumes.
+corrupt_mismatch = R.pending_safe_after_recovery?(
+  pending: pending_ok, session_id: 's1', core_revision: 3,
+  scene_upload: { 'session_id' => 's1', 'request_id' => 'r1', 'status' => 'corrupt', 'next_index' => 1, 'started' => false },
+  client_upload_index: 3
+)
+check(!corrupt_mismatch[:safe] && corrupt_mismatch[:action] == :cancel_then_remint,
+      'corrupt staging wins over upload index mismatch')
+
+expired_mismatch = R.pending_safe_after_recovery?(
+  pending: pending_ok, session_id: 's1', core_revision: 3,
+  scene_upload: { 'session_id' => 's1', 'request_id' => 'r1', 'status' => 'expired', 'next_index' => 1, 'started' => false },
+  client_upload_index: 3
+)
+check(!expired_mismatch[:safe] && expired_mismatch[:action] == :restart_from_zero,
+      'expired staging wins over upload index mismatch')
+
+unstarted_zero = R.pending_safe_after_recovery?(
+  pending: pending_ok, session_id: 's1', core_revision: 3,
+  scene_upload: { 'session_id' => nil, 'request_id' => nil, 'status' => nil, 'next_index' => 0, 'started' => false },
+  client_upload_index: 0
+)
+check(unstarted_zero[:safe] && unstarted_zero[:action] == :resume_pending && unstarted_zero[:reason] == 'not_yet_uploaded',
+      'index 0 with empty core staging resumes instead of burning restart budget')
+
 puts 'ruby_scene_upload_recovery_test: ok'

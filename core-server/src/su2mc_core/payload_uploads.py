@@ -262,8 +262,10 @@ class PayloadUploads:
         # Live status — never return a frozen commit-time snapshot after rebind/progress.
         return self.engine.status()
 
-    def _staging_content_fingerprint(self, meta_fingerprint):
-        """Best-effort content hash when staging bytes remain after a failed assemble."""
+    def _staging_content_fingerprint(self, key, meta_fingerprint):
+        """Best-effort content hash when staging bytes remain and do not belong to another request."""
+        if self.identity is not None and self.identity != key:
+            return None
         try:
             if not self.path.is_file():
                 return None
@@ -466,7 +468,7 @@ class PayloadUploads:
                     or "expired" in message
                 ):
                     return self._replay_receipt(
-                        key, meta_fp, self._staging_content_fingerprint(meta_fp)
+                        key, meta_fp, self._staging_content_fingerprint(key, meta_fp)
                     )
                 raise
             if not isinstance(owned, list):
@@ -499,8 +501,9 @@ class PayloadUploads:
             if "build_max_y" in data:
                 bind_data["build_max_y"] = data["build_max_y"]
             result = self.engine.bind(bind_data, expected_generation=expected)
+            recorded_gen = result.get("bind_generation", self.engine.bind_generation) if isinstance(result, dict) else self.engine.bind_generation
             self._remember_receipt(
-                key, fingerprint, meta_fp, result, self.engine.bind_generation
+                key, fingerprint, meta_fp, result, recorded_gen
             )
             try:
                 self._clear_staging()
@@ -532,7 +535,7 @@ class PayloadUploads:
                     or "binding changed" in message
                 ):
                     return self._replay_receipt(
-                        key, meta_fp, self._staging_content_fingerprint(meta_fp)
+                        key, meta_fp, self._staging_content_fingerprint(key, meta_fp)
                     )
                 raise
             if not isinstance(positions, list):
@@ -561,8 +564,9 @@ class PayloadUploads:
                 "dimension": data.get("dimension"),
             }
             result = self.engine.undo(undo_data, expected_generation=expected)
+            recorded_gen = result.get("bind_generation", self.engine.bind_generation) if isinstance(result, dict) else self.engine.bind_generation
             self._remember_receipt(
-                key, fingerprint, meta_fp, result, self.engine.bind_generation
+                key, fingerprint, meta_fp, result, recorded_gen
             )
             try:
                 self._clear_staging()

@@ -93,7 +93,7 @@ public final class SyncPanelOverlay {
         panel=new SyncScreen();
         open=true;
         resize();
-        INPUT.reset();
+        INPUT.clearAll();
         KeyBinding.unpressAll();
         // FormaCraft: GLFW only — do NOT call unlockCursor.
         updateCursor();
@@ -103,7 +103,7 @@ public final class SyncPanelOverlay {
         if(!open) return;
         open=false;
         panel=null;
-        INPUT.reset();
+        INPUT.clearAll();
         KeyBinding.unpressAll();
         var mc=MinecraftClient.getInstance();
         mc.options.pauseOnLostFocus=previousPause;

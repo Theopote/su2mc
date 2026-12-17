@@ -158,7 +158,10 @@ final class LifecycleController {
                 // Snapshot + WAL → finish ownership recovery before formal bind.
                 bridge.batchEngine.replayBatchWal(bridge.pendingBatch);
                 bridge.recoveryWalReplayed = true;
-                if (bridge.walRecoveryBlocked) return;
+                if (bridge.walRecoveryBlocked) {
+                    bridge.reconnectPhase = SyncBridge.ReconnectPhase.IDLE;
+                    return;
+                }
                 bridge.batchEngine.abandonUnexecutedOps(bridge.pendingBatch);
                 bridge.pendingRecovered = bridge.batchEngine.recover(bridge.pendingBatch);
                 if (bridge.recoveryProgressed) bridge.batchEngine.checkpointBatch(bridge.pendingBatch);
@@ -176,6 +179,7 @@ final class LifecycleController {
                 } else {
                     bridge.bindAfterRecovery = true;
                     bridge.automaticConnect = false;
+                    bridge.reconnectPhase = SyncBridge.ReconnectPhase.IDLE;
                     bridge.status = bridge.paused() ? "正在认领未完成所有权（已暂停）" : "正在认领未完成所有权，稍后再绑定";
                     return;
                 }

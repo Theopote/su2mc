@@ -59,14 +59,19 @@ final class PayloadSession {
     }
 
     void terminatePayloadSend(String detail) {
+        boolean wasUndo = "undo".equals(bridge.payloadKind) || bridge.payloadUndoNotice != null;
         if (bridge.payloadUndoNotice != null) {
             bridge.undo.undoNotice = bridge.payloadUndoNotice;
             bridge.payloadUndoNotice = null;
         }
         cancelActivePayload("terminate");
         bridge.payloadSendTerminal = true;
-        bridge.undo.undoReconcilePending = true;
-        bridge.status = "分段上传被永久拒绝，已保留撤销记录: " + detail;
+        if (wasUndo) {
+            bridge.undo.undoReconcilePending = true;
+            bridge.status = "分段上传被永久拒绝，已保留撤销记录: " + detail;
+        } else {
+            bridge.status = "分段上传被永久拒绝: " + detail;
+        }
         bridge.reachable = true;
         bridge.nextPoll = 0;
     }
@@ -324,6 +329,10 @@ final class PayloadSession {
     }
 
     void recoverPayloadSuperseded(String detail) {
+        if (bridge.payloadUndoNotice != null) {
+            bridge.undo.undoNotice = bridge.payloadUndoNotice;
+            bridge.payloadUndoNotice = null;
+        }
         cancelActivePayload("superseded");
         bridge.connected = false;
         bridge.automaticConnect = true;

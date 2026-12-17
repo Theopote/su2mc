@@ -2702,12 +2702,10 @@ class Engine:
                     self.conflicts.pop(item, None)
                     self.blocked.discard(item)
             else:
-                # D5-R14: stale-epoch always clears ack (keep desired). Material
-                # equality does not prove a post-undo SET — MC UndoOutstanding
-                # isolates apply; Core redispatches when ack is cleared.
+                # D5-R14: stale-epoch always clears ack + raises seq floor (keep desired).
+                # Even if item is not yet in self.acknowledged, setting the seq floor prevents
+                # a delayed in-flight SET ACK (seq <= undo_floor) from resurrecting ownership.
                 for item in coords:
-                    if item not in self.acknowledged:
-                        continue
                     self._ack_clear(item, floor=undo_floor)
                     self.conflicts.pop(item, None)
                     self.blocked.discard(item)
@@ -2819,7 +2817,14 @@ class Engine:
             }
             self._apply_ack_transaction(apply_txn)
             self._mark_applied(durable["lsn"])
-            self._maybe_checkpoint()
+            try:
+                self._maybe_checkpoint()
+            except Exception as checkpoint_error:
+                logging.error(
+                    "Batch ACK %s WAL durable but periodic checkpoint failed: %s",
+                    txn["batch_id"],
+                    checkpoint_error,
+                )
             return self.status()
 
     def ack_next(self, data):

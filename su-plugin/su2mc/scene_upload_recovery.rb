@@ -208,6 +208,15 @@ module SU2MC
         up_rid = (upload['request_id'] || upload[:request_id]).to_s
         started = upload.key?('started') ? !!upload['started'] : !!upload[:started]
         if status.nil? || status.to_s.empty?
+          if !client_upload_index.nil?
+            begin
+              if Integer(client_upload_index) == 0 && up_sid.empty? && up_rid.empty?
+                return { safe: true, action: :resume_pending, reason: 'not_yet_uploaded' }
+              end
+            rescue ArgumentError, TypeError
+              nil
+            end
+          end
           return { safe: false, action: :restart_from_zero, reason: 'staging_missing' }
         end
         if up_sid.empty?
@@ -225,6 +234,17 @@ module SU2MC
         # Commit accepted / worker started: wait computing even if staging looks expired.
         if started
           return { safe: true, action: :wait_computing, reason: 'upload_started_computing' }
+        end
+        status_s = status.to_s.downcase
+        case status_s
+        when 'ok', 'ready', 'present'
+          # Valid active staging — proceed to index check below.
+        when 'missing', 'lost', 'expired'
+          return { safe: false, action: :restart_from_zero, reason: "staging_#{status_s}" }
+        when 'corrupt', 'corrupted'
+          return { safe: false, action: :cancel_then_remint, reason: 'staging_corrupt' }
+        else
+          return { safe: false, action: :requery, reason: "staging_unknown:#{status_s}" }
         end
         next_index = upload['next_index'] || upload[:next_index]
         if next_index.nil?
@@ -247,6 +267,7 @@ module SU2MC
             return { safe: false, action: :requery, reason: 'staging_index_invalid' }
           end
         end
+        return { safe: true, action: :resume_pending, reason: 'ok' }
       end
 
       status_s = status.nil? ? nil : status.to_s.downcase

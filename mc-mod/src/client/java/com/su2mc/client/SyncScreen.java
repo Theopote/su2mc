@@ -103,8 +103,8 @@ public final class SyncScreen extends Screen {
         return handled;
     }
     @Override public boolean mouseClicked(Click event,boolean doubleClick) {
-        if(event.y()<VIEW_TOP) return super.mouseClicked(event,doubleClick);
-        if (event.y()<VIEW_TOP || event.y()>=height-BOTTOM_SPACE) return false;
+        if (event.y() < VIEW_TOP) return collapseButton != null && collapseButton.mouseClicked(event, doubleClick);
+        if (event.y() >= height - BOTTOM_SPACE) return false;
         return super.mouseClicked(event,doubleClick);
     }
     private void onServer(BiConsumer<MinecraftServer,UUID> action) {

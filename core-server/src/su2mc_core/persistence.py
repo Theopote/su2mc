@@ -440,6 +440,7 @@ class Persistence:
             records.append(record)
             expected_lsn = lsn + 1
             offset = line_end
+        self._last_scan_max_lsn = max(seen_lsn) if seen_lsn else 0
         return records, offset, False
 
     def clear_append_block(self):
@@ -510,7 +511,7 @@ class Persistence:
                 os.fsync(stream.fileno())
             _fsync_directory(self.wal_path)
         self.valid_end_offset = valid_end
-        last = self.checkpoint_lsn
+        last = max(self.checkpoint_lsn, int(getattr(self, "_last_scan_max_lsn", 0) or 0))
         if records:
             last = max(last, int(records[-1]["lsn"]))
         self.next_lsn = last + 1
@@ -865,9 +866,13 @@ class Persistence:
                 try:
                     bak_lsn = int(load_snapshot(bak).get("checkpoint_lsn", 0))
                     self._cached_bak_lsn = bak_lsn
-                except (OSError, ValueError, json.JSONDecodeError, TypeError):
-                    bak_lsn = 0
-                    self._cached_bak_lsn = 0
+                except (OSError, ValueError, json.JSONDecodeError, TypeError) as err:
+                    logging.warning(
+                        "Backup snapshot %s unreadable during WAL compaction (%s); using primary LSN %s",
+                        bak, err, primary_lsn,
+                    )
+                    bak_lsn = primary_lsn
+                    self._cached_bak_lsn = None
         else:
             bak_lsn = int(bak_lsn)
         retain_after = min(primary_lsn, bak_lsn, up_to_lsn)

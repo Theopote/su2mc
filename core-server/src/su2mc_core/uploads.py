@@ -396,6 +396,11 @@ class SceneUploads:
         self._voxelize_identity = None
 
     def close(self):
+        with self.lock:
+            self.cancel_event.set()
+            worker = self._voxelize_thread
+        if worker is not None and worker.is_alive():
+            worker.join(timeout=2.0)
         self._cleanup()
 
     def _sync_staging_flag(self):
@@ -796,6 +801,11 @@ class SceneUploads:
                         f'Scene worker could not start; retry commit ({start_error})',
                         code=SCENE_WRITE_FAILED,
                     ) from start_error
+            elif self.started:
+                raise Conflict(
+                    'Scene upload superseded; resend from segment zero',
+                    code=SCENE_UPLOAD_RESTARTED,
+                )
             return self.engine.status()
 
     def cancel(self,data):

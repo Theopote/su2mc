@@ -7,7 +7,7 @@
 <div id="status" class="status" role="status" aria-live="polite">正在加载…</div>
 <div id="progress-box" hidden style="margin:8px 0"><label id="progress-label"></label><progress id="progress" style="width:100%;accent-color:#7ee2ba"></progress>
 <button id="cancel-restart" type="button" hidden style="width:100%;margin-top:8px;border-color:#a86a6a;background:#5a3030" onclick="sketchup.cancel_restart()">取消并重来</button></div>
-<button class="primary action" onclick="sketchup.start()">启动并连接</button>
+<button id="start-connect" class="primary" onclick="sketchup.start()">启动并连接</button>
 <div class="reference"><strong id="anchor">模型参考点：等待游戏设点</strong><div class="hint">对应 SketchUp 全局原点 (0, 0, 0)</div></div>
 <button class="primary action" onclick="applyThen('select')">同步所选组 / 组件</button>
 <div class="row"><button class="action" onclick="applyThen('sync')">立即同步</button><button id="auto" class="action" onclick="applyThen('auto')">自动同步：关</button></div>
@@ -76,6 +76,8 @@ document.getElementById('auto').textContent='自动同步：'+(s.auto?'开':'关
 document.getElementById('auto').classList.toggle('active',s.auto);
 document.getElementById('summary').textContent=(s.scope==='model'?'整个模型':'已选 '+s.roots+' 个根对象')+' · 场景版本 '+s.revision+(s.candidate_count?' · 候选 '+s.candidate_count+' 种':''); document.getElementById('scope').value=s.scope || 'model';
 document.querySelectorAll('.action').forEach(b=>b.disabled=s.busy);
+const startBtn=document.getElementById('start-connect');
+if(startBtn) startBtn.disabled=!!(s.starting||s.exporting);
 if(!initialized){
  document.getElementById('scale').value=s.scale;
  document.getElementById('block').value=s.block;
