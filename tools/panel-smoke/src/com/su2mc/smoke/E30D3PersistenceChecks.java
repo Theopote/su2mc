@@ -50,6 +50,7 @@ final class E30D3PersistenceChecks {
             compactTimeoutDoesNotClaimSuccess(bridge, dir);
             ownedPrimaryCorruptFailClosed(bridge, dir);
             malformedWalQuarantines(bridge, dir);
+            ownedBlockedDoesNotUpgradeToWalRecovery(bridge);
         } finally {
             try {
                 if (bridge != null) bridge.stop(server);
@@ -308,6 +309,39 @@ final class E30D3PersistenceChecks {
                     "D10-01: gate message missing 损坏");
         }
         setField(bridge, "ownedCheckpointBlocked", false);
+    }
+
+    /** R11-01: ownedCheckpointBlocked arms persistenceBlocked; CHECKPOINT is not short-circuited. */
+    private static void ownedBlockedDoesNotUpgradeToWalRecovery(SyncBridge bridge) throws Exception {
+        setField(bridge, "ownedCheckpointBlocked", false);
+        setField(bridge, "walRecoveryBlocked", false);
+        setField(bridge, "persistenceBlocked", false);
+        setField(bridge, "persistenceBlockReason", SyncBridge.PersistenceBlockReason.NONE);
+        // Simulate prepareWorld order: flag first, then arm CHECKPOINT.
+        setField(bridge, "ownedCheckpointBlocked", true);
+        Method block = SyncBridge.class.getDeclaredMethod(
+                "blockPersistence", SyncBridge.PersistenceBlockReason.class, String.class);
+        block.setAccessible(true);
+        block.invoke(bridge, SyncBridge.PersistenceBlockReason.CHECKPOINT,
+                com.su2mc.OwnedCheckpoint.CORRUPT_STATUS);
+        check(bridge.persistenceBlocked(),
+                "R11-01: CHECKPOINT after ownedCheckpointBlocked did not arm persistenceBlocked");
+        check(bridge.paused(), "R11-01: paused() false after owned corrupt arm");
+        check(!(boolean) field(bridge, "walRecoveryBlocked"),
+                "R11-01: owned corrupt unexpectedly set walRecoveryBlocked");
+        check(String.valueOf(bridge.status()).contains("损坏"),
+                "R11-01: corrupt status missing after arm");
+        // finishBindCleanup-style skip must not claim retry / upgrade WAL.
+        Method finish = SyncBridge.class.getDeclaredMethod("finishBindCleanupOwnedCheckpoint");
+        finish.setAccessible(true);
+        finish.invoke(bridge);
+        check(!(boolean) field(bridge, "walRecoveryBlocked"),
+                "R11-01: finishBindCleanup upgraded owned corrupt to WAL block");
+        check(String.valueOf(bridge.status()).contains("损坏"),
+                "R11-01: finishBindCleanup wiped corrupt status");
+        setField(bridge, "ownedCheckpointBlocked", false);
+        setField(bridge, "persistenceBlocked", false);
+        setField(bridge, "persistenceBlockReason", SyncBridge.PersistenceBlockReason.NONE);
     }
 
     /** D10-02: malformed WAL row quarantines and blocks recovery instead of crashing prepare. */

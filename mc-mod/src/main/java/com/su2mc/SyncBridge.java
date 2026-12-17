@@ -691,14 +691,20 @@ public final class SyncBridge {
     }
     void blockPersistence(PersistenceBlockReason reason, String message) {
         PersistenceBlockReason next = reason == null ? PersistenceBlockReason.OTHER : reason;
-        // K02: STRUCTURAL / dual-corrupt owned must not be downgraded by temporary CHECKPOINT/WAL/OTHER.
-        if (persistenceBlockReason == PersistenceBlockReason.STRUCTURAL
-                || walRecoveryBlocked
-                || ownedCheckpointBlocked) {
+        // K02: STRUCTURAL / WAL-recovery must not be downgraded by temporary reasons.
+        if (persistenceBlockReason == PersistenceBlockReason.STRUCTURAL || walRecoveryBlocked) {
             if (next != PersistenceBlockReason.STRUCTURAL) {
                 if (message != null) status = message;
                 return;
             }
+        }
+        // R11-01: ownedCheckpointBlocked must still allow CHECKPOINT/STRUCTURAL to arm
+        // persistenceBlocked (flag is set before the arming call). Weaker reasons stay rejected.
+        if (ownedCheckpointBlocked
+                && next != PersistenceBlockReason.STRUCTURAL
+                && next != PersistenceBlockReason.CHECKPOINT) {
+            if (message != null) status = message;
+            return;
         }
         persistenceBlocked = true;
         persistenceBlockReason = next;
@@ -1147,8 +1153,14 @@ public final class SyncBridge {
             clearPersistenceBlock();
         }
         if (walRecoveryBlocked || ownedCheckpointBlocked) {
-            blockPersistence(PersistenceBlockReason.STRUCTURAL,
-                    walRecoveryError != null ? walRecoveryError : "存档恢复未完成，生成已阻断");
+            String blockMsg;
+            if (walRecoveryBlocked && walRecoveryError != null && !walRecoveryError.isBlank())
+                blockMsg = walRecoveryError;
+            else if (ownedCheckpointBlocked)
+                blockMsg = OwnedCheckpoint.CORRUPT_STATUS;
+            else
+                blockMsg = "存档恢复未完成，生成已阻断";
+            blockPersistence(PersistenceBlockReason.STRUCTURAL, blockMsg);
         }
         // J-08: world reload is the repair/rebind path — clear append block like Core repair_wal_tail.
         if (persistenceWorker != null) persistenceWorker.clearAppendBlock();
@@ -1901,9 +1913,15 @@ public final class SyncBridge {
                     pendingRecovered = false;
                     recoveryFocusChunk = null;
                     recoveryWalReplayed = false;
-                    maybeOwnedCheckpoint(true);
+                    // R11-01: owned fail-closed must not throw into blockWalRecovery.
+                    if (!ownedCheckpointBlocked) maybeOwnedCheckpoint(true);
                 }
-                status = paused() ? "所有权恢复完成（已暂停）" : "所有权恢复完成";
+                if (ownedCheckpointBlocked) {
+                    blockPersistence(PersistenceBlockReason.CHECKPOINT, OwnedCheckpoint.CORRUPT_STATUS);
+                    status = OwnedCheckpoint.CORRUPT_STATUS;
+                } else {
+                    status = paused() ? "所有权恢复完成（已暂停）" : "所有权恢复完成";
+                }
                 if (bindAfterRecovery && !connected && !busy) {
                     nextConnect = System.currentTimeMillis() + 2000;
                     requestBind();
@@ -1917,6 +1935,11 @@ public final class SyncBridge {
             // Gate / in-flight Worker contention is transient — do not quarantine the WAL (F02).
             if (isTransientArchiveIoFailure(e)) {
                 blockPersistence(PersistenceBlockReason.OTHER, concise(e));
+                return;
+            }
+            // R11-01: owned-checkpoint refusal is not a WAL structural fault.
+            if (ownedCheckpointBlocked || isOwnedCheckpointCorruptFailure(e)) {
+                blockPersistence(PersistenceBlockReason.CHECKPOINT, OwnedCheckpoint.CORRUPT_STATUS);
                 return;
             }
             blockWalRecovery("所有权恢复失败，已暂停：" + concise(e));
@@ -2432,8 +2455,7 @@ public final class SyncBridge {
                     recoveryFocusChunk = null;
                     recoveryWalReplayed = false;
                     bindCleanupPending = false;
-                    maybeOwnedCheckpoint(true);
-                    status = paused() ? "已连接 · 生成已暂停" : "已重新连接 · 等待 SketchUp 同步未完成场景";
+                    finishBindCleanupOwnedCheckpoint();
                     return;
                 }
                 // Keep pending for tick-driven ownership recovery; never accept new batches yet.
@@ -2444,12 +2466,35 @@ public final class SyncBridge {
             }
             batchEngine.clearCommittedBatch();
             pendingBatch = null; bindCleanupPending = false; pendingRecovered = false;
-            maybeOwnedCheckpoint(true);
-            status = paused() ? "已连接 · 生成已暂停" : "已重新连接 · 等待 SketchUp 同步未完成场景";
+            finishBindCleanupOwnedCheckpoint();
         } catch(IOException e) {
+            // R11-01/R11-04: owned fail-closed is terminal for this cleanup — do not claim retry.
+            if (ownedCheckpointBlocked || isOwnedCheckpointCorruptFailure(e)) {
+                bindCleanupPending = false;
+                blockPersistence(PersistenceBlockReason.CHECKPOINT, OwnedCheckpoint.CORRUPT_STATUS);
+                status = OwnedCheckpoint.CORRUPT_STATUS;
+                return;
+            }
             nextBindCleanup=System.currentTimeMillis()+2000;
             status="已连接但重连日志清理失败，将重试："+concise(e);
         }
+    }
+
+    /** R11-01: skip owned rewrite when fail-closed; keep corrupt status visible. */
+    private void finishBindCleanupOwnedCheckpoint() throws IOException {
+        if (ownedCheckpointBlocked) {
+            blockPersistence(PersistenceBlockReason.CHECKPOINT, OwnedCheckpoint.CORRUPT_STATUS);
+            status = OwnedCheckpoint.CORRUPT_STATUS;
+            return;
+        }
+        maybeOwnedCheckpoint(true);
+        status = paused() ? "已连接 · 生成已暂停" : "已重新连接 · 等待 SketchUp 同步未完成场景";
+    }
+
+    static boolean isOwnedCheckpointCorruptFailure(IOException e) {
+        if (e == null) return false;
+        String msg = e.getMessage();
+        return msg != null && msg.contains("所有权检查点损坏");
     }
 
 

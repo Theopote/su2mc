@@ -154,7 +154,15 @@ final class LifecycleController {
                 bridge.pendingRecovered = bridge.batchEngine.recover(bridge.pendingBatch);
                 if (bridge.recoveryProgressed) bridge.batchEngine.checkpointBatch(bridge.pendingBatch);
                 if (bridge.pendingRecovered) {
-                    bridge.maybeOwnedCheckpoint(true);
+                    // R11-01: owned fail-closed must not throw into reconnect and mis-label as WAL fault.
+                    if (!bridge.ownedCheckpointBlocked)
+                        bridge.maybeOwnedCheckpoint(true);
+                    else {
+                        bridge.blockPersistence(
+                                SyncBridge.PersistenceBlockReason.CHECKPOINT,
+                                com.su2mc.OwnedCheckpoint.CORRUPT_STATUS);
+                        bridge.status = com.su2mc.OwnedCheckpoint.CORRUPT_STATUS;
+                    }
                     bridge.recoveryFocusChunk = null;
                 } else {
                     bridge.bindAfterRecovery = true;

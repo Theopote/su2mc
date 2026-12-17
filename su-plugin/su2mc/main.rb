@@ -1902,9 +1902,9 @@ module SU2MC
               report('所选组/组件已删除或不可见，已取消同步（未提交空场景）。', sticky_seconds: 8)
               next
             end
-            if dropped_roots > 0
-              report("已跳过 #{dropped_roots} 个已删除对象，继续同步剩余 #{@roots.length} 个所选对象。",
-                     sticky_seconds: 6)
+            # R11-03: do not sticky-then-plain-report; carry note into first upload status.
+            @skip_roots_note = if dropped_roots > 0
+              "已跳过 #{dropped_roots} 个已删除对象，继续同步剩余 #{@roots.length} 个所选对象"
             end
           elsif instances.empty?
             @dirty = false
@@ -2374,7 +2374,14 @@ module SU2MC
       if @upload_index < parts
         note_sync_progress("upload:#{@upload_index}/#{parts}")
         set_progress("上传模型 #{@upload_index} / #{parts} 段", @upload_index, parts)
-        report("正在上传模型：第 #{@upload_index + 1} / #{parts} 段…")
+        upload_msg = "正在上传模型：第 #{@upload_index + 1} / #{parts} 段…"
+        if @skip_roots_note && @upload_index.zero?
+          upload_msg = "#{@skip_roots_note}。#{upload_msg}"
+          @skip_roots_note = nil
+          report(upload_msg, sticky_seconds: 6)
+        else
+          report_unless_sticky(upload_msg)
+        end
         request('/v1/scene/part', { 'session_id' => @session, 'request_id' => @upload_id,
                 'index' => @upload_index, 'text' => @upload_text[@upload_index * chunk_size, chunk_size] }) do |_data|
           next if @sync_abort || @document_paused || !@pending.equal?(pending) || @storage_fault || @handoff_in_progress

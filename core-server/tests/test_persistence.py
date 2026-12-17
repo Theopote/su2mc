@@ -324,6 +324,61 @@ class WalPersistenceTests(unittest.TestCase):
         self.assertFalse(self.store.append_blocked)
         self.store.append_transaction(_issued("again"))
 
+    def test_r10_02_compact_truncates_ghost_before_stale_offset(self):
+        """R11-02: ghost must be cut before compact when offset would go stale after rewrite.
+
+        Geometry: large lsn<=retain prefix + small unreconciled ghost. Without pre-compact
+        repair, compact keeps only the ghost and leaves offset pointing past the new file
+        size — old clear_append_block would unlatch without truncating.
+        """
+        from su2mc_core.persistence import record_checksum
+
+        def encode(body):
+            row = dict(body)
+            row["checksum"] = record_checksum({k: v for k, v in row.items() if k != "checksum"})
+            return (json.dumps(row, ensure_ascii=False, separators=(",", ":")) + "\n").encode("utf-8")
+
+        # Durable snapshot floor so compact retain_after == 1.
+        self.store.checkpoint({"format": 1, "revision": 1, "checkpoint_lsn": 1},
+                              up_to_lsn=0, last_applied_lsn=0)
+        write_snapshot(self.state, {"format": 1, "revision": 1, "checkpoint_lsn": 1})
+        write_snapshot(self.state, {"format": 1, "revision": 1, "checkpoint_lsn": 1})
+        self.store._cached_primary_lsn = 1
+        self.store._cached_bak_lsn = 1
+        self.store.checkpoint_lsn = 1
+        self.store.next_lsn = 2
+
+        dropped = encode({
+            "type": "batch_issued",
+            "batch_id": "old-prefix",
+            "session_id": "s",
+            "revision": 1,
+            "lsn": 1,
+            "operations": [
+                {"op": "set", "pos": [i, 80, 0], "block": "minecraft:stone"} for i in range(80)
+            ],
+        })
+        ghost = encode({
+            "type": "batch_issued",
+            "batch_id": "b-ghost",
+            "session_id": "s",
+            "revision": 1,
+            "lsn": 2,
+            "operations": [{"op": "set", "pos": [0, 80, 0], "block": "minecraft:stone"}],
+        })
+        self.store.wal_path.write_bytes(dropped + ghost)
+        self.store.valid_end_offset = len(dropped) + len(ghost)
+        self.store.next_lsn = 3
+        self.store.append_blocked = True
+        self.store._unreconciled_wal_offset = len(dropped)
+        self.assertGreater(len(dropped), len(ghost))
+
+        self.store.compact_wal(1)
+        raw = self.store.wal_path.read_bytes() if self.store.wal_path.exists() else b""
+        self.assertNotIn(b"b-ghost", raw)
+        self.assertIsNone(self.store._unreconciled_wal_offset)
+        self.assertFalse(self.store.append_blocked)
+
     def test_lsn_gap_raises(self):
         self.store.append_transaction(_issued("a"))
         with self.store.wal_path.open("ab") as stream:

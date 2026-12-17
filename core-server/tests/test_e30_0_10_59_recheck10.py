@@ -11,7 +11,7 @@ from unittest.mock import patch
 
 from su2mc_core.engine import Conflict, Engine
 from su2mc_core.geometry import voxelize
-from su2mc_core.persistence import Persistence, record_checksum
+from su2mc_core.persistence import Persistence, record_checksum, write_snapshot
 from su2mc_core.uploads import SCENE_UPLOAD_RESTARTED, SceneUploads
 
 
@@ -205,6 +205,8 @@ class Recheck10Tests(unittest.TestCase):
                 "anchor": [0, 80, 0],
             })
             # Baseline snapshot + bak so compact has a retain floor and promote path is warm.
+            # Stale-offset discriminating geometry lives in
+            # test_r10_02_compact_drops_ghost_when_offset_would_go_stale.
             engine._durable_checkpoint(promote_bak=True)
             store = engine.store
             _plant_unreconciled_ghost(
@@ -213,8 +215,6 @@ class Recheck10Tests(unittest.TestCase):
             self.assertTrue(store.append_blocked)
             self.assertIn(b"b-ghost", store.wal_path.read_bytes())
 
-            # Old bug: compact rewrote WAL with ghost retained, then clear_append_block saw
-            # size <= stale offset and cleared the latch without truncating.
             engine._durable_checkpoint(promote_bak=True)
             self.assertFalse(store.append_blocked)
             self.assertIsNone(store._unreconciled_wal_offset)
@@ -232,6 +232,62 @@ class Recheck10Tests(unittest.TestCase):
             self.assertIsNone(restarted.recovery_error)
             self.assertIsNotNone(restarted.inflight)
             self.assertEqual(restarted.inflight["batch_id"], "b-real")
+
+    def test_r10_02_compact_drops_ghost_when_offset_would_go_stale(self):
+        """R11-02: retain-floor compact must not keep a ghost under a stale large offset.
+
+        Geometry that made the prior checkpoint test non-discriminating: after compact the
+        rewritten WAL is smaller than the pre-compact unreconciled offset (size ≤ offset),
+        so legacy clear_append_block would unlatch without truncating and leave the ghost.
+        """
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
+            primary = Path(tmp) / "core-state.json"
+            write_snapshot(primary, {"format": 1, "revision": 0, "checkpoint_lsn": 1})
+            write_snapshot(
+                primary,
+                {"format": 1, "revision": 0, "checkpoint_lsn": 1},
+            )  # creates bak
+            store = Persistence(primary, repair=False)
+            store.checkpoint_lsn = 1
+            store.next_lsn = 2
+            store._cached_primary_lsn = 1
+            store._cached_bak_lsn = 1
+            # Large applied prefix (lsn=1, ≤ retain) that compact will drop.
+            applied = {
+                "type": "batch_issued",
+                "batch_id": "b-applied",
+                "session_id": "s1",
+                "revision": 0,
+                "bind_generation": 1,
+                "lsn": 1,
+                "operations": [
+                    {"op": "set", "pos": [i, 80, 0], "block": "minecraft:stone"}
+                    for i in range(40)
+                ],
+            }
+            applied["checksum"] = record_checksum(
+                {k: v for k, v in applied.items() if k != "checksum"}
+            )
+            applied_line = (
+                json.dumps(applied, ensure_ascii=False, separators=(",", ":")) + "\n"
+            ).encode("utf-8")
+            store.wal_path.write_bytes(applied_line)
+            store.valid_end_offset = len(applied_line)
+            store.next_lsn = 2
+            ghost = _plant_unreconciled_ghost(store, "b-ghost", bind_generation=1)
+            stale_offset = store._unreconciled_wal_offset
+            self.assertGreater(stale_offset, 0)
+            self.assertGreater(store.wal_path.stat().st_size, stale_offset)
+
+            store.compact_wal(1)
+            # Pre-compact repair must drop the ghost; applied prefix is also dropped by retain.
+            wal = store.wal_path.read_bytes() if store.wal_path.exists() else b""
+            self.assertNotIn(b"b-ghost", wal)
+            self.assertIsNone(store._unreconciled_wal_offset)
+            self.assertFalse(store.append_blocked)
+            # Guard: rewritten size must be well below the old offset (stale geometry).
+            self.assertLessEqual(len(wal), stale_offset)
+            self.assertNotEqual(ghost, wal)
 
     def test_r10_05_voxelize_does_not_double_count_budget_on_flat_mesh(self):
         # 10x10 flat square (2 triangles) -> ~100 cells; budget should not be double-counted.
