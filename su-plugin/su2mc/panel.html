@@ -238,19 +238,51 @@
     padding-top: 8px;
     border-top: 1px dashed var(--border);
   }
-  .checks {
+  .palette-head {
     display: flex;
-    flex-wrap: wrap;
-    gap: 6px 14px;
-    margin-top: 8px;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    margin-bottom: 6px;
   }
-  .checks label {
+  .palette-all {
     display: inline-flex;
     align-items: center;
+    gap: 6px;
+    cursor: pointer;
+    color: var(--text);
+    font-size: 12px;
+    font-weight: 600;
+  }
+  .palette-grid {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 5px 8px;
+  }
+  .palette-item {
+    display: flex;
+    align-items: center;
     gap: 5px;
+    padding: 4px 6px;
+    border-radius: 5px;
+    background: var(--card-2);
+    border: 1px solid var(--border);
     cursor: pointer;
     color: #c8d5e4;
-    font-size: 11.5px;
+    font-size: 11px;
+    min-width: 0;
+  }
+  .palette-item:hover { border-color: #3a4f66; }
+  .palette-item-name {
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    flex: 1 1 auto;
+  }
+  .palette-item-count {
+    color: var(--muted);
+    font-size: 10px;
+    flex-shrink: 0;
   }
   input[type="checkbox"] {
     width: auto;
@@ -385,31 +417,14 @@
   </div>
 
   <div id="color-section" class="color-box" hidden>
-    <label>颜色候选
-      <select id="palette" class="action" onchange="saveSettings()">
-        <option value="stable">稳定建筑方块</option>
-        <option value="all">全部建筑方块</option>
-        <option value="full_cube">完整建筑方块</option>
-        <option value="concrete">混凝土 · 16 色</option>
-        <option value="wool">羊毛 · 16 色</option>
-        <option value="glazed_terracotta">带釉陶瓦 · 16 色</option>
-        <option value="stone">石材与矿石</option>
-        <option value="wood">木材与木制品</option>
-        <option value="earth">自然地表</option>
-        <option value="terracotta">陶瓦</option>
-        <option value="glass">玻璃与透明材质</option>
-        <option value="metal">金属与宝石</option>
-        <option value="plants">植物与自然方块</option>
-        <option value="lighting">光源方块</option>
-        <option value="functional">功能方块</option>
-        <option value="partial">半砖 / 阶梯等异形</option>
-        <option value="fluids">液体</option>
-      </select>
-    </label>
-    <div class="checks">
-      <label><input id="exclude-falling" class="action" type="checkbox" checked onchange="saveSettings()">排除重力方块</label>
-      <label><input id="exclude-fluid" class="action" type="checkbox" checked onchange="saveSettings()">排除液体与含水方块</label>
+    <div class="palette-head">
+      <label class="palette-all">
+        <input id="palette-all" class="action" type="checkbox" checked onchange="onPaletteAllChange()">
+        <span>颜色候选 · 全选全部材质</span>
+      </label>
+      <span id="palette-count" class="summary">全部安全方块</span>
     </div>
+    <div id="palette-grid" class="palette-grid"></div>
     <div id="matches" class="swatches" hidden></div>
     <p id="materials-library" class="hint" hidden></p>
   </div>
@@ -423,7 +438,7 @@
       <button class="action" type="button" onclick="sketchup.pairing()">配对文件</button>
       <button class="action" type="button" onclick="sketchup.python()">Python 路径</button>
     </div>
-    <p class="hint"><strong>颜色模式：</strong>面正面材质优先，其次背面与组/组件继承材质；纹理取平均色。「SU2MC / Stable」色板按材质名精确对应方块，其余材质按 CIELAB 近似匹配。</p>
+    <p class="hint"><strong>颜色模式：</strong>面正面材质优先，其次背面与组/组件继承材质；采用 CIEDE2000 感知色差匹配，半透明材质自动优先匹配玻璃。「SU2MC / Stable」色板按材质名精确对应方块。</p>
     <p class="hint"><strong>正向与反向：</strong>正向同步不覆盖玩家已有建筑；游戏内 K 面板可反向导入区域，退出组编辑后自动接收为独立组。</p>
     <p class="hint"><strong>坐标系与日志：</strong>SU +X → MC +X，SU +Z → MC +Y，SU +Y → MC -Z。日志位于用户目录 <code>.su2mc/core.log</code>。</p>
   </div>
@@ -432,15 +447,127 @@
 <script>
 let initialized = false;
 let categorySignature = "";
+const META_CATEGORIES = new Set(["all", "full_cube", "stable"]);
+const FALLBACK_CATEGORIES = [
+  { id: "concrete", label: "混凝土", count: 16 },
+  { id: "wool", label: "羊毛", count: 16 },
+  { id: "terracotta", label: "陶瓦", count: 33 },
+  { id: "glazed_terracotta", label: "带釉陶瓦", count: 16 },
+  { id: "stone", label: "石材与矿石", count: 95 },
+  { id: "wood", label: "木材与木制品", count: 63 },
+  { id: "earth", label: "泥土与地表", count: 22 },
+  { id: "glass", label: "玻璃与透明", count: 20 },
+  { id: "metal", label: "金属与宝石", count: 49 },
+  { id: "plants", label: "植物与自然", count: 10 },
+  { id: "lighting", label: "发光方块", count: 6 },
+  { id: "functional", label: "装饰与特殊", count: 15 }
+];
+
+function paletteCheckboxes() {
+  return Array.from(document.querySelectorAll('#palette-grid input[type="checkbox"]'));
+}
+
+function getSelectedPaletteValue() {
+  const boxes = paletteCheckboxes();
+  if (!boxes.length) return "all";
+  const checked = boxes.filter((b) => b.checked).map((b) => b.value);
+  if (!checked.length || checked.length === boxes.length) return "all";
+  return checked.sort().join(",");
+}
+
+function syncPaletteAllCheckbox() {
+  const boxes = paletteCheckboxes();
+  const allBox = document.getElementById("palette-all");
+  const countEl = document.getElementById("palette-count");
+  if (!boxes.length || !allBox) return;
+  const checkedCount = boxes.filter((b) => b.checked).length;
+  allBox.checked = checkedCount === boxes.length;
+  allBox.indeterminate = checkedCount > 0 && checkedCount < boxes.length;
+  if (countEl) {
+    countEl.textContent = checkedCount === boxes.length
+      ? "全部安全材质"
+      : "已选 " + checkedCount + " / " + boxes.length + " 类";
+  }
+}
+
+function setPaletteSelection(paletteValue) {
+  const boxes = paletteCheckboxes();
+  if (!boxes.length) return;
+  const raw = String(paletteValue || "all").trim();
+  const parts = raw.split(",").map((x) => x.trim()).filter(Boolean);
+  const selectAll = !parts.length || parts.some((p) => META_CATEGORIES.has(p));
+  const picked = new Set(parts);
+  let anyChecked = false;
+  boxes.forEach((b) => {
+    b.checked = selectAll || picked.has(b.value);
+    if (b.checked) anyChecked = true;
+  });
+  if (!anyChecked) {
+    boxes.forEach((b) => { b.checked = true; });
+  }
+  syncPaletteAllCheckbox();
+}
+
+function renderPaletteGrid(categories, selectedValue, busy) {
+  const grid = document.getElementById("palette-grid");
+  const visible = categories.filter((c) => !META_CATEGORIES.has(c.id) && Number(c.count) > 0);
+  const list = visible.length ? visible : FALLBACK_CATEGORIES;
+  grid.replaceChildren(...list.map((c) => {
+    const label = document.createElement("label");
+    label.className = "palette-item";
+    const cb = document.createElement("input");
+    cb.type = "checkbox";
+    cb.className = "action";
+    cb.value = c.id;
+    cb.disabled = !!busy;
+    cb.onchange = () => onPaletteItemChange(cb);
+    const name = document.createElement("span");
+    name.className = "palette-item-name";
+    name.textContent = c.label;
+    name.title = c.label;
+    const cnt = document.createElement("span");
+    cnt.className = "palette-item-count";
+    cnt.textContent = c.count;
+    label.appendChild(cb);
+    label.appendChild(name);
+    label.appendChild(cnt);
+    return label;
+  }));
+  setPaletteSelection(selectedValue);
+}
+
+function onPaletteAllChange() {
+  const allBox = document.getElementById("palette-all");
+  const boxes = paletteCheckboxes();
+  if (!boxes.length) return;
+  if (allBox.checked) {
+    boxes.forEach((b) => { b.checked = true; });
+  } else {
+    // Keep at least one concrete category checked so candidate set is never empty.
+    boxes.forEach((b, idx) => { b.checked = (b.value === "concrete") || (idx === 0 && !boxes.some((x) => x.value === "concrete")); });
+  }
+  syncPaletteAllCheckbox();
+  saveSettings();
+}
+
+function onPaletteItemChange(cb) {
+  const boxes = paletteCheckboxes();
+  if (!boxes.some((b) => b.checked)) {
+    cb.checked = true;
+    return;
+  }
+  syncPaletteAllCheckbox();
+  saveSettings();
+}
 
 function settingsArgs() {
   return [
     document.getElementById("scale").value,
     document.getElementById("block").value,
     document.getElementById("mode").value,
-    document.getElementById("palette").value,
-    document.getElementById("exclude-falling").checked ? "1" : "0",
-    document.getElementById("exclude-fluid").checked ? "1" : "0"
+    getSelectedPaletteValue(),
+    "1",
+    "1"
   ];
 }
 
@@ -537,20 +664,10 @@ window.update = function (s) {
 
   const categories = Array.isArray(s.palette_categories) ? s.palette_categories : [];
   const signature = JSON.stringify(categories);
-  if (categories.length && signature !== categorySignature) {
-    const select = document.getElementById("palette");
-    const selected = initialized ? select.value : s.palette;
-    select.replaceChildren(...categories.map((c) => {
-      const opt = document.createElement("option");
-      opt.value = c.id;
-      opt.textContent = c.label + " · " + c.count + " 种";
-      return opt;
-    }));
-    select.value = selected || "stable";
-    if (!select.value && select.options.length) {
-      select.value = select.options[0].value;
-    }
-    categorySignature = signature;
+  if ((!initialized && !paletteCheckboxes().length) || (categories.length && signature !== categorySignature)) {
+    const selected = initialized ? getSelectedPaletteValue() : (s.palette || "all");
+    renderPaletteGrid(categories, selected, !!s.busy);
+    if (categories.length) categorySignature = signature;
   }
 
   const connected = s.core_connected !== undefined ? !!s.core_connected : !!s.core_ready;
@@ -604,9 +721,9 @@ window.update = function (s) {
   setControlValueIfIdle("scale", s.scale);
   setControlValueIfIdle("block", s.block);
   setControlValueIfIdle("mode", mode);
-  setControlValueIfIdle("palette", s.palette || "stable");
-  setControlValueIfIdle("exclude-falling", s.exclude_falling !== false);
-  setControlValueIfIdle("exclude-fluid", s.exclude_fluid !== false);
+  if (!document.getElementById("color-section").contains(document.activeElement)) {
+    setPaletteSelection(s.palette || "all");
+  }
   applyModeVisibility(document.getElementById("mode").value || mode);
   initialized = true;
 

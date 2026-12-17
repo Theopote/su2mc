@@ -163,7 +163,7 @@ class Recheck9VoxelAndPaletteTests(unittest.TestCase):
         self.assertTrue(CATALOG["minecraft:frosted_ice"]["random_ticks"])
         self.assertTrue(CATALOG["minecraft:suspicious_sand"]["falling"])
         self.assertTrue(CATALOG["minecraft:suspicious_gravel"]["falling"])
-        self.assertEqual(len(BLOCK_ALLOWLIST), 277)
+        self.assertEqual(len(BLOCK_ALLOWLIST), 305)
 
 
 if __name__ == "__main__":

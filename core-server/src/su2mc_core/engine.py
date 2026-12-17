@@ -14,7 +14,7 @@ import time
 from pathlib import Path
 
 from .geometry import assign_unit_ids, validate_mesh, vector, voxelize
-from .colors import FAMILIES, DEFAULT_PALETTE, candidates, nearest, normalize_exclude, rgb, color_or_block
+from .colors import FAMILIES, DEFAULT_PALETTE, candidates, nearest, normalize_exclude, rgb, rgba, color_or_block
 from .palette import PALETTE, PALETTE_VERSION, CATALOG, CATEGORY_LABELS, CATEGORY_BLOCKS, BLOCK_ALLOWLIST
 from .persistence import (
     CHECKPOINT_TX_INTERVAL,
@@ -286,12 +286,12 @@ class Engine:
                     self.metrics["material_cache_hits"] = int(self.metrics.get("material_cache_hits", 0)) + 1
             matches[mapped] = hit
             return mapped
-        source = rgb(color)
-        cache_key = ("rgb", source, families, exclude, mode, block, PALETTE_VERSION)
+        source, alpha = rgba(color)
+        cache_key = ("rgba" if alpha is not None else "rgb", source, alpha, families, exclude, mode, block, PALETTE_VERSION)
         if cache_snapshot is not None:
             hit = cache_snapshot.get(cache_key)
             if hit is None:
-                mapped, distance = nearest(source, families, exclude)
+                mapped, distance = nearest(source, families, exclude, alpha=alpha)
                 hit = {
                     "rgb": list(source),
                     "block": mapped,
@@ -308,7 +308,7 @@ class Engine:
         else:
             hit = self._material_cache_get(cache_key)
             if hit is None:
-                mapped, distance = nearest(source, families, exclude)
+                mapped, distance = nearest(source, families, exclude, alpha=alpha)
                 hit = {
                     "rgb": list(source),
                     "block": mapped,
@@ -319,7 +319,7 @@ class Engine:
                 self.metrics["material_cache_misses"] = int(self.metrics.get("material_cache_misses", 0)) + 1
             else:
                 self.metrics["material_cache_hits"] = int(self.metrics.get("material_cache_hits", 0)) + 1
-        matches[source] = hit
+        matches[(source, alpha)] = hit
         return hit["block"]
 
     def _clipped_delta_maps(self):

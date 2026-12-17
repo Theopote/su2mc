@@ -2,7 +2,7 @@ import json
 import hashlib
 import unittest
 from pathlib import Path
-from su2mc_core.colors import nearest, to_lab, rgb, candidates
+from su2mc_core.colors import nearest, to_lab, rgb, rgba, candidates, delta_e_2000, TRANSPARENT_GLASS_BLOCKS
 from su2mc_core.colors import color_or_block
 from su2mc_core.palette import PALETTE, CATALOG, CATEGORY_BLOCKS, BLOCK_ALLOWLIST
 import test_engine
@@ -34,7 +34,11 @@ class ColorMathTests(unittest.TestCase):
         self.assertIn('minecraft:glass', CATEGORY_BLOCKS['glass'])
         self.assertNotIn('minecraft:water', candidates(('all',)))
         self.assertNotIn('minecraft:oak_leaves', candidates(('all',)))
-        self.assertNotIn('minecraft:sea_lantern', candidates(('all',)))
+        self.assertIn('minecraft:sea_lantern', candidates(('all',)))
+        self.assertIn('minecraft:sea_lantern', CATEGORY_BLOCKS['lighting'])
+        self.assertIn('minecraft:hay_block', CATEGORY_BLOCKS['plants'])
+        self.assertIn('minecraft:bone_block', CATEGORY_BLOCKS['functional'])
+        self.assertEqual(set(candidates(('all',))), set(candidates(('stable',))))
         for block in candidates(('stable',)):
             entry=CATALOG[block]
             self.assertTrue(entry['full_cube'])
@@ -83,7 +87,7 @@ class ColorMathTests(unittest.TestCase):
         ).encode()
         self.assertEqual(
             hashlib.sha256(encoded).hexdigest(),
-            '7de53684684cff32ba12e563d906803e0206dcd690fced6181e012619bb72e60',
+            '14eb9644df5e73dcf728c1be0e4c7a44bb87d55a9f66d6cd1576a0a42c46f7bf',
         )
 
     def test_broader_palette_never_increases_color_distance(self):
@@ -109,6 +113,37 @@ class ColorMathTests(unittest.TestCase):
         self.assertTrue(candidates(('full_cube',), ('falling', 'fluid')))
         with self.assertRaises(ValueError):
             candidates(('all',), ('gravity',))
+
+    def test_ciede2000_reference_values(self):
+        # Sharma, Wu, Dalal (2005) Table 1 pair 1: L*a*b* -> dE00 = 2.0425
+        self.assertAlmostEqual(
+            delta_e_2000((50.0, 2.6772, -79.7751), (50.0, 0.0, -82.7485)),
+            2.0425,
+            places=4,
+        )
+        self.assertEqual(delta_e_2000((50.0, 10.0, -20.0), (50.0, 10.0, -20.0)), 0.0)
+
+    def test_alpha_aware_glass_matching(self):
+        blue_glass_rgb = list(PALETTE['minecraft:blue_stained_glass'])
+        # Translucent RGBA (< 0.85 alpha) prefers transparent glass when available.
+        mapped_glass, _ = nearest(tuple(blue_glass_rgb + [128]), ('all',))
+        self.assertIn(mapped_glass, TRANSPARENT_GLASS_BLOCKS)
+        self.assertEqual(mapped_glass, 'minecraft:blue_stained_glass')
+        # Opaque RGBA (>= 0.85 alpha) avoids transparent glass when opaque candidates exist.
+        mapped_opaque, _ = nearest(tuple(blue_glass_rgb + [255]), ('all',))
+        self.assertNotIn(mapped_opaque, TRANSPARENT_GLASS_BLOCKS)
+        # When glass is unchecked, translucent gracefully falls back to opaque candidates.
+        mapped_no_glass, _ = nearest(tuple(blue_glass_rgb + [128]), ('concrete', 'wool'))
+        self.assertNotIn(mapped_no_glass, TRANSPARENT_GLASS_BLOCKS)
+        # When only glass is selected, opaque gracefully falls back to glass.
+        mapped_only_glass, _ = nearest(tuple(blue_glass_rgb + [255]), ('glass',))
+        self.assertIn(mapped_only_glass, CATEGORY_BLOCKS['glass'])
+        # rgba() validates 3- or 4-element 0..255 int sequences.
+        self.assertEqual(rgba([10, 20, 30]), ((10, 20, 30), None))
+        self.assertEqual(rgba([10, 20, 30, 128]), ((10, 20, 30), 128))
+        for bad in ([10, 20], [10, 20, 30, 256], [10, 20, 30, True], [10, 20, 30, 40, 50]):
+            with self.assertRaises(ValueError):
+                rgba(bad)
 
 class ColorEngineTests(unittest.TestCase):
     setUp = test_engine.EngineTests.setUp
@@ -184,3 +219,18 @@ class ColorEngineTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             bad = cube(); bad['colors'] = ['minecraft:not_a_block'] * 12
             self.engine.scene(self.scene(mode='color', meshes={'cube': bad}, instances={'a': instance()}))
+
+    def test_translucent_rgba_and_multi_category_palette(self):
+        glass_rgba = list(PALETTE['minecraft:cyan_stained_glass']) + [100]
+        opaque_rgba = list(PALETTE['minecraft:cyan_stained_glass']) + [255]
+        mesh = cube(3)
+        mesh['colors'] = [glass_rgba] * 6 + [opaque_rgba] * 6
+        self.engine.scene(self.scene(
+            mode='color',
+            palette=['concrete', 'glass', 'lighting'],
+            meshes={'cube': mesh},
+            instances={'a': instance()},
+        ))
+        placed = set(self.engine.desired.values())
+        self.assertIn('minecraft:cyan_stained_glass', placed)
+        self.assertTrue(any(b not in TRANSPARENT_GLASS_BLOCKS for b in placed))

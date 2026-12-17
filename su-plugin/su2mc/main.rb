@@ -26,9 +26,10 @@ module SU2MC
     def onEraseAll(model); SU2MC.observe_model_event(model) { SU2MC.changed(invalidate: true) }; end
   end
 
-  PALETTES = %w[all full_cube stable concrete wool glazed_terracotta stone wood earth terracotta glass metal plants lighting functional partial fluids].to_h { |id| [id, [id]] }.freeze
-  # Bump when material_rgb sampling changes so cached white texture colours are rebuilt.
-  COLOR_SOURCE_VERSION = 3
+  CONCRETE_PALETTE_CATEGORIES = %w[concrete wool terracotta glazed_terracotta stone wood earth glass metal plants lighting functional].freeze
+  PALETTES = (%w[all full_cube stable] + CONCRETE_PALETTE_CATEGORIES).to_h { |id| [id, [id]] }.freeze
+  # Bump when material_rgb sampling changes so cached meshes rebuild with RGBA / new color data.
+  COLOR_SOURCE_VERSION = 4
   SWATCHES_PATH = File.join(__dir__, 'materials', 'stable_swatches.json').freeze
 
   class MaterialChanges < Sketchup::MaterialsObserver
@@ -112,9 +113,8 @@ module SU2MC
       @scale = 1.0 unless @scale.finite? && @scale.between?(0.01, 100)
       @block = Sketchup.read_default('SU2MC', 'block', 'minecraft:white_concrete')
       @mode = Sketchup.read_default('SU2MC', 'mode', 'single')
-      @palette = Sketchup.read_default('SU2MC', 'palette', 'stable')
+      @palette = normalize_palette(Sketchup.read_default('SU2MC', 'palette', 'all')) || 'all'
       @mode = 'single' unless %w[single color].include?(@mode)
-      @palette = 'stable' unless PALETTES.key?(@palette)
       @exclude_falling = read_bool_default('exclude_falling', true)
       @exclude_fluid = read_bool_default('exclude_fluid', true)
       @material_observer = MaterialChanges.new
@@ -588,17 +588,43 @@ module SU2MC
       flags
     end
 
+    def normalize_palette(value)
+      items = if value.is_a?(Array)
+                value.map(&:to_s)
+              else
+                value.to_s.split(',')
+              end
+      items = items.map(&:strip).reject(&:empty?).uniq
+      return nil if items.empty?
+      return 'all' if items.any? { |id| %w[all full_cube stable].include?(id) }
+      return nil unless items.all? { |id| CONCRETE_PALETTE_CATEGORIES.include?(id) }
+      return 'all' if items.length == CONCRETE_PALETTE_CATEGORIES.length
+      items.sort.join(',')
+    end
+
+    def palette_families(value = @palette)
+      normalized = normalize_palette(value) || 'all'
+      normalized == 'all' ? ['all'] : normalized.split(',')
+    end
+
+    def palette_summary_label(value = @palette)
+      normalized = normalize_palette(value) || 'all'
+      return '全部安全材质' if normalized == 'all'
+      "已选 #{normalized.split(',').length} 类材质"
+    end
+
     def apply_settings(scale, block, mode, palette, exclude_falling = @exclude_falling, exclude_fluid = @exclude_fluid, announce: true)
       number = Float(scale) rescue 0
       falling = coerce_bool(exclude_falling)
       fluid = coerce_bool(exclude_fluid)
-      unless %w[single color].include?(mode) && PALETTES.key?(palette) && number.between?(0.01, 100) && block.to_s.match?(/\Aminecraft:[a-z_]+\z/)
+      normalized_palette = normalize_palette(palette)
+      unless %w[single color].include?(mode) && normalized_palette && number.between?(0.01, 100) && block.to_s.match?(/\Aminecraft:[a-z_]+\z/)
         report('比例必须为 0.01–100 方块/米；请检查输出模式与颜色候选。') if announce
         return false
       end
-      changed_settings = @scale != number || @block != block || @mode != mode || @palette != palette ||
+      changed_settings = @scale != number || @block != block || @mode != mode || @palette != normalized_palette ||
                          @exclude_falling != falling || @exclude_fluid != fluid
-      @scale = number; @block = block; @mode = mode; @palette = palette
+      @scale = number; @block = block; @mode = mode; @palette = normalized_palette
       @exclude_falling = falling; @exclude_fluid = fluid
       Sketchup.write_default('SU2MC', 'scale', @scale)
       Sketchup.write_default('SU2MC', 'block', @block)
@@ -610,7 +636,7 @@ module SU2MC
         # Force material_rgb re-sample (texture averages) and rebuild desired blocks.
         @material_epoch = (@material_epoch || 0) + 1
         changed
-        @status = mode == 'color' ? "已启用材质颜色映射（#{palette}）。" : '已启用单一方块输出。'
+        @status = mode == 'color' ? "已启用材质颜色映射（#{palette_summary_label(@palette)}）。" : '已启用单一方块输出。'
       elsif announce
         @status = '设置未变化。'
       end
@@ -620,7 +646,7 @@ module SU2MC
 
     def confirm_update(action, selection: false)
       point = @minecraft_anchor ? @minecraft_anchor.join(', ') : '尚未设置，连接后确定'
-      mode_label = @mode == 'color' ? "材质颜色映射 · #{@palette}" : "单一方块 · #{@block}"
+      mode_label = @mode == 'color' ? "材质颜色映射 · #{palette_summary_label(@palette)}" : "单一方块 · #{@block}"
       message = "#{action}？\n\n将向 Minecraft 世界生成方块。\n参考点：#{point}\n比例：#{@scale} 方块 / 米\n输出：#{mode_label}\n已有非空气方块会跳过；可在游戏中撤销最近一次新增。"
       height_note = height_clip_warning_for_sync(selection: selection)
       message = "#{message}\n\n#{height_note}" if height_note
@@ -2471,7 +2497,13 @@ module SU2MC
       return nil unless material
       color = textured_material_color(material) || material.color
       return nil unless color
-      [color.red.to_i.clamp(0, 255), color.green.to_i.clamp(0, 255), color.blue.to_i.clamp(0, 255)]
+      alpha = begin
+        raw_alpha = material.respond_to?(:alpha) ? material.alpha : 1.0
+        ((raw_alpha.nil? ? 1.0 : raw_alpha.to_f) * 255.0).round.clamp(0, 255)
+      rescue StandardError
+        255
+      end
+      [color.red.to_i.clamp(0, 255), color.green.to_i.clamp(0, 255), color.blue.to_i.clamp(0, 255), alpha]
     end
 
     def textured_material_color(material)
@@ -2574,7 +2606,7 @@ module SU2MC
                   'base_revision' => @revision, 'replace' => replace,
                   'clear_revoked' => !!clear_revoked,
                   'scale' => @scale, 'block' => @block, 'origin' => @origin,
-                  'mode' => @mode || 'single', 'palette' => PALETTES.fetch(@palette || 'stable'),
+                  'mode' => @mode || 'single', 'palette' => palette_families(@palette),
                   'exclude' => exclude_flags,
                   'meshes' => changed_meshes, 'mesh_colors' => changed_colors,
                   'instances' => changed_instances, 'deleted' => deleted,

@@ -1,6 +1,6 @@
 """Minecraft 1.21.10 vanilla registry; generated RGB/metadata, no PNGs."""
-PALETTE_VERSION = "vanilla-1.21.10-full-catalog-v1"
-CATEGORY_LABELS = {'all': '全部安全建筑方块', 'full_cube': '完整安全建筑方块', 'stable': '稳定完整建筑方块', 'concrete': '混凝土', 'wool': '羊毛', 'glazed_terracotta': '带釉陶瓦', 'stone': '石材与矿石', 'wood': '木材与木制品', 'earth': '泥土、沙与自然地表', 'terracotta': '陶瓦', 'glass': '玻璃与透明材质', 'metal': '金属、宝石与储存方块', 'plants': '植物、树叶与农作物', 'lighting': '发光方块', 'functional': '功能、红石与特殊方块', 'partial': '非完整形状', 'fluids': '液体与默认含水方块'}
+PALETTE_VERSION = "vanilla-1.21.10-full-catalog-v2"
+CATEGORY_LABELS = {'all': '全部安全建筑方块', 'full_cube': '完整安全建筑方块', 'stable': '稳定完整建筑方块', 'concrete': '混凝土', 'wool': '羊毛', 'glazed_terracotta': '带釉陶瓦', 'stone': '石材与矿石', 'wood': '木材与木制品', 'earth': '泥土、沙与自然地表', 'terracotta': '陶瓦', 'glass': '玻璃与透明材质', 'metal': '金属、宝石与储存方块', 'plants': '植物与自然方块', 'lighting': '发光方块', 'functional': '装饰与特殊方块', 'partial': '非完整形状', 'fluids': '液体与默认含水方块'}
 CATALOG = {
     'minecraft:acacia_button': {'rgb': (168, 90, 50), 'categories': ['all', 'partial', 'wood'], 'source': 'map_color_approx', 'full_cube': False, 'falling': False, 'fluid': False, 'light': 0, 'air': False, 'random_ticks': False},
     'minecraft:acacia_door': {'rgb': (163, 92, 57), 'categories': ['all', 'partial', 'wood'], 'source': 'map_color_approx', 'full_cube': False, 'falling': False, 'fluid': False, 'light': 0, 'air': False, 'random_ticks': False},
@@ -1172,6 +1172,63 @@ CATALOG = {
 PALETTE = {block: entry['rgb'] for block, entry in CATALOG.items() if entry['rgb'] is not None}
 SAFE_BUILDING_CATEGORIES = frozenset(('concrete', 'earth', 'glass', 'glazed_terracotta', 'metal', 'stone', 'terracotta', 'wood', 'wool'))
 UNSAFE_BLOCKS = frozenset(('minecraft:barrier', 'minecraft:bedrock', 'minecraft:chain_command_block', 'minecraft:command_block', 'minecraft:frosted_ice', 'minecraft:infested_chiseled_stone_bricks', 'minecraft:infested_cobblestone', 'minecraft:infested_cracked_stone_bricks', 'minecraft:infested_deepslate', 'minecraft:infested_mossy_stone_bricks', 'minecraft:infested_stone', 'minecraft:infested_stone_bricks', 'minecraft:jigsaw', 'minecraft:lava', 'minecraft:moving_piston', 'minecraft:netherite_block', 'minecraft:obsidian', 'minecraft:reinforced_deepslate', 'minecraft:repeating_command_block', 'minecraft:spawner', 'minecraft:structure_block', 'minecraft:structure_void', 'minecraft:suspicious_gravel', 'minecraft:suspicious_sand', 'minecraft:tnt', 'minecraft:water'))
+EXTRA_SAFE_LIGHTING_BLOCKS = frozenset((
+    'minecraft:glowstone',
+    'minecraft:ochre_froglight',
+    'minecraft:pearlescent_froglight',
+    'minecraft:sea_lantern',
+    'minecraft:shroomlight',
+    'minecraft:verdant_froglight',
+))
+EXTRA_SAFE_PLANT_BLOCKS = frozenset((
+    'minecraft:brown_mushroom_block',
+    'minecraft:dried_kelp_block',
+    'minecraft:hay_block',
+    'minecraft:melon',
+    'minecraft:nether_wart_block',
+    'minecraft:pumpkin',
+    'minecraft:red_mushroom_block',
+))
+EXTRA_SAFE_DECOR_BLOCKS = frozenset((
+    'minecraft:bone_block',
+    'minecraft:dead_brain_coral_block',
+    'minecraft:dead_bubble_coral_block',
+    'minecraft:dead_fire_coral_block',
+    'minecraft:dead_horn_coral_block',
+    'minecraft:dead_tube_coral_block',
+    'minecraft:honeycomb_block',
+    'minecraft:netherrack',
+    'minecraft:purpur_block',
+    'minecraft:purpur_pillar',
+    'minecraft:resin_block',
+    'minecraft:sculk',
+    'minecraft:soul_soil',
+    'minecraft:sponge',
+    'minecraft:wet_sponge',
+))
+EXTRA_SAFE_BLOCKS = EXTRA_SAFE_LIGHTING_BLOCKS | EXTRA_SAFE_PLANT_BLOCKS | EXTRA_SAFE_DECOR_BLOCKS
+EXTRA_CATEGORY_BLOCKS = {
+    'stable': EXTRA_SAFE_BLOCKS,
+    'plants': EXTRA_SAFE_PLANT_BLOCKS | frozenset((
+        'minecraft:moss_block',
+        'minecraft:pale_moss_block',
+        'minecraft:warped_wart_block',
+    )),
+    'lighting': EXTRA_SAFE_LIGHTING_BLOCKS,
+    'stone': frozenset((
+        'minecraft:dead_brain_coral_block',
+        'minecraft:dead_bubble_coral_block',
+        'minecraft:dead_fire_coral_block',
+        'minecraft:dead_horn_coral_block',
+        'minecraft:dead_tube_coral_block',
+        'minecraft:netherrack',
+        'minecraft:purpur_block',
+        'minecraft:purpur_pillar',
+        'minecraft:sculk',
+    )),
+    'earth': frozenset(('minecraft:soul_soil',)),
+    'functional': EXTRA_SAFE_DECOR_BLOCKS,
+}
 BLOCK_ALLOWLIST = frozenset(
     block for block, entry in CATALOG.items()
     if block in PALETTE
@@ -1180,13 +1237,24 @@ BLOCK_ALLOWLIST = frozenset(
     and not entry['falling']
     and not entry['fluid']
     and not entry['random_ticks']
-    and entry['light'] == 0
-    and not {'functional', 'lighting', 'partial', 'fluids'}.intersection(entry['categories'])
-    and SAFE_BUILDING_CATEGORIES.intersection(entry['categories'])
     and block not in UNSAFE_BLOCKS
+    and (
+        (
+            entry['light'] == 0
+            and not {'functional', 'lighting', 'partial', 'fluids'}.intersection(entry['categories'])
+            and SAFE_BUILDING_CATEGORIES.intersection(entry['categories'])
+        )
+        or block in EXTRA_SAFE_BLOCKS
+    )
 )
 CATEGORY_BLOCKS = {
-    category: tuple(block for block in PALETTE
-                    if block in BLOCK_ALLOWLIST and category in CATALOG[block]['categories'])
+    category: tuple(
+        block for block in PALETTE
+        if block in BLOCK_ALLOWLIST
+        and (
+            (category in CATALOG[block]['categories'] and (category != 'functional' or block in EXTRA_SAFE_DECOR_BLOCKS))
+            or block in EXTRA_CATEGORY_BLOCKS.get(category, ())
+        )
+    )
     for category in CATEGORY_LABELS
 }
