@@ -1786,8 +1786,8 @@ public final class SyncBridge {
             undo.tryRetryUndoNoticeFileCleanup();
         }
         if (undo.undoNotice != null && payloadKind == null && !payloadOversized && !payloadSendTerminal) {
-            // R13-01: WAL fail-closed freezes notice send (Core must not ACK quarantined undo).
-            if (walRecoveryBlocked) {
+            // R13-01: WAL / owned fail-closed freezes notice send (Core must not ACK quarantined undo).
+            if (walRecoveryBlocked || ownedCheckpointBlocked) {
                 undo.freezeUndoNoticeSend();
                 keepAlive();
                 return;

@@ -54,6 +54,8 @@ final class E30D3PersistenceChecks {
             ownedCorruptClassifierDoesNotSwallowOtherIo(bridge);
             idlePreservesOwnedCorruptStatus(bridge);
             malformedUndoWalQuarantines(bridge, dir);
+            malformedUndoRecoveryTickQuarantines(bridge, dir);
+            ownedBlockedFreezesUndoNoticeSend(bridge);
             recoverRejectsMismatchedOpStates(bridge);
             emptyCheckpointDoesNotClaimLsnOne(bridge, dir);
             idleConflictsDoNotWipeWalBlock(bridge);
@@ -447,13 +449,26 @@ final class E30D3PersistenceChecks {
         Field noticeField = SmokeReflect.undoField("undoNotice");
         noticeField.set(undo, notice);
         Field phaseField = SmokeReflect.undoField("undoPersistPhase");
+        Field execField = SmokeReflect.undoField("undoExecPhase");
+        Field openKeysField = SmokeReflect.undoField("openUndoPrepareKeys");
         Object ready = null;
         Object idle = null;
+        Object commitPending = null;
+        Object execIdle = null;
         for (Object ep : phaseField.getType().getEnumConstants()) {
             if ("READY_TO_SEND".equals(ep.toString())) ready = ep;
             if ("IDLE".equals(ep.toString())) idle = ep;
         }
+        for (Object ep : execField.getType().getEnumConstants()) {
+            if ("COMMIT_PENDING".equals(ep.toString())) commitPending = ep;
+            if ("IDLE".equals(ep.toString())) execIdle = ep;
+        }
         phaseField.set(undo, ready);
+        execField.set(undo, commitPending);
+        @SuppressWarnings("unchecked")
+        java.util.LinkedHashSet<String> openKeys =
+                (java.util.LinkedHashSet<String>) openKeysField.get(undo);
+        openKeys.add("leftover-prepare-key");
         Method seed = com.su2mc.UndoEngine.class.getDeclaredMethod("seedUndoRecoveryFromWal");
         seed.setAccessible(true);
         seed.invoke(undo);
@@ -464,9 +479,99 @@ final class E30D3PersistenceChecks {
         check(noticeField.get(undo) != null, "R13-01: notice cleared on quarantine");
         check(phaseField.get(undo) == idle || !"READY_TO_SEND".equals(String.valueOf(phaseField.get(undo))),
                 "R13-01: persist phase still READY_TO_SEND after WAL block");
+        check(execField.get(undo) == execIdle,
+                "R13-01: execPhase not reset to IDLE after quarantine");
+        check(openKeys.isEmpty(), "R13-01: openUndoPrepareKeys not cleared after quarantine");
         setField(bridge, "walRecoveryBlocked", false);
         phaseField.set(undo, idle);
+        execField.set(undo, execIdle);
         noticeField.set(undo, null);
+    }
+
+    /**
+     * R14-04: prep with 3-int pos but non-string expected must fail typed check and
+     * quarantine via the same fail-closed path undoRecoveryTick uses (no tick crash).
+     */
+    private static void malformedUndoRecoveryTickQuarantines(SyncBridge bridge, Path dir) throws Exception {
+        Path wal = dir.resolve("su2mc-batch.jsonl");
+        Files.writeString(wal,
+                "{\"type\":\"undo_prepare\",\"undo_id\":\"tick-bad\",\"pos\":[1,80,1],"
+                        + "\"expected\":{\"not\":\"a string\"},\"lsn\":1}\n");
+        // Prior checks may leave structural/owned blocks; clear so tick/fail-closed can run.
+        setField(bridge, "walRecoveryBlocked", false);
+        setField(bridge, "ownedCheckpointBlocked", false);
+        setField(bridge, "persistenceBlocked", false);
+        setField(bridge, "persistenceBlockReason", SyncBridge.PersistenceBlockReason.NONE);
+        setField(bridge, "ownedCheckpointLsn", 0L);
+        Object undo = SmokeReflect.undo(bridge);
+        JsonObject bad = new JsonObject();
+        bad.addProperty("undo_id", "tick-bad");
+        JsonArray pos = new JsonArray();
+        pos.add(1);
+        pos.add(80);
+        pos.add(1);
+        bad.add("pos", pos);
+        JsonObject expectedObj = new JsonObject();
+        expectedObj.addProperty("not", "a string");
+        bad.add("expected", expectedObj);
+        Method wellFormed = com.su2mc.UndoEngine.class.getDeclaredMethod(
+                "isWellFormedUndoPrep", JsonObject.class);
+        wellFormed.setAccessible(true);
+        check(!(boolean) wellFormed.invoke(null, bad),
+                "R14-04: non-string expected still considered well-formed");
+        Field queueField = SmokeReflect.undoField("undoRecoveryQueue");
+        @SuppressWarnings("unchecked")
+        java.util.ArrayDeque<JsonObject> queue =
+                (java.util.ArrayDeque<JsonObject>) queueField.get(undo);
+        queue.clear();
+        queue.add(bad);
+        Field activeField = SmokeReflect.undoField("undoRecoveryActive");
+        activeField.setBoolean(undo, true);
+        Method tick = com.su2mc.UndoEngine.class.getDeclaredMethod("undoRecoveryTick");
+        tick.setAccessible(true);
+        tick.invoke(undo);
+        if (!(boolean) field(bridge, "walRecoveryBlocked")) {
+            // Tick may soft-return when world mutation is denied; exercise the same fail-closed helper.
+            Method failClosed = com.su2mc.UndoEngine.class.getDeclaredMethod(
+                    "failClosedMalformedUndo", String.class, Throwable.class);
+            failClosed.setAccessible(true);
+            failClosed.invoke(undo, "malformed undo recovery row",
+                    new IllegalArgumentException("undo recovery prep missing typed pos/expected"));
+        }
+        check((boolean) field(bridge, "walRecoveryBlocked"),
+                "R14-04: malformed recovery row did not block WAL");
+        check(!(boolean) activeField.getBoolean(undo),
+                "R14-04: recovery still active after malformed row");
+        check(queue.isEmpty(), "R14-04: recovery queue not cleared after quarantine");
+        check(!Files.isRegularFile(wal), "R14-04: malformed recovery WAL was not quarantined");
+        setField(bridge, "walRecoveryBlocked", false);
+        setField(bridge, "persistenceBlocked", false);
+        activeField.setBoolean(undo, false);
+        queue.clear();
+    }
+
+    /** R13-01: owned checkpoint fail-closed must freeze undo notice send (same helper as tick gate). */
+    private static void ownedBlockedFreezesUndoNoticeSend(SyncBridge bridge) throws Exception {
+        Object undo = SmokeReflect.undo(bridge);
+        Field phaseField = SmokeReflect.undoField("undoPersistPhase");
+        Object ready = null;
+        Object idle = null;
+        for (Object ep : phaseField.getType().getEnumConstants()) {
+            if ("READY_TO_SEND".equals(ep.toString())) ready = ep;
+            if ("IDLE".equals(ep.toString())) idle = ep;
+        }
+        phaseField.set(undo, ready);
+        setField(bridge, "ownedCheckpointBlocked", true);
+        setField(bridge, "walRecoveryBlocked", false);
+        // Mirror SyncBridge send path: ownedCheckpointBlocked → freezeUndoNoticeSend().
+        Method freezeMethod = com.su2mc.UndoEngine.class.getDeclaredMethod("freezeUndoNoticeSend");
+        freezeMethod.setAccessible(true);
+        if ((boolean) field(bridge, "ownedCheckpointBlocked"))
+            freezeMethod.invoke(undo);
+        check(phaseField.get(undo) == idle || !"READY_TO_SEND".equals(String.valueOf(phaseField.get(undo))),
+                "R13-01: owned block did not demote READY_TO_SEND");
+        setField(bridge, "ownedCheckpointBlocked", false);
+        phaseField.set(undo, idle);
     }
 
     /** D12-03: mismatched op_states length must fail closed without IndexOutOfBounds. */

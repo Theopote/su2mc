@@ -515,7 +515,8 @@ public final class UndoEngine {
         undoRemainingByChunk.clear();
         Set<ChunkPos> seen = new LinkedHashSet<>();
         for (JsonObject prep : undoRecoveryQueue) {
-            if (prep == null || !prep.has("pos") || !prep.get("pos").isJsonArray()) continue;
+            // R14-04: skip typed-invalid rows here; undoRecoveryTick fail-closes them.
+            if (!isWellFormedUndoPrep(prep)) continue;
             ChunkPos c = ChunkImportScheduler.chunkOf(SyncBridge.pos(prep.getAsJsonArray("pos")));
             if (seen.add(c)) undoChunkOrder.add(c);
             undoRemainingByChunk.merge(c, 1, Integer::sum);
@@ -1268,17 +1269,7 @@ public final class UndoEngine {
         } catch (RuntimeException e) {
             // D12-02: JSON-legal but semantically malformed undo rows must quarantine like D10-02,
             // not crash prepareWorld on every world entry.
-            // R13-01: freeze notice send before quarantine so Core cannot ACK a quarantined txn.
-            // R13-04: block first — quarantine IOException must not skip fail-closed.
-            clearUndoRecoveryState();
-            freezeUndoNoticeSend();
-            bridge.blockWalRecovery("撤销日志结构异常，已隔离：" + SyncBridge.concise(e));
-            try {
-                bridge.quarantineBatchWal("malformed undo WAL row: " + SyncBridge.concise(e));
-            } catch (IOException quarantineError) {
-                SU2MC.LOGGER.warn("Undo WAL quarantine failed after block: {}",
-                        SyncBridge.concise(quarantineError));
-            }
+            failClosedMalformedUndo("malformed undo WAL row", e);
         }
     }
 
@@ -1289,10 +1280,55 @@ public final class UndoEngine {
         undoRecoveryActive = false;
     }
 
+    /**
+     * D12-02 / R14-04 / R13-01: fail-closed for malformed undo WAL or recovery rows.
+     * Freezes notice send, clears open PREPARE keys / send-capable exec, then quarantines.
+     */
+    private void failClosedMalformedUndo(String quarantinePrefix, Throwable cause) {
+        clearUndoRecoveryState();
+        freezeUndoNoticeSend();
+        // R13-01: demote any leftover exec/commit so COMMIT/send gates cannot fire.
+        undoExecPhase = UndoExecPhase.IDLE;
+        undoCommitPhase = UndoCommitPhase.NOT_WRITTEN;
+        String detail = cause != null ? SyncBridge.concise(cause) : String.valueOf(quarantinePrefix);
+        // R13-04: block first — quarantine IOException must not skip fail-closed.
+        bridge.blockWalRecovery("撤销日志结构异常，已隔离：" + detail);
+        try {
+            bridge.quarantineBatchWal(quarantinePrefix + ": " + detail);
+        } catch (IOException quarantineError) {
+            SU2MC.LOGGER.warn("Undo WAL quarantine failed after block: {}",
+                    SyncBridge.concise(quarantineError));
+        }
+    }
+
+    /**
+     * R14-04: PREPARE/recovery rows need a 3-number pos and string expected before SyncBridge.pos.
+     */
+    static boolean isWellFormedUndoPrep(JsonObject prep) {
+        if (prep == null || !prep.has("pos") || !prep.has("expected")) return false;
+        if (!prep.get("pos").isJsonArray()) return false;
+        JsonArray pos = prep.getAsJsonArray("pos");
+        if (pos.size() != 3) return false;
+        for (int i = 0; i < 3; i++) {
+            if (!pos.get(i).isJsonPrimitive() || !pos.get(i).getAsJsonPrimitive().isNumber())
+                return false;
+        }
+        return prep.get("expected").isJsonPrimitive()
+                && prep.get("expected").getAsJsonPrimitive().isString();
+    }
+
     /** R13-01: keep notice for forensics but never promote/send while WAL is fail-closed. */
     void freezeUndoNoticeSend() {
         if (undoPersistPhase == UndoPersistPhase.READY_TO_SEND)
             undoPersistPhase = UndoPersistPhase.IDLE;
+        // R13-01 leftovers: open PREPARE keys / send-capable exec must not survive fail-closed.
+        openUndoPrepareKeys.clear();
+        pendingOpenPrepareKeys = null;
+        pendingOpenResultKeys = null;
+        if (undoExecPhase == UndoExecPhase.READY_TO_SEND
+                || undoExecPhase == UndoExecPhase.COMMIT_PENDING
+                || undoExecPhase == UndoExecPhase.ACKED)
+            undoExecPhase = UndoExecPhase.IDLE;
     }
 
     /** U40: durable undo_commit present for undo_id. */
@@ -1326,11 +1362,19 @@ public final class UndoEngine {
         int processed = 0;
         while (!undoRecoveryQueue.isEmpty() && processed < 256 && System.nanoTime() < deadline) {
             JsonObject prep = undoRecoveryQueue.peek();
-            if (prep != null && (!prep.has("pos") || !prep.has("expected"))) {
-                undoRecoveryQueue.poll();
-                continue;
+            // R14-04: type-check before SyncBridge.pos / getAsString — fail-closed, do not tick-crash.
+            if (!isWellFormedUndoPrep(prep)) {
+                failClosedMalformedUndo("malformed undo recovery row",
+                        new IllegalArgumentException("undo recovery prep missing typed pos/expected"));
+                return;
             }
-            BlockPos p = SyncBridge.pos(prep.getAsJsonArray("pos"));
+            BlockPos p;
+            try {
+                p = SyncBridge.pos(prep.getAsJsonArray("pos"));
+            } catch (RuntimeException e) {
+                failClosedMalformedUndo("malformed undo recovery row", e);
+                return;
+            }
             if (!bridge.ensureImportChunk(p)) {
                 if (bridge.chunkLoadFailed) {
                     bridge.blockPersistence(SyncBridge.PersistenceBlockReason.CHUNK_LOAD, "撤销恢复区块加载失败，可重试");
