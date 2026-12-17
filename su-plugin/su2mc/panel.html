@@ -243,7 +243,6 @@
     align-items: center;
     justify-content: space-between;
     gap: 8px;
-    margin-bottom: 6px;
   }
   .palette-all {
     display: inline-flex;
@@ -254,11 +253,29 @@
     font-size: 12px;
     font-weight: 600;
   }
+  .palette-toggle {
+    width: auto;
+    padding: 3px 8px;
+    border-radius: 5px;
+    border: 1px solid var(--border);
+    background: var(--card-2);
+    color: var(--muted);
+    font-size: 11px;
+    font-weight: 500;
+    cursor: pointer;
+    flex-shrink: 0;
+  }
+  .palette-toggle:hover {
+    color: var(--text);
+    border-color: #3a4f66;
+  }
   .palette-grid {
     display: grid;
     grid-template-columns: repeat(2, minmax(0, 1fr));
     gap: 5px 8px;
+    margin-top: 7px;
   }
+  .palette-grid[hidden] { display: none; }
   .palette-item {
     display: flex;
     align-items: center;
@@ -420,11 +437,11 @@
     <div class="palette-head">
       <label class="palette-all">
         <input id="palette-all" class="action" type="checkbox" checked onchange="onPaletteAllChange()">
-        <span>颜色候选 · 全选全部材质</span>
+        <span>全选全部材质</span>
       </label>
-      <span id="palette-count" class="summary">全部安全方块</span>
+      <button id="palette-toggle" class="palette-toggle" type="button" aria-expanded="false" onclick="togglePaletteGrid()">展开分类 ▾</button>
     </div>
-    <div id="palette-grid" class="palette-grid"></div>
+    <div id="palette-grid" class="palette-grid" hidden></div>
     <div id="matches" class="swatches" hidden></div>
     <p id="materials-library" class="hint" hidden></p>
   </div>
@@ -475,18 +492,36 @@ function getSelectedPaletteValue() {
   return checked.sort().join(",");
 }
 
+function setPaletteExpanded(expanded) {
+  const grid = document.getElementById("palette-grid");
+  const btn = document.getElementById("palette-toggle");
+  if (!grid || !btn) return;
+  grid.hidden = !expanded;
+  btn.setAttribute("aria-expanded", expanded ? "true" : "false");
+  syncPaletteAllCheckbox();
+}
+
+function togglePaletteGrid() {
+  const grid = document.getElementById("palette-grid");
+  if (!grid) return;
+  setPaletteExpanded(grid.hidden);
+}
+
 function syncPaletteAllCheckbox() {
   const boxes = paletteCheckboxes();
   const allBox = document.getElementById("palette-all");
-  const countEl = document.getElementById("palette-count");
+  const toggleBtn = document.getElementById("palette-toggle");
+  const grid = document.getElementById("palette-grid");
   if (!boxes.length || !allBox) return;
   const checkedCount = boxes.filter((b) => b.checked).length;
   allBox.checked = checkedCount === boxes.length;
   allBox.indeterminate = checkedCount > 0 && checkedCount < boxes.length;
-  if (countEl) {
-    countEl.textContent = checkedCount === boxes.length
-      ? "全部安全材质"
-      : "已选 " + checkedCount + " / " + boxes.length + " 类";
+  if (toggleBtn) {
+    const expanded = grid && !grid.hidden;
+    const summary = checkedCount === boxes.length
+      ? "全部 " + boxes.length + " 类"
+      : "已选 " + checkedCount + "/" + boxes.length + " 类";
+    toggleBtn.textContent = expanded ? summary + " · 收起 ▴" : summary + " · 展开 ▾";
   }
 }
 
@@ -543,8 +578,10 @@ function onPaletteAllChange() {
   if (allBox.checked) {
     boxes.forEach((b) => { b.checked = true; });
   } else {
-    // Keep at least one concrete category checked so candidate set is never empty.
+    // Keep at least one concrete category checked so candidate set is never empty,
+    // and auto-expand the category grid so the user can immediately pick categories.
     boxes.forEach((b, idx) => { b.checked = (b.value === "concrete") || (idx === 0 && !boxes.some((x) => x.value === "concrete")); });
+    setPaletteExpanded(true);
   }
   syncPaletteAllCheckbox();
   saveSettings();
