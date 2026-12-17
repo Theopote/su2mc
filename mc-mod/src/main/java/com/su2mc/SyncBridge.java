@@ -2016,7 +2016,7 @@ public final class SyncBridge {
     }
 
     /** Independent of SyncBridge.busy / applyTick — keeps minecraft_online lease alive. */
-    void backgroundHeartbeatTick() {
+    public void backgroundHeartbeatTick() {
         if (!connected) return;
         String snapSession = session;
         String snapToken = token;
