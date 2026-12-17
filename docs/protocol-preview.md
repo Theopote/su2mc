@@ -52,7 +52,7 @@ status 新增 catalog_count（完整目录数量）、candidate_count（当前�
 
 ## HTTP 在线检测（0.5.1）
 
-POST /v1/heartbeat 请求 {session_id}；需原有 Bearer 认证，过期会话返回 409。bind、batch、ack、heartbeat 更新 MC 在线时间。status 的 minecraft_online 在 15 秒 lease 内为 true，超时为 false；GET status/health 不延长 lease。heartbeat 不改变 scene revision、目标方块、批次、确认或所有权。
+POST /v1/heartbeat 请求 {session_id}；需原有 Bearer 认证，过期会话返回 409。bind、batch、ack、heartbeat 更新 MC 在线时间。status 的 minecraft_online 在 60 秒 lease 内为 true，超时为 false（单人暂停/服务端卡顿常超过旧的 15 秒窗口）；GET status/health 不延长 lease。heartbeat 不改变 scene revision、目标方块、批次、确认或所有权。
 
 HTTP 连接失败与逻辑会话分开处理：MC 保留在途批次/ACK 并重新请求，暂停时也维持心跳。SU 对所有请求设取消看门狗；场景超时后保留 request_id 与提交内容，不能据本地超时判断核心未接受。Scene computing; retry 的 409 保留待提交请求；真正失配的会话/版本则重新读取状态并生成快照。
 

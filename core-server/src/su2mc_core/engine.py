@@ -35,6 +35,8 @@ MAX_RETIRED_BATCHES = 32
 MAX_RETIRED_ACKS = 64
 # Sparse ownership-op floors without acknowledged material (RELEASE/undo/bind drops).
 MAX_ACK_SEQ_TOMBSTONES = 64
+# Singleplayer pause / "Can't keep up" often exceeds 15s without a true disconnect.
+MC_ONLINE_LEASE_SECONDS = 60
 
 
 class Conflict(ValueError):
@@ -3057,7 +3059,9 @@ class Engine:
                         if self.reverse_job and self.binding and self.reverse_job.get('session_id') == self.binding.get('session_id')
                         else None
                     ),
-                    "minecraft_online": self.last_mc_seen is not None and self.clock()-self.last_mc_seen <= 15,
+                    # 60s lease: singleplayer pause / tick lag commonly exceeds the old 15s
+                    # window and falsely showed "游戏离线" while MC was still bound.
+                    "minecraft_online": self.last_mc_seen is not None and self.clock()-self.last_mc_seen <= MC_ONLINE_LEASE_SECONDS,
                     "ready": self.ready, "computing": self.computing.locked() or bool(self.scene_job and self.scene_job["state"] == "computing"), "scene_job": self.scene_job,
                     "target_blocks": len(self.desired), "owned_blocks": owned_total,
                     "matched_blocks": matched_blocks,

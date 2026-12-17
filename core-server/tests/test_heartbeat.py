@@ -15,14 +15,15 @@ class HeartbeatTests(unittest.TestCase):
         self.engine.bind(self.binding)
 
     def test_lease_expires_and_status_read_does_not_extend_it(self):
+        from su2mc_core.engine import MC_ONLINE_LEASE_SECONDS
         self.assertTrue(self.engine.status()['minecraft_online'])
-        self.now = 15
+        self.now = MC_ONLINE_LEASE_SECONDS
         self.assertTrue(self.engine.status()['minecraft_online'])
-        self.now = 16
+        self.now = MC_ONLINE_LEASE_SECONDS + 1
         self.assertFalse(self.engine.status()['minecraft_online'])
         self.assertEqual(self.engine.status()['binding'], self.binding)
         self.assertTrue(self.engine.heartbeat({'session_id':'session'})['minecraft_online'])
-        self.now = 32
+        self.now = MC_ONLINE_LEASE_SECONDS + 1 + MC_ONLINE_LEASE_SECONDS + 1
         self.assertFalse(self.engine.status()['minecraft_online'])
 
     def test_paused_keepalive_preserves_scene_and_inflight_batch(self):
@@ -38,21 +39,24 @@ class HeartbeatTests(unittest.TestCase):
             self.assertEqual(status['revision'],1)
             self.assertEqual(status['pending'],1)
             self.assertEqual(self.engine.inflight,batch)
-        self.now=40
+        from su2mc_core.engine import MC_ONLINE_LEASE_SECONDS
+        # Last heartbeat/batch at t=20; expire strictly after the inclusive lease window.
+        self.now = 20 + MC_ONLINE_LEASE_SECONDS + 1
         with self.assertRaises(Conflict):self.engine.heartbeat({'session_id':'old-session'})
         self.assertFalse(self.engine.status()['minecraft_online'])
         self.assertEqual(self.engine.batch('session'),batch)
         self.assertTrue(self.engine.status()['minecraft_online'])
-        self.now=50
+        self.now = 20 + MC_ONLINE_LEASE_SECONDS + 10
         self.engine.ack({'session_id':'session','batch_id':batch['batch_id'],'results':['ok']})
         self.assertTrue(self.engine.status()['minecraft_online'])
         self.assertEqual(self.engine.status()['pending'],0)
 
     def test_authenticated_http_keepalive_and_stale_session(self):
+        from su2mc_core.engine import MC_ONLINE_LEASE_SECONDS
         server=ThreadingHTTPServer(('127.0.0.1',0),handler_factory(self.engine,'test-token'))
         thread=threading.Thread(target=server.serve_forever,daemon=True);thread.start()
         try:
-            self.now=16
+            self.now = MC_ONLINE_LEASE_SECONDS + 1
             url=f'http://127.0.0.1:{server.server_port}/v1/heartbeat'
             def request(session,token='test-token'):
                 req=urllib.request.Request(url,json.dumps({'session_id':session}).encode(),

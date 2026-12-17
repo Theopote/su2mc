@@ -68,6 +68,11 @@ public final class SyncBridge {
     final ExecutorService cancelIo = Executors.newSingleThreadExecutor(r -> {
         Thread t = new Thread(r, "su2mc-http-cancel"); t.setDaemon(true); return t;
     });
+    /** Lease keepalive independent of server-tick / busy single-flight. */
+    final ScheduledExecutorService heartbeatIo = Executors.newSingleThreadScheduledExecutor(r -> {
+        Thread t = new Thread(r, "su2mc-heartbeat"); t.setDaemon(true); return t;
+    });
+    volatile ScheduledFuture<?> heartbeatTask;
     final UndoEngine undo = new UndoEngine(this);
     final BatchEngine batchEngine = new BatchEngine(this);
     final PayloadSession payload = new PayloadSession(this);
@@ -744,6 +749,12 @@ public final class SyncBridge {
         }
         if (connected && !reachable && !busy) { nextPoll=0; nextHeartbeat=0; status="正在重试连接，保留当前批次…"; return; }
         if (undo.undoRunning || undo.undoRequested) { status="请等待撤销完成"; return; }
+        // Force reconnect: clear a stuck busy ticket when not yet connected.
+        if (busy && !connected) {
+            requestTicket = ++requestSerial;
+            busy = false;
+            status = "已取消卡住的请求，正在重连…";
+        }
         if (connected || busy) { status = "已有连接，请使用暂停/继续"; return; }
         if (target.isDedicated()) { status = "预览版只支持本机单人世界"; return; }
         try {
@@ -849,6 +860,7 @@ public final class SyncBridge {
         connected = true;
         automaticConnect = false;
         bindAfterRecovery = false;
+        startBackgroundHeartbeat();
         clearPayloadContext();
         payloadOversized = false;
         payloadSendTerminal = false;
@@ -923,6 +935,7 @@ public final class SyncBridge {
         if (!isCoreRecoveryFailure(detail)) return false;
         // D3-R16/R21: Core fault ≠ local txn fault — keep world/Owned/pending; allow drain; no auto-reconnect.
         connected = false;
+        stopBackgroundHeartbeat();
         automaticConnect = false;
         userConnectWanted = false;
         bindAfterRecovery = false;
@@ -1415,6 +1428,7 @@ public final class SyncBridge {
             }
             persistenceWorker = null;
         }
+        stopBackgroundHeartbeat();
         connected = false; reachable = false; busy = false; userPaused = false; persistenceBlocked = false; persistenceBlockReason=PersistenceBlockReason.NONE; checkpointMaintenancePending=false; checkpointMaintenanceError=null; bindCleanupPending=false; pendingRecovered=false; bindAfterRecovery=false; recoveryWalReplayed=false; recoveryFocusChunk=null; transportFailures=0;
         creativeParked=false; parkedWantedConnect=false; userConnectWanted=false; lifecycleHold=LifecycleHoldReason.NONE;
         pairingSwitchPending=false; confirmedPairingPort=0; confirmedPairingToken=null; coreRecoveryFaulted=false;
@@ -1749,6 +1763,7 @@ public final class SyncBridge {
                         if(next==null) throw new IllegalStateException("ack-next 响应缺少 next");
                         if(!batchEngine.acceptBatch(next)) return;
                         connected=true; automaticConnect=false; ack=null;
+                        startBackgroundHeartbeat();
                         // D3-R17: batch retired after Core accepts ACK — reset local commit terminal.
                         if(next.get("type").getAsString().equals("idle")) {
                             batch=null;
@@ -1985,10 +2000,50 @@ public final class SyncBridge {
     }
 
     private void keepAlive() {
-        if (!connected || busy || System.currentTimeMillis() < nextHeartbeat || System.currentTimeMillis() < nextPoll) return;
-        nextHeartbeat=System.currentTimeMillis()+5000;
-        JsonObject heartbeat=new JsonObject(); heartbeat.addProperty("session_id",session);
-        request("/v1/heartbeat",heartbeat,this::readCounts);
+        // Core lease is maintained by startBackgroundHeartbeat() — not gated by busy or
+        // server-tick backlog. Tick-path keepAlive remains a no-op for HTTP.
+    }
+
+    void startBackgroundHeartbeat() {
+        stopBackgroundHeartbeat();
+        heartbeatTask = heartbeatIo.scheduleAtFixedRate(this::backgroundHeartbeatTick, 2, 5, TimeUnit.SECONDS);
+    }
+
+    void stopBackgroundHeartbeat() {
+        ScheduledFuture<?> task = heartbeatTask;
+        heartbeatTask = null;
+        if (task != null) task.cancel(false);
+    }
+
+    /** Independent of SyncBridge.busy / applyTick — keeps minecraft_online lease alive. */
+    void backgroundHeartbeatTick() {
+        if (!connected) return;
+        String snapSession = session;
+        String snapToken = token;
+        int snapPort = port;
+        int snapGeneration = generation;
+        MinecraftServer executor = server;
+        if (snapSession == null || snapToken == null || snapPort <= 0 || executor == null) return;
+        try {
+            JsonObject body = new JsonObject();
+            body.addProperty("session_id", snapSession);
+            JsonObject reply = coreHttp.sendHttp(
+                    URI.create("http://127.0.0.1:" + snapPort + "/v1/heartbeat"),
+                    snapToken, body, 10, true);
+            executor.execute(() -> {
+                if (snapGeneration != generation || !connected) return;
+                reachable = true;
+                transportFailures = 0;
+                nextHeartbeat = System.currentTimeMillis() + 5000;
+                try {
+                    readCounts(reply);
+                } catch (Exception ignored) {
+                    /* counts are best-effort on keepalive */
+                }
+            });
+        } catch (Exception e) {
+            SU2MC.LOGGER.debug("SU2MC background heartbeat failed: {}", concise(e));
+        }
     }
 
     static final String OP_WAITING = "WAITING_CHUNK";

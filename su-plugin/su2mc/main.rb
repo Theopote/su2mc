@@ -93,6 +93,9 @@ module SU2MC
       @connection_wanted = false
       @minecraft_online = false
       @next_health = Time.at(0)
+      @status_fail_streak = 0
+      @health_fail_streak = 0
+      @auto_relaunch_at = nil
       @scale = Float(Sketchup.read_default('SU2MC', 'scale', 1.0)) rescue 1.0
       @scale = 1.0 unless @scale.finite? && @scale.between?(0.01, 100)
       @block = Sketchup.read_default('SU2MC', 'block', 'minecraft:white_concrete')
@@ -122,6 +125,9 @@ module SU2MC
       @core_connected = false
       @scene_ready = false
       @storage_fault = false
+      # Soft disconnect: single status timeout ≠ Core dead (large-model lock wait).
+      @status_fail_streak = 0
+      @auto_relaunch_at = nil
       @status_sticky_until = nil
       @revision = 0
       @replace = true
@@ -1177,8 +1183,9 @@ module SU2MC
       epoch = @request_epoch.to_i
       finished = false
       timeout_timer = nil
+      status_probe = (path == '/v1/status')
       # Status can wait on Core bind/checkpoint under load; 4s was aborting live polls.
-      timeout = (path == '/v1/scene/commit' || path.start_with?('/v1/reverse')) ? 60 : (path == '/v1/status' ? 15 : 10)
+      timeout = (path == '/v1/scene/commit' || path.start_with?('/v1/reverse')) ? 60 : (status_probe ? 15 : 10)
       timeout_timer = UI.start_timer(timeout, false) do
         unless finished
           finished = true
@@ -1189,14 +1196,18 @@ module SU2MC
           @request = nil if @request.equal?(req)
           next if epoch != @request_epoch.to_i
           @busy = false
-          set_core_disconnected!
+          note_core_transport_failure!(soft: status_probe, message: '核心服务响应超时')
           @dirty = true; @retry_at = Time.now + 5
           if failure
             failure.call(SceneUploadRecovery.http_failure(message: '核心服务响应超时'))
           else
             stage = @sync_stage ? SceneUploadRecovery.stage_label(@sync_stage) : nil
             tip = stage ? "（阶段：#{stage}）" : ''
-            report("服务响应超时#{tip}，保留同步请求并稍后重试。可点「取消并重来」。")
+            if status_probe && @status_fail_streak.to_i < 3
+              report("服务忙#{tip}，稍后自动重试（连续失败才会断开）。")
+            else
+              report("服务响应超时#{tip}，保留同步请求并稍后重试。可点「取消并重来」。")
+            end
           end
         end
       end
@@ -1215,7 +1226,7 @@ module SU2MC
           status_code = response.status_code
           body = JSON.parse(response.body.to_s)
         rescue StandardError => e
-          set_core_disconnected!
+          note_core_transport_failure!(soft: status_probe, message: e.message)
           if failure
             failure.call(SceneUploadRecovery.http_failure(message: e.message))
             refresh if epoch == @request_epoch.to_i
@@ -1229,6 +1240,7 @@ module SU2MC
         end
         begin
           if status_code == 200
+            clear_core_transport_failures!
             callback.call(body)
           else
             code = body['code'].to_s
@@ -1325,9 +1337,10 @@ module SU2MC
       return if Time.now < (@next_health || Time.at(0))
       @next_health = Time.now + 5
       request('/v1/status', failure: proc { |error|
-        set_core_disconnected!
-        report("服务未连接：#{SceneUploadRecovery.failure_text(error)}；每 5 秒自动检测，可点击启动并连接。")
+        # Streak already advanced inside request() for /v1/status probes.
+        maybe_auto_relaunch_core!(error)
       }) do |data|
+        clear_core_transport_failures!
         if data['core_version'] != VERSION
           # Never auto-relaunch every poll — that rewrites connection.json ports and
           # disconnects Minecraft mid bind/batch. One upgrade attempt, then wait for the user.
@@ -1347,16 +1360,72 @@ module SU2MC
       end
     end
 
+    def clear_core_transport_failures!
+      @status_fail_streak = 0
+    end
+    alias clear_status_failure_streak! clear_core_transport_failures!
+
+    # Soft disconnect for status probes: one slow poll ≠ Core dead.
+    # Hard paths (non-status) still disconnect immediately when soft: false.
+    def note_core_transport_failure!(soft: false, message: nil)
+      if soft
+        @status_fail_streak = @status_fail_streak.to_i + 1
+        if @status_fail_streak >= 3
+          set_core_disconnected!
+          tip = message.to_s.empty? ? '' : "：#{message}"
+          report("服务未连接#{tip}；每 5 秒自动检测，可点击启动并连接。")
+        else
+          # Keep @core_connected so UI does not flap; show busy instead of offline.
+          report("服务忙（#{@status_fail_streak}/3），保留连接并稍后重试。")
+        end
+      else
+        @status_fail_streak = 3
+        set_core_disconnected!
+      end
+    end
+
+    def note_status_failure!(detail = nil)
+      note_core_transport_failure!(soft: true, message: detail)
+    end
+
+    # Same-port relaunch only — never rewrite connection.json to a new port from poll.
+    def maybe_auto_relaunch_core!(error)
+      return if @starting || @exporting
+      return if @status_fail_streak.to_i < 3
+      return if @auto_relaunch_at && (Time.now - @auto_relaunch_at) < 30
+      text = SceneUploadRecovery.failure_text(error)
+      return if text.start_with?('HTTP ') # Core answered; not a dead process.
+      @auto_relaunch_at = Time.now
+      @starting = true
+      report('核心服务无响应，正在同端口自动拉起…')
+      launch_service(error, prefer_same_port: true)
+    end
+
+    def interrupt_inflight_request!
+      return unless @busy || @request
+      begin
+        @request.cancel if @request
+      rescue StandardError
+      end
+      @request = nil
+      @busy = false
+      @request_epoch = @request_epoch.to_i + 1
+    end
+
     def start_service
       @connection_wanted = true
-      return report('正在启动或处理，请稍候。') if @starting || @busy || @exporting
+      # Manual reconnect may cancel an in-flight status/sync instead of refusing.
+      interrupt_inflight_request! if @busy && !@exporting && !@starting
+      return report('正在启动或处理，请稍候。') if @starting || @exporting
+      return report('正在处理，请稍候。') if @busy
       # Normal flow always uses the shared Windows profile, not a stale test file.
       @pairing_path = File.join(ENV.fetch('USERPROFILE', Dir.home), '.su2mc', 'connection.json')
       @starting = true
       @upgrade_blocked = false
       @upgrade_reported = false
+      clear_core_transport_failures!
       report('正在检查本机服务…')
-      request('/v1/status', failure: proc { |error| launch_service(error) }) do |data|
+      request('/v1/status', failure: proc { |error| launch_service(error, prefer_same_port: true) }) do |data|
         if data['core_version'] != VERSION
           launch_service('UPGRADE')
           next
@@ -1366,7 +1435,7 @@ module SU2MC
       end
     end
 
-    def launch_service(error)
+    def launch_service(error, prefer_same_port: false)
       text = SceneUploadRecovery.failure_text(error)
       upgrade = text == 'UPGRADE' || text.include?('Browser requests')
       if text.start_with?('HTTP ') && !upgrade
@@ -1386,8 +1455,12 @@ module SU2MC
         @upgrade_attempted_at = Time.now
         port = Service.available_port
       elsif !Service.port_available?(port)
-        # Port occupied: do not spawn a second core that steals connection.json.
-        # Either the existing listener is ours (status should have succeeded) or foreign.
+        if prefer_same_port
+          # Do not steal connection.json / break MC by hopping ports. Wait for the listener.
+          @starting = false
+          return report("配对端口 #{port} 仍被占用；等待其恢复或结束旧核心进程后再点启动并连接。")
+        end
+        # Manual legacy path: occupied port forces a new listener (MC must rebind).
         old_port = port
         port = Service.available_port
         report("配对端口 #{old_port} 被占用，已改用端口 #{port}。")
@@ -1651,7 +1724,7 @@ module SU2MC
           end
         end
         status_line = if !@minecraft_online
-          "服务已连接 · 游戏离线 · 模型参考点 #{binding['anchor'].join(', ')}"
+          "服务已连接 · 游戏暂无响应（可能暂停或卡顿）· 模型参考点 #{binding['anchor'].join(', ')}"
         elsif @processing_job || data['computing']
           nil # job branch already reported
         elsif @scene_ready
