@@ -756,6 +756,27 @@ public final class SyncBridge {
             status = "核心暂不可达，正在强制重连…";
         }
         if (undo.undoRunning || undo.undoRequested) { status="请等待撤销完成"; return; }
+        // Lag backlog / multi-click: do not remint session while a segmented bind is live.
+        if (payloadParts != null) {
+            status = "分段上传进行中，请稍候…";
+            reconnectPlayerId = playerId;
+            userConnectWanted = true;
+            return;
+        }
+        if (reconnectPhase == ReconnectPhase.RECONNECT_REQUESTED
+                || reconnectPhase == ReconnectPhase.REQUEST_BIND
+                || reconnectPhase == ReconnectPhase.RECOVER_OWNERSHIP) {
+            status = "正在连接中，请稍候…";
+            reconnectPlayerId = playerId;
+            userConnectWanted = true;
+            return;
+        }
+        if (reconnectPhase == ReconnectPhase.WAIT_OLD_DISK_TASK) {
+            status = "等待磁盘任务后连接…";
+            reconnectPlayerId = playerId;
+            userConnectWanted = true;
+            return;
+        }
         // Force reconnect: clear a stuck busy ticket when not yet connected.
         if (busy && !connected) {
             requestTicket = ++requestSerial;
@@ -771,6 +792,11 @@ public final class SyncBridge {
             reconnectPhase = ReconnectPhase.RECONNECT_REQUESTED;
             reconnectPlayerId = playerId;
             prepareWorld(target, playerId);
+            if (anchor == null) {
+                reconnectPhase = ReconnectPhase.IDLE;
+                status = "请先设置模型参考点后再连接";
+                return;
+            }
             referencePlayer=playerId;
             // F03: never bind until prior disk work is idle.
             if (!diskIdleForReconnect()) {
@@ -816,6 +842,11 @@ public final class SyncBridge {
 
 
     void requestBind() {
+        if (anchor == null) {
+            status = "请先设置模型参考点后再连接";
+            automaticConnect = false;
+            return;
+        }
         if (!undo.flushPendingUndoOwnedWal()) {
             status = "撤销所有权尚未落盘，暂缓绑定：" + status;
             return;
@@ -1034,9 +1065,13 @@ public final class SyncBridge {
         if (Files.exists(stateFile)) {
             JsonObject saved=JsonParser.parseString(Files.readString(stateFile)).getAsJsonObject();
             if (!saved.get("dimension").getAsString().equals(dimension())) throw new IOException("请回到首次绑定的维度");
-            worldId=saved.get("world_id").getAsString(); anchor=pos(saved.getAsJsonArray("anchor"));
+            worldId=saved.get("world_id").getAsString();
+            if (saved.has("anchor") && saved.get("anchor").isJsonArray())
+                anchor = pos(saved.getAsJsonArray("anchor"));
+            else
+                anchor = null;
             userPaused=saved.has("paused") && saved.get("paused").getAsBoolean();
-            anchorLocked=saved.has("anchor_locked") && saved.get("anchor_locked").getAsBoolean();
+            anchorLocked=anchor != null && saved.has("anchor_locked") && saved.get("anchor_locked").getAsBoolean();
             boolean stateHasUndoNotice=saved.has("undo_notice");
             if(stateHasUndoNotice) undo.undoNotice=saved.getAsJsonObject("undo_notice");
             boolean savedUndoReconcilePending=saved.has("undo_reconcile_pending")
@@ -1239,6 +1274,55 @@ public final class SyncBridge {
         } catch(Exception e) { status="参考点锁定失败："+concise(e); }
     }
 
+    /** Clear the model reference point after the client confirm dialog. */
+    public void clearReference(MinecraftServer target, UUID playerId) {
+        try {
+            ServerPlayerEntity player = prepareWorld(target, playerId);
+            if (!worldLoaded) throw new IOException(status != null ? status : "存档尚未初始化");
+            if (anchor == null) {
+                status = "参考点尚未设置";
+                notifyReference(player, status);
+                return;
+            }
+            if (anchorLocked) throw new IOException("参考点已锁定，请先解锁");
+            if (undo.undoNotice != null) throw new IOException("请等待上一份撤销确认后再清除参考点");
+            if (undo.undoRunning || undo.undoRequested || batch != null || ack != null)
+                throw new IOException("当前批次尚未完成，请稍后重试");
+            // Explicit user clear abandons a stuck segmented bind so the panel can recover.
+            if (payloadParts != null) cancelActivePayload("clear-reference");
+            if (busy && !connected) {
+                requestTicket = ++requestSerial;
+                busy = false;
+            }
+            if (busy) throw new IOException("当前请求尚未完成，请稍后重试");
+            BlockPos previous = anchor;
+            boolean previousLocked = anchorLocked;
+            anchor = null;
+            anchorLocked = false;
+            try { saveWorldMetadata(); }
+            catch (IOException e) {
+                anchor = previous;
+                anchorLocked = previousLocked;
+                throw e;
+            }
+            stopBackgroundHeartbeat();
+            connected = false;
+            reachable = false;
+            automaticConnect = false;
+            userConnectWanted = false;
+            generation++;
+            invalidateActivePersistence();
+            busy = false;
+            updateAnchorDescription();
+            status = "参考点已清除；请重新设置后再连接 SketchUp";
+            notifyReference(player, status);
+        } catch (Exception e) {
+            status = "参考点清除失败：" + concise(e);
+            ServerPlayerEntity player = target.getPlayerManager().getPlayer(playerId);
+            if (player != null) notifyReference(player, status);
+        }
+    }
+
     private void setReference(MinecraftServer target, ServerPlayerEntity player, BlockPos selected) throws IOException {
         if(target!=server || player==null) throw new IOException("世界已变化，请重试");
         if (!level.isInBuildLimit(selected) || !level.getWorldBorder().contains(selected)) throw new IOException("坐标超出世界边界");
@@ -1248,7 +1332,12 @@ public final class SyncBridge {
             return;
         }
         if (undo.undoNotice != null) throw new IOException("请等待上一份撤销确认后再移动参考点");
-        if (payloadParts != null) throw new IOException("请等待分段上传完成后再移动参考点");
+        // Explicit set abandons a stuck segmented upload (lag/reconnect storms leave payloadParts latched).
+        if (payloadParts != null) cancelActivePayload("set-reference");
+        if (busy && !connected) {
+            requestTicket = ++requestSerial;
+            busy = false;
+        }
         if (undo.undoRunning || undo.undoRequested || busy || batch!=null || ack!=null) throw new IOException("当前批次尚未完成，请稍后重试");
         BlockPos previous=anchor; anchor=selected.toImmutable();
         try { saveWorldMetadata(); } catch(IOException e) { anchor=previous; throw e; }
@@ -2979,11 +3068,12 @@ public final class SyncBridge {
     void writeState(JsonObject pending) throws IOException {
         long started = System.nanoTime();
         JsonObject value = new JsonObject(); value.addProperty("world_id", worldId); value.addProperty("dimension", dimension());
-        value.add("anchor", xyz(anchor));
+        if (anchor != null) value.add("anchor", xyz(anchor));
+        else value.add("anchor", com.google.gson.JsonNull.INSTANCE);
         // Phase 2.3b: lean metadata — full owned lives in OwnedCheckpoint + WAL deltas.
         value.addProperty("owned_checkpoint_lsn", ownedCheckpointLsn);
         value.addProperty("paused",userPaused);
-        value.addProperty("anchor_locked",anchorLocked);
+        value.addProperty("anchor_locked", anchor != null && anchorLocked);
             if (walRecoveryBlocked) {
             value.addProperty("wal_recovery_blocked", true);
             if (walRecoveryError != null) value.addProperty("wal_recovery_error", walRecoveryError);
@@ -3205,9 +3295,10 @@ public final class SyncBridge {
                     }
                     if ("PAYLOAD_UPLOAD_BUSY".equals(code)
                             || (detail.startsWith("HTTP 409") && lowerPayload.contains("another upload"))) {
-                        status = "另一上传进行中，稍后重试: " + detail;
+                        // Core abandons idle staging after PAYLOAD_ABANDON_SECONDS; back off so reclaim can win.
+                        status = "另一上传残留中，等待核心释放后重试…";
                         reachable = true;
-                        nextPoll = System.currentTimeMillis() + 3000;
+                        nextPoll = System.currentTimeMillis() + 8000;
                         return;
                     }
                     if ("PAYLOAD_IDENTITY_CONFLICT".equals(code)) {

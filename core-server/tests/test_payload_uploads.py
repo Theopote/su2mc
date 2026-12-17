@@ -13,7 +13,12 @@ from pathlib import Path
 from unittest.mock import patch
 
 from su2mc_core.engine import Conflict, Engine, RECOVERY_REQUIRED
-from su2mc_core.payload_uploads import PayloadUploads, MAX_PAYLOAD_BYTES, PAYLOAD_TTL_SECONDS
+from su2mc_core.payload_uploads import (
+    PayloadUploads,
+    MAX_PAYLOAD_BYTES,
+    PAYLOAD_TTL_SECONDS,
+    PAYLOAD_ABANDON_SECONDS,
+)
 from su2mc_core.server import MAX_BODY, handler_factory
 
 
@@ -962,6 +967,20 @@ class PayloadUploadTests(unittest.TestCase):
             })
         self.assertEqual(busy.exception.code, "PAYLOAD_UPLOAD_BUSY")
         self.assertEqual(self.payloads.identity, ("session-b", "bind-b", "bind"))
+
+    def test_abandoned_bind_staging_reclaimed_on_part0(self):
+        """Stale bind staging (cancel identity lost / lag reconnect) may be reclaimed after abandon TTL."""
+        text = json.dumps(owned_entries(2), separators=(",", ":"))
+        self.payloads.part({
+            "session_id": "orphaned", "request_id": "stale", "kind": "bind",
+            "index": 0, "text": text[:6],
+        })
+        self.payloads.last_activity = time.monotonic() - PAYLOAD_ABANDON_SECONDS - 1
+        self.payloads.part({
+            "session_id": "fresh", "request_id": "new", "kind": "bind",
+            "index": 0, "text": text,
+        })
+        self.assertEqual(self.payloads.identity, ("fresh", "new", "bind"))
 
     def test_ed00a_bind_generation_bump_clears_stale_bind_staging(self):
         """ED-00A: real bind_generation advance may clear prior bind staging on part(0)."""

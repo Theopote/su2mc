@@ -27,6 +27,9 @@ from .lifecycle import process_alive
 MAX_PAYLOAD_BYTES = 64 * 1024 * 1024
 MAX_PAYLOAD_PARTS = 1024
 PAYLOAD_TTL_SECONDS = 300
+# Authenticated part(0) may reclaim staging abandoned by a crashed/lagged client.
+# Shorter than full TTL so reconnect after cancel identity-mismatch is not stuck 5 minutes.
+PAYLOAD_ABANDON_SECONDS = 45
 # C-15: keep enough receipts for segmented bind/undo retries under packet loss.
 MAX_COMMIT_RECEIPTS = 32
 
@@ -357,7 +360,12 @@ class PayloadUploads:
                         code=PAYLOAD_EXPIRED,
                     )
                 if self.identity is not None:
-                    if self._staging_superseded() or self.staging_corrupt:
+                    idle = time.monotonic() - self.last_activity
+                    if (
+                        self._staging_superseded()
+                        or self.staging_corrupt
+                        or idle >= PAYLOAD_ABANDON_SECONDS
+                    ):
                         self._clear_staging()
                     else:
                         raise Conflict("another upload in progress", code=PAYLOAD_UPLOAD_BUSY)

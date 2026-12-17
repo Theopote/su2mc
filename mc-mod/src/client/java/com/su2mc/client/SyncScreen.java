@@ -18,9 +18,9 @@ import net.minecraft.server.MinecraftServer;
 
 /** Widget container rendered as a HUD sidebar; never installed as the game's Screen. */
 public final class SyncScreen extends Screen {
-    private static final int VIEW_TOP=30, BOTTOM_SPACE=8, CONTENT_HEIGHT=322;
+    private static final int VIEW_TOP=30, BOTTOM_SPACE=8, CONTENT_HEIGHT=344;
     private int panelWidth, scroll;
-    private ButtonWidget pickReference, applyReference, lockReference, positionMode, undoButton, collapseButton;
+    private ButtonWidget pickReference, applyReference, lockReference, clearReference, positionMode, undoButton, collapseButton;
     private TextFieldWidget referenceX, referenceY, referenceZ;
     private net.minecraft.util.math.BlockPos displayedAnchor;
     private int exportRadius=8;
@@ -57,17 +57,19 @@ public final class SyncScreen extends Screen {
         lockReference=addDrawableChild(ButtonWidget.builder(fit("锁定参考点"),b->onServer(SU2MC.BRIDGE::toggleReferenceLock))
                 .dimensions(10+half,VIEW_TOP+138-scroll,w-half-4,20).build());
         explain(lockReference,"锁定后，工具拾取和手动输入都不能改变参考点；标记仍保持显示。");
-        explain(button("暂停 / 继续",160,b->onServer((s,p)->SU2MC.BRIDGE.togglePause())),"暂停或继续模型生成；撤销后默认保持暂停。");
-        positionMode=button("拾取：方块本身",182,b->onServer((s,p)->SU2MC.BRIDGE.toggleReferenceAbove()));
+        clearReference=button("清除参考点",160,b->SU2MCClient.requestClearReference());
+        explain(clearReference,"清除当前参考点坐标；点击后会弹出确认警告。锁定时需先解锁。");
+        explain(button("暂停 / 继续",182,b->onServer((s,p)->SU2MC.BRIDGE.togglePause())),"暂停或继续模型生成；撤销后默认保持暂停。");
+        positionMode=button("拾取：方块本身",204,b->onServer((s,p)->SU2MC.BRIDGE.toggleReferenceAbove()));
         explain(positionMode,"切换下次设点的坐标：方块本身或上方一格。");
-        addDrawableChild(new SliderWidget(6,VIEW_TOP+204-scroll,w,20,Text.empty(),(exportRadius-1)/63.0) {
+        addDrawableChild(new SliderWidget(6,VIEW_TOP+226-scroll,w,20,Text.empty(),(exportRadius-1)/63.0) {
             { updateMessage(); explain(this,"半径 1–64 格，以参考点为中心，区域边长为 2 × 半径 + 1。"); }
             @Override protected void updateMessage() { setMessage(fit("半径："+(1+(int)Math.round(value*63))+" 格")); }
             @Override protected void applyValue() { exportRadius=1+(int)Math.round(value*63); }
         });
-        explain(button("导入到 SketchUp",226,b->{ int radius=exportRadius; onServer((s,p)->SU2MC.BRIDGE.exportArea(s,p,radius)); }),"导出参考点周围区域，SketchUp 自动接收为独立组。特殊形状按体素近似。");
-        undoButton=button("撤销上次导入",248,b->onServer(SU2MC.BRIDGE::undoImport));
-        explain(button("关闭面板",270,b->SyncPanelOverlay.close(true)),"K / Esc 关闭；面板内滚轮翻页；面板外按住中键转视角。");
+        explain(button("导入到 SketchUp",248,b->{ int radius=exportRadius; onServer((s,p)->SU2MC.BRIDGE.exportArea(s,p,radius)); }),"导出参考点周围区域，SketchUp 自动接收为独立组。特殊形状按体素近似。");
+        undoButton=button("撤销上次导入",270,b->onServer(SU2MC.BRIDGE::undoImport));
+        explain(button("关闭面板",292,b->SyncPanelOverlay.close(true)),"K / Esc 关闭；面板内滚轮翻页；面板外按住中键转视角。");
         displayedAnchor=null;
         syncReferenceFields();
     }
@@ -131,7 +133,9 @@ public final class SyncScreen extends Screen {
         if(!undoHint.equals(lastUndoHint)) { explain(undoButton,undoHint); lastUndoHint=undoHint; }
         positionMode.setMessage(fit("拾取："+(SU2MC.BRIDGE.referenceAbove()?"上方一格":"方块本身")));
         boolean locked=SU2MC.BRIDGE.referenceLocked();
+        boolean hasAnchor=SU2MC.BRIDGE.referenceAnchor()!=null;
         pickReference.active=!locked; applyReference.active=!locked; positionMode.active=!locked;
+        clearReference.active=hasAnchor && !locked;
         referenceX.setEditable(!locked); referenceY.setEditable(!locked); referenceZ.setEditable(!locked);
         lockReference.setMessage(fit(locked?"解锁参考点":"锁定参考点"));
         syncReferenceFields();
@@ -145,7 +149,7 @@ public final class SyncScreen extends Screen {
         text(g,message,0,2,SU2MC.BRIDGE.connected()?0xFF8DE2C5:0xFFFF8A8A);
         text(g,SU2MC.BRIDGE.anchorDescription(),30,2,0xFFFFFFFF);
         text(g,SU2MC.BRIDGE.counts(),54,1,0xFFB5BFCD);
-        text(g,SU2MC.BRIDGE.reverseStatus(),296,2,0xFFB5BFCD);
+        text(g,SU2MC.BRIDGE.reverseStatus(),318,2,0xFFB5BFCD);
         g.disableScissor();
         collapseButton.render(g,mx,my,delta);
         // HUD containers are not vanilla Screens; render hover help explicitly,
