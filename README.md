@@ -4,8 +4,8 @@
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](https://opensource.org/licenses/MIT)
 
-**当前版本：0.10.67** · [Release](https://github.com/Theopote/su2mc/releases/tag/v0.10.67)  
-E30 主体架构治理已冻结。0.10.67 含 CIEDE2000 感知色差与可折叠颜色候选面板，以及此前面板确认/重连修复；当前工作重点仍是 [E28 实机联动验收](docs/phase23e-e28-live-acceptance.md)。
+**当前版本：0.10.68** · [Release](https://github.com/Theopote/su2mc/releases/tag/v0.10.68)  
+E30 主体架构治理已冻结。0.10.68 修复世界退出误删 owned 存档（E25-10），保留进退世界后的所有权恢复；当前工作重点仍是 [E28 实机联动验收](docs/phase23e-e28-live-acceptance.md)。
 
 先阅读：[安装与使用](docs/quickstart.md) · [反向导入](docs/reverse-import.md) · [侧栏交互](docs/minecraft-sidebar.md) · [颜色映射](docs/color-mapping.md)
 
@@ -48,9 +48,9 @@ venv\Scripts\python.exe tools\check_package.py
 
 | 文件 | 用途 |
 | --- | --- |
-| `su2mc-0.10.67.jar` | Minecraft 模组 |
-| `su2mc-0.10.67.rbz` | SketchUp 扩展（内含 Core） |
-| `su2mc-core-0.10.67.zip` | 独立 Core 诊断包 |
+| `su2mc-0.10.68.jar` | Minecraft 模组 |
+| `su2mc-0.10.68.rbz` | SketchUp 扩展（内含 Core） |
+| `su2mc-core-0.10.68.zip` | 独立 Core 诊断包 |
 
 日常使用安装 **JAR + RBZ**（必须同版本）。详见 [quickstart](docs/quickstart.md)。
 
@@ -82,6 +82,6 @@ Fabric Mod / Minecraft 逻辑服务端
 ## 开发状态
 
 - **E29** 性能基线已冻结（见 `docs/phase23e-e29-performance-baseline.md`）。
-- **E30** A–D 及后续连接/恢复补丁（至 0.10.67）代码治理已收尾。
+- **E30** A–D 及后续连接/恢复补丁（至 0.10.68）代码治理已收尾。
 - **E28** 真实三端联动：**NOT RUN**（验收清单见上）。
 - 安装器与纹理 UV 逐像素采样尚未提供。
