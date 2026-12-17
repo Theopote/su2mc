@@ -377,6 +377,8 @@ public final class SyncBridge {
     long nextPoll, nextHeartbeat, nextBindCleanup;
     long requestSerial, requestTicket;
     int ackFailures;
+    /** Consecutive ClosedChannel/ConnectionReset failures — escalates nextPoll backoff. */
+    int transportFailures;
     JsonObject batch, ack, pendingBatch;
     JsonArray results;
     boolean worldLoaded;
@@ -1413,7 +1415,7 @@ public final class SyncBridge {
             }
             persistenceWorker = null;
         }
-        connected = false; reachable = false; busy = false; userPaused = false; persistenceBlocked = false; persistenceBlockReason=PersistenceBlockReason.NONE; checkpointMaintenancePending=false; checkpointMaintenanceError=null; bindCleanupPending=false; pendingRecovered=false; bindAfterRecovery=false; recoveryWalReplayed=false; recoveryFocusChunk=null;
+        connected = false; reachable = false; busy = false; userPaused = false; persistenceBlocked = false; persistenceBlockReason=PersistenceBlockReason.NONE; checkpointMaintenancePending=false; checkpointMaintenanceError=null; bindCleanupPending=false; pendingRecovered=false; bindAfterRecovery=false; recoveryWalReplayed=false; recoveryFocusChunk=null; transportFailures=0;
         creativeParked=false; parkedWantedConnect=false; userConnectWanted=false; lifecycleHold=LifecycleHoldReason.NONE;
         pairingSwitchPending=false; confirmedPairingPort=0; confirmedPairingToken=null; coreRecoveryFaulted=false;
         pairingChangeVotes=0; pendingPairingPort=0; pendingPairingToken=null;
@@ -3048,7 +3050,23 @@ public final class SyncBridge {
                 nextPoll=0;
                 return;
             }
-            nextPoll=System.currentTimeMillis()+(error==null?250:2000);
+            if (error == null) {
+                transportFailures = 0;
+                nextPoll = System.currentTimeMillis() + 250;
+            } else {
+                Throwable transport = error;
+                while (transport instanceof CompletionException && transport.getCause() != null)
+                    transport = transport.getCause();
+                if (CoreHttpClient.isTransientTransport(transport)) {
+                    transportFailures = Math.min(transportFailures + 1, 6);
+                    // 2s, 4s, 8s, 16s, then cap at 30s during Core restart windows.
+                    long backoffMs = Math.min(30_000L, 2_000L * (1L << Math.min(transportFailures - 1, 4)));
+                    nextPoll = System.currentTimeMillis() + backoffMs;
+                } else {
+                    transportFailures = 0;
+                    nextPoll = System.currentTimeMillis() + 2000;
+                }
+            }
             if(error!=null) {
                 reachable=false;
                 String detail=httpErrorDetail(error);

@@ -606,6 +606,41 @@ class Engine:
                 )
         self.scene_job = failed
 
+    def _force_fail_computing_identity(self, identity, reason):
+        """Fail-closed escape when reap finalize cannot publish (token mismatch).
+
+        Caller holds ``engine.lock``. Only mutates the same session/request slot.
+        Returns True when the job was forced to failed (memory and best-effort WAL).
+        """
+        session_id, request_id = identity[0], identity[1]
+        job = self.scene_job
+        if (
+            not job
+            or job.get("state") != "computing"
+            or job.get("session_id") != session_id
+            or job.get("request_id") != request_id
+        ):
+            return False
+        failed = {
+            "session_id": session_id,
+            "request_id": request_id,
+            "state": "failed",
+            "error": reason,
+        }
+        self._active_worker_token = None
+        if self.state_path:
+            try:
+                self.persist_scene_job(failed, checkpoint=False)
+                return True
+            except Exception:
+                logging.exception(
+                    "Force-fail computing WAL failed session=%s request=%s",
+                    session_id,
+                    request_id,
+                )
+        self.scene_job = failed
+        return True
+
     def _append_durable_transaction(self, record):
         """Append one WAL record before applying memory. No-op store when ephemeral."""
         if not self.state_path:
@@ -1397,7 +1432,11 @@ class Engine:
             if not self.recovery_error:
                 self.requeue()
         except PersistenceError as wal_error:
+            # WAL may have re-applied computing before failing — durable-fail first
+            # so the next restart does not revive computing from WAL after recovery wipe.
+            self._demote_interrupted_scene_job(durable=True)
             # Keep snapshot memory; refuse silent apply of mismatched/corrupt WAL.
+            # Clears scene_job in memory (recovery gate); durable failed receipt stays in WAL.
             self._enter_recovery_failure(wal_error, persist_gate=False)
         self.metrics["restore_ms"] = round(
             self.metrics.get("restore_ms", 0.0) + (time.perf_counter() - restore_started) * 1000.0,

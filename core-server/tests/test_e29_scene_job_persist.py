@@ -196,6 +196,44 @@ class SceneJobPersistTests(unittest.TestCase):
         self.assertEqual(again.recovery_error, "simulated disk full")
         self.assertEqual(again.scene_job["state"], "failed")
 
+    def test_wal_replay_failure_still_demotes_computing(self):
+        """If WAL replay raises after re-applying computing, durable failed must land first."""
+        self.engine.persist()
+        self.engine.persist_scene_job({
+            "session_id": "s",
+            "request_id": "wal-fail-comp",
+            "state": "computing",
+        })
+        demoted = {}
+
+        def boom(self):
+            # Simulate mid-replay: computing restored, then PersistenceError.
+            self.scene_job = {
+                "session_id": "s",
+                "request_id": "wal-fail-comp",
+                "state": "computing",
+            }
+            from su2mc_core.persistence import PersistenceError
+            raise PersistenceError("simulated wal corrupt")
+
+        real_demote = Engine._demote_interrupted_scene_job
+
+        def tracking_demote(self, *, durable=False):
+            demoted["durable"] = durable
+            demoted["state_before"] = (
+                self.scene_job.get("state") if self.scene_job else None
+            )
+            return real_demote(self, durable=durable)
+
+        with patch.object(Engine, "_replay_wal", boom):
+            with patch.object(Engine, "_demote_interrupted_scene_job", tracking_demote):
+                restored = Engine(state_path=self.state_path)
+        self.assertIsNotNone(restored.recovery_error)
+        # Recovery wipe clears memory scene_job; demote must have run durable first.
+        self.assertIsNone(restored.scene_job)
+        self.assertEqual(demoted.get("state_before"), "computing")
+        self.assertIs(demoted.get("durable"), True)
+
     def test_restart_after_scene_before_complete_wal(self):
         """Scene checkpoint landed; complete job WAL not yet written."""
         self._upload(scene_body("seed"))

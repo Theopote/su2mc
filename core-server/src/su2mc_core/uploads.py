@@ -501,9 +501,9 @@ class SceneUploads:
             generation = self._voxelize_generation
             now = time.monotonic()
             dead = thread is not None and not thread.is_alive()
-            # Upload-path orphan: Computing WAL minted a worker token, but no live
-            # thread/reader/lock remains. Skip live scene_direct (R14-03) and
-            # token-less test/direct stubs.
+            # Upload-path orphan: Computing with no live thread/reader/lock.
+            # Token may be missing after restart/handle clear — still demote.
+            # Skip live scene_direct (R14-03) via direct_cancel_events only.
             job_identity = (job.get("session_id"), job.get("request_id"))
             direct_active = job_identity in getattr(
                 self.engine, "direct_cancel_events", {}
@@ -512,7 +512,6 @@ class SceneUploads:
                 thread is None
                 and self._active_readers == 0
                 and not self.engine.computing.locked()
-                and bool(getattr(self.engine, "_active_worker_token", None))
                 and not direct_active
             )
             timed_out = started is not None and (now - started) >= COMPUTE_STALE_SECONDS
@@ -524,6 +523,9 @@ class SceneUploads:
                 if not session_id or not request_id:
                     return False
                 identity = (session_id, request_id)
+            # Prefer upload handle token; fall back to engine token after handle loss.
+            if token is None:
+                token = getattr(self.engine, "_active_worker_token", None)
             # Hung-but-alive: signal cancel once; force-demote only when already cancelled
             # past the stale window (or dead/orphan). Avoid racing a late complete receipt.
             if timed_out and not dead and not orphan and thread is not None and thread.is_alive():
@@ -564,13 +566,19 @@ class SceneUploads:
                 if outcome == "published":
                     self.engine._active_worker_token = f"reaped:{time.monotonic_ns()}"
                 else:
-                    logging.warning(
-                        "Reap finalize did not publish session=%s request=%s "
-                        "outcome=%s; computing may remain stuck",
-                        identity[0],
-                        identity[1],
-                        outcome,
-                    )
+                    # Token mismatch / stale finalize must not leave computing forever.
+                    forced = self.engine._force_fail_computing_identity(identity, reason)
+                    if forced:
+                        self.engine._active_worker_token = f"reaped:{time.monotonic_ns()}"
+                        outcome = "published"
+                    else:
+                        logging.warning(
+                            "Reap finalize did not publish session=%s request=%s "
+                            "outcome=%s; computing may remain stuck",
+                            identity[0],
+                            identity[1],
+                            outcome,
+                        )
             self._clear_voxelize_handle()
             logging.warning(
                 "Reaped stale computing job session=%s request=%s reason=%s outcome=%s",

@@ -510,6 +510,42 @@ class SceneUploadsSafetyTests(unittest.TestCase):
         self.assertEqual(self.engine.scene_job["state"], "failed")
         self.assertIn("handle lost", self.engine.scene_job["error"])
 
+    def test_reap_tokenless_orphan_computing(self):
+        """Stuck computing with no worker token (post-restart style) must still demote."""
+        with self.engine.lock:
+            self.engine.persist_scene_job({
+                "session_id": "s",
+                "request_id": "tokenless-orphan",
+                "state": "computing",
+            })
+            self.engine._active_worker_token = None
+        self.upload._voxelize_thread = None
+        self.upload._voxelize_token = None
+        self.upload._voxelize_identity = None
+        self.upload._voxelize_started_at = None
+        demoted = self.upload.reap_stale_computing()
+        self.assertTrue(demoted)
+        self.assertEqual(self.engine.scene_job["state"], "failed")
+        self.assertIn("handle lost", self.engine.scene_job["error"])
+
+    def test_reap_force_fails_when_finalize_token_mismatches(self):
+        """Stale upload token vs engine token must not leave computing stuck."""
+        with self.engine.lock:
+            self.engine.persist_scene_job({
+                "session_id": "s",
+                "request_id": "mismatch-job",
+                "state": "computing",
+            })
+            self.engine._active_worker_token = "engine-only-token"
+        self.upload._voxelize_identity = ("s", "mismatch-job")
+        self.upload._voxelize_token = "stale-upload-token"
+        self.upload._voxelize_generation = self.engine.bind_generation
+        self.upload._voxelize_thread = None
+        demoted = self.upload.reap_stale_computing()
+        self.assertTrue(demoted)
+        self.assertEqual(self.engine.scene_job["state"], "failed")
+        self.assertIn("handle lost", self.engine.scene_job["error"])
+
     def test_r14_03_reap_skips_live_scene_direct(self):
         """R14-03: orphan reap must not demote an in-flight scene_direct job."""
         with self.engine.lock:

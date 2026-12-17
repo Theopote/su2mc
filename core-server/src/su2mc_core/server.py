@@ -62,14 +62,18 @@ def handler_factory(engine, token):
             pass
 
         def reply(self, code, value):
-            value = {**value, 'core_version': __version__}
-            payload = json.dumps(value, ensure_ascii=False, allow_nan=False).encode("utf-8")
-            self.send_response(code)
-            self.send_header("Content-Type", "application/json; charset=utf-8")
-            self.send_header("Content-Length", str(len(payload)))
-            self.send_header("Cache-Control", "no-store")
-            self.end_headers()
-            self.wfile.write(payload)
+            try:
+                value = {**value, 'core_version': __version__}
+                payload = json.dumps(value, ensure_ascii=False, allow_nan=False).encode("utf-8")
+                self.send_response(code)
+                self.send_header("Content-Type", "application/json; charset=utf-8")
+                self.send_header("Content-Length", str(len(payload)))
+                self.send_header("Cache-Control", "no-store")
+                self.end_headers()
+                self.wfile.write(payload)
+            except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
+                # Client gone mid-write (common on Windows when SU cancels a slow status).
+                pass
 
         def dispatch(self, post=False):
             try:
@@ -120,6 +124,9 @@ def handler_factory(engine, token):
                     if route.path not in routes:
                         self.reply(404, {"error": "Unknown endpoint"})
                         return
+                    # MC-only traffic must also reap stuck computing (SU status may be down).
+                    if route.path in ("/v1/heartbeat", "/v1/ack", "/v1/ack-next"):
+                        self.uploads.reap_stale_computing()
                     result = routes[route.path](data)
                 elif route.path in ("/v1/health", "/v1/status"):
                     # Separate locks: never nest uploads.lock inside engine.lock (commit order).
@@ -131,6 +138,7 @@ def handler_factory(engine, token):
                     result["scene_upload"] = upload
                     result["staging_status"] = upload.get("status")
                 elif route.path == "/v1/batch":
+                    self.uploads.reap_stale_computing()
                     result = engine.batch(parse_qs(route.query).get("session", [""])[0])
                 elif route.path == '/v1/reverse':
                     result = engine.reverse_get(parse_qs(route.query).get('session', [''])[0])
