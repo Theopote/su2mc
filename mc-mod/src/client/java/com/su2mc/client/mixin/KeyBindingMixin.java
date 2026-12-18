@@ -7,7 +7,7 @@ import org.spongepowered.asm.mixin.injection.At;
 import org.spongepowered.asm.mixin.injection.Inject;
 import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
 
-/** FormaCraft KeyBindingMixin: while the cursor is over the sidebar, do not re-poll GLFW into KeyBindings. */
+/** KeyBindingMixin: while the cursor is over the sidebar, do not re-poll GLFW into KeyBindings. */
 @Mixin(KeyBinding.class)
 public class KeyBindingMixin {
     @Inject(method="updatePressedStates",at=@At("HEAD"),cancellable=true)

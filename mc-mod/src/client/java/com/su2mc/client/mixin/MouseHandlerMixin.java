@@ -13,7 +13,6 @@ import org.spongepowered.asm.mixin.injection.Inject;
 import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
 
 /**
- * Port of FormaCraft {@code MouseMixin} for the SU2MC sidebar.
  * Look gating and button cancel rules match that project line-for-line.
  */
 @Mixin(Mouse.class)
@@ -35,7 +34,7 @@ public class MouseHandlerMixin {
 
     @Inject(method="onCursorPos",at=@At("RETURN"))
     private void su2mc$onCursorPosReturn(long window,double x,double y,CallbackInfo ci) {
-        // FormaCraft: after vanilla filled cursorDelta*, decide look vs block.
+        // after vanilla filled cursorDelta*, decide look vs block.
         // UI closed / inactive / unfocused → do not touch deltas (other mods keep full look control).
         if(!SyncPanelOverlay.acceptsInput()) return;
 
@@ -81,7 +80,7 @@ public class MouseHandlerMixin {
         double mouseY=client.mouse.getScaledY(client.getWindow());
         SyncPanelOverlay.updateMouse(mouseX,mouseY);
 
-        // Track buttons before UI routing (FormaCraft).
+        // Track buttons before UI routing .
         if(button==2) su2mc$middleDown=action==1;
         else if(button==0) su2mc$leftDown=action==1;
 
@@ -98,7 +97,7 @@ public class MouseHandlerMixin {
             return;
         }
 
-        // Outside UI: do not cancel — vanilla handles attack/use (FormaCraft).
+        // Outside UI: do not cancel — vanilla handles attack/use .
         if(action==0) SyncPanelOverlay.onMouseReleased(mouseX,mouseY,button);
     }
 

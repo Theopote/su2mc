@@ -181,7 +181,6 @@ public final class SyncScreen extends Screen {
     /**
      * HUD sidebars are not installed as {@code currentScreen}, so vanilla
      * {@code DrawContext.drawTooltip} may defer/skip rendering. Draw immediately
-     * like FormaCraft {@code UiTheme.drawTooltip}.
      */
     private void drawHudTooltip(DrawContext g,Text tip,int mouseX,int mouseY) {
         if(client==null || tip==null) return;

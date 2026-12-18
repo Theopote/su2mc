@@ -11,16 +11,14 @@ import net.minecraft.client.util.InputUtil;
 import org.lwjgl.glfw.GLFW;
 
 /**
- * HUD sidebar lifecycle + FormaCraft-style input helpers used by {@code MouseHandlerMixin}.
+ * HUD sidebar lifecycle input helpers used by {@code MouseHandlerMixin}.
  * <p>
- * Cursor policy (FormaCraft {@code FormacraftUIState}): never call {@code Mouse.unlockCursor}
  * / {@code lockCursor} while open — only switch GLFW cursor mode. Vanilla {@code cursorLocked}
  * stays true; free-look is blocked by zeroing deltas in the mouse mixin.
  */
 public final class SyncPanelOverlay {
     private static final PanelInputState INPUT=new PanelInputState();
     private static SyncScreen panel;
-    /** Same role as FormaCraft {@code FormacraftUIState.isOpen}. */
     private static boolean open;
     private static boolean collapsed, previousPause, wasActive;
     private static double mouseX, mouseY;
@@ -54,7 +52,7 @@ public final class SyncPanelOverlay {
     public static double getMouseX() { return mouseX; }
     public static double getMouseY() { return mouseY; }
 
-    /** FormaCraft {@code InputRouter.updateMouse} + enter-panel unpress (prevents sticky WASD). */
+    /** {@code InputRouter.updateMouse} + enter-panel unpress (prevents sticky WASD). */
     public static void updateMouse(double x,double y) {
         mouseX=x;
         mouseY=y;
@@ -72,7 +70,6 @@ public final class SyncPanelOverlay {
         updateMouse(mc.mouse.getScaledX(window),mc.mouse.getScaledY(window));
     }
 
-    /** FormaCraft {@code InputRouter.isMouseInsideUI}. */
     public static boolean isMouseInsideUI(double x,double y) {
         if(!open || panel==null) return false;
         if(collapsed) return x>=0 && x<12 && y>=0 && y<MinecraftClient.getInstance().getWindow().getScaledHeight();
@@ -115,7 +112,6 @@ public final class SyncPanelOverlay {
         resize();
         INPUT.clearAll();
         KeyBinding.unpressAll();
-        // FormaCraft: GLFW only — do NOT call unlockCursor.
         updateCursor();
     }
 
@@ -128,7 +124,6 @@ public final class SyncPanelOverlay {
         KeyBinding.unpressAll();
         var mc=MinecraftClient.getInstance();
         mc.options.pauseOnLostFocus=previousPause;
-        // FormaCraft: GLFW only on close as well.
         updateCursor();
         if(grab && mc.player!=null && mc.currentScreen==null && mc.getOverlay()==null && mc.isWindowFocused()) {
             // If something previously unlocked the cursor, re-grab for vanilla look.
@@ -136,7 +131,6 @@ public final class SyncPanelOverlay {
         }
     }
 
-    /** FormaCraft {@code FormacraftUIState.updateCursor}. */
     private static void updateCursor() {
         var mc=MinecraftClient.getInstance();
         if(mc==null || mc.currentScreen!=null) return;
@@ -145,7 +139,6 @@ public final class SyncPanelOverlay {
         else GLFW.glfwSetInputMode(win,GLFW.GLFW_CURSOR,GLFW.GLFW_CURSOR_DISABLED);
     }
 
-    /** FormaCraft {@code FormacraftUIState.ensureCursorState}. */
     public static void ensureCursorState() {
         if(!open) return;
         updateCursor();
@@ -203,7 +196,6 @@ public final class SyncPanelOverlay {
     }
 
     /**
-     * FormaCraft {@code InputRouter.onMouseClick}.
      * Only press (action==1) can be consumed; releases return false and are handled by {@link #onMouseReleased}.
      */
     public static boolean onMouseClick(double x,double y,int button,int action) {
@@ -213,7 +205,6 @@ public final class SyncPanelOverlay {
         // updateMouse already ran INPUT.move / unpressAll for enter-panel.
         boolean inside=isMouseInsideUI(x,y);
 
-        // FormaCraft: only handle presses here.
         if(action!=1) return false;
 
         if(collapsed) {
@@ -241,7 +232,7 @@ public final class SyncPanelOverlay {
             panel.mouseReleased(new Click(x,y,new MouseInput(button,0)));
     }
 
-    /** @return true if a UI drag consumed this move (FormaCraft slider leave-panel behavior). */
+    /** @return true if a UI drag consumed this move . */
     public static boolean onMouseDragged(double x,double y) {
         updateMouse(x,y);
         if(!acceptsInput() || panel==null || collapsed) return false;

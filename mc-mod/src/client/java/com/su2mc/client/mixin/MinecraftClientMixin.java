@@ -8,7 +8,7 @@ import org.spongepowered.asm.mixin.injection.Inject;
 import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
 
 /**
- * FormaCraft MinecraftClientMixin: when the cursor is over the sidebar, skip
+ * MinecraftClientMixin: when the cursor is over the sidebar, skip
  * {@code handleInputEvents} so residual KeyBinding presses cannot keep moving/attacking.
  */
 @Mixin(MinecraftClient.class)

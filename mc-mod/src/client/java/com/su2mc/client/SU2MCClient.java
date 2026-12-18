@@ -130,7 +130,7 @@ public final class SU2MCClient implements ClientModInitializer {
                 SyncPanelOverlay.close(false);
                 return;
             }
-            // FormaCraft InputEventHandler: re-assert GLFW cursor every tick while open.
+            // InputEventHandler: re-assert GLFW cursor every tick while open.
             SyncPanelOverlay.ensureCursorState();
             SyncPanelOverlay.tick();
             // Panel key is handled in Keyboard mixin (PRESS only). Do not use

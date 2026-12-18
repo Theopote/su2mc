@@ -7,7 +7,6 @@ import net.minecraft.text.Text;
 
 /**
  * In-HUD confirm dialog. Avoids {@code setScreen(ConfirmScreen)} which fights the
- * FormaCraft-style sidebar (currentScreen==null + GLFW cursor mode) and can leave
  * clicks dead after dismiss — especially with Director/Axiom input overlays.
  */
 final class PanelConfirm {
