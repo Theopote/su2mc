@@ -769,6 +769,11 @@ public final class SyncBridge {
         }
     }
     public String counts() { return "已管理 " + ownedCount + "  待处理 " + pendingCount + "  跳过 " + skippedCount + "  失败 " + conflictCount; }
+    public int ownedCount() { return ownedCount; }
+    public int pendingCount() { return pendingCount; }
+    public int skippedCount() { return skippedCount; }
+    public int conflictCount() { return conflictCount; }
+    public boolean isPaused() { return userPaused; }
     public String anchorDescription() { return anchorDescription; }
     public BlockPos referenceAnchor() { return anchor; }
     public String referenceDimension() { return anchorDimension; }

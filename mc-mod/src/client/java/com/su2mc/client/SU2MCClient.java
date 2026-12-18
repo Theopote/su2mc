@@ -36,6 +36,16 @@ public final class SU2MCClient implements ClientModInitializer {
         client.setScreen(new SyncScreen(true));
     }
 
+    /** Switch from the native Screen fallback back to the HUD sidebar (WASD + middle-drag look). */
+    public static void openHudPanel() {
+        var client = MinecraftClient.getInstance();
+        if (client == null || client.player == null || client.world == null) return;
+        if (client.currentScreen instanceof SyncScreen screen && screen.isNativeScreen()) {
+            screen.forceCloseNative();
+        }
+        SyncPanelOverlay.open();
+    }
+
     public static void beginPick() {
         var client = MinecraftClient.getInstance();
         if (client.player == null) return;
