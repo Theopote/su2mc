@@ -18,6 +18,7 @@ from .payload_uploads import PayloadUploads
 from .lifecycle import process_alive
 
 MAX_BODY = 8 * 1024 * 1024
+MAX_REVERSE_BODY = 32 * 1024 * 1024
 LOG_FORMAT = "%(asctime)s %(levelname)s su2mc-core: %(message)s"
 
 
@@ -93,10 +94,12 @@ def handler_factory(engine, token):
                     if self.headers.get("Transfer-Encoding"):
                         raise ValueError("Chunked requests are not supported")
                     size = int(self.headers.get("Content-Length", "0"))
-                    if not 0 < size <= MAX_BODY:
+                    body_limit = MAX_REVERSE_BODY if route.path == "/v1/reverse" else MAX_BODY
+                    if not 0 < size <= body_limit:
                         # ED-00D: same terminal code MC already stops on for payload capacity.
+                        limit_mib = body_limit // (1024 * 1024)
                         self.reply(413, {
-                            "error": "Request exceeds 8 MiB or is empty",
+                            "error": f"Request exceeds {limit_mib} MiB or is empty",
                             "code": "PAYLOAD_TOO_LARGE",
                         })
                         return

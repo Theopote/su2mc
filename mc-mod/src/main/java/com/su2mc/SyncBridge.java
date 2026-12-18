@@ -606,7 +606,7 @@ public final class SyncBridge {
             } else {
                 reverseRun=new JsonArray(); reverseRun.add(index); reverseRun.add(1); reverseRun.add(paletteId); reverseBlocks.add(reverseRun);
                 // Bound worst-case fragmented data, independently of radius.
-                if(reverseBlocks.size()>100000) { reverseScanning=false; reverseBlocks=null; reverseStatus="模型过于碎片化，请缩小导出半径"; return; }
+                if(reverseBlocks.size()>500_000) { reverseScanning=false; reverseBlocks=null; reverseStatus="模型过于碎片化（超过 50 万段），请缩小导出半径"; return; }
             }
             reverseLastIndex=index;
         }

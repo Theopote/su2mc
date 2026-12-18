@@ -4,7 +4,9 @@ from array import array
 from .palette import CATALOG
 
 MAX_RADIUS = 64
-MAX_FACES = 12000
+MAX_FACES = 100000
+MAX_RUNS = 500000
+MAX_EXPOSED_FACES = 2000000
 
 
 
@@ -42,8 +44,8 @@ def mesh_area(data):
     if 'runs' in data:
         palette = data['palette']; runs = data['runs']
         side = 2*radius+1; total = side**3
-        if not isinstance(palette,list) or len(palette)>2*len(CATALOG) or not isinstance(runs,list) or len(runs)>100000:
-            raise ValueError('Export palette or runs exceed limits')
+        if not isinstance(palette,list) or len(palette)>2*len(CATALOG) or not isinstance(runs,list) or len(runs)>MAX_RUNS:
+            raise ValueError(f'Export palette or runs exceed limits (max {MAX_RUNS:,} runs)')
         for entry in palette:
             if entry['block'] not in CATALOG or CATALOG[entry['block']]['air'] or type(entry['opaque']) is not bool:
                 raise ValueError('Invalid export palette')
@@ -98,8 +100,8 @@ def mesh_area(data):
                 plane = p[axis] + (sign == 1)
                 masks[(axis, sign, plane, block)][(p[u], p[v])] = True
                 exposed += 1
-                if exposed>500000:
-                    raise ValueError("Export exceeds surface complexity limit; reduce radius")
+                if exposed > MAX_EXPOSED_FACES:
+                    raise ValueError(f"Export exceeds {MAX_EXPOSED_FACES:,} exposed faces; reduce radius")
     faces = []
     for (axis, sign, plane, block), mask in sorted(masks.items()):
         u, v = (axis+1) % 3, (axis+2) % 3
@@ -124,7 +126,7 @@ def mesh_area(data):
                 points.reverse()
             faces.append({'points': points, 'block': block})
             if len(faces) > MAX_FACES:
-                raise ValueError('Export exceeds 12,000 merged faces; reduce radius')
+                raise ValueError(f'Export exceeds {MAX_FACES:,} merged faces; reduce radius')
     materials = {block: list(CATALOG[block]['rgb']) for block, _ in cells.values()}
     return {'radius': radius, 'faces': faces, 'materials': materials,
             'stats': {'blocks': len(cells), 'exposed_faces': exposed, 'merged_faces': len(faces), 'omitted': omitted}}

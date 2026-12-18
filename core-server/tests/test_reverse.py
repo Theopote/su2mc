@@ -3,8 +3,10 @@ import json
 import threading
 import urllib.request
 import urllib.error
+from unittest import mock
 from http.server import ThreadingHTTPServer
 from su2mc_core.server import handler_factory
+import su2mc_core.reverse as reverse_mod
 from su2mc_core.reverse import mesh_area
 from su2mc_core.engine import Engine, Conflict
 
@@ -54,8 +56,14 @@ class ReverseTests(unittest.TestCase):
             with self.assertRaises(ValueError): mesh_area(data)
 
     def test_checkerboard_face_limit(self):
+        # 17^3 / 2 checkerboard has ~14,739 exposed/merged faces: must now succeed under 100,000 limit.
         blocks=[row(x,y,z) for x in range(-8,9) for y in range(-8,9) for z in range(-8,9) if (x+y+z)%2==0]
-        with self.assertRaisesRegex(ValueError,'12,000'): mesh_area({'radius':8,'blocks':blocks})
+        result = mesh_area({'radius':8,'blocks':blocks})
+        self.assertGreater(len(result['faces']), 12000)
+        # Exceeding MAX_FACES raises a clear error mentioning the configured cap.
+        with mock.patch.object(reverse_mod, 'MAX_FACES', 1000):
+            with self.assertRaisesRegex(ValueError, '1,000'):
+                mesh_area({'radius':8,'blocks':blocks})
 
     def test_compressed_radius_64_cube(self):
         total=129**3

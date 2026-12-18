@@ -63,7 +63,7 @@ module SU2MC
         )
       end
       return existing if existing
-      raise '导入数据超过 12,000 面限制' unless data['faces'].is_a?(Array) && data['faces'].length <= 12_000
+      raise '导入数据超过 100,000 面限制' unless data['faces'].is_a?(Array) && data['faces'].length <= 100_000
       raise '请退出组 / 组件编辑后接收' if model.active_path
       @importing = true
       model.start_operation('Import Minecraft Area', true)
