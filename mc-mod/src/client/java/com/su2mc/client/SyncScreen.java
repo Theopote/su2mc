@@ -10,6 +10,7 @@ import net.minecraft.client.gui.widget.TextFieldWidget;
 import net.minecraft.client.gui.tooltip.Tooltip;
 import net.minecraft.client.gui.screen.Screen;
 import net.minecraft.client.input.KeyInput;
+import net.minecraft.client.resource.language.I18n;
 import net.minecraft.client.util.InputUtil;
 import net.minecraft.server.integrated.IntegratedServer;
 import net.minecraft.text.Text;
@@ -18,23 +19,24 @@ import java.util.UUID;
 import net.minecraft.server.MinecraftServer;
 
 /**
- * Left-docked sync sidebar. Runs either inside {@link SyncPanelOverlay} (HUD mode,
+ * Compact left-docked sync sidebar. Runs either inside {@link SyncPanelOverlay} (HUD mode,
  * keeping WASD + middle-drag look outside the panel) or as a native Minecraft
  * {@link Screen} ({@code nativeScreen = true}, Shift+K / {@code /su2mc ui}) to
  * bypass ImGui / raw-GLFW input hijacking from other mods.
  */
 public final class SyncScreen extends Screen {
-    private static final int VIEW_TOP = 26, BOTTOM_SPACE = 6, CONTENT_HEIGHT = 346;
-    private static final int CARD1_Y = 4, CARD1_H = 104;
-    private static final int CARD2_Y = 114, CARD2_H = 106;
-    private static final int CARD3_Y = 226, CARD3_H = 88;
+    private static final int VIEW_TOP = 21, BOTTOM_SPACE = 4, CONTENT_HEIGHT = 250;
+    private static final int BTN_H = 16;
+    private static final int CARD1_Y = 3, CARD1_H = 80;
+    private static final int CARD2_Y = 86, CARD2_H = 84;
+    private static final int CARD3_Y = 173, CARD3_H = 74;
 
     private final boolean nativeScreen;
     private int panelWidth, scroll;
     private ButtonWidget modeButton, collapseButton;
     private ButtonWidget reconnectButton, pauseButton;
     private ButtonWidget pickReference, positionMode, applyReference, lockReference, clearReference;
-    private ButtonWidget exportButton, undoButton, closeButton;
+    private ButtonWidget exportButton, undoButton;
     private TextFieldWidget referenceX, referenceY, referenceZ;
     private net.minecraft.util.math.BlockPos displayedAnchor;
     private int exportRadius = 8;
@@ -46,7 +48,7 @@ public final class SyncScreen extends Screen {
 
     public SyncScreen() { this(false); }
     public SyncScreen(boolean nativeScreen) {
-        super(Text.literal(nativeScreen ? "SU2MC · 兼容窗口" : "SU2MC · 模型同步"));
+        super(Text.translatable(nativeScreen ? "screen.su2mc.title.compat" : "screen.su2mc.title"));
         this.nativeScreen = nativeScreen;
     }
 
@@ -79,122 +81,115 @@ public final class SyncScreen extends Screen {
         return widget == collapseButton || widget == modeButton;
     }
 
+    private static String tr(String key, Object... args) {
+        return I18n.translate(key, args);
+    }
+
     @Override protected void init() {
         lastUndoHint = null; hoveredWidget = null; hoverHelp.clear();
-        // Adaptive width: wide enough for 3 coordinate boxes & 2-col buttons, never hogs ultrawide.
-        int maxAllowed = Math.max(120, width - 24);
-        panelWidth = Math.min(maxAllowed, Math.max(168, Math.min(224, width / 4)));
+        int maxAllowed = Math.max(116, width - 20);
+        panelWidth = Math.min(maxAllowed, Math.max(146, Math.min(188, width / 4)));
         scroll = Math.min(scroll, maxScroll());
 
-        // Header buttons (fixed, not scrolled).
+        // Fixed header controls (Esc / K closes panel, so no redundant close button).
         if (nativeScreen) {
-            modeButton = addDrawableChild(ButtonWidget.builder(Text.literal("浮"), b -> SU2MCClient.openHudPanel())
-                    .dimensions(Math.max(0, panelWidth - 40), 4, 18, 18).build());
-            explain(modeButton, "切回悬浮侧边栏（支持面板外 WASD 移动与中键转视角）");
-            collapseButton = addDrawableChild(ButtonWidget.builder(Text.literal("×"), b -> close())
-                    .dimensions(Math.max(0, panelWidth - 20), 4, 18, 18).build());
-            explain(collapseButton, "关闭兼容窗口（K / Esc）");
+            collapseButton = null;
+            modeButton = addDrawableChild(ButtonWidget.builder(Text.translatable("screen.su2mc.mode.hud"), b -> SU2MCClient.openHudPanel())
+                    .dimensions(Math.max(0, panelWidth - 18), 3, 15, 15).build());
+            explain(modeButton, tr("screen.su2mc.mode.hud.tip"));
         } else {
-            modeButton = addDrawableChild(ButtonWidget.builder(Text.literal("窗"), b -> SU2MCClient.openNativePanel())
-                    .dimensions(Math.max(0, panelWidth - 40), 4, 18, 18).build());
-            explain(modeButton, "切换到兼容窗口（Shift+K / /su2mc ui，防 ImGui 抢输入）");
+            modeButton = addDrawableChild(ButtonWidget.builder(Text.translatable("screen.su2mc.mode.window"), b -> SU2MCClient.openNativePanel())
+                    .dimensions(Math.max(0, panelWidth - 35), 3, 15, 15).build());
+            explain(modeButton, tr("screen.su2mc.mode.window.tip"));
             collapseButton = addDrawableChild(ButtonWidget.builder(Text.literal("<"), b -> SyncPanelOverlay.collapse())
-                    .dimensions(Math.max(0, panelWidth - 20), 4, 18, 18).build());
-            explain(collapseButton, "收起到左侧边缘；点击左侧窄条展开");
+                    .dimensions(Math.max(0, panelWidth - 18), 3, 15, 15).build());
+            explain(collapseButton, tr("screen.su2mc.collapse.tip"));
         }
 
-        int ix = 11;
-        int iw = Math.max(1, panelWidth - 22);
-        int gap = 4;
+        int ix = 8;
+        int iw = Math.max(1, panelWidth - 16);
+        int gap = 2;
         int halfW = Math.max(1, (iw - gap) / 2);
         int rightW = Math.max(1, iw - halfW - gap);
 
         // Section 1: Connection & Status controls.
-        reconnectButton = addDrawableChild(ButtonWidget.builder(fit("重新连接", halfW), b -> {
+        reconnectButton = addDrawableChild(ButtonWidget.builder(fit(tr("screen.su2mc.btn.reconnect"), halfW), b -> {
             onServer(SU2MC.BRIDGE::connect);
             SU2MCClient.flashBridgeStatusSoon();
-        }).dimensions(ix, VIEW_TOP + CARD1_Y + 79 - scroll, halfW, 20).build());
-        explain(reconnectButton, "重新连接本地 SU2MC 核心服务。");
+        }).dimensions(ix, VIEW_TOP + CARD1_Y + 60 - scroll, halfW, BTN_H).build());
+        explain(reconnectButton, tr("screen.su2mc.btn.reconnect.tip"));
 
-        pauseButton = addDrawableChild(ButtonWidget.builder(fit("暂停生成", rightW), b -> {
+        pauseButton = addDrawableChild(ButtonWidget.builder(fit(tr("screen.su2mc.btn.pause"), rightW), b -> {
             onServer((s, p) -> SU2MC.BRIDGE.togglePause());
             SU2MCClient.flashBridgeStatusSoon();
-        }).dimensions(ix + halfW + gap, VIEW_TOP + CARD1_Y + 79 - scroll, rightW, 20).build());
-        explain(pauseButton, "暂停或继续方块生成；撤销后默认保持暂停。");
+        }).dimensions(ix + halfW + gap, VIEW_TOP + CARD1_Y + 60 - scroll, rightW, BTN_H).build());
+        explain(pauseButton, tr("screen.su2mc.btn.pause.tip"));
 
         // Section 2: Reference anchor controls.
-        pickReference = addDrawableChild(ButtonWidget.builder(fit("工具拾取", halfW), b -> SU2MCClient.beginPick())
-                .dimensions(ix, VIEW_TOP + CARD2_Y + 31 - scroll, halfW, 20).build());
-        explain(pickReference, "返回游戏，手持同步工具右键方块设点；该点对应 SketchUp 原点。");
+        pickReference = addDrawableChild(ButtonWidget.builder(fit(tr("screen.su2mc.btn.pick"), halfW), b -> SU2MCClient.beginPick())
+                .dimensions(ix, VIEW_TOP + CARD2_Y + 25 - scroll, halfW, BTN_H).build());
+        explain(pickReference, tr("screen.su2mc.btn.pick.tip"));
 
-        positionMode = addDrawableChild(ButtonWidget.builder(fit("方块本身", rightW), b -> onServer((s, p) -> SU2MC.BRIDGE.toggleReferenceAbove()))
-                .dimensions(ix + halfW + gap, VIEW_TOP + CARD2_Y + 31 - scroll, rightW, 20).build());
-        explain(positionMode, "切换右键设点坐标：点击方块本身，或方块上方一格。");
+        positionMode = addDrawableChild(ButtonWidget.builder(fit(tr("screen.su2mc.btn.pos_block"), rightW), b -> onServer((s, p) -> SU2MC.BRIDGE.toggleReferenceAbove()))
+                .dimensions(ix + halfW + gap, VIEW_TOP + CARD2_Y + 25 - scroll, rightW, BTN_H).build());
+        explain(positionMode, tr("screen.su2mc.btn.pos.tip"));
 
-        int fieldGap = 3;
-        int fieldW = Math.max(1, (iw - fieldGap * 2) / 3);
-        int field3W = Math.max(1, iw - (fieldW + fieldGap) * 2);
-        int fieldY = VIEW_TOP + CARD2_Y + 55 - scroll;
-        referenceX = addDrawableChild(new TextFieldWidget(textRenderer, ix, fieldY, fieldW, 20, Text.literal("X")));
-        referenceY = addDrawableChild(new TextFieldWidget(textRenderer, ix + fieldW + fieldGap, fieldY, fieldW, 20, Text.literal("Y")));
-        referenceZ = addDrawableChild(new TextFieldWidget(textRenderer, ix + (fieldW + fieldGap) * 2, fieldY, field3W, 20, Text.literal("Z")));
+        int fieldW = Math.max(1, (iw - gap * 2) / 3);
+        int field3W = Math.max(1, iw - (fieldW + gap) * 2);
+        int fieldY = VIEW_TOP + CARD2_Y + 44 - scroll;
+        referenceX = addDrawableChild(new TextFieldWidget(textRenderer, ix, fieldY, fieldW, BTN_H, Text.literal("X")));
+        referenceY = addDrawableChild(new TextFieldWidget(textRenderer, ix + fieldW + gap, fieldY, fieldW, BTN_H, Text.literal("Y")));
+        referenceZ = addDrawableChild(new TextFieldWidget(textRenderer, ix + (fieldW + gap) * 2, fieldY, field3W, BTN_H, Text.literal("Z")));
+        String coordTip = tr("screen.su2mc.field.coord.tip");
         for (var field : new TextFieldWidget[]{referenceX, referenceY, referenceZ}) {
             field.setMaxLength(12);
             field.setTextPredicate(text -> text.matches("-?\\d*"));
             field.setPlaceholder(Text.literal(field == referenceX ? "X" : field == referenceY ? "Y" : "Z"));
-            explain(field, "输入 Minecraft 方块整数坐标；点击「应用」后生效。");
+            explain(field, coordTip);
         }
 
-        int thirdGap = 3;
-        int thirdW = Math.max(1, (iw - thirdGap * 2) / 3);
-        int third3W = Math.max(1, iw - (thirdW + thirdGap) * 2);
-        int refBtnY = VIEW_TOP + CARD2_Y + 79 - scroll;
-        applyReference = addDrawableChild(ButtonWidget.builder(fit("应用", thirdW), b -> {
+        int refBtnY = VIEW_TOP + CARD2_Y + 63 - scroll;
+        applyReference = addDrawableChild(ButtonWidget.builder(fit(tr("screen.su2mc.btn.apply"), fieldW), b -> {
             onServer((s, p) -> SU2MC.BRIDGE.setReferenceCoordinates(s, p, referenceX.getText(), referenceY.getText(), referenceZ.getText()));
             SU2MCClient.flashBridgeStatusSoon();
-        }).dimensions(ix, refBtnY, thirdW, 20).build());
-        explain(applyReference, "将 X/Y/Z 输入框坐标设为 SketchUp 原点；锁定后需先解锁。");
+        }).dimensions(ix, refBtnY, fieldW, BTN_H).build());
+        explain(applyReference, tr("screen.su2mc.btn.apply.tip"));
 
-        lockReference = addDrawableChild(ButtonWidget.builder(fit("锁定", thirdW), b -> {
+        lockReference = addDrawableChild(ButtonWidget.builder(fit(tr("screen.su2mc.btn.lock"), fieldW), b -> {
             onServer(SU2MC.BRIDGE::toggleReferenceLock);
             SU2MCClient.flashBridgeStatusSoon();
-        }).dimensions(ix + thirdW + thirdGap, refBtnY, thirdW, 20).build());
-        explain(lockReference, "锁定后，工具拾取和手动输入都不能修改参考点；标记仍保持显示。");
+        }).dimensions(ix + fieldW + gap, refBtnY, fieldW, BTN_H).build());
+        explain(lockReference, tr("screen.su2mc.btn.lock.tip"));
 
-        clearReference = addDrawableChild(ButtonWidget.builder(fit("清除", third3W), b -> SU2MCClient.requestClearReference())
-                .dimensions(ix + (thirdW + thirdGap) * 2, refBtnY, third3W, 20).build());
-        explain(clearReference, "清除当前参考点坐标（需确认）；锁定时需先解锁。");
+        clearReference = addDrawableChild(ButtonWidget.builder(fit(tr("screen.su2mc.btn.clear"), field3W), b -> SU2MCClient.requestClearReference())
+                .dimensions(ix + (fieldW + gap) * 2, refBtnY, field3W, BTN_H).build());
+        explain(clearReference, tr("screen.su2mc.btn.clear.tip"));
 
         // Section 3: Reverse export & undo.
-        addDrawableChild(new SliderWidget(ix, VIEW_TOP + CARD3_Y + 18 - scroll, iw, 20, Text.empty(), (exportRadius - 1) / 63.0) {
-            { updateMessage(); explain(this, "导出半径 1–64 格，以参考点为中心，区域边长 = 2 × 半径 + 1。"); }
-            @Override protected void updateMessage() { setMessage(fit("导出半径：" + (1 + (int) Math.round(value * 63)) + " 格", iw)); }
+        addDrawableChild(new SliderWidget(ix, VIEW_TOP + CARD3_Y + 14 - scroll, iw, BTN_H, Text.empty(), (exportRadius - 1) / 63.0) {
+            { updateMessage(); explain(this, tr("screen.su2mc.slider.radius.tip")); }
+            @Override protected void updateMessage() {
+                setMessage(fit(tr("screen.su2mc.slider.radius", 1 + (int) Math.round(value * 63)), iw));
+            }
             @Override protected void applyValue() { exportRadius = 1 + (int) Math.round(value * 63); }
         });
 
-        exportButton = addDrawableChild(ButtonWidget.builder(fit("导入到 SU", halfW), b -> {
+        exportButton = addDrawableChild(ButtonWidget.builder(fit(tr("screen.su2mc.btn.export"), halfW), b -> {
             int radius = exportRadius;
             onServer((s, p) -> SU2MC.BRIDGE.exportArea(s, p, radius));
-        }).dimensions(ix, VIEW_TOP + CARD3_Y + 42 - scroll, halfW, 20).build());
-        explain(exportButton, "导出参考点周围区域，SketchUp 自动接收为独立组。");
+        }).dimensions(ix, VIEW_TOP + CARD3_Y + 33 - scroll, halfW, BTN_H).build());
+        explain(exportButton, tr("screen.su2mc.btn.export.tip"));
 
-        undoButton = addDrawableChild(ButtonWidget.builder(fit("撤销导入", rightW), b -> onServer(SU2MC.BRIDGE::undoImport))
-                .dimensions(ix + halfW + gap, VIEW_TOP + CARD3_Y + 42 - scroll, rightW, 20).build());
-        explain(undoButton, "仅撤销最近一次实际放置的方块；已变更或带容器的位置保留。");
-
-        // Footer close button.
-        closeButton = addDrawableChild(ButtonWidget.builder(fit("关闭面板", Math.max(1, panelWidth - 12)), b -> close())
-                .dimensions(6, VIEW_TOP + 320 - scroll, Math.max(1, panelWidth - 12), 20).build());
-        explain(closeButton, nativeScreen
-                ? "K / Esc 关闭；兼容窗口模式不与其他模组抢输入。"
-                : "K / Esc 关闭；面板外可 WASD 移动与中键转视角。若被 ImGui 抢输入，按 Shift+K 或 /su2mc ui。");
+        undoButton = addDrawableChild(ButtonWidget.builder(fit(tr("screen.su2mc.btn.undo"), rightW), b -> onServer(SU2MC.BRIDGE::undoImport))
+                .dimensions(ix + halfW + gap, VIEW_TOP + CARD3_Y + 33 - scroll, rightW, BTN_H).build());
+        explain(undoButton, tr("screen.su2mc.btn.undo.tip"));
 
         displayedAnchor = null;
         syncReferenceFields();
     }
 
     private Text fit(String text, int buttonWidth) {
-        return Text.literal(textRenderer.trimToWidth(text, Math.max(1, buttonWidth - 8)));
+        return Text.literal(textRenderer.trimToWidth(text, Math.max(1, buttonWidth - 4)));
     }
 
     private <T extends ClickableWidget> T explain(T widget, String text) {
@@ -221,7 +216,7 @@ public final class SyncScreen extends Screen {
 
     @Override public boolean mouseScrolled(double x, double y, double horizontal, double vertical) {
         if (activeConfirm() != null || (nativeScreen && !contains(x, y))) return false;
-        scrollTo(scroll - (int) Math.round(vertical * 24));
+        scrollTo(scroll - (int) Math.round(vertical * 20));
         return true;
     }
 
@@ -276,7 +271,7 @@ public final class SyncScreen extends Screen {
     }
 
     @Override public void renderBackground(DrawContext g, int mx, int my, float delta) {
-        // Keep the right 3/4 of the screen transparent when opened as a native Screen.
+        // Keep the right area transparent when opened as a native Screen.
     }
 
     private void onServer(BiConsumer<MinecraftServer, UUID> action) {
@@ -289,15 +284,15 @@ public final class SyncScreen extends Screen {
 
     private void drawCard(DrawContext g, int y, int h, String sectionTitle) {
         int top = VIEW_TOP + y - scroll;
-        int left = 6;
-        int right = panelWidth - 6;
+        int left = 4;
+        int right = panelWidth - 4;
         g.fill(left, top, right, top + h, 0x991C2736);
         g.fill(left, top, right, top + 1, 0xFF283A4E);
         g.fill(left, top + h - 1, right, top + h, 0xFF283A4E);
         g.fill(left, top, left + 1, top + h, 0xFF283A4E);
         g.fill(right - 1, top, right, top + h, 0xFF283A4E);
-        g.drawText(textRenderer, textRenderer.trimToWidth(sectionTitle, Math.max(1, right - left - 10)),
-                left + 5, top + 5, 0xFF7FD1B9, false);
+        g.drawText(textRenderer, textRenderer.trimToWidth(sectionTitle, Math.max(1, right - left - 8)),
+                left + 4, top + 3, 0xFF7FD1B9, false);
     }
 
     private void drawWrapped(DrawContext g, String text, int x, int y, int maxW, int maxLines, int lineH, int color) {
@@ -313,32 +308,35 @@ public final class SyncScreen extends Screen {
     }
 
     @Override public void render(DrawContext g, int mx, int my, float delta) {
-        // Sidebar backdrop + accent border.
+        // Sidebar backdrop + accent edge.
         g.fill(0, 0, panelWidth, height, 0xED131B24);
         g.fill(panelWidth - 1, 0, panelWidth, height, 0xFF2E856E);
 
-        // Header bar.
+        // Compact header bar.
         g.fill(0, 0, panelWidth - 1, VIEW_TOP, 0xF20F161E);
         g.fill(0, VIEW_TOP - 1, panelWidth - 1, VIEW_TOP, 0xFF233242);
         boolean connected = SU2MC.BRIDGE.connected();
         boolean paused = SU2MC.BRIDGE.isPaused();
         int dotColor = !connected ? 0xFFFF6B6B : (paused ? 0xFFF5B74F : 0xFF39D98A);
-        g.fill(7, 10, 13, 16, dotColor);
-        g.drawText(textRenderer, textRenderer.trimToWidth(title.getString(), Math.max(1, panelWidth - 60)), 17, 9, 0xFFFFFFFF, false);
+        g.fill(5, 8, 10, 13, dotColor);
+        int headerRightReserve = nativeScreen ? 22 : 39;
+        g.drawText(textRenderer, textRenderer.trimToWidth(title.getString(), Math.max(1, panelWidth - 14 - headerRightReserve)),
+                13, 6, 0xFFFFFFFF, false);
 
         // Dynamic widget labels & enabled states.
-        int iw = Math.max(1, panelWidth - 22);
-        int halfW = Math.max(1, (iw - 4) / 2);
-        int rightW = Math.max(1, iw - halfW - 4);
-        int thirdW = Math.max(1, (iw - 6) / 3);
+        int iw = Math.max(1, panelWidth - 16);
+        int gap = 2;
+        int halfW = Math.max(1, (iw - gap) / 2);
+        int rightW = Math.max(1, iw - halfW - gap);
+        int thirdW = Math.max(1, (iw - gap * 2) / 3);
 
-        pauseButton.setMessage(fit(paused ? "▶ 继续生成" : "暂停生成", rightW));
+        pauseButton.setMessage(fit(tr(paused ? "screen.su2mc.btn.resume" : "screen.su2mc.btn.pause"), rightW));
         undoButton.active = SU2MC.BRIDGE.canUndo();
-        String undoHint = "仅撤销最近一次实际放置的方块；已变更或带容器的位置保留。";
+        String undoHint = tr("screen.su2mc.btn.undo.tip");
         if (!SU2MC.BRIDGE.undoStatus().isEmpty()) undoHint += "\n" + SU2MC.BRIDGE.undoStatus();
         if (!undoHint.equals(lastUndoHint)) { explain(undoButton, undoHint); lastUndoHint = undoHint; }
 
-        positionMode.setMessage(fit(SU2MC.BRIDGE.referenceAbove() ? "上方一格" : "方块本身", rightW));
+        positionMode.setMessage(fit(tr(SU2MC.BRIDGE.referenceAbove() ? "screen.su2mc.btn.pos_above" : "screen.su2mc.btn.pos_block"), rightW));
         boolean locked = SU2MC.BRIDGE.referenceLocked();
         boolean hasAnchor = SU2MC.BRIDGE.referenceAnchor() != null;
         pickReference.active = !locked;
@@ -348,51 +346,51 @@ public final class SyncScreen extends Screen {
         referenceX.setEditable(!locked);
         referenceY.setEditable(!locked);
         referenceZ.setEditable(!locked);
-        lockReference.setMessage(fit(locked ? "解锁" : "锁定", thirdW));
+        lockReference.setMessage(fit(tr(locked ? "screen.su2mc.btn.unlock" : "screen.su2mc.btn.lock"), thirdW));
         syncReferenceFields();
 
         // Scrollable body.
         g.enableScissor(0, VIEW_TOP, panelWidth, Math.max(VIEW_TOP, height - BOTTOM_SPACE));
 
-        drawCard(g, CARD1_Y, CARD1_H, "连接与状态");
-        drawCard(g, CARD2_Y, CARD2_H, "模型参考点");
-        drawCard(g, CARD3_Y, CARD3_H, "反向导入与撤销");
+        drawCard(g, CARD1_Y, CARD1_H, tr("screen.su2mc.section.status"));
+        drawCard(g, CARD2_Y, CARD2_H, tr("screen.su2mc.section.reference"));
+        drawCard(g, CARD3_Y, CARD3_H, tr("screen.su2mc.section.reverse"));
 
-        int ix = 11;
+        int ix = 8;
         String message = "";
         if (client != null) {
-            String raw = client.getServer() == null ? "仅支持本机单人世界" : SU2MC.BRIDGE.status();
+            String raw = client.getServer() == null ? tr("screen.su2mc.singleplayer_only") : SU2MC.BRIDGE.status();
             message = raw != null ? raw : "";
         }
         int statusColor = !connected ? 0xFFFF8A8A : (paused ? 0xFFF5C97B : 0xFF8DE2C5);
-        drawWrapped(g, message, ix, VIEW_TOP + CARD1_Y + 18 - scroll, iw, 3, 10, statusColor);
+        drawWrapped(g, message, ix, VIEW_TOP + CARD1_Y + 14 - scroll, iw, 2, 9, statusColor);
 
-        // 2x2 compact stats grid (never truncates pending / skipped / conflicts).
-        int statY1 = VIEW_TOP + CARD1_Y + 52 - scroll;
-        int statY2 = statY1 + 11;
-        int col2X = ix + iw / 2 + 2;
-        int colW = Math.max(1, iw / 2 - 2);
+        // 2x2 compact stats grid.
+        int statY1 = VIEW_TOP + CARD1_Y + 35 - scroll;
+        int statY2 = statY1 + 10;
+        int col2X = ix + iw / 2 + 1;
+        int colW = Math.max(1, iw / 2 - 1);
         int owned = SU2MC.BRIDGE.ownedCount();
         int pending = SU2MC.BRIDGE.pendingCount();
         int skipped = SU2MC.BRIDGE.skippedCount();
         int conflicts = SU2MC.BRIDGE.conflictCount();
-        g.drawText(textRenderer, textRenderer.trimToWidth("已管理 " + owned, colW), ix, statY1, 0xFFD5E1EE, false);
-        g.drawText(textRenderer, textRenderer.trimToWidth("待处理 " + pending, colW), col2X, statY1, pending > 0 ? 0xFF8DE2C5 : 0xFF9FB0C3, false);
-        g.drawText(textRenderer, textRenderer.trimToWidth("跳过 " + skipped, colW), ix, statY2, 0xFF9FB0C3, false);
-        g.drawText(textRenderer, textRenderer.trimToWidth("失败 " + conflicts, colW), col2X, statY2, conflicts > 0 ? 0xFFFF8A8A : 0xFF9FB0C3, false);
+        g.drawText(textRenderer, textRenderer.trimToWidth(tr("screen.su2mc.stat.owned", owned), colW), ix, statY1, 0xFFD5E1EE, false);
+        g.drawText(textRenderer, textRenderer.trimToWidth(tr("screen.su2mc.stat.pending", pending), colW), col2X, statY1, pending > 0 ? 0xFF8DE2C5 : 0xFF9FB0C3, false);
+        g.drawText(textRenderer, textRenderer.trimToWidth(tr("screen.su2mc.stat.skipped", skipped), colW), ix, statY2, 0xFF9FB0C3, false);
+        g.drawText(textRenderer, textRenderer.trimToWidth(tr("screen.su2mc.stat.conflicts", conflicts), colW), col2X, statY2, conflicts > 0 ? 0xFFFF8A8A : 0xFF9FB0C3, false);
 
         // Compact anchor summary inside Card 2.
         var anchor = SU2MC.BRIDGE.referenceAnchor();
         String anchorSummary = anchor == null
-                ? "尚未设置参考点"
-                : "(" + anchor.getX() + ", " + anchor.getY() + ", " + anchor.getZ() + ")" + (locked ? " · 已锁定" : "");
-        g.drawText(textRenderer, textRenderer.trimToWidth(anchorSummary, iw), ix, VIEW_TOP + CARD2_Y + 18 - scroll,
+                ? tr("screen.su2mc.anchor.unset")
+                : "(" + anchor.getX() + ", " + anchor.getY() + ", " + anchor.getZ() + ")"
+                + (locked ? tr("screen.su2mc.anchor.locked_suffix") : "");
+        g.drawText(textRenderer, textRenderer.trimToWidth(anchorSummary, iw), ix, VIEW_TOP + CARD2_Y + 14 - scroll,
                 anchor == null ? 0xFF9FB0C3 : 0xFFFFFFFF, false);
 
         // Reverse export status inside Card 3.
-        drawWrapped(g, SU2MC.BRIDGE.reverseStatus(), ix, VIEW_TOP + CARD3_Y + 66 - scroll, iw, 2, 10, 0xFFB5BFCD);
+        drawWrapped(g, SU2MC.BRIDGE.reverseStatus(), ix, VIEW_TOP + CARD3_Y + 52 - scroll, iw, 2, 9, 0xFFB5BFCD);
 
-        // Render scrollable widgets (skip header buttons inside scissor).
         for (var child : children()) {
             if (child instanceof ClickableWidget widget && !isHeaderWidget(widget)) {
                 widget.render(g, mx, my, delta);
@@ -400,11 +398,11 @@ public final class SyncScreen extends Screen {
         }
         g.disableScissor();
 
-        // Render fixed header buttons on top.
+        // Fixed header buttons.
         modeButton.render(g, mx, my, delta);
-        collapseButton.render(g, mx, my, delta);
+        if (collapseButton != null) collapseButton.render(g, mx, my, delta);
 
-        // Scrollbar indicator when content overflows.
+        // Scrollbar indicator when needed.
         if (maxScroll() > 0) {
             int track = Math.max(1, height - VIEW_TOP - BOTTOM_SPACE);
             int thumb = Math.max(12, track * track / CONTENT_HEIGHT);
@@ -412,7 +410,7 @@ public final class SyncScreen extends Screen {
             g.fill(panelWidth - 3, y, panelWidth - 1, y + thumb, 0xFF63B79E);
         }
 
-        // Hover tooltip (also covers disabled buttons & full status text on hover).
+        // Hover tooltip.
         ClickableWidget hovered = null;
         for (var child : children()) {
             if (child instanceof ClickableWidget widget && widget.visible
@@ -435,13 +433,9 @@ public final class SyncScreen extends Screen {
         if (confirm != null) confirm.render(g, panelWidth, height);
     }
 
-    /**
-     * HUD sidebars are not installed as {@code currentScreen}, so vanilla
-     * {@code DrawContext.drawTooltip} may defer/skip rendering. Draw immediately.
-     */
     private void drawHudTooltip(DrawContext g, Text tip, int mouseX, int mouseY) {
         if (client == null || tip == null) return;
-        int maxTipW = Math.max(120, Math.min(260, width - 16));
+        int maxTipW = Math.max(120, Math.min(240, width - 16));
         java.util.List<Text> lines = new java.util.ArrayList<>();
         for (String raw : tip.getString().split("\n", -1)) {
             String rem = raw;

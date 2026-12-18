@@ -261,7 +261,7 @@ public final class SyncPanelOverlay {
                 return false;
             if(press) {
                 if(!mc.player.isInCreativeMode())
-                    mc.inGameHud.setOverlayMessage(net.minecraft.text.Text.literal("SU2MC 仅支持创造模式。"),false);
+                    mc.inGameHud.setOverlayMessage(net.minecraft.text.Text.translatable("message.su2mc.creative_only"),false);
                 else if ((event.modifiers() & GLFW.GLFW_MOD_SHIFT) != 0)
                     SU2MCClient.openNativePanel();
                 else open();

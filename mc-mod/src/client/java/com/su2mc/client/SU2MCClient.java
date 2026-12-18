@@ -12,6 +12,7 @@ import net.fabricmc.fabric.api.client.rendering.v1.hud.HudElementRegistry;
 import net.fabricmc.fabric.api.client.rendering.v1.hud.VanillaHudElements;
 import net.minecraft.client.MinecraftClient;
 import net.minecraft.client.option.KeyBinding;
+import net.minecraft.client.resource.language.I18n;
 import net.minecraft.client.util.InputUtil;
 import net.minecraft.client.input.KeyInput;
 import net.minecraft.server.integrated.IntegratedServer;
@@ -29,7 +30,7 @@ public final class SU2MCClient implements ClientModInitializer {
         var client = MinecraftClient.getInstance();
         if (client == null || client.player == null || client.world == null) return;
         if (!client.player.isInCreativeMode()) {
-            client.inGameHud.setOverlayMessage(Text.literal("SU2MC 仅支持创造模式。"), false);
+            client.inGameHud.setOverlayMessage(Text.translatable("message.su2mc.creative_only"), false);
             return;
         }
         SyncPanelOverlay.close(false);
@@ -50,15 +51,15 @@ public final class SU2MCClient implements ClientModInitializer {
         var client = MinecraftClient.getInstance();
         if (client.player == null) return;
         if (!client.player.isInCreativeMode()) {
-            client.inGameHud.setOverlayMessage(Text.literal("SU2MC 仅支持创造模式。"), false);
+            client.inGameHud.setOverlayMessage(Text.translatable("message.su2mc.creative_only"), false);
             return;
         }
         if (SU2MC.BRIDGE.referenceLocked()) {
-            client.inGameHud.setOverlayMessage(Text.literal("参考点已锁定；请先在 SU2MC 面板中解锁。"), false);
+            client.inGameHud.setOverlayMessage(Text.translatable("message.su2mc.anchor_locked"), false);
             return;
         }
         if (!client.player.getMainHandStack().isOf(SyncTool.ITEM) && !client.player.getOffHandStack().isOf(SyncTool.ITEM)) {
-            client.inGameHud.setOverlayMessage(Text.literal("请先手持 SU2MC 同步工具（创造模式：工具与实用物品）"), false);
+            client.inGameHud.setOverlayMessage(Text.translatable("message.su2mc.need_tool"), false);
             return;
         }
         SyncPanelOverlay.clearConfirm();
@@ -66,7 +67,7 @@ public final class SU2MCClient implements ClientModInitializer {
         if (client.currentScreen instanceof SyncScreen screen && screen.isNativeScreen()) {
             screen.forceCloseNative();
         }
-        client.inGameHud.setOverlayMessage(Text.literal("用同步工具右键方块即可设置模型参考点。K 可返回面板。"), false);
+        client.inGameHud.setOverlayMessage(Text.translatable("message.su2mc.pick_hint"), false);
     }
 
     /**
@@ -75,19 +76,16 @@ public final class SU2MCClient implements ClientModInitializer {
      */
     public static void requestClosePanel(boolean grab) {
         var client = MinecraftClient.getInstance();
+        String title = I18n.translate("message.su2mc.confirm.close.title");
+        String body = I18n.translate("message.su2mc.confirm.close.body");
+        String yes = I18n.translate("message.su2mc.confirm.close.yes");
+        String no = I18n.translate("message.su2mc.confirm.cancel");
         if (client != null && client.currentScreen instanceof SyncScreen screen && screen.isNativeScreen()) {
             if (!SU2MC.BRIDGE.syncInProgress()) {
                 screen.forceCloseNative();
                 return;
             }
-            screen.showLocalConfirm(
-                    "模型正在同步中",
-                    "关闭面板不会停止生成，同步会在后台继续。若要暂停施工，请先点「暂停 / 继续」。确认关闭面板？",
-                    "确认关闭",
-                    "取消",
-                    screen::forceCloseNative,
-                    null
-            );
+            screen.showLocalConfirm(title, body, yes, no, screen::forceCloseNative, null);
             return;
         }
         if (!SyncPanelOverlay.isOpen()) return;
@@ -95,14 +93,7 @@ public final class SU2MCClient implements ClientModInitializer {
             SyncPanelOverlay.close(grab);
             return;
         }
-        SyncPanelOverlay.showConfirm(
-                "模型正在同步中",
-                "关闭面板不会停止生成，同步会在后台继续。若要暂停施工，请先点「暂停 / 继续」。确认关闭面板？",
-                "确认关闭",
-                "取消",
-                () -> SyncPanelOverlay.close(grab),
-                null
-        );
+        SyncPanelOverlay.showConfirm(title, body, yes, no, () -> SyncPanelOverlay.close(grab), null);
     }
 
     /** In-panel confirm before clearing the reference point. */
@@ -110,15 +101,15 @@ public final class SU2MCClient implements ClientModInitializer {
         var client = MinecraftClient.getInstance();
         if (client.player == null) return;
         if (!client.player.isInCreativeMode()) {
-            client.inGameHud.setOverlayMessage(Text.literal("SU2MC 仅支持创造模式。"), false);
+            client.inGameHud.setOverlayMessage(Text.translatable("message.su2mc.creative_only"), false);
             return;
         }
         if (SU2MC.BRIDGE.referenceAnchor() == null) {
-            client.inGameHud.setOverlayMessage(Text.literal("参考点尚未设置。请先拾取或应用坐标。"), false);
+            client.inGameHud.setOverlayMessage(Text.translatable("message.su2mc.anchor_unset"), false);
             return;
         }
         if (SU2MC.BRIDGE.referenceLocked()) {
-            client.inGameHud.setOverlayMessage(Text.literal("参考点已锁定；请先解锁后再清除。"), false);
+            client.inGameHud.setOverlayMessage(Text.translatable("message.su2mc.anchor_locked"), false);
             return;
         }
         Runnable doClear = () -> {
@@ -128,26 +119,16 @@ public final class SU2MCClient implements ClientModInitializer {
                 server.execute(() -> SU2MC.BRIDGE.clearReference(server, id));
             }
         };
+        String title = I18n.translate("message.su2mc.confirm.clear.title");
+        String body = I18n.translate("message.su2mc.confirm.clear.body");
+        String yes = I18n.translate("message.su2mc.confirm.clear.yes");
+        String no = I18n.translate("message.su2mc.confirm.cancel");
         if (client.currentScreen instanceof SyncScreen screen && screen.isNativeScreen()) {
-            screen.showLocalConfirm(
-                    "清除参考点？",
-                    "将清除当前模型参考点坐标。清除后必须重新设置参考点才能连接 SketchUp。已放置的方块不会被删除。",
-                    "确认清除",
-                    "取消",
-                    doClear,
-                    null
-            );
+            screen.showLocalConfirm(title, body, yes, no, doClear, null);
             return;
         }
         if (!SyncPanelOverlay.isOpen()) return;
-        SyncPanelOverlay.showConfirm(
-                "清除参考点？",
-                "将清除当前模型参考点坐标。清除后必须重新设置参考点才能连接 SketchUp。已放置的方块不会被删除。",
-                "确认清除",
-                "取消",
-                doClear,
-                null
-        );
+        SyncPanelOverlay.showConfirm(title, body, yes, no, doClear, null);
     }
 
     /** Flash bridge status on the action bar after a server-side panel action. */
