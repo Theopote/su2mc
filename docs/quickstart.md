@@ -1,4 +1,4 @@
-# SU2MC 安装与使用（0.10.68）
+# SU2MC 安装与使用（0.10.69）
 
 面向当前生产行为的用户说明。历史阶段记录见 `docs/phase23e-*.md` 与 [validation.md](validation.md)，不必按旧版 changelog 操作。
 
@@ -8,9 +8,9 @@
 
 ## 1. 安装与升级
 
-1. 将 `su2mc-0.10.68.jar` 放入 Minecraft 实例的 `mods` 文件夹，移走旧版 SU2MC JAR。需要匹配的 Fabric Loader、Fabric API 与 Java 25。
-2. 在 SketchUp 扩展管理器安装 `su2mc-0.10.68.rbz`，更新后重启 SketchUp。RBZ 已携带 Python Core，正常使用不必解压 Core ZIP。
-3. **JAR 与 RBZ 必须同为 0.10.68**。版本不一致会导致配对端口反复切换、无法稳定连接。
+1. 将 `su2mc-0.10.69.jar` 放入 Minecraft 实例的 `mods` 文件夹，移走旧版 SU2MC JAR。需要匹配的 Fabric Loader、Fabric API 与 Java 25。
+2. 在 SketchUp 扩展管理器安装 `su2mc-0.10.69.rbz`，更新后重启 SketchUp。RBZ 已携带 Python Core，正常使用不必解压 Core ZIP。
+3. **JAR 与 RBZ 必须同为 0.10.69**。版本不一致会导致配对端口反复切换、无法稳定连接。
 4. 在 SU2MC 工具条点击「启动并连接」（或设置面板中的同名按钮）。已有兼容服务时直接检查连接；未运行时后台启动 Core。
 5. Minecraft 创造模式「工具与实用物品」取得 SU2MC 同步工具（或 `/give @s su2mc:sync_tool`）。手持工具右键方块设**模型参考点**，自动尝试连接。右键空气 / 实体或按 **K** 打开面板。
 
@@ -30,7 +30,7 @@ venv\Scripts\python.exe tools\package.py
 venv\Scripts\python.exe tools\check_package.py
 ```
 
-产物在 `dist/`：`su2mc-0.10.68.jar`、`su2mc-0.10.68.rbz`、`su2mc-core-0.10.68.zip`。
+产物在 `dist/`：`su2mc-0.10.69.jar`、`su2mc-0.10.69.rbz`、`su2mc-core-0.10.69.zip`。
 
 ---
 
@@ -125,7 +125,7 @@ K 面板设置导出半径，点「导入到 SketchUp」。保持 Core 连接并
 | 服务已启动但游戏未绑定 | 单人创造世界持工具右键方块设点 |
 | 没有模型 / 无上传 | 选组或切「整个模型」；散面先成组；退出组内编辑后再同步 |
 | Python 启动失败 | 指定 Python 3.12 的 `pythonw.exe`；查看 `core.log` |
-| 连不上 / 反复换端口 | 确认 JAR 与 RBZ 同为 0.10.68；只保留一个 Core |
+| 连不上 / 反复换端口 | 确认 JAR 与 RBZ 同为 0.10.69；只保留一个 Core |
 | 端口被占用 | 可用 `start-core.cmd --port …`；两端读配对文件中的新端口 |
 | Recovery Required / 恢复门禁 | 按面板提示重新绑定并同步选择；勿并行多开 Core |
 | 旧核心残留 | 升级后由新 RBZ 拉起新服务；不要结束无关 Python 进程 |
