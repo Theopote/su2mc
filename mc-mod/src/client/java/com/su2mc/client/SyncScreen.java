@@ -10,33 +10,74 @@ import net.minecraft.client.gui.widget.TextFieldWidget;
 import net.minecraft.client.gui.tooltip.Tooltip;
 import net.minecraft.client.gui.screen.Screen;
 import net.minecraft.client.input.KeyInput;
+import net.minecraft.client.util.InputUtil;
 import net.minecraft.server.integrated.IntegratedServer;
 import net.minecraft.text.Text;
 import java.util.function.BiConsumer;
 import java.util.UUID;
 import net.minecraft.server.MinecraftServer;
 
-/** Widget container rendered as a HUD sidebar; never installed as the game's Screen. */
+/**
+ * Left-docked sync sidebar. Runs either inside {@link SyncPanelOverlay} (HUD mode,
+ * keeping WASD + middle-drag look outside the panel) or as a native Minecraft
+ * {@link Screen} ({@code nativeScreen = true}, Shift+K / {@code /su2mc ui}) to
+ * bypass ImGui / raw-GLFW input hijacking from other mods.
+ */
 public final class SyncScreen extends Screen {
     private static final int VIEW_TOP=30, BOTTOM_SPACE=8, CONTENT_HEIGHT=344;
+    private final boolean nativeScreen;
     private int panelWidth, scroll;
     private ButtonWidget pickReference, applyReference, lockReference, clearReference, positionMode, undoButton, collapseButton;
     private TextFieldWidget referenceX, referenceY, referenceZ;
     private net.minecraft.util.math.BlockPos displayedAnchor;
     private int exportRadius=8;
     private String lastUndoHint;
+    private PanelConfirm localConfirm;
     private final java.util.Map<ClickableWidget,Text> hoverHelp=new java.util.IdentityHashMap<>();
     private ClickableWidget hoveredWidget;
     private long hoverStarted;
-    public SyncScreen() { super(Text.literal("SU2MC · 模型同步")); }
+    public SyncScreen() { this(false); }
+    public SyncScreen(boolean nativeScreen) {
+        super(Text.literal(nativeScreen ? "SU2MC · 兼容窗口" : "SU2MC · 模型同步"));
+        this.nativeScreen = nativeScreen;
+    }
+    public boolean isNativeScreen() { return nativeScreen; }
     public boolean contains(double x,double y) { return x>=0 && x<panelWidth && y>=0 && y<height; }
+
+    public void showLocalConfirm(String title, String body, String yesLabel, String noLabel,
+                                 Runnable onYes, Runnable onNo) {
+        localConfirm = new PanelConfirm(title, body, yesLabel, noLabel, () -> {
+            localConfirm = null;
+            if (onYes != null) onYes.run();
+        }, () -> {
+            localConfirm = null;
+            if (onNo != null) onNo.run();
+        });
+    }
+
+    public void forceCloseNative() {
+        localConfirm = null;
+        if (nativeScreen && client != null && client.currentScreen == this) {
+            client.setScreen(null);
+        }
+    }
+
+    private PanelConfirm activeConfirm() {
+        return nativeScreen ? localConfirm : SyncPanelOverlay.pendingConfirm();
+    }
+
     @Override protected void init() {
         lastUndoHint=null; hoveredWidget=null; hoverHelp.clear();
         panelWidth=Math.max(1,width/4);
         scroll=Math.min(scroll,maxScroll());
         int w=Math.max(1,panelWidth-12);
-        collapseButton=addDrawableChild(ButtonWidget.builder(Text.literal("<"), b->SyncPanelOverlay.collapse()).dimensions(Math.max(0,panelWidth-20),5,18,20).tooltip(Tooltip.of(Text.literal("收起到左侧边缘；点击左侧窄条展开"))).build());
-        explain(collapseButton,"收起到左侧边缘；点击左侧窄条展开");
+        if (nativeScreen) {
+            collapseButton=addDrawableChild(ButtonWidget.builder(Text.literal("×"), b->close()).dimensions(Math.max(0,panelWidth-20),5,18,20).build());
+            explain(collapseButton,"关闭兼容窗口（K / Esc）");
+        } else {
+            collapseButton=addDrawableChild(ButtonWidget.builder(Text.literal("<"), b->SyncPanelOverlay.collapse()).dimensions(Math.max(0,panelWidth-20),5,18,20).tooltip(Tooltip.of(Text.literal("收起到左侧边缘；点击左侧窄条展开"))).build());
+            explain(collapseButton,"收起到左侧边缘；点击左侧窄条展开");
+        }
         button("重新连接",72,b->{ onServer(SU2MC.BRIDGE::connect); SU2MCClient.flashBridgeStatusSoon(); });
         pickReference=button("工具拾取参考点",94,b->SU2MCClient.beginPick());
         explain(pickReference,"返回游戏，手持同步工具右键方块设点；该点对应 SketchUp 全局原点。锁定后不可拾取。");
@@ -73,7 +114,9 @@ public final class SyncScreen extends Screen {
         });
         explain(button("导入到 SketchUp",248,b->{ int radius=exportRadius; onServer((s,p)->SU2MC.BRIDGE.exportArea(s,p,radius)); }),"导出参考点周围区域，SketchUp 自动接收为独立组。特殊形状按体素近似。");
         undoButton=button("撤销上次导入",270,b->onServer(SU2MC.BRIDGE::undoImport));
-        explain(button("关闭面板",292,b->SU2MCClient.requestClosePanel(true)),"K / Esc 关闭；同步中会先弹出确认。面板内滚轮翻页；面板外按住中键转视角。");
+        explain(button("关闭面板",292,b->close()), nativeScreen
+                ? "K / Esc 关闭；兼容窗口模式不与其他模组抢输入。"
+                : "K / Esc 关闭；面板外可移动与按住中键转视角。若与其他模组抢输入，按 Shift+K 或 /su2mc ui 打开兼容窗口。");
         displayedAnchor=null;
         syncReferenceFields();
     }
@@ -85,7 +128,9 @@ public final class SyncScreen extends Screen {
     }
     private <T extends ClickableWidget> T explain(T widget,String text) {
         Text message=Text.literal(text); hoverHelp.put(widget,message);
-        widget.setTooltip(Tooltip.of(message)); widget.setTooltipDelay(java.time.Duration.ofMillis(400));
+        if (!nativeScreen) {
+            widget.setTooltip(Tooltip.of(message)); widget.setTooltipDelay(java.time.Duration.ofMillis(400));
+        }
         return widget;
     }
     private int maxScroll() { return Math.max(0,CONTENT_HEIGHT-Math.max(1,height-VIEW_TOP-BOTTOM_SPACE)); }
@@ -95,9 +140,29 @@ public final class SyncScreen extends Screen {
         for(var child:children()) if(child instanceof ClickableWidget widget) { if(widget!=collapseButton) widget.setY(widget.getY()+previous-scroll); }
     }
     @Override public boolean mouseScrolled(double x,double y,double horizontal,double vertical) {
+        if (activeConfirm() != null || (nativeScreen && !contains(x, y))) return false;
         scrollTo(scroll-(int)Math.round(vertical*24)); return true;
     }
+    @Override public boolean mouseDragged(Click event, double deltaX, double deltaY) {
+        if (nativeScreen && event.button() == 2 && !contains(event.x(), event.y()) && client != null && client.player != null) {
+            double sens = client.options.getMouseSensitivity().getValue() * 0.6 + 0.2;
+            sens = sens * sens * sens * 8.0;
+            client.player.changeLookDirection(deltaX * sens * 2.0, deltaY * sens * 2.0);
+            return true;
+        }
+        return super.mouseDragged(event, deltaX, deltaY);
+    }
     @Override public boolean keyPressed(KeyInput event) {
+        if (nativeScreen) {
+            if (localConfirm != null) {
+                if (event.key() == InputUtil.GLFW_KEY_ESCAPE) localConfirm = null;
+                return true;
+            }
+            if (SU2MCClient.isPanelKey(event)) {
+                close();
+                return true;
+            }
+        }
         boolean handled=super.keyPressed(event);
         if(getFocused() instanceof ClickableWidget widget && widget!=collapseButton) {
             if(widget.getY()<VIEW_TOP) scrollTo(scroll+widget.getY()-VIEW_TOP);
@@ -107,11 +172,21 @@ public final class SyncScreen extends Screen {
         return handled;
     }
     @Override public boolean mouseClicked(Click event,boolean doubleClick) {
-        PanelConfirm confirm = SyncPanelOverlay.pendingConfirm();
+        PanelConfirm confirm = activeConfirm();
         if (confirm != null) return confirm.mouseClicked(event);
+        if (nativeScreen && !contains(event.x(), event.y())) return false;
         if (event.y() < VIEW_TOP) return collapseButton != null && collapseButton.mouseClicked(event, doubleClick);
         if (event.y() >= height - BOTTOM_SPACE) return false;
         return super.mouseClicked(event,doubleClick);
+    }
+    @Override public void tick() {
+        super.tick();
+        if (nativeScreen && (client == null || client.player == null || client.world == null || !client.player.isInCreativeMode())) {
+            forceCloseNative();
+        }
+    }
+    @Override public void renderBackground(DrawContext g, int mx, int my, float delta) {
+        // Keep the right 3/4 of the screen transparent when opened as a native Screen.
     }
     private void onServer(BiConsumer<MinecraftServer,UUID> action) {
         if (client == null || client.player == null) return;
@@ -172,9 +247,9 @@ public final class SyncScreen extends Screen {
             g.fill(panelWidth-3,y,panelWidth-1,y+thumb,0xFF63B79E);
         }
         if(hovered!=null && hoverHelp.containsKey(hovered) && System.nanoTime()-hoverStarted>=400_000_000L
-                && SyncPanelOverlay.pendingConfirm()==null)
+                && activeConfirm()==null)
             drawHudTooltip(g,hoverHelp.get(hovered),mx,my);
-        PanelConfirm confirm = SyncPanelOverlay.pendingConfirm();
+        PanelConfirm confirm = activeConfirm();
         if (confirm != null) confirm.render(g, panelWidth, height);
     }
 

@@ -15,7 +15,7 @@ import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
 /**
  * Look gating and button cancel rules match that project line-for-line.
  */
-@Mixin(Mouse.class)
+@Mixin(value = Mouse.class, priority = 500)
 public class MouseHandlerMixin {
 
     @Shadow @Final private MinecraftClient client;

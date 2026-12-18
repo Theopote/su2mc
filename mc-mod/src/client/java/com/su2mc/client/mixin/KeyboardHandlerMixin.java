@@ -10,7 +10,7 @@ import org.spongepowered.asm.mixin.injection.At;
 import org.spongepowered.asm.mixin.injection.Inject;
 import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
 
-@Mixin(Keyboard.class)
+@Mixin(value = Keyboard.class, priority = 500)
 public abstract class KeyboardHandlerMixin {
     @Inject(method="onKey",at=@At("HEAD"),cancellable=true)
     private void routeKey(long window,int action,KeyInput event,CallbackInfo ci) {

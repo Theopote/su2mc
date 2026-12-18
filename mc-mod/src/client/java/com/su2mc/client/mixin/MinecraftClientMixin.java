@@ -11,7 +11,7 @@ import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
  * MinecraftClientMixin: when the cursor is over the sidebar, skip
  * {@code handleInputEvents} so residual KeyBinding presses cannot keep moving/attacking.
  */
-@Mixin(MinecraftClient.class)
+@Mixin(value = MinecraftClient.class, priority = 500)
 public class MinecraftClientMixin {
     @Inject(method="handleInputEvents",at=@At("HEAD"),cancellable=true)
     private void su2mc$blockWhileOverUi(CallbackInfo ci) {

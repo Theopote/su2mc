@@ -3,6 +3,8 @@ package com.su2mc.client;
 import com.su2mc.SU2MC;
 import com.su2mc.SyncTool;
 import net.fabricmc.api.ClientModInitializer;
+import net.fabricmc.fabric.api.client.command.v2.ClientCommandManager;
+import net.fabricmc.fabric.api.client.command.v2.ClientCommandRegistrationCallback;
 import net.fabricmc.fabric.api.client.event.lifecycle.v1.ClientTickEvents;
 import net.fabricmc.fabric.api.client.keybinding.v1.KeyBindingHelper;
 import net.fabricmc.fabric.api.client.rendering.v1.hud.HudElement;
@@ -18,8 +20,21 @@ import net.minecraft.util.Identifier;
 
 public final class SU2MCClient implements ClientModInitializer {
     private static boolean openRequested;
+    private static boolean openNativeRequested;
     private static KeyBinding panelKey;
     public static boolean isPanelKey(KeyInput event) { return panelKey!=null && panelKey.matchesKey(event); }
+
+    /** Open the panel as a standard Minecraft Screen (bypasses ImGui / Mixin input conflicts). */
+    public static void openNativePanel() {
+        var client = MinecraftClient.getInstance();
+        if (client == null || client.player == null || client.world == null) return;
+        if (!client.player.isInCreativeMode()) {
+            client.inGameHud.setOverlayMessage(Text.literal("SU2MC 仅支持创造模式。"), false);
+            return;
+        }
+        SyncPanelOverlay.close(false);
+        client.setScreen(new SyncScreen(true));
+    }
 
     public static void beginPick() {
         var client = MinecraftClient.getInstance();
@@ -38,14 +53,33 @@ public final class SU2MCClient implements ClientModInitializer {
         }
         SyncPanelOverlay.clearConfirm();
         SyncPanelOverlay.close(true);
+        if (client.currentScreen instanceof SyncScreen screen && screen.isNativeScreen()) {
+            screen.forceCloseNative();
+        }
         client.inGameHud.setOverlayMessage(Text.literal("用同步工具右键方块即可设置模型参考点。K 可返回面板。"), false);
     }
 
     /**
-     * Close the HUD panel. If a model sync is in progress, ask first inside the panel
-     * (never via {@code ConfirmScreen} — that breaks sidebar cursor/input).
+     * Close the panel (HUD sidebar or native Screen fallback). If a model sync is in progress,
+     * ask first inside the panel.
      */
     public static void requestClosePanel(boolean grab) {
+        var client = MinecraftClient.getInstance();
+        if (client != null && client.currentScreen instanceof SyncScreen screen && screen.isNativeScreen()) {
+            if (!SU2MC.BRIDGE.syncInProgress()) {
+                screen.forceCloseNative();
+                return;
+            }
+            screen.showLocalConfirm(
+                    "模型正在同步中",
+                    "关闭面板不会停止生成，同步会在后台继续。若要暂停施工，请先点「暂停 / 继续」。确认关闭面板？",
+                    "确认关闭",
+                    "取消",
+                    screen::forceCloseNative,
+                    null
+            );
+            return;
+        }
         if (!SyncPanelOverlay.isOpen()) return;
         if (!SU2MC.BRIDGE.syncInProgress()) {
             SyncPanelOverlay.close(grab);
@@ -77,19 +111,31 @@ public final class SU2MCClient implements ClientModInitializer {
             client.inGameHud.setOverlayMessage(Text.literal("参考点已锁定；请先解锁后再清除。"), false);
             return;
         }
+        Runnable doClear = () -> {
+            IntegratedServer server = client.getServer();
+            if (server != null && client.player != null) {
+                var id = client.player.getUuid();
+                server.execute(() -> SU2MC.BRIDGE.clearReference(server, id));
+            }
+        };
+        if (client.currentScreen instanceof SyncScreen screen && screen.isNativeScreen()) {
+            screen.showLocalConfirm(
+                    "清除参考点？",
+                    "将清除当前模型参考点坐标。清除后必须重新设置参考点才能连接 SketchUp。已放置的方块不会被删除。",
+                    "确认清除",
+                    "取消",
+                    doClear,
+                    null
+            );
+            return;
+        }
         if (!SyncPanelOverlay.isOpen()) return;
         SyncPanelOverlay.showConfirm(
                 "清除参考点？",
                 "将清除当前模型参考点坐标。清除后必须重新设置参考点才能连接 SketchUp。已放置的方块不会被删除。",
                 "确认清除",
                 "取消",
-                () -> {
-                    IntegratedServer server = client.getServer();
-                    if (server != null && client.player != null) {
-                        var id = client.player.getUuid();
-                        server.execute(() -> SU2MC.BRIDGE.clearReference(server, id));
-                    }
-                },
+                doClear,
                 null
         );
     }
@@ -119,14 +165,22 @@ public final class SU2MCClient implements ClientModInitializer {
         suppressHud(VanillaHudElements.EXPERIENCE_LEVEL);
         suppressHud(VanillaHudElements.HELD_ITEM_TOOLTIP);
         suppressHud(VanillaHudElements.SPECTATOR_MENU);
+        ClientCommandRegistrationCallback.EVENT.register((dispatcher, registryAccess) ->
+                dispatcher.register(ClientCommandManager.literal("su2mc")
+                        .then(ClientCommandManager.literal("ui").executes(ctx -> {
+                            openNativeRequested = true;
+                            return 1;
+                        }))));
         ClientTickEvents.END_CLIENT_TICK.register(client -> {
             if (client.player == null) {
                 openRequested = false;
+                openNativeRequested = false;
                 SyncPanelOverlay.close(false);
                 return;
             }
             if (!client.player.isInCreativeMode()) {
                 openRequested = false;
+                openNativeRequested = false;
                 SyncPanelOverlay.close(false);
                 return;
             }
@@ -135,9 +189,12 @@ public final class SU2MCClient implements ClientModInitializer {
             SyncPanelOverlay.tick();
             // Panel key is handled in Keyboard mixin (PRESS only). Do not use
             // KeyBinding.wasPressed(): GLFW REPEAT would toggle every tick.
-            if (openRequested) {
+            if (openNativeRequested && client.currentScreen == null && client.getOverlay() == null) {
+                openNativeRequested = false;
+                openNativePanel();
+            } else if (openRequested) {
                 openRequested = false;
-                if (!SyncPanelOverlay.isOpen()) SyncPanelOverlay.open();
+                if (!SyncPanelOverlay.isOpen() && !(client.currentScreen instanceof SyncScreen)) SyncPanelOverlay.open();
             }
         });
     }

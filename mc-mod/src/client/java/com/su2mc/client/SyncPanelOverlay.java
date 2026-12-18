@@ -262,6 +262,8 @@ public final class SyncPanelOverlay {
             if(press) {
                 if(!mc.player.isInCreativeMode())
                     mc.inGameHud.setOverlayMessage(net.minecraft.text.Text.literal("SU2MC 仅支持创造模式。"),false);
+                else if ((event.modifiers() & GLFW.GLFW_MOD_SHIFT) != 0)
+                    SU2MCClient.openNativePanel();
                 else open();
             }
             // Consume only our panel key so conflicting binds do not double-fire; all other keys pass.
@@ -285,7 +287,10 @@ public final class SyncPanelOverlay {
         if(!release && (keyCode==InputUtil.GLFW_KEY_ESCAPE || SU2MCClient.isPanelKey(event))) {
             INPUT.suppressKey(keyCode);
             if(press) {
-                if(pendingConfirm!=null) clearConfirm();
+                if(SU2MCClient.isPanelKey(event) && (event.modifiers() & GLFW.GLFW_MOD_SHIFT) != 0) {
+                    close(false);
+                    SU2MCClient.openNativePanel();
+                } else if(pendingConfirm!=null) clearConfirm();
                 else SU2MCClient.requestClosePanel(true);
             }
             return true;
