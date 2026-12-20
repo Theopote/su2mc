@@ -1,6 +1,7 @@
 package com.su2mc.smoke;
 import com.su2mc.client.SyncPanelOverlay;
 import com.su2mc.client.AnchorMarkerRenderer;
+import com.su2mc.client.SU2MCClient;
 import com.su2mc.client.SyncScreen;
 import com.su2mc.SyncTool;
 import net.minecraft.client.util.InputUtil;
@@ -3424,9 +3425,7 @@ public final class PanelGameTest implements FabricClientGameTest {
             input.setCursorPos(850,slider[1]); c.waitTicks(2);
             input.releaseMouse(InputUtil.GLFW_MOUSE_BUTTON_LEFT);
             c.runOnClient(mc->{
-                var field=SyncPanelOverlay.class.getDeclaredField("panel"); field.setAccessible(true);
-                var panel=field.get(null); var radius=SyncScreen.class.getDeclaredField("exportRadius"); radius.setAccessible(true);
-                check(radius.getInt(panel)==64,"slider did not retain capture outside UI");
+                check(SU2MCClient.exportRadius()==64,"slider did not retain capture outside UI");
                 check(!mc.options.attackKey.isPressed(),"slider drag became world attack");
             });
             double[] undoHover=c.computeOnClient(mc->{
