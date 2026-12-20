@@ -25,21 +25,21 @@ import net.minecraft.server.MinecraftServer;
  * bypass ImGui / raw-GLFW input hijacking from other mods.
  */
 public final class SyncScreen extends Screen {
-    private static final int VIEW_TOP = 21, BOTTOM_SPACE = 4, CONTENT_HEIGHT = 250;
+    private static final int VIEW_TOP = 21, BOTTOM_SPACE = 4, CONTENT_HEIGHT = 269;
     private static final int BTN_H = 16;
     private static final int CARD1_Y = 3, CARD1_H = 80;
     private static final int CARD2_Y = 86, CARD2_H = 84;
-    private static final int CARD3_Y = 173, CARD3_H = 74;
+    private static final int CARD3_Y = 173, CARD3_H = 93;
 
     private final boolean nativeScreen;
     private int panelWidth, scroll;
     private ButtonWidget modeButton, collapseButton;
     private ButtonWidget reconnectButton, pauseButton;
     private ButtonWidget pickReference, positionMode, applyReference, lockReference, clearReference;
-    private ButtonWidget exportButton, undoButton;
+    private ButtonWidget previewButton, exportButton, undoButton;
+    private BelowSlider belowSlider;
     private TextFieldWidget referenceX, referenceY, referenceZ;
     private net.minecraft.util.math.BlockPos displayedAnchor;
-    private int exportRadius = 8;
     private String lastUndoHint;
     private PanelConfirm localConfirm;
     private final java.util.Map<ClickableWidget, Text> hoverHelp = new java.util.IdentityHashMap<>();
@@ -166,22 +166,34 @@ public final class SyncScreen extends Screen {
         explain(clearReference, tr("screen.su2mc.btn.clear.tip"));
 
         // Section 3: Reverse export & undo.
-        addDrawableChild(new SliderWidget(ix, VIEW_TOP + CARD3_Y + 14 - scroll, iw, BTN_H, Text.empty(), (exportRadius - 1) / 63.0) {
+        addDrawableChild(new SliderWidget(ix, VIEW_TOP + CARD3_Y + 14 - scroll, iw, BTN_H, Text.empty(), (SU2MCClient.exportRadius() - 1) / 63.0) {
             { updateMessage(); explain(this, tr("screen.su2mc.slider.radius.tip")); }
             @Override protected void updateMessage() {
                 setMessage(fit(tr("screen.su2mc.slider.radius", 1 + (int) Math.round(value * 63)), iw));
             }
-            @Override protected void applyValue() { exportRadius = 1 + (int) Math.round(value * 63); }
+            @Override protected void applyValue() {
+                SU2MCClient.setExportRadius(1 + (int) Math.round(value * 63));
+                if (belowSlider != null) belowSlider.syncFromState();
+            }
         });
 
-        exportButton = addDrawableChild(ButtonWidget.builder(fit(tr("screen.su2mc.btn.export"), halfW), b -> {
-            int radius = exportRadius;
-            onServer((s, p) -> SU2MC.BRIDGE.exportArea(s, p, radius));
-        }).dimensions(ix, VIEW_TOP + CARD3_Y + 33 - scroll, halfW, BTN_H).build());
+        belowSlider = addDrawableChild(new BelowSlider(ix, VIEW_TOP + CARD3_Y + 33 - scroll, iw, BTN_H));
+        explain(belowSlider, tr("screen.su2mc.slider.below.tip"));
+
+        int revBtnY = VIEW_TOP + CARD3_Y + 52 - scroll;
+        previewButton = addDrawableChild(ButtonWidget.builder(fit(tr("screen.su2mc.btn.preview_off"), fieldW), b -> SU2MCClient.toggleExportPreview())
+                .dimensions(ix, revBtnY, fieldW, BTN_H).build());
+        explain(previewButton, tr("screen.su2mc.btn.preview.tip"));
+
+        exportButton = addDrawableChild(ButtonWidget.builder(fit(tr("screen.su2mc.btn.export"), fieldW), b -> {
+            int radius = SU2MCClient.exportRadius();
+            int below = SU2MCClient.exportBelow();
+            onServer((s, p) -> SU2MC.BRIDGE.exportArea(s, p, radius, below));
+        }).dimensions(ix + fieldW + gap, revBtnY, fieldW, BTN_H).build());
         explain(exportButton, tr("screen.su2mc.btn.export.tip"));
 
-        undoButton = addDrawableChild(ButtonWidget.builder(fit(tr("screen.su2mc.btn.undo"), rightW), b -> onServer(SU2MC.BRIDGE::undoImport))
-                .dimensions(ix + halfW + gap, VIEW_TOP + CARD3_Y + 33 - scroll, rightW, BTN_H).build());
+        undoButton = addDrawableChild(ButtonWidget.builder(fit(tr("screen.su2mc.btn.undo"), field3W), b -> onServer(SU2MC.BRIDGE::undoImport))
+                .dimensions(ix + (fieldW + gap) * 2, revBtnY, field3W, BTN_H).build());
         explain(undoButton, tr("screen.su2mc.btn.undo.tip"));
 
         displayedAnchor = null;
@@ -331,6 +343,7 @@ public final class SyncScreen extends Screen {
         int thirdW = Math.max(1, (iw - gap * 2) / 3);
 
         pauseButton.setMessage(fit(tr(paused ? "screen.su2mc.btn.resume" : "screen.su2mc.btn.pause"), rightW));
+        previewButton.setMessage(fit(tr(SU2MCClient.isExportPreviewEnabled() ? "screen.su2mc.btn.preview_on" : "screen.su2mc.btn.preview_off"), thirdW));
         undoButton.active = SU2MC.BRIDGE.canUndo();
         String undoHint = tr("screen.su2mc.btn.undo.tip");
         if (!SU2MC.BRIDGE.undoStatus().isEmpty()) undoHint += "\n" + SU2MC.BRIDGE.undoStatus();
@@ -389,7 +402,7 @@ public final class SyncScreen extends Screen {
                 anchor == null ? 0xFF9FB0C3 : 0xFFFFFFFF, false);
 
         // Reverse export status inside Card 3.
-        drawWrapped(g, SU2MC.BRIDGE.reverseStatus(), ix, VIEW_TOP + CARD3_Y + 52 - scroll, iw, 2, 9, 0xFFB5BFCD);
+        drawWrapped(g, SU2MC.BRIDGE.reverseStatus(), ix, VIEW_TOP + CARD3_Y + 71 - scroll, iw, 2, 9, 0xFFB5BFCD);
 
         for (var child : children()) {
             if (child instanceof ClickableWidget widget && !isHeaderWidget(widget)) {
@@ -484,6 +497,34 @@ public final class SyncScreen extends Screen {
         referenceY.setText(Integer.toString(anchor.getY()));
         referenceZ.setText(Integer.toString(anchor.getZ()));
         displayedAnchor = anchor;
+    }
+
+    private final class BelowSlider extends SliderWidget {
+        private final int labelWidth;
+        BelowSlider(int x, int y, int w, int h) {
+            super(x, y, w, h, Text.empty(), ratioForCurrent());
+            this.labelWidth = w;
+            updateMessage();
+        }
+        private static double ratioForCurrent() {
+            int r = Math.max(1, SU2MCClient.exportRadius());
+            return SU2MCClient.exportBelow() / (double) r;
+        }
+        void syncFromState() {
+            this.value = ratioForCurrent();
+            updateMessage();
+        }
+        @Override protected void updateMessage() {
+            int r = SU2MCClient.exportRadius();
+            int below = Math.max(0, Math.min(r, (int) Math.round(value * r)));
+            int above = 2 * r - below;
+            setMessage(fit(tr("screen.su2mc.slider.below", below, above), labelWidth));
+        }
+        @Override protected void applyValue() {
+            int r = SU2MCClient.exportRadius();
+            SU2MCClient.setExportBelow((int) Math.round(value * r));
+            updateMessage();
+        }
     }
 
     @Override public void close() { SU2MCClient.requestClosePanel(true); }

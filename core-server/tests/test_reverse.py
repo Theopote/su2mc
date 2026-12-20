@@ -84,6 +84,36 @@ class ReverseTests(unittest.TestCase):
         compressed={**base,'palette':base['palette']+[{'block':'minecraft:red_concrete','opaque':True}], 'runs':[[0,2,0],[14,1,1]]}
         self.assertEqual(mesh_area(compressed),mesh_area({'radius':1,'blocks':blocks}))
 
+    def test_asymmetric_y_min_shifts_height_above_anchor(self):
+        # radius=4 -> side=9; below=1 => y_min=-1, y_max=7 (gives +7 above anchor instead of +4).
+        blocks = [row(0, -1, 0), row(0, 7, 0)]
+        result = mesh_area({'radius': 4, 'y_min': -1, 'blocks': blocks})
+        self.assertEqual(result['y_min'], -1)
+        self.assertEqual(result['stats']['blocks'], 2)
+        ys = [p[1] for f in result['faces'] for p in f['points']]
+        self.assertEqual(min(ys), -1)
+        self.assertEqual(max(ys), 8)
+        # Compressed runs must decode with the same y_min offset.
+        side = 9
+        idx_low = (0 + 4) + (-1 - (-1)) * side + (0 + 4) * side * side
+        idx_high = (0 + 4) + (7 - (-1)) * side + (0 + 4) * side * side
+        compressed = {
+            'radius': 4,
+            'y_min': -1,
+            'palette': [{'block': 'minecraft:stone', 'opaque': True}],
+            'runs': [[idx_low, 1, 0], [idx_high, 1, 0]],
+        }
+        self.assertEqual(mesh_area(compressed), result)
+        # Out-of-bounds y (< y_min or > y_max) or invalid y_min must fail.
+        for bad in (
+            {'radius': 4, 'y_min': -1, 'blocks': [row(0, -2, 0)]},
+            {'radius': 4, 'y_min': -1, 'blocks': [row(0, 8, 0)]},
+            {'radius': 4, 'y_min': -5, 'blocks': []},
+            {'radius': 4, 'y_min': 1, 'blocks': []},
+        ):
+            with self.assertRaises(ValueError):
+                mesh_area(bad)
+
     def test_queue_session_idempotence_and_ack(self):
         engine=Engine()
         hello={'world_id':'w','dimension':'minecraft:overworld','session_id':'s','anchor':[10,20,30],'owned':[]}

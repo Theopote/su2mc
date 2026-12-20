@@ -46,6 +46,31 @@ public final class AnchorMarkerRenderer {
                 lines.vertex(matrices.peek(),x+offset,bottom,z).color(red,green,blue,1.0f).normal(matrices.peek(),0,1,0);
                 lines.vertex(matrices.peek(),x+offset,top,z).color(red,green,blue,1.0f).normal(matrices.peek(),0,1,0);
             }
+            if(SU2MCClient.isExportPreviewEnabled()) {
+                int r=SU2MCClient.exportRadius();
+                int below=SU2MCClient.exportBelow();
+                int above=2*r-below;
+                Box exportBox=new Box(
+                        anchor.getX()-r, anchor.getY()-below, anchor.getZ()-r,
+                        anchor.getX()+r+1, anchor.getY()+above+1, anchor.getZ()+r+1
+                ).offset(-camera.x,-camera.y,-camera.z).expand(0.004);
+                VertexRendering.drawBox(matrices.peek(),lines,exportBox,0.20f,0.85f,1.0f,0.95f);
+                // Highlight the anchor's Y-plane perimeter so ground vs above-ground split is immediately clear.
+                float x0=(float)(anchor.getX()-r-camera.x);
+                float x1=(float)(anchor.getX()+r+1-camera.x);
+                float z0=(float)(anchor.getZ()-r-camera.z);
+                float z1=(float)(anchor.getZ()+r+1-camera.z);
+                float y0=(float)(anchor.getY()-camera.y);
+                var entry=matrices.peek();
+                lines.vertex(entry,x0,y0,z0).color(1.0f,0.85f,0.25f,0.9f).normal(entry,1,0,0);
+                lines.vertex(entry,x1,y0,z0).color(1.0f,0.85f,0.25f,0.9f).normal(entry,1,0,0);
+                lines.vertex(entry,x1,y0,z0).color(1.0f,0.85f,0.25f,0.9f).normal(entry,0,0,1);
+                lines.vertex(entry,x1,y0,z1).color(1.0f,0.85f,0.25f,0.9f).normal(entry,0,0,1);
+                lines.vertex(entry,x1,y0,z1).color(1.0f,0.85f,0.25f,0.9f).normal(entry,-1,0,0);
+                lines.vertex(entry,x0,y0,z1).color(1.0f,0.85f,0.25f,0.9f).normal(entry,-1,0,0);
+                lines.vertex(entry,x0,y0,z1).color(1.0f,0.85f,0.25f,0.9f).normal(entry,0,0,-1);
+                lines.vertex(entry,x0,y0,z0).color(1.0f,0.85f,0.25f,0.9f).normal(entry,0,0,-1);
+            }
             if(context.consumers() instanceof VertexConsumerProvider.Immediate immediate) immediate.draw(layer);
         });
     }

@@ -486,7 +486,7 @@ public final class SyncBridge {
     private final Map<String,Integer> reversePaletteIds = new HashMap<>();
     private JsonArray reverseRun;
     private int reverseLastIndex;
-    private int reverseRadius, reverseCursor;
+    private int reverseRadius, reverseYMin, reverseCursor;
     private volatile String reverseStatus = "";
     volatile boolean reverseScanning;
     String reverseSentId;
@@ -495,13 +495,18 @@ public final class SyncBridge {
     public String reverseStatus() { return reverseStatus; }
 
     public void exportArea(MinecraftServer target, UUID playerId, int radius) {
+        exportArea(target, playerId, radius, radius);
+    }
+
+    public void exportArea(MinecraftServer target, UUID playerId, int radius, int below) {
         if (target != server || !connected() || anchor == null) { reverseStatus="请先设置参考点并连接服务"; return; }
         var player=target.getPlayerManager().getPlayer(playerId);
         if (player==null || player.getEntityWorld()!=level) { reverseStatus="请回到已绑定维度"; return; }
         if (reverseSentId != null) { reverseStatus="上一份导出仍在等待 SketchUp 接收，请先接收后再导出"; return; }
         if (undo.undoRunning || undo.undoRequested || reverseScanning || reverseUpload!=null || busy || batch!=null || ack!=null || pendingCount>0) { reverseStatus="正在处理，请等待生成或上次导出完成"; return; }
         if (radius<1 || radius>64) { reverseStatus="导出半径必须为 1–64 格"; return; }
-        reverseRadius=radius; reverseCursor=0; reverseRetryCount=0; reverseBlocks=new JsonArray(); reversePalette=new JsonArray(); reversePaletteIds.clear(); reverseRun=null; reverseScanning=true;
+        int clampedBelow = Math.max(0, Math.min(radius, below));
+        reverseRadius=radius; reverseYMin=-clampedBelow; reverseCursor=0; reverseRetryCount=0; reverseBlocks=new JsonArray(); reversePalette=new JsonArray(); reversePaletteIds.clear(); reverseRun=null; reverseScanning=true;
         reverseStatus="正在分帧扫描方块…";
     }
 
@@ -587,7 +592,7 @@ public final class SyncBridge {
         int processed=0;
         while(reverseCursor<total && processed++<1024 && System.nanoTime()<deadline) {
             int index=reverseCursor++;
-            int x=index%side-reverseRadius, y=(index/side)%side-reverseRadius, z=index/(side*side)-reverseRadius;
+            int x=index%side-reverseRadius, y=(index/side)%side+reverseYMin, z=index/(side*side)-reverseRadius;
             BlockPos p=anchor.add(x,y,z);
             if (!level.isInBuildLimit(p)) continue;
             if (!hasLoadedChunk(p)) { reverseScanning=false; reverseBlocks=null; reverseStatus="范围包含未加载区块，请缩小范围或靠近参考点"; return; }
@@ -614,7 +619,7 @@ public final class SyncBridge {
         if (reverseCursor==total) {
             reverseScanning=false; reverseUpload=new JsonObject();
             reverseUpload.addProperty("session_id",session); reverseUpload.addProperty("job_id",UUID.randomUUID().toString());
-            reverseUpload.addProperty("radius",reverseRadius); reverseUpload.add("runs",reverseBlocks); reverseUpload.add("palette",reversePalette); reverseBlocks=null;
+            reverseUpload.addProperty("radius",reverseRadius); reverseUpload.addProperty("y_min",reverseYMin); reverseUpload.add("runs",reverseBlocks); reverseUpload.add("palette",reversePalette); reverseBlocks=null;
             reverseStatus="正在合并表面并发送到 SketchUp…";
         }
     }

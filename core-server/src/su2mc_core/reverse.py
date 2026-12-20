@@ -12,26 +12,31 @@ MAX_EXPOSED_FACES = 2000000
 
 class VoxelGrid:
     """Compact bounded grid: a 129-cube uses about 4 MiB of voxel storage."""
-    def __init__(self, radius):
-        self.radius=radius; self.side=2*radius+1
-        self.codes=array('H',[0])*(self.side**3)
-        self.palette=[None]; self.ids={}; self.count=0
-    def index(self,p):
-        return p[0]+self.radius+(p[1]+self.radius)*self.side+(p[2]+self.radius)*self.side**2
-    def __setitem__(self,p,value):
+    def __init__(self, radius, y_min=None):
+        self.radius = radius
+        self.y_min = -radius if y_min is None else y_min
+        self.y_max = self.y_min + 2 * radius
+        self.side = 2 * radius + 1
+        self.codes = array('H', [0]) * (self.side ** 3)
+        self.palette = [None]; self.ids = {}; self.count = 0
+    def index(self, p):
+        return (p[0] + self.radius) + (p[1] - self.y_min) * self.side + (p[2] + self.radius) * self.side ** 2
+    def __setitem__(self, p, value):
         if value not in self.ids:
-            self.ids[value]=len(self.palette); self.palette.append(value)
+            self.ids[value] = len(self.palette); self.palette.append(value)
         idx = self.index(p)
         if self.codes[idx] == 0:
             self.count += 1
         self.codes[idx] = self.ids[value]
-    def get(self,p):
-        if any(abs(v)>self.radius for v in p): return None
+    def get(self, p):
+        if abs(p[0]) > self.radius or abs(p[2]) > self.radius or not (self.y_min <= p[1] <= self.y_max):
+            return None
         return self.palette[self.codes[self.index(p)]]
     def items(self):
-        side=self.side; r=self.radius
-        for index,code in enumerate(self.codes):
-            if code: yield (index%side-r,(index//side)%side-r,index//side**2-r), self.palette[code]
+        side = self.side; r = self.radius; y0 = self.y_min
+        for index, code in enumerate(self.codes):
+            if code:
+                yield (index % side - r, (index // side) % side + y0, index // side ** 2 - r), self.palette[code]
     def values(self):
         return self.palette[1:]
     def __len__(self): return self.count
@@ -41,6 +46,10 @@ def mesh_area(data):
     radius = data['radius']
     if type(radius) is not int or not 1 <= radius <= MAX_RADIUS:
         raise ValueError('Export radius must be 1–64')
+    y_min = data.get('y_min', -radius)
+    if type(y_min) is not int or not -radius <= y_min <= 0:
+        raise ValueError('Export y_min must be between -radius and 0')
+    y_max = y_min + 2 * radius
     if 'runs' in data:
         palette = data['palette']; runs = data['runs']
         side = 2*radius+1; total = side**3
@@ -58,19 +67,20 @@ def mesh_area(data):
                 if start<previous_end or length<1 or start+length>total or not 0<=material<len(palette):
                     raise ValueError('Export run outside bounds or overlapping')
                 for index in range(start,start+length):
-                    yield {**palette[material], 'pos':[index%side-radius,(index//side)%side-radius,index//(side*side)-radius]}
+                    yield {**palette[material], 'pos':[index%side-radius,(index//side)%side+y_min,index//(side*side)-radius]}
                 previous_end = start+length
         rows = decode()
     else:
         rows = data['blocks']
     if 'runs' not in data and (not isinstance(rows, list) or len(rows) > (2*radius+1)**3):
         raise ValueError('Too many export blocks')
-    cells = VoxelGrid(radius)
+    cells = VoxelGrid(radius, y_min=y_min)
     seen = set()
     omitted = 0
     for row in rows:
         p = row['pos']
-        if not isinstance(p, list) or len(p) != 3 or any(type(v) is not int or abs(v) > radius for v in p):
+        if (not isinstance(p, list) or len(p) != 3 or any(type(v) is not int for v in p)
+                or abs(p[0]) > radius or abs(p[2]) > radius or not (y_min <= p[1] <= y_max)):
             raise ValueError('Export position outside bounds')
         key = tuple(p)
         if 'runs' not in data and key in seen:
@@ -128,5 +138,5 @@ def mesh_area(data):
             if len(faces) > MAX_FACES:
                 raise ValueError(f'Export exceeds {MAX_FACES:,} merged faces; reduce radius')
     materials = {block: list(CATALOG[block]['rgb']) for block, _ in cells.values()}
-    return {'radius': radius, 'faces': faces, 'materials': materials,
+    return {'radius': radius, 'y_min': y_min, 'faces': faces, 'materials': materials,
             'stats': {'blocks': len(cells), 'exposed_faces': exposed, 'merged_faces': len(faces), 'omitted': omitted}}

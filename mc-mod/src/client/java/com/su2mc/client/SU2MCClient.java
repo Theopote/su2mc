@@ -23,7 +23,23 @@ public final class SU2MCClient implements ClientModInitializer {
     private static boolean openRequested;
     private static boolean openNativeRequested;
     private static KeyBinding panelKey;
+    private static volatile int exportRadius = 8;
+    private static volatile int exportBelow = 2;
+    private static volatile boolean exportPreview;
+
     public static boolean isPanelKey(KeyInput event) { return panelKey!=null && panelKey.matchesKey(event); }
+    public static int exportRadius() { return exportRadius; }
+    public static void setExportRadius(int radius) {
+        int clamped = Math.max(1, Math.min(64, radius));
+        exportRadius = clamped;
+        if (exportBelow > clamped) exportBelow = clamped;
+    }
+    public static int exportBelow() { return Math.max(0, Math.min(exportRadius, exportBelow)); }
+    public static void setExportBelow(int below) {
+        exportBelow = Math.max(0, Math.min(exportRadius, below));
+    }
+    public static boolean isExportPreviewEnabled() { return exportPreview; }
+    public static void toggleExportPreview() { exportPreview = !exportPreview; }
 
     /** Open the panel as a standard Minecraft Screen (bypasses ImGui / Mixin input conflicts). */
     public static void openNativePanel() {

@@ -44,9 +44,14 @@
   "screen.su2mc.btn.clear.tip": "Clear the current reference anchor (requires confirmation).",
 
   "screen.su2mc.slider.radius": "Radius %s",
-  "screen.su2mc.slider.radius.tip": "Export radius 1–64 blocks centered on the anchor (side = 2 × radius + 1).",
+  "screen.su2mc.slider.radius.tip": "Export radius 1–64 blocks; horizontal width and total height are 2 × radius + 1.",
+  "screen.su2mc.slider.below": "Down %s · Up %s",
+  "screen.su2mc.slider.below.tip": "Blocks allowed below the anchor (0 to radius); saved height is shifted above ground.",
+  "screen.su2mc.btn.preview_off": "Box:Off",
+  "screen.su2mc.btn.preview_on": "Box:On",
+  "screen.su2mc.btn.preview.tip": "Show a live 3D wireframe of the export bounding box (cyan = box, yellow = anchor plane).",
   "screen.su2mc.btn.export": "To SU",
-  "screen.su2mc.btn.export.tip": "Export blocks around the anchor into SketchUp as a group.",
+  "screen.su2mc.btn.export.tip": "Export blocks in the configured box into SketchUp as a group.",
   "screen.su2mc.btn.undo": "Undo",
   "screen.su2mc.btn.undo.tip": "Undo only the most recent placed blocks; modified or container blocks are kept.",
 
