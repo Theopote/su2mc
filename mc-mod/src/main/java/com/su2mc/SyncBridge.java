@@ -2311,7 +2311,7 @@ public final class SyncBridge {
     /** Independent of SyncBridge.busy / applyTick — keeps minecraft_online lease alive. */
     public void backgroundHeartbeatTick() {
         try {
-            if (!connected) return;
+            if (!connected || !reachable) return;
             String snapSession = session;
             String snapToken = token;
             int snapPort = port;

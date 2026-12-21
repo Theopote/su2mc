@@ -35,7 +35,7 @@ public final class SyncScreen extends Screen {
     private int panelWidth, scroll;
     private ButtonWidget modeButton, collapseButton;
     private ButtonWidget reconnectButton, pauseButton;
-    private ButtonWidget pickReference, positionMode, applyReference, lockReference, clearReference;
+    private ButtonWidget pickReference, positionMode, markerButton, applyReference, lockReference, clearReference;
     private ButtonWidget previewButton, exportButton, undoButton;
     private BelowSlider belowSlider;
     private TextFieldWidget referenceX, referenceY, referenceZ;
@@ -126,16 +126,21 @@ public final class SyncScreen extends Screen {
         explain(pauseButton, tr("screen.su2mc.btn.pause.tip"));
 
         // Section 2: Reference anchor controls.
-        pickReference = addDrawableChild(ButtonWidget.builder(fit(tr("screen.su2mc.btn.pick"), halfW), b -> SU2MCClient.beginPick())
-                .dimensions(ix, VIEW_TOP + CARD2_Y + 25 - scroll, halfW, BTN_H).build());
-        explain(pickReference, tr("screen.su2mc.btn.pick.tip"));
-
-        positionMode = addDrawableChild(ButtonWidget.builder(fit(tr("screen.su2mc.btn.pos_block"), rightW), b -> onServer((s, p) -> SU2MC.BRIDGE.toggleReferenceAbove()))
-                .dimensions(ix + halfW + gap, VIEW_TOP + CARD2_Y + 25 - scroll, rightW, BTN_H).build());
-        explain(positionMode, tr("screen.su2mc.btn.pos.tip"));
-
         int fieldW = Math.max(1, (iw - gap * 2) / 3);
         int field3W = Math.max(1, iw - (fieldW + gap) * 2);
+        int refTopY = VIEW_TOP + CARD2_Y + 25 - scroll;
+        pickReference = addDrawableChild(ButtonWidget.builder(fit(tr("screen.su2mc.btn.pick"), fieldW), b -> SU2MCClient.beginPick())
+                .dimensions(ix, refTopY, fieldW, BTN_H).build());
+        explain(pickReference, tr("screen.su2mc.btn.pick.tip"));
+
+        positionMode = addDrawableChild(ButtonWidget.builder(fit(tr("screen.su2mc.btn.pos_block"), fieldW), b -> onServer((s, p) -> SU2MC.BRIDGE.toggleReferenceAbove()))
+                .dimensions(ix + fieldW + gap, refTopY, fieldW, BTN_H).build());
+        explain(positionMode, tr("screen.su2mc.btn.pos.tip"));
+
+        markerButton = addDrawableChild(ButtonWidget.builder(fit(tr("screen.su2mc.btn.marker_on"), field3W), b -> SU2MCClient.toggleAnchorMarkerVisible())
+                .dimensions(ix + (fieldW + gap) * 2, refTopY, field3W, BTN_H).build());
+        explain(markerButton, tr("screen.su2mc.btn.marker.tip"));
+
         int fieldY = VIEW_TOP + CARD2_Y + 44 - scroll;
         referenceX = addDrawableChild(new TextFieldWidget(textRenderer, ix, fieldY, fieldW, BTN_H, Text.literal("X")));
         referenceY = addDrawableChild(new TextFieldWidget(textRenderer, ix + fieldW + gap, fieldY, fieldW, BTN_H, Text.literal("Y")));
@@ -349,7 +354,8 @@ public final class SyncScreen extends Screen {
         if (!SU2MC.BRIDGE.undoStatus().isEmpty()) undoHint += "\n" + SU2MC.BRIDGE.undoStatus();
         if (!undoHint.equals(lastUndoHint)) { explain(undoButton, undoHint); lastUndoHint = undoHint; }
 
-        positionMode.setMessage(fit(tr(SU2MC.BRIDGE.referenceAbove() ? "screen.su2mc.btn.pos_above" : "screen.su2mc.btn.pos_block"), rightW));
+        positionMode.setMessage(fit(tr(SU2MC.BRIDGE.referenceAbove() ? "screen.su2mc.btn.pos_above" : "screen.su2mc.btn.pos_block"), thirdW));
+        markerButton.setMessage(fit(tr(SU2MCClient.isAnchorMarkerVisible() ? "screen.su2mc.btn.marker_on" : "screen.su2mc.btn.marker_off"), thirdW));
         boolean locked = SU2MC.BRIDGE.referenceLocked();
         boolean hasAnchor = SU2MC.BRIDGE.referenceAnchor() != null;
         pickReference.active = !locked;

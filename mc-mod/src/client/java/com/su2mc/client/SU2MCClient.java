@@ -26,6 +26,7 @@ public final class SU2MCClient implements ClientModInitializer {
     private static volatile int exportRadius = 8;
     private static volatile int exportBelow = 2;
     private static volatile boolean exportPreview;
+    private static volatile boolean anchorMarkerVisible = true;
 
     public static boolean isPanelKey(KeyInput event) { return panelKey!=null && panelKey.matchesKey(event); }
     public static int exportRadius() { return exportRadius; }
@@ -40,6 +41,13 @@ public final class SU2MCClient implements ClientModInitializer {
     }
     public static boolean isExportPreviewEnabled() { return exportPreview; }
     public static void toggleExportPreview() { exportPreview = !exportPreview; }
+    public static boolean isAnchorMarkerVisible() { return anchorMarkerVisible; }
+    public static void toggleAnchorMarkerVisible() { anchorMarkerVisible = !anchorMarkerVisible; }
+    public static boolean isHoldingSyncTool(MinecraftClient client) {
+        return client != null && client.player != null
+                && (client.player.getMainHandStack().isOf(SyncTool.ITEM)
+                || client.player.getOffHandStack().isOf(SyncTool.ITEM));
+    }
 
     /** Open the panel as a standard Minecraft Screen (bypasses ImGui / Mixin input conflicts). */
     public static void openNativePanel() {
