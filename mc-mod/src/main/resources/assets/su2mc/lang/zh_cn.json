@@ -66,8 +66,8 @@
   "message.su2mc.confirm.close.title": "模型正在同步中",
   "message.su2mc.confirm.close.body": "关闭面板不会停止生成，同步会在后台继续。若要暂停施工，请先点「暂停」。确认关闭面板？",
   "message.su2mc.confirm.close.yes": "确认关闭",
-  "message.su2mc.confirm.clear.title": "清除参考点？",
-  "message.su2mc.confirm.clear.body": "将清除当前模型参考点坐标。清除后必须重新设置参考点才能连接 SketchUp。已放置的方块不会被删除。",
+  "message.su2mc.confirm.clear.title": "清除参考点与历史？",
+  "message.su2mc.confirm.clear.body": "将同时清除参考点坐标、所有权与撤销历史（不可恢复）。世界已放置方块保留但不再受管理或撤销。",
   "message.su2mc.confirm.clear.yes": "确认清除",
   "message.su2mc.confirm.cancel": "取消"
 }

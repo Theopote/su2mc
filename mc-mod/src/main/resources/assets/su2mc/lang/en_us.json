@@ -66,8 +66,8 @@
   "message.su2mc.confirm.close.title": "Sync in progress",
   "message.su2mc.confirm.close.body": "Closing the panel will not stop syncing; it continues in the background. Use Pause to halt placement. Close anyway?",
   "message.su2mc.confirm.close.yes": "Close",
-  "message.su2mc.confirm.clear.title": "Clear reference anchor?",
-  "message.su2mc.confirm.clear.body": "This clears the current anchor coordinates. You must set a new anchor to connect SketchUp. Placed blocks are not deleted.",
+  "message.su2mc.confirm.clear.title": "Clear anchor & history?",
+  "message.su2mc.confirm.clear.body": "This permanently deletes the anchor, ownership, and undo history. Placed blocks remain in the world but can no longer be managed or undone.",
   "message.su2mc.confirm.clear.yes": "Clear",
   "message.su2mc.confirm.cancel": "Cancel"
 }

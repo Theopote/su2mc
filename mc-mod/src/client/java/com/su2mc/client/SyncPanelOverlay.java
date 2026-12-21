@@ -78,7 +78,7 @@ public final class SyncPanelOverlay {
 
     public static boolean isMouseInsideUI() { return isMouseInsideUI(mouseX,mouseY); }
 
-    public static void collapse() { collapsed=true; INPUT.reset(); KeyBinding.unpressAll(); }
+    public static void collapse() { collapsed=true; pendingConfirm=null; INPUT.reset(); KeyBinding.unpressAll(); }
     public static void expand() { collapsed=false; INPUT.reset(); }
 
     /**
@@ -236,6 +236,7 @@ public final class SyncPanelOverlay {
     public static boolean onMouseDragged(double x,double y) {
         updateMouse(x,y);
         if(!acceptsInput() || panel==null || collapsed) return false;
+        if(pendingConfirm!=null) return true;
         if(!INPUT.draggingUi(InputUtil.GLFW_MOUSE_BUTTON_LEFT)) return false;
         panel.mouseDragged(new Click(x,y,new MouseInput(InputUtil.GLFW_MOUSE_BUTTON_LEFT,0)),0,0);
         return true;
@@ -296,6 +297,11 @@ public final class SyncPanelOverlay {
             return true;
         }
 
+        if(pendingConfirm!=null) {
+            if(release) clearKeyBinding(keyCode);
+            return true;
+        }
+
         if(isMouseInsideUI() || INPUT.suppressed(keyCode)) {
             boolean uiKey=INPUT.key(keyCode,release);
             if(release) {
@@ -323,6 +329,7 @@ public final class SyncPanelOverlay {
 
     public static boolean character(CharInput event) {
         if(!acceptsInput()) return false;
+        if(pendingConfirm!=null) return true;
         if(!isMouseInsideUI()) return false;
         if(!collapsed && panel!=null) panel.charTyped(event);
         return true;

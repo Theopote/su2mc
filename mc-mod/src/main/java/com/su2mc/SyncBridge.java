@@ -490,8 +490,10 @@ public final class SyncBridge {
     private volatile String reverseStatus = "";
     volatile boolean reverseScanning;
     String reverseSentId;
+    long reverseSentAtMs;
     int reverseRetryCount;
     private static final int MAX_REVERSE_COMPUTING_RETRIES = 5;
+    private static final long REVERSE_AWAITING_SENTINEL_TTL_MS = 15_000L;
     public String reverseStatus() { return reverseStatus; }
 
     public void exportArea(MinecraftServer target, UUID playerId, int radius) {
@@ -502,6 +504,10 @@ public final class SyncBridge {
         if (target != server || !connected() || anchor == null) { reverseStatus="请先设置参考点并连接服务"; return; }
         var player=target.getPlayerManager().getPlayer(playerId);
         if (player==null || player.getEntityWorld()!=level) { reverseStatus="请回到已绑定维度"; return; }
+        if ("awaiting".equals(reverseSentId) && System.currentTimeMillis() - reverseSentAtMs > REVERSE_AWAITING_SENTINEL_TTL_MS) {
+            reverseSentId = null;
+            reverseSentAtMs = 0L;
+        }
         if (reverseSentId != null) { reverseStatus="上一份导出仍在等待 SketchUp 接收，请先接收后再导出"; return; }
         if (undo.undoRunning || undo.undoRequested || reverseScanning || reverseUpload!=null || busy || batch!=null || ack!=null || pendingCount>0) { reverseStatus="正在处理，请等待生成或上次导出完成"; return; }
         if (radius<1 || radius>64) { reverseStatus="导出半径必须为 1–64 格"; return; }
@@ -1398,6 +1404,7 @@ public final class SyncBridge {
             bindAfterRecovery = false;
             bindCleanupPending = false;
             reverseSentId = null;
+            reverseSentAtMs = 0L;
             reverseRetryCount = 0;
             reconnectPhase = ReconnectPhase.IDLE;
             clearConfirmedPairingSnapshot();
@@ -1428,43 +1435,58 @@ public final class SyncBridge {
             undo.resetUndoLog = false;
             undo.undoStamp = null;
             worldId = UUID.randomUUID().toString();
-            if (stateFile != null) {
-                WalDisk.deleteArchiveFilesForFreshSession(stateFile);
-            }
+            java.util.List<String> failedDeletes = stateFile != null
+                    ? WalDisk.deleteArchiveFilesForFreshSession(stateFile)
+                    : java.util.List.of();
             updateAnchorDescription();
-            // R17-02 / R18-01: bounded retry notify Core so SketchUp does not see stale binding/anchor.
-            if (oldSession != null && oldPort > 0 && oldToken != null) {
-                JsonObject unbindBody = new JsonObject();
-                unbindBody.addProperty("session_id", oldSession);
-                CompletableFuture.runAsync(() -> {
-                    Exception lastError = null;
-                    for (int attempt = 0; attempt < 3; attempt++) {
-                        try {
-                            sendHttp(URI.create("http://127.0.0.1:" + oldPort + "/v1/unbind"),
-                                    oldToken, unbindBody, 5, true);
-                            return;
-                        } catch (Exception e) {
-                            lastError = e;
-                            if (attempt < 2) {
-                                try { Thread.sleep(1000L); }
-                                catch (InterruptedException ie) {
-                                    Thread.currentThread().interrupt();
-                                    break;
-                                }
-                            }
-                        }
-                    }
-                    SU2MC.LOGGER.warn("SU2MC /v1/unbind failed after 3 attempts (local clear persisted): {}",
-                            concise(lastError));
-                }, cancelIo);
+            // R17-02 / R18-01: bounded retry notify Core and surface failure to player.
+            notifyCoreUnbindAsync(target, playerId, oldSession, oldPort, oldToken);
+            if (!failedDeletes.isEmpty()) {
+                SU2MC.LOGGER.warn("SU2MC clearReference failed to delete archive file(s): {}", failedDeletes);
+                status = "参考点已清除，但部分历史文件删除失败（" + String.join(", ", failedDeletes) + "）；重进世界可能残留旧记录";
+            } else {
+                status = "参考点与历史记录已清除（世界已有方块保留）；请重新设点后连接";
             }
-            status = "参考点与历史记录已清除（世界已有方块保留）；请重新设点后连接";
             notifyReference(player, status);
         } catch (Exception e) {
             status = "参考点清除失败：" + concise(e);
             ServerPlayerEntity player = target.getPlayerManager().getPlayer(playerId);
             if (player != null) notifyReference(player, status);
         }
+    }
+
+    private void notifyCoreUnbindAsync(MinecraftServer target, UUID playerId, String oldSession, int oldPort, String oldToken) {
+        if (oldSession == null || oldPort <= 0 || oldToken == null) return;
+        JsonObject unbindBody = new JsonObject();
+        unbindBody.addProperty("session_id", oldSession);
+        int expectedGeneration = generation;
+        CompletableFuture.runAsync(() -> {
+            Exception lastError = null;
+            for (int attempt = 0; attempt < 3; attempt++) {
+                try {
+                    sendHttp(URI.create("http://127.0.0.1:" + oldPort + "/v1/unbind"),
+                            oldToken, unbindBody, 5, true);
+                    return;
+                } catch (Exception e) {
+                    lastError = e;
+                    if (attempt < 2) {
+                        try { Thread.sleep(1000L); }
+                        catch (InterruptedException ie) {
+                            Thread.currentThread().interrupt();
+                            break;
+                        }
+                    }
+                }
+            }
+            String errText = concise(lastError);
+            SU2MC.LOGGER.warn("SU2MC /v1/unbind failed after 3 attempts: {}", errText);
+            runOnServerQuietly(target, () -> {
+                if (generation != expectedGeneration || connected) return;
+                status = "核心未确认旧绑定解除（" + errText + "）；重新连接后将自动同步新状态";
+                ServerPlayerEntity p = target.getPlayerManager().getPlayer(playerId);
+                if (p != null) notifyReference(p, status);
+            });
+        }, cancelIo);
     }
 
     private void setReference(MinecraftServer target, ServerPlayerEntity player, BlockPos selected) throws IOException {
@@ -1491,10 +1513,17 @@ public final class SyncBridge {
             busy = false;
         }
         if (busy) throw new IOException("当前批次尚未完成，请稍后重试");
+        String oldSession = session;
+        int oldPort = port;
+        String oldToken = token;
         BlockPos previous=anchor; anchor=selected.toImmutable();
         try { saveWorldMetadata(); } catch(IOException e) { anchor=previous; throw e; }
         reverseSentId = null;
-        connected=false; generation++; invalidateActivePersistence(); busy=false; updateAnchorDescription();
+        reverseSentAtMs = 0L;
+        stopBackgroundHeartbeat();
+        connected=false; reachable=false; generation++; invalidateActivePersistence(); busy=false; updateAnchorDescription();
+        // R17-02: notify Core to drop stale anchor/reverse state before re-binding at the new anchor.
+        notifyCoreUnbindAsync(target, player.getUuid(), oldSession, oldPort, oldToken);
         referencePlayer=player.getUuid(); automaticConnect=true; nextConnect=0;
         status="模型参考点已确定："+format(selected);
         notifyReference(player,status);
@@ -2076,6 +2105,7 @@ public final class SyncBridge {
         if (reverseUpload!=null) {
             request("/v1/reverse",reverseUpload,reply->{
                 reverseSentId=reply.get("job_id").getAsString();
+                reverseSentAtMs=System.currentTimeMillis();
                 reverseUpload=null;
                 reverseRetryCount=0;
                 reverseStatus="已发送："+reply.getAsJsonObject("stats").get("merged_faces").getAsInt()+" 个合并面，等待 SketchUp 接收";
@@ -2372,7 +2402,7 @@ public final class SyncBridge {
 
     void readCounts(JsonObject reply) {
         if (reverseSentId!=null && reply.has("reverse_pending") && reply.get("reverse_pending").isJsonNull()) {
-            reverseSentId=null; reverseStatus="SketchUp 已接收";
+            reverseSentId=null; reverseSentAtMs=0L; reverseStatus="SketchUp 已接收";
         }
         pendingCount = reply.get("pending").getAsInt();
         conflictCount = reply.get("conflicts").getAsInt();
@@ -3483,7 +3513,10 @@ public final class SyncBridge {
                     if (detail.startsWith("HTTP 409") && ("REVERSE_AWAITING_RECEIPT".equals(revCode) || detail.contains("awaiting SketchUp receipt"))) {
                         reverseUpload = null;
                         reverseRetryCount = 0;
-                        if (reverseSentId == null) reverseSentId = "awaiting";
+                        if (reverseSentId == null) {
+                            reverseSentId = "awaiting";
+                            reverseSentAtMs = System.currentTimeMillis();
+                        }
                         reverseStatus = "上一份导出仍在等待 SketchUp 接收，请先在 SketchUp 接收后再导出";
                         reachable = true;
                         return;

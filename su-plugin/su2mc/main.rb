@@ -619,7 +619,7 @@ module SU2MC
       fluid = coerce_bool(exclude_fluid)
       normalized_palette = normalize_palette(palette)
       unless %w[single color].include?(mode) && normalized_palette && number.between?(0.01, 100) && block.to_s.match?(/\Aminecraft:[a-z_]+\z/)
-        report('比例必须为 0.01–100 方块/米；请检查输出模式与颜色候选。') if announce
+        report('比例必须为 0.01–100 方块/米；请检查输出模式与颜色候选。')
         return false
       end
       changed_settings = @scale != number || @block != block || @mode != mode || @palette != normalized_palette ||
@@ -690,10 +690,16 @@ module SU2MC
       model = Sketchup.active_model
       return report('请先打开一个 SketchUp 模型。') unless model
       return manual_update(:model) if @pending
-      has_sel = model.active_path.nil? && model.selection.any? do |entity|
-        entity.is_a?(Sketchup::Group) || entity.is_a?(Sketchup::ComponentInstance) || entity.is_a?(Sketchup::Face)
+      return report('请先退出组 / 组件编辑后再同步。') unless model.active_path.nil?
+      if model.selection.empty?
+        manual_update(:model)
+      else
+        has_sel = model.selection.any? do |entity|
+          entity.is_a?(Sketchup::Group) || entity.is_a?(Sketchup::ComponentInstance) || entity.is_a?(Sketchup::Face)
+        end
+        return report('当前选中的对象不含可同步几何（仅支持组、组件或面）；请重新选择或取消选择以同步整个模型。') unless has_sel
+        manual_update(:selection)
       end
-      manual_update(has_sel ? :selection : :model)
     end
 
     def manual_update(kind)
@@ -1238,7 +1244,7 @@ module SU2MC
         connect if chosen
       end
       @dialog.add_action_callback('sync') { |_ctx, scale, block, mode, palette, exclude_falling, exclude_fluid|
-        apply_settings(scale, block, mode, palette, exclude_falling, exclude_fluid, announce: false)
+        next unless apply_settings(scale, block, mode, palette, exclude_falling, exclude_fluid, announce: false)
         manual_sync_active!
       }
       @dialog.add_action_callback('settings') do |_ctx, scale, block, mode, palette, exclude_falling, exclude_fluid|

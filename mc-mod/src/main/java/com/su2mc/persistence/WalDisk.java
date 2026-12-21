@@ -66,9 +66,13 @@ public final class WalDisk {
         }
     }
 
-    /** Remove persisted session files so the next world entry or reference starts completely fresh. */
-    public static void deleteArchiveFilesForFreshSession(Path statePath) {
-        if (statePath == null) return;
+    /**
+     * Remove persisted session files so the next world entry or reference starts completely fresh.
+     *
+     * @return filenames that could not be deleted (empty list means all files were removed or absent).
+     */
+    public static java.util.List<String> deleteArchiveFilesForFreshSession(Path statePath) {
+        if (statePath == null) return java.util.List.of();
         Path[] files = {
                 statePath.resolveSibling("su2mc-owned.json"),
                 statePath.resolveSibling("su2mc-owned.json.bak"),
@@ -77,12 +81,14 @@ public final class WalDisk {
                 statePath.resolveSibling("su2mc-undo-notice.jsonl"),
                 statePath
         };
+        java.util.List<String> failed = new java.util.ArrayList<>();
         for (Path file : files) {
             try {
                 Files.deleteIfExists(file);
-            } catch (IOException ignored) {
-                // Best-effort cleanup; remaining files do not crash teardown.
+            } catch (IOException e) {
+                failed.add(file.getFileName().toString());
             }
         }
+        return failed;
     }
 }

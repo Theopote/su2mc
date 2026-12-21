@@ -108,8 +108,9 @@ class Su2mcRecoveryAndPayloadTest {
             Files.writeString(p, "{}", StandardCharsets.UTF_8);
         }
 
-        WalDisk.deleteArchiveFilesForFreshSession(state);
+        List<String> failed = WalDisk.deleteArchiveFilesForFreshSession(state);
 
+        assertTrue(failed.isEmpty(), "all archive files should delete cleanly");
         assertFalse(Files.exists(state));
         assertFalse(Files.exists(owned));
         assertFalse(Files.exists(ownedBak));
@@ -117,6 +118,31 @@ class Su2mcRecoveryAndPayloadTest {
         assertFalse(Files.exists(undo));
         assertFalse(Files.exists(undoNotice));
         assertTrue(Files.exists(unrelated), "unrelated world save files must remain untouched");
+    }
+
+    @Test
+    void deleteArchiveFilesForFreshSessionReportsFailedDeletes(@TempDir Path dir) throws Exception {
+        Path state = dir.resolve("su2mc-state.json");
+        Path owned = dir.resolve("su2mc-owned.json");
+        Files.writeString(state, "{}", StandardCharsets.UTF_8);
+        // Simulate an undeletable archive entry with a non-empty directory of the same name.
+        Files.createDirectory(owned);
+        Files.writeString(owned.resolve("lock"), "busy", StandardCharsets.UTF_8);
+
+        List<String> failed = WalDisk.deleteArchiveFilesForFreshSession(state);
+
+        assertEquals(List.of("su2mc-owned.json"), failed);
+        assertFalse(Files.exists(state), "deletable siblings should still be cleaned");
+    }
+
+    @Test
+    void clearReferenceConfirmLangMentionsHistoryAndUndo() throws Exception {
+        Path langDir = Path.of("src/main/resources/assets/su2mc/lang");
+        String zh = Files.readString(langDir.resolve("zh_cn.json"), StandardCharsets.UTF_8);
+        String en = Files.readString(langDir.resolve("en_us.json"), StandardCharsets.UTF_8);
+        assertTrue(zh.contains("message.su2mc.confirm.clear.body") && zh.contains("所有权") && zh.contains("撤销历史"));
+        assertTrue(en.contains("message.su2mc.confirm.clear.body")
+                && en.toLowerCase().contains("ownership") && en.toLowerCase().contains("undo history"));
     }
 
     private static JsonObject undoRow(String type, String undoId, int x, int y, int z) {
