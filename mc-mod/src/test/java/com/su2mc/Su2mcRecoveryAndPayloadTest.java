@@ -145,6 +145,29 @@ class Su2mcRecoveryAndPayloadTest {
                 && en.toLowerCase().contains("ownership") && en.toLowerCase().contains("undo history"));
     }
 
+    @Test
+    void streamingOwnedCheckpointEncodeSaveAndLoadRoundtrip(@TempDir Path dir) throws Exception {
+        OwnedCheckpoint cp = new OwnedCheckpoint(dir.resolve("su2mc-state.json"));
+        List<com.su2mc.persistence.OwnedCheckpointEncode.Entry> entries = List.of(
+                new com.su2mc.persistence.OwnedCheckpointEncode.Entry(2, 64, -1, "minecraft:stone"),
+                new com.su2mc.persistence.OwnedCheckpointEncode.Entry(-5, 70, 3, "minecraft:white_concrete")
+        );
+        byte[] bytes1 = com.su2mc.persistence.OwnedCheckpointEncode.toRootJson(42L, entries);
+        cp.saveBytes(bytes1);
+        OwnedCheckpoint.Loaded loaded = cp.load();
+        assertFalse(loaded.dualCorruptQuarantined());
+        assertEquals(42L, loaded.lsn());
+        assertEquals(2, loaded.owned().size());
+        assertEquals("minecraft:stone", loaded.owned().get(new net.minecraft.util.math.BlockPos(2, 64, -1)));
+        assertEquals("minecraft:white_concrete", loaded.owned().get(new net.minecraft.util.math.BlockPos(-5, 70, 3)));
+
+        // Second save promotes primary -> .bak via streaming validator.
+        byte[] bytes2 = com.su2mc.persistence.OwnedCheckpointEncode.toRootJson(99L, entries);
+        cp.saveBytes(bytes2);
+        assertEquals(99L, OwnedCheckpoint.readLsn(cp.primary));
+        assertEquals(42L, OwnedCheckpoint.readLsn(cp.backup));
+    }
+
     private static JsonObject undoRow(String type, String undoId, int x, int y, int z) {
         JsonObject row = new JsonObject();
         row.addProperty("type", type);

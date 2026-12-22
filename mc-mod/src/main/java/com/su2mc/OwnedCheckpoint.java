@@ -28,7 +28,7 @@ public final class OwnedCheckpoint {
     private static final Gson JSON = new GsonBuilder().disableHtmlEscaping().create();
 
     public static final long BATCH_INTERVAL = 1024;
-    public static final long WAL_BYTES_THRESHOLD = 16L * 1024L * 1024L;
+    public static final long WAL_BYTES_THRESHOLD = 64L * 1024L * 1024L;
 
     public final Path primary;
     public final Path backup;
@@ -123,19 +123,106 @@ public final class OwnedCheckpoint {
         }
     }
 
+    /** Stream-parse checkpoint without building an intermediate Gson DOM tree. */
     private Loaded parse(Path src) throws IOException {
-        JsonObject root = JsonParser.parseString(Files.readString(src, StandardCharsets.UTF_8)).getAsJsonObject();
-        long lsn = root.has("lsn") ? root.get("lsn").getAsLong() : 0;
+        long lsn = 0;
         Map<BlockPos, String> owned = new LinkedHashMap<>();
-        if (root.has("owned") && root.get("owned").isJsonArray()) {
-            for (JsonElement el : root.getAsJsonArray("owned")) {
-                JsonObject row = el.getAsJsonObject();
-                JsonArray pos = row.getAsJsonArray("pos");
-                owned.put(new BlockPos(pos.get(0).getAsInt(), pos.get(1).getAsInt(), pos.get(2).getAsInt()),
-                        row.get("block").getAsString());
+        try (var reader = new com.google.gson.stream.JsonReader(Files.newBufferedReader(src, StandardCharsets.UTF_8))) {
+            reader.beginObject();
+            while (reader.hasNext()) {
+                String name = reader.nextName();
+                if ("lsn".equals(name)) {
+                    lsn = reader.nextLong();
+                } else if ("owned".equals(name)) {
+                    reader.beginArray();
+                    while (reader.hasNext()) {
+                        int x = 0, y = 0, z = 0;
+                        boolean hasPos = false;
+                        String block = null;
+                        reader.beginObject();
+                        while (reader.hasNext()) {
+                            String field = reader.nextName();
+                            if ("pos".equals(field)) {
+                                reader.beginArray();
+                                x = reader.nextInt();
+                                y = reader.nextInt();
+                                z = reader.nextInt();
+                                reader.endArray();
+                                hasPos = true;
+                            } else if ("block".equals(field)) {
+                                block = reader.nextString();
+                            } else {
+                                reader.skipValue();
+                            }
+                        }
+                        reader.endObject();
+                        if (!hasPos || block == null) {
+                            throw new IOException("Malformed owned entry in checkpoint: " + src);
+                        }
+                        owned.put(new BlockPos(x, y, z), block);
+                    }
+                    reader.endArray();
+                } else {
+                    reader.skipValue();
+                }
             }
+            reader.endObject();
+            if (reader.peek() != com.google.gson.stream.JsonToken.END_DOCUMENT) {
+                throw new IOException("Trailing data in owned checkpoint: " + src);
+            }
+            return new Loaded(lsn, owned, src);
+        } catch (RuntimeException e) {
+            throw new IOException("Malformed owned checkpoint: " + src, e);
         }
-        return new Loaded(lsn, owned, src);
+    }
+
+    /** Zero-allocation streaming validation used before promoting primary -> .bak. */
+    private static void validateReadable(Path src) throws IOException {
+        try (var reader = new com.google.gson.stream.JsonReader(Files.newBufferedReader(src, StandardCharsets.UTF_8))) {
+            reader.beginObject();
+            while (reader.hasNext()) {
+                String name = reader.nextName();
+                if ("lsn".equals(name)) {
+                    reader.nextLong();
+                } else if ("owned".equals(name)) {
+                    reader.beginArray();
+                    while (reader.hasNext()) {
+                        boolean hasPos = false;
+                        boolean hasBlock = false;
+                        reader.beginObject();
+                        while (reader.hasNext()) {
+                            String field = reader.nextName();
+                            if ("pos".equals(field)) {
+                                reader.beginArray();
+                                reader.nextInt();
+                                reader.nextInt();
+                                reader.nextInt();
+                                reader.endArray();
+                                hasPos = true;
+                            } else if ("block".equals(field)) {
+                                reader.nextString();
+                                hasBlock = true;
+                            } else {
+                                reader.skipValue();
+                            }
+                        }
+                        reader.endObject();
+                        if (!hasPos || !hasBlock) {
+                            throw new IOException("Malformed owned entry in checkpoint: " + src);
+                        }
+                    }
+                    reader.endArray();
+                } else {
+                    reader.skipValue();
+                }
+            }
+            reader.endObject();
+            if (reader.peek() != com.google.gson.stream.JsonToken.END_DOCUMENT) {
+                throw new IOException("Trailing data in owned checkpoint: " + src);
+            }
+        } catch (RuntimeException e) {
+            throw new IOException("Malformed owned checkpoint: " + src, e);
+        }
     }
 
     /**
@@ -163,7 +250,7 @@ public final class OwnedCheckpoint {
         if (Files.isRegularFile(primary)) {
             boolean primaryReadable = false;
             try {
-                parse(primary);
+                validateReadable(primary);
                 primaryReadable = true;
             } catch (RuntimeException | IOException ignored) {
                 // Never promote a corrupt primary over a healthy bak.

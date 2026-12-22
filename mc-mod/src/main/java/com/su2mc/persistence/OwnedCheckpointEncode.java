@@ -1,16 +1,13 @@
 package com.su2mc.persistence;
 
-import com.google.gson.JsonArray;
-import com.google.gson.JsonObject;
-
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.List;
 
 /**
- * G06: sort + JSON encode owned checkpoint entries on the Worker thread.
- * Coordinates are plain ints — no Minecraft types on the persistence path.
+ * G06: sort + stream-encode owned checkpoint entries on the Worker thread
+ * without building a huge Gson DOM tree (prevents multi-hundred-MB GC pauses).
  */
 public final class OwnedCheckpointEncode {
     private OwnedCheckpointEncode() {}
@@ -22,20 +19,35 @@ public final class OwnedCheckpointEncode {
         ordered.sort(Comparator.comparingInt(Entry::x)
                 .thenComparingInt(Entry::y)
                 .thenComparingInt(Entry::z));
-        JsonArray owned = new JsonArray();
-        for (Entry e : ordered) {
-            JsonObject row = new JsonObject();
-            JsonArray pos = new JsonArray();
-            pos.add(e.x());
-            pos.add(e.y());
-            pos.add(e.z());
-            row.add("pos", pos);
-            row.addProperty("block", e.block());
-            owned.add(row);
+        // Each entry is ~48 bytes; pre-size StringBuilder to avoid repeated array copies.
+        int cap = Math.min(Integer.MAX_VALUE - 64, 32 + ordered.size() * 52);
+        StringBuilder sb = new StringBuilder(Math.max(64, cap));
+        sb.append("{\"lsn\":").append(coveredLsn).append(",\"owned\":[");
+        for (int i = 0; i < ordered.size(); i++) {
+            if (i > 0) sb.append(',');
+            Entry e = ordered.get(i);
+            sb.append("{\"pos\":[").append(e.x()).append(',').append(e.y()).append(',').append(e.z()).append("],\"block\":");
+            appendJsonString(sb, e.block());
+            sb.append('}');
         }
-        JsonObject root = new JsonObject();
-        root.addProperty("lsn", coveredLsn);
-        root.add("owned", owned);
-        return root.toString().getBytes(StandardCharsets.UTF_8);
+        sb.append("]}");
+        return sb.toString().getBytes(StandardCharsets.UTF_8);
+    }
+
+    private static void appendJsonString(StringBuilder sb, String s) {
+        sb.append('"');
+        if (s != null) {
+            for (int i = 0; i < s.length(); i++) {
+                char c = s.charAt(i);
+                if (c == '"' || c == '\\') {
+                    sb.append('\\').append(c);
+                } else if (c < 0x20) {
+                    sb.append(String.format("\\u%04x", (int) c));
+                } else {
+                    sb.append(c);
+                }
+            }
+        }
+        sb.append('"');
     }
 }

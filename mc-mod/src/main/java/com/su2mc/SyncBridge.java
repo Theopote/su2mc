@@ -815,36 +815,28 @@ public final class SyncBridge {
                 return;
             }
         }
-        if (reconnectPhase == ReconnectPhase.RECONNECT_REQUESTED
-                || reconnectPhase == ReconnectPhase.REQUEST_BIND
-                || reconnectPhase == ReconnectPhase.RECOVER_OWNERSHIP) {
-            status = "正在连接中，请稍候…";
-            reconnectPlayerId = playerId;
-            userConnectWanted = true;
-            return;
-        }
         if (reconnectPhase == ReconnectPhase.WAIT_OLD_DISK_TASK) {
             status = "等待磁盘任务后连接…";
             reconnectPlayerId = playerId;
             userConnectWanted = true;
             return;
         }
-        // R15-01 / R16-02: unreachable soft demote — allow force rebind even when busy is stuck.
-        boolean forceRebind = connected && !reachable;
-        if (forceRebind) {
-            if (busy) {
-                requestTicket = ++requestSerial;
-                busy = false;
-            }
-            beginForceRebindDemote("核心暂不可达，正在强制重连…");
+        // Manual reconnect: force-cancel any stuck in-flight request or stale connected state
+        // (never aborts active undo or pending disk persistence).
+        if (forceInFlight() || batchPersistPhase != BatchEngine.BatchPersistPhase.IDLE) {
+            reconnectPhase = ReconnectPhase.WAIT_OLD_DISK_TASK;
+            reconnectPlayerId = playerId;
+            userConnectWanted = true;
+            status = "等待磁盘任务后重连…";
+            return;
         }
-        // Force reconnect: clear a stuck busy ticket when not yet connected.
-        if (busy && !connected) {
-            requestTicket = ++requestSerial;
+        if (connected || busy || reconnectPhase != ReconnectPhase.IDLE) {
+            beginForceRebindDemote("正在强制重新连接核心…");
+            reconnectPhase = ReconnectPhase.IDLE;
             busy = false;
-            status = "已取消卡住的请求，正在重连…";
+            transportFailures = 0;
+            heartbeatThreadFailures = 0;
         }
-        if (connected || busy) { status = "已有连接，请使用暂停/继续"; return; }
         try {
             // D3-R15: explicit connect intent survives Soft Hold mid-bind.
             userConnectWanted = true;
@@ -2319,6 +2311,7 @@ public final class SyncBridge {
 
     void startBackgroundHeartbeat() {
         stopBackgroundHeartbeat();
+        heartbeatThreadFailures = 0;
         // R16-04: never let one tick exception permanently cancel the fixed-rate schedule.
         heartbeatTask = heartbeatIo.scheduleAtFixedRate(() -> {
             try {
@@ -2337,6 +2330,8 @@ public final class SyncBridge {
 
     /** Soft demote after this many consecutive background heartbeat failures (R15-01). */
     static final int HEARTBEAT_FAIL_DEMOTE = 3;
+    /** Tracked directly on heartbeat thread so demote takes effect even if Server thread is stalled. */
+    private volatile int heartbeatThreadFailures;
 
     /** Independent of SyncBridge.busy / applyTick — keeps minecraft_online lease alive. */
     public void backgroundHeartbeatTick() {
@@ -2353,7 +2348,8 @@ public final class SyncBridge {
                 body.addProperty("session_id", snapSession);
                 JsonObject reply = coreHttp.sendHttp(
                         URI.create("http://127.0.0.1:" + snapPort + "/v1/heartbeat"),
-                        snapToken, body, 10, true);
+                        snapToken, body, 25, true);
+                heartbeatThreadFailures = 0;
                 runOnServerQuietly(executor, () -> {
                     if (snapGeneration != generation || !connected) return;
                     reachable = true;
@@ -2366,14 +2362,18 @@ public final class SyncBridge {
                     }
                 });
             } catch (Exception e) {
-                // R15-01: do not swallow — demote reachable so UI/reconnect see Core as unreachable.
-                SU2MC.LOGGER.warn("SU2MC background heartbeat failed: {}", concise(e));
+                int fails = ++heartbeatThreadFailures;
+                SU2MC.LOGGER.warn("SU2MC background heartbeat failed ({}/{}): {}", fails, HEARTBEAT_FAIL_DEMOTE, concise(e));
+                if (fails >= HEARTBEAT_FAIL_DEMOTE) {
+                    // Demote immediately on heartbeat thread so it stops spamming even when Server thread lags.
+                    reachable = false;
+                }
                 runOnServerQuietly(executor, () -> {
                     if (snapGeneration != generation || !connected) return;
                     transportFailures = Math.min(transportFailures + 1, 6);
-                    if (transportFailures >= HEARTBEAT_FAIL_DEMOTE) {
+                    if (fails >= HEARTBEAT_FAIL_DEMOTE || transportFailures >= HEARTBEAT_FAIL_DEMOTE) {
                         reachable = false;
-                        status = "核心心跳失败，游戏侧暂不可达；可点连接重试";
+                        status = "核心心跳失败，游戏侧暂不可达；可点重连";
                     }
                 });
             }
@@ -2418,7 +2418,7 @@ public final class SyncBridge {
     /** Mutable for E12 Group-size benchmarks; production stays at {@link #WAL_GROUP_DEFAULT}. */
     static volatile int walGroupSize = WAL_GROUP_DEFAULT;
     /** L04: per-tick world mutation budget (ns); independent of {@link #walGroupSize}. */
-    private static final long WORLD_MUTATE_BUDGET_DEFAULT_NS = 8_000_000L;
+    private static final long WORLD_MUTATE_BUDGET_DEFAULT_NS = 4_000_000L;
     static volatile long worldMutateBudgetNanos = WORLD_MUTATE_BUDGET_DEFAULT_NS;
 
     /** GameTest / McPerf only — restores to 64 when {@code size <= 0}. */
@@ -3443,7 +3443,7 @@ public final class SyncBridge {
         // Use "/v1/payload/part".equals(path) here so the recovery-priority source guard
         // still sees handleCoreRecoveryFailure(detail) before path.equals("/v1/payload/part").
         int timeoutSec = path.equals("/v1/reverse") ? 60
-                : (path.equals("/v1/bind") || path.equals("/v1/bind/commit") || "/v1/payload/part".equals(path) ? 30 : 10);
+                : (path.equals("/v1/bind") || path.equals("/v1/bind/commit") || "/v1/payload/part".equals(path) ? 30 : 25);
         CompletableFuture.supplyAsync(() -> {
             try {
                 return sendHttp(uri, requestToken, body, timeoutSec, true);

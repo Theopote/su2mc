@@ -2574,8 +2574,30 @@ class Engine:
             self.computing.release()
 
     def heartbeat(self, data):
+        session_id = data.get('session_id')
+        acquired = self.lock.acquire(timeout=0.25)
+        if acquired:
+            try:
+                self.check(session_id)
+                self.last_mc_seen = self.clock()
+                return self.status()
+            finally:
+                self.lock.release()
+        # Fast-path lease renewal when self.lock is held by a large scene commit / checkpoint
+        # so MC background heartbeat never times out and falsely demotes Core to unreachable.
+        binding = self.binding
+        if binding is not None and binding.get('session_id') == session_id:
+            self.last_mc_seen = self.clock()
+            return {
+                'connected': True,
+                'busy': True,
+                'pending': len(self.remaining),
+                'conflicts': len(self.conflicts),
+                'skipped': self.skipped,
+                'revoke_epoch': self.revoke_epoch,
+            }
         with self.lock:
-            self.check(data['session_id'])
+            self.check(session_id)
             self.last_mc_seen = self.clock()
             return self.status()
 
