@@ -8,6 +8,8 @@ import com.google.gson.JsonParser;
 import com.google.gson.JsonPrimitive;
 import net.minecraft.util.math.BlockPos;
 
+import java.io.BufferedReader;
+import java.io.IOException;
 import java.util.ArrayList;
 import java.util.Collection;
 import java.util.IdentityHashMap;
@@ -163,6 +165,37 @@ public final class BatchRecovery {
                 if (peeked != null && peeked <= afterLsn) continue; // J-04: covered by checkpoint
                 throw new IllegalArgumentException("Corrupt batch WAL line " + (i + 1), e);
             }
+        }
+        return rows;
+    }
+
+    /**
+     * Streaming equivalent of {@link #parseWalLines(List, long)}: reads one line at a time
+     * with 1-line lookahead so large WAL files are never loaded wholesale into heap memory.
+     */
+    public static List<JsonObject> parseWalReader(BufferedReader reader, long afterLsn) throws IOException {
+        List<JsonObject> rows = new ArrayList<>();
+        String current = reader.readLine();
+        int lineNumber = 0;
+        while (current != null) {
+            lineNumber++;
+            String next = reader.readLine();
+            if (!current.isBlank()) {
+                try {
+                    JsonObject row = JsonParser.parseString(current).getAsJsonObject();
+                    if (!row.has("lsn") || row.get("lsn").getAsLong() > afterLsn) {
+                        rows.add(row);
+                    }
+                } catch (RuntimeException e) {
+                    if (next != null) {
+                        Long peeked = peekLsn(current);
+                        if (peeked == null || peeked > afterLsn) {
+                            throw new IllegalArgumentException("Corrupt batch WAL line " + lineNumber, e);
+                        }
+                    }
+                }
+            }
+            current = next;
         }
         return rows;
     }

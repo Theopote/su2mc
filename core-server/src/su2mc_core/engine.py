@@ -61,7 +61,7 @@ def position(value):
 
 
 class Engine:
-    def __init__(self, clock=None, state_path=None):
+    def __init__(self, clock=None, state_path=None, defer_restore: bool = False):
         self.clock = clock or time.monotonic
         self.last_mc_seen = None
         self.reverse_job = None
@@ -197,15 +197,62 @@ class Engine:
         self.store = Persistence(self.state_path, repair=False)
         self.checkpoint_lsn = 0
         self.last_applied_lsn = 0
-        self._bootstrap_persistence()
+        self.starting = False
+        if defer_restore:
+            self.starting = True
+        else:
+            self._bootstrap_persistence()
+
+    def finish_bootstrap(self):
+        """Complete deferred snapshot/WAL restore under lock (used by server startup)."""
+        with self.lock:
+            try:
+                self._bootstrap_persistence()
+            finally:
+                self.starting = False
 
     @staticmethod
     def _encode_positions(value):
-        return [[list(position), item] for position, item in value.items()]
+        return [[list(pos), item] for pos, item in value.items()]
 
     @staticmethod
     def _decode_positions(value):
-        return {position(item[0]): item[1] for item in value}
+        if not value:
+            return {}
+        result = {}
+        for item in value:
+            pos = item[0]
+            if type(pos) is list and len(pos) == 3:
+                x, y, z = pos
+                if (
+                    type(x) is int and type(y) is int and type(z) is int
+                    and -30_000_000 <= x <= 30_000_000
+                    and -30_000_000 <= y <= 30_000_000
+                    and -30_000_000 <= z <= 30_000_000
+                ):
+                    result[(x, y, z)] = item[1]
+                    continue
+            result[position(pos)] = item[1]
+        return result
+
+    @staticmethod
+    def _decode_position_set(value):
+        if not value:
+            return set()
+        result = set()
+        for pos in value:
+            if type(pos) is list and len(pos) == 3:
+                x, y, z = pos
+                if (
+                    type(x) is int and type(y) is int and type(z) is int
+                    and -30_000_000 <= x <= 30_000_000
+                    and -30_000_000 <= y <= 30_000_000
+                    and -30_000_000 <= z <= 30_000_000
+                ):
+                    result.add((x, y, z))
+                    continue
+            result.add(position(pos))
+        return result
 
     def _rebuild_mesh_geometry_hashes(self):
         self.mesh_geometry_hashes = {
@@ -1288,14 +1335,18 @@ class Engine:
             # Pre-0.10.36 snapshots: fall back to clipped desired as the only known target.
             self.scene_target = dict(self.desired)
             self.scene_target_units = dict(self.desired_units)
-        self.desired_units = {
-            pos: str(unit) for pos, unit in self.desired_units.items() if pos in self.desired
-        }
-        self.scene_target_units = {
-            pos: str(unit)
-            for pos, unit in self.scene_target_units.items()
-            if pos in self.scene_target
-        }
+        if self.desired_units:
+            self.desired_units = {
+                pos: (unit if type(unit) is str else str(unit))
+                for pos, unit in self.desired_units.items()
+                if pos in self.desired
+            }
+        if self.scene_target_units:
+            self.scene_target_units = {
+                pos: (unit if type(unit) is str else str(unit))
+                for pos, unit in self.scene_target_units.items()
+                if pos in self.scene_target
+            }
         self.acknowledged = self._decode_positions(value.get("acknowledged", []))
         raw_ack_seq = value.get("acknowledged_seq", [])
         if not isinstance(raw_ack_seq, list):
@@ -1303,13 +1354,13 @@ class Engine:
         decoded_seq = self._decode_positions(raw_ack_seq)
         # Keep tombstone floors (pos without acknowledged material) for late-ACK protection.
         self.acknowledged_seq = {
-            pos: int(seq)
+            pos: (seq if type(seq) is int else int(seq))
             for pos, seq in decoded_seq.items()
         }
         self._invalidate_ownership_stats()
         self.conflicts = self._decode_positions(value.get("conflicts", []))
-        self.blocked = {position(item) for item in value.get("blocked", [])}
-        self.revoked = {position(item) for item in value.get("revoked", [])}
+        self.blocked = self._decode_position_set(value.get("blocked", []))
+        self.revoked = self._decode_position_set(value.get("revoked", []))
         # E30-B-R02: SceneTarget ∩ Revoked = ∅
         revoked_hit = [pos for pos in self.revoked if pos in self.scene_target]
         if revoked_hit:

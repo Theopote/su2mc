@@ -114,7 +114,7 @@ def _fsync_directory(path: Path):
 
 
 def load_snapshot(path: Path) -> dict:
-    value = json.loads(Path(path).read_text("utf-8"))
+    value = json.loads(Path(path).read_bytes())
     if not isinstance(value, dict):
         raise ValueError("Core state snapshot must be an object")
     if value.get("format") != 1:

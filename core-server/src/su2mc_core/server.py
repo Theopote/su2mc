@@ -90,6 +90,24 @@ def handler_factory(engine, token):
                     self.reply(403, {"error": "Browser requests are not accepted"})
                     return
                 route = urlsplit(self.path)
+                if getattr(engine, "starting", False):
+                    if not post and route.path in ("/v1/health", "/v1/status"):
+                        self.reply(200, {
+                            "status": "starting",
+                            "starting": True,
+                            "ready": False,
+                            "bound": False,
+                            "binding": None,
+                            "scene_upload": {"status": "idle"},
+                            "staging_status": "idle",
+                        })
+                        return
+                    self.reply(503, {
+                        "error": "Core is restoring saved state; retry shortly",
+                        "code": "CORE_STARTING",
+                        "starting": True,
+                    })
+                    return
                 if post:
                     if self.headers.get("Transfer-Encoding"):
                         raise ValueError("Chunked requests are not supported")
@@ -199,7 +217,9 @@ def main():
         token = secrets.token_hex(24)
     if not 1 <= args.port <= 65535:
         parser.error('--port must be between 1 and 65535')
-    engine = Engine(state_path=args.data_dir / "core-state.json")
+    # Bind the loopback port before loading a potentially large core-state.json so
+    # duplicate launches fail fast and clients immediately receive `starting: true`.
+    engine = Engine(state_path=args.data_dir / "core-state.json", defer_restore=True)
     try:
         server = ThreadingHTTPServer(("127.0.0.1", args.port), handler_factory(engine, token))
     except OSError:
@@ -214,6 +234,11 @@ def main():
         server.server_close()
         raise
     server.daemon_threads = True
+    threading.Thread(
+        target=engine.finish_bootstrap,
+        name="su2mc-bootstrap",
+        daemon=True,
+    ).start()
     print(f"SU2MC core listening on 127.0.0.1:{args.port}")
     print(f"Pairing file: {config_file.resolve()}")
     print(f"Log file: {log_path.resolve()}")

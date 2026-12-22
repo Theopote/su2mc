@@ -3,6 +3,7 @@ package com.su2mc.persistence;
 import com.google.gson.JsonObject;
 import com.su2mc.BatchRecovery;
 
+import java.io.BufferedReader;
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
@@ -34,10 +35,9 @@ public final class WalCompactCompute {
     ) throws IOException {
         if (!Files.isRegularFile(journal))
             return new Result(new byte[0], true);
-        List<String> lines = Files.readAllLines(journal, StandardCharsets.UTF_8);
         List<JsonObject> rows;
-        try {
-            rows = BatchRecovery.parseWalLines(lines, ownedCheckpointLsn);
+        try (BufferedReader reader = Files.newBufferedReader(journal, StandardCharsets.UTF_8)) {
+            rows = BatchRecovery.parseWalReader(reader, ownedCheckpointLsn);
         } catch (IllegalArgumentException e) {
             throw new IOException("WAL compact parse failed: " + e.getMessage(), e);
         }

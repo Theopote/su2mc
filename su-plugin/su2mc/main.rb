@@ -1633,7 +1633,7 @@ module SU2MC
         report("配对端口 #{old_port} 被占用，已改用端口 #{port}。")
       end
       Service.launch(port)
-      @startup_deadline = Time.now + 15
+      @startup_deadline = Time.now + 60
       report('正在后台启动本机服务…')
       wait_for_service
     rescue StandardError => e
@@ -1652,6 +1652,16 @@ module SU2MC
             report('启动未成功。检查高级设置中的 Python 路径及用户目录 .su2mc/core.log。')
           end
         }) do |data|
+          if data['starting']
+            if Time.now < @startup_deadline
+              report('本机服务正在恢复上次同步状态…')
+              wait_for_service
+            else
+              @starting = false
+              report('本机服务恢复状态超时。请稍后点击“重新连接”，或查看 .su2mc/core.log。')
+            end
+            next
+          end
           @starting = false
           if data['core_version'] != VERSION
             @upgrade_blocked = true
