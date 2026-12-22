@@ -793,17 +793,30 @@ public final class SyncBridge {
     public void toggleReferenceAbove() { referenceAbove = !referenceAbove; }
 
     public void connect(MinecraftServer target, UUID playerId) {
+        SU2MC.LOGGER.info("SU2MC connect() invoked: player={}, connected={}, busy={}, reconnectPhase={}, payloadKind={}, batchPersistPhase={}, undoRunning={}, worldLoaded={}, anchor={}, archiveWriteBlocked={}, persistenceBlocked={}",
+                playerId, connected, busy, reconnectPhase, payloadKind, batchPersistPhase,
+                undo.undoRunning || undo.undoRequested, worldLoaded, anchor, archiveWriteBlocked, persistenceBlocked);
         // ED-R05: CANCEL_FAILED recovery must work while still connected / with undo notice.
         if (payloadCancelPhase == PayloadCancelPhase.CANCEL_FAILED) {
+            SU2MC.LOGGER.warn("SU2MC connect() blocked: payloadCancelPhase=CANCEL_FAILED; retrying cancel recovery");
             retryFailedPayloadCancelRecovery();
             return;
         }
         // R16-01: refuse gates that would abort AFTER demote must run BEFORE tearing down connected.
-        if (undo.undoRunning || undo.undoRequested) { status="请等待撤销完成"; return; }
-        if (target.isDedicated()) { status = "预览版只支持本机单人世界"; return; }
+        if (undo.undoRunning || undo.undoRequested) {
+            status="请等待撤销完成";
+            SU2MC.LOGGER.warn("SU2MC connect() blocked: undo active (running={}, requested={})", undo.undoRunning, undo.undoRequested);
+            return;
+        }
+        if (target.isDedicated()) {
+            status = "预览版只支持本机单人世界";
+            SU2MC.LOGGER.warn("SU2MC connect() blocked: dedicated server not supported");
+            return;
+        }
         // Allow manual reconnect to abandon a stuck/dead segmented bind upload (never drop undo).
         if (payloadParts != null) {
             if ("bind".equals(payloadKind)) {
+                SU2MC.LOGGER.info("SU2MC connect(): cancelling stale segmented bind upload");
                 cancelActivePayload("manual-reconnect");
                 busy = false;
                 requestTicket = ++requestSerial;
@@ -812,6 +825,7 @@ public final class SyncBridge {
                 status = "撤销分段上传进行中，请稍候…";
                 reconnectPlayerId = playerId;
                 userConnectWanted = true;
+                SU2MC.LOGGER.warn("SU2MC connect() deferred: active non-bind payloadKind={}", payloadKind);
                 return;
             }
         }
@@ -819,6 +833,8 @@ public final class SyncBridge {
             status = "等待磁盘任务后连接…";
             reconnectPlayerId = playerId;
             userConnectWanted = true;
+            SU2MC.LOGGER.warn("SU2MC connect() deferred: reconnectPhase=WAIT_OLD_DISK_TASK (diskIdle={}, activePersistence={}, pendingHops={}, batchPersistPhase={})",
+                    diskIdleForReconnect(), activePersistence != null, hasPendingPersistenceHopsForServer(server), batchPersistPhase);
             return;
         }
         // Manual reconnect: force-cancel any stuck in-flight request or stale connected state
@@ -828,9 +844,11 @@ public final class SyncBridge {
             reconnectPlayerId = playerId;
             userConnectWanted = true;
             status = "等待磁盘任务后重连…";
+            SU2MC.LOGGER.warn("SU2MC connect() deferred: forceInFlight={}, batchPersistPhase={}", forceInFlight(), batchPersistPhase);
             return;
         }
         if (connected || busy || reconnectPhase != ReconnectPhase.IDLE) {
+            SU2MC.LOGGER.info("SU2MC connect(): force-demoting prior state (connected={}, busy={}, reconnectPhase={})", connected, busy, reconnectPhase);
             beginForceRebindDemote("正在强制重新连接核心…");
             reconnectPhase = ReconnectPhase.IDLE;
             busy = false;
@@ -849,6 +867,7 @@ public final class SyncBridge {
                 reconnectPhase = ReconnectPhase.IDLE;
                 automaticConnect = false;
                 status = "请先设置模型参考点后再连接";
+                SU2MC.LOGGER.warn("SU2MC connect() blocked: anchor is null after prepareWorld (worldLoaded={}, stateFile={})", worldLoaded, stateFile);
                 ServerPlayerEntity player = target.getPlayerManager().getPlayer(playerId);
                 if (player != null) notifyReference(player, status);
                 return;
@@ -858,12 +877,18 @@ public final class SyncBridge {
             if (!diskIdleForReconnect()) {
                 reconnectPhase = ReconnectPhase.WAIT_OLD_DISK_TASK;
                 status = "等待上一存档磁盘任务结束后再连接…";
+                SU2MC.LOGGER.warn("SU2MC connect() deferred: !diskIdleForReconnect (activePersistence={}, pendingHops={}, workerIdle={}, pendingResultWal={}, commitWalPhase={}, batchPersistPhase={}, undoBusy={}, undoExecPhase={})",
+                        activePersistence != null, hasPendingPersistenceHopsForServer(server),
+                        persistenceWorker == null || persistenceWorker.isShutdown() || persistenceWorker.isIdle(),
+                        pendingResultWal.size(), commitWalPhase, batchPersistPhase,
+                        undo.undoDiskBusy(), undo.undoExecPhase);
                 return;
             }
             // D5-R02: prepareWorld may return early while gate is held — world not initialized.
             if (!worldLoaded || archiveWriteBlocked) {
                 reconnectPhase = ReconnectPhase.WAIT_OLD_DISK_TASK;
                 status = "存档尚未完成初始化，等待磁盘门后重试…";
+                SU2MC.LOGGER.warn("SU2MC connect() deferred: worldLoaded={}, archiveWriteBlocked={}", worldLoaded, archiveWriteBlocked);
                 return;
             }
             continueConnectAfterDiskIdle(target, playerId);
@@ -871,6 +896,7 @@ public final class SyncBridge {
             // R16-01: demote already dropped connected — keep auto-retry so the click is not a one-way loss.
             reconnectPhase = ReconnectPhase.IDLE;
             status = "连接失败，将自动重试：" + concise(e);
+            SU2MC.LOGGER.warn("SU2MC connect() threw exception: {}", concise(e), e);
             automaticConnect = true;
             userConnectWanted = true;
             if (referencePlayer == null) referencePlayer = playerId;

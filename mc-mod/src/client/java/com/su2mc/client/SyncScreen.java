@@ -114,6 +114,9 @@ public final class SyncScreen extends Screen {
 
         // Section 1: Connection & Status controls.
         reconnectButton = addDrawableChild(ButtonWidget.builder(fit(tr("screen.su2mc.btn.reconnect"), halfW), b -> {
+            SU2MC.LOGGER.info("SU2MC UI reconnect clicked (nativeScreen={}, hasClient={}, hasPlayer={}, hasIntegratedServer={})",
+                    nativeScreen, client != null, client != null && client.player != null,
+                    client != null && client.getServer() != null);
             onServer(SU2MC.BRIDGE::connect);
             SU2MCClient.flashBridgeStatusSoon();
         }).dimensions(ix, VIEW_TOP + CARD1_Y + 60 - scroll, halfW, BTN_H).build());

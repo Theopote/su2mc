@@ -48,6 +48,7 @@ final class LifecycleController {
                 bridge.reconnectPhase = SyncBridge.ReconnectPhase.IDLE;
                 bridge.automaticConnect = false;
                 bridge.status = "请先用同步工具右键方块设置模型参考点";
+                SU2MC.LOGGER.warn("SU2MC continueConnectAfterDiskIdle() blocked: anchor is null");
                 return;
             }
             // D5-R02: ArchiveDiskGate idle ≠ world initialized — re-prepare before bind.
@@ -56,6 +57,8 @@ final class LifecycleController {
                 if (!bridge.worldLoaded || bridge.archiveWriteBlocked) {
                     bridge.reconnectPhase = SyncBridge.ReconnectPhase.WAIT_OLD_DISK_TASK;
                     bridge.status = "存档尚未完成初始化，已暂停连接";
+                    SU2MC.LOGGER.warn("SU2MC continueConnectAfterDiskIdle() deferred: worldLoaded={}, archiveWriteBlocked={}",
+                            bridge.worldLoaded, bridge.archiveWriteBlocked);
                     return;
                 }
             }
@@ -63,6 +66,8 @@ final class LifecycleController {
             if (!bridge.bindAdmissionOk(target, playerId) || !diskIdleForReconnect()) {
                 bridge.reconnectPhase = SyncBridge.ReconnectPhase.WAIT_OLD_DISK_TASK;
                 bridge.status = "最终准入未通过，已暂停连接";
+                SU2MC.LOGGER.warn("SU2MC continueConnectAfterDiskIdle() deferred: bindAdmissionOk={}, diskIdle={}",
+                        bridge.bindAdmissionOk(target, playerId), diskIdleForReconnect());
                 return;
             }
             String newToken;
@@ -88,6 +93,8 @@ final class LifecycleController {
                         && (newPort != bridge.port || !newToken.equals(bridge.token))) {
                     bridge.reconnectPhase = SyncBridge.ReconnectPhase.WAIT_OLD_DISK_TASK;
                     bridge.status = "配对配置已变化，请等待确认后再连接…";
+                    SU2MC.LOGGER.warn("SU2MC continueConnectAfterDiskIdle() deferred: pairing drifted (oldPort={}, newPort={}, tokenChanged={})",
+                            bridge.port, newPort, !newToken.equals(bridge.token));
                     // Drive pairingRedirected on next tick via mismatched read votes.
                     return;
                 }
