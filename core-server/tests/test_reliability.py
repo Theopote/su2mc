@@ -56,20 +56,20 @@ class ReliabilityTests(unittest.TestCase):
         engine=Engine()
         engine.bind({'session_id':'s','world_id':'w','dimension':'minecraft:overworld','anchor':[0,80,0]})
         engine.ready=True
-        engine.desired={(x,80,0):'minecraft:stone' for x in range(1100)}
+        engine.desired={(x,80,0):'minecraft:stone' for x in range(2124)}
         engine.remaining=set(engine.desired)
         engine.dispatch_order.extend(engine.desired)
         first=engine.batch('s')
-        ack={'session_id':'s','batch_id':first['batch_id'],'results':['ok']*512}
+        ack={'session_id':'s','batch_id':first['batch_id'],'results':['ok']*1024}
         reply=engine.ack_next(ack)
-        self.assertEqual(reply['pending'],588)
-        self.assertEqual(len(reply['next']['operations']),512)
+        self.assertEqual(reply['pending'],1100)
+        self.assertEqual(len(reply['next']['operations']),1024)
         self.assertNotEqual(first['batch_id'],reply['next']['batch_id'])
         self.assertEqual(engine.ack_next(ack)['next'],reply['next'])
-        self.assertEqual(engine.metrics['applied'],512)
+        self.assertEqual(engine.metrics['applied'],1024)
         with self.assertRaises(Conflict):
-            engine.ack_next({**ack,'results':['skipped']*512})
-        next_ack={'session_id':'s','batch_id':reply['next']['batch_id'],'results':['skipped']*512}
+            engine.ack_next({**ack,'results':['skipped']*1024})
+        next_ack={'session_id':'s','batch_id':reply['next']['batch_id'],'results':['skipped']*1024}
         third=engine.ack_next(next_ack)
         self.assertEqual(len(third['next']['operations']),76)
         final=engine.ack_next({'session_id':'s','batch_id':third['next']['batch_id'],'results':['ok']*76})

@@ -2414,11 +2414,11 @@ public final class SyncBridge {
             status = "部分位置未加载或无法放置；靠近后可重新提交。已有方块已跳过";
     }
 
-    private static final int WAL_GROUP_DEFAULT = 64;
+    private static final int WAL_GROUP_DEFAULT = 512;
     /** Mutable for E12 Group-size benchmarks; production stays at {@link #WAL_GROUP_DEFAULT}. */
     static volatile int walGroupSize = WAL_GROUP_DEFAULT;
     /** L04: per-tick world mutation budget (ns); independent of {@link #walGroupSize}. */
-    private static final long WORLD_MUTATE_BUDGET_DEFAULT_NS = 2_000_000L;
+    private static final long WORLD_MUTATE_BUDGET_DEFAULT_NS = 8_000_000L;
     static volatile long worldMutateBudgetNanos = WORLD_MUTATE_BUDGET_DEFAULT_NS;
 
     /** GameTest / McPerf only — restores to 64 when {@code size <= 0}. */

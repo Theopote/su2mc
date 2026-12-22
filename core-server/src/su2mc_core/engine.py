@@ -2745,7 +2745,7 @@ class Engine:
             operations = []
             taken = []
             if self.ready:
-                while len(operations) < 512 and self.dispatch_order:
+                while len(operations) < 1024 and self.dispatch_order:
                     p = self.dispatch_order.popleft()
                     self._in_dispatch.discard(p)
                     # Lazy tombstones: skip stale/blocked/already-converged entries.
