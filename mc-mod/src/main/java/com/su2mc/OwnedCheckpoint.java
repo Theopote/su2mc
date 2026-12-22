@@ -27,7 +27,7 @@ import java.util.Map;
 public final class OwnedCheckpoint {
     private static final Gson JSON = new GsonBuilder().disableHtmlEscaping().create();
 
-    public static final long BATCH_INTERVAL = 128;
+    public static final long BATCH_INTERVAL = 1024;
     public static final long WAL_BYTES_THRESHOLD = 16L * 1024L * 1024L;
 
     public final Path primary;

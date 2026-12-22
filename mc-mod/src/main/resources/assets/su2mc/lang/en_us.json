@@ -63,6 +63,7 @@
   "message.su2mc.need_tool": "Hold the SU2MC Sync Tool first (Creative: Tools & Utilities).",
   "message.su2mc.pick_hint": "Right-click a block with the Sync Tool to set the anchor. Press K for panel.",
   "message.su2mc.anchor_unset": "Reference anchor is not set yet. Pick or apply coordinates first.",
+  "message.su2mc.sync_continues_bg": "Panel closed; model sync continues in background (press K to reopen).",
   "message.su2mc.confirm.close.title": "Sync in progress",
   "message.su2mc.confirm.close.body": "Closing the panel will not stop syncing; it continues in the background. Use Pause to halt placement. Close anyway?",
   "message.su2mc.confirm.close.yes": "Close",

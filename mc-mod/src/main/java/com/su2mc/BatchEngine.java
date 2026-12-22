@@ -1515,7 +1515,9 @@ public final class BatchEngine {
         bridge.perf.recordNanos(McPerfStats.WORLD_READ, System.nanoTime() - readStarted);
         if (needsSet) {
             long setStarted = System.nanoTime();
-            if (!bridge.level.setBlockState(p, target, 3)) return false;
+            // Flag 2 (NOTIFY_LISTENERS): update client rendering without cascading neighbor updates
+            // across 6 adjacent blocks for every static full-cube building block.
+            if (!bridge.level.setBlockState(p, target, 2)) return false;
             ChunkPos setChunk = ChunkImportScheduler.chunkOf(p);
             bridge.perf.recordBlockSet(System.nanoTime() - setStarted, setChunk.x, setChunk.z);
             // L18: count only real world mutations (not same-material / ownership-only).

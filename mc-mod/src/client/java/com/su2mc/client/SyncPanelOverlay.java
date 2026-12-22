@@ -20,7 +20,7 @@ public final class SyncPanelOverlay {
     private static final PanelInputState INPUT=new PanelInputState();
     private static SyncScreen panel;
     private static boolean open;
-    private static boolean collapsed, previousPause, wasActive;
+    private static boolean collapsed, wasActive;
     private static double mouseX, mouseY;
     /** In-HUD confirm; never uses {@code setScreen} (avoids cursor/input deadlock). */
     private static PanelConfirm pendingConfirm;
@@ -102,8 +102,6 @@ public final class SyncPanelOverlay {
         var mc=MinecraftClient.getInstance();
         if(mc.player==null || mc.currentScreen!=null || mc.getOverlay()!=null) return;
         if(open) return;
-        previousPause=mc.options.pauseOnLostFocus;
-        mc.options.pauseOnLostFocus=false;
         collapsed=false;
         wasActive=mc.isWindowFocused();
         panel=new SyncScreen();
@@ -123,7 +121,6 @@ public final class SyncPanelOverlay {
         INPUT.clearAll();
         KeyBinding.unpressAll();
         var mc=MinecraftClient.getInstance();
-        mc.options.pauseOnLostFocus=previousPause;
         updateCursor();
         if(grab && mc.player!=null && mc.currentScreen==null && mc.getOverlay()==null && mc.isWindowFocused()) {
             // If something previously unlocked the cursor, re-grab for vanilla look.
@@ -142,7 +139,6 @@ public final class SyncPanelOverlay {
     public static void ensureCursorState() {
         if(!open) return;
         updateCursor();
-        MinecraftClient.getInstance().options.pauseOnLostFocus=false;
     }
 
     private static void resize() {

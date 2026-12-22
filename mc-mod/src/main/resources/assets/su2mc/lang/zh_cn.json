@@ -63,6 +63,7 @@
   "message.su2mc.need_tool": "请先手持 SU2MC 同步工具（创造模式：工具与实用物品）",
   "message.su2mc.pick_hint": "用同步工具右键方块即可设置模型参考点。K 可返回面板。",
   "message.su2mc.anchor_unset": "参考点尚未设置。请先拾取或应用坐标。",
+  "message.su2mc.sync_continues_bg": "面板已关闭，模型同步将在后台继续（按 K 重新打开）。",
   "message.su2mc.confirm.close.title": "模型正在同步中",
   "message.su2mc.confirm.close.body": "关闭面板不会停止生成，同步会在后台继续。若要暂停施工，请先点「暂停」。确认关闭面板？",
   "message.su2mc.confirm.close.yes": "确认关闭",

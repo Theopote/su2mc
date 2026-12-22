@@ -21,7 +21,7 @@ _MOVEFILE_WRITE_THROUGH = 0x8
 WAL_RECORD_TYPES = frozenset({"batch_issued", "batch_ack", "scene_job"})
 DEAD_WAL_RECORD_TYPES = frozenset({"undo_applied", "checkpoint"})
 SCENE_JOB_STATES = frozenset({"computing", "complete", "failed"})
-CHECKPOINT_TX_INTERVAL = 128
+CHECKPOINT_TX_INTERVAL = 1024
 CHECKPOINT_WAL_BYTES = 16 * 1024 * 1024
 
 
@@ -122,6 +122,28 @@ def load_snapshot(path: Path) -> dict:
     return value
 
 
+def _promote_backup_file(source: Path, backup: Path) -> int:
+    """Promote an already-fsynced primary snapshot to .bak without full-file copy when possible."""
+    size = source.stat().st_size
+    backup_temporary = backup.with_suffix(backup.suffix + ".tmp")
+    if backup_temporary.exists():
+        try:
+            backup_temporary.unlink()
+        except OSError:
+            pass
+    try:
+        # Hard-link points to the immutable previous inode; the new primary replaces source via a fresh .tmp inode.
+        os.link(source, backup_temporary)
+    except OSError:
+        with source.open("rb") as src, backup_temporary.open("wb") as dst:
+            shutil.copyfileobj(src, dst)
+            dst.flush()
+            os.fsync(dst.fileno())
+    replace_snapshot_file(backup_temporary, backup)
+    _fsync_directory(backup)
+    return size
+
+
 def write_snapshot(path: Path, value: dict, preserve_backup: bool = False) -> dict:
     """Atomically write a format-1 snapshot with optional .bak backup."""
     path = Path(path)
@@ -149,6 +171,7 @@ def write_snapshot(path: Path, value: dict, preserve_backup: bool = False) -> di
     backup_validate_ms = 0.0
     # Only promote current primary → bak when it is known-good (not recovery).
     # C-05: parse primary first so a corrupt primary cannot overwrite a healthy bak.
+    # Safe to hard-link here because `path` is immediately replaced below with the fresh `temporary` inode.
     if path.exists() and not preserve_backup:
         backup_started = time.perf_counter()
         try:
@@ -163,14 +186,7 @@ def write_snapshot(path: Path, value: dict, preserve_backup: bool = False) -> di
             )
             backup_validate_ms = (time.perf_counter() - backup_started) * 1000.0
         else:
-            backup_temporary = backup.with_suffix(backup.suffix + ".tmp")
-            with path.open("rb") as source, backup_temporary.open("wb") as target:
-                shutil.copyfileobj(source, target)
-                target.flush()
-                os.fsync(target.fileno())
-            backup_bytes = path.stat().st_size
-            replace_snapshot_file(backup_temporary, backup)
-            _fsync_directory(backup)
+            backup_bytes = _promote_backup_file(path, backup)
             backup_ms = (time.perf_counter() - backup_started) * 1000.0
 
     replace_started = time.perf_counter()
@@ -568,6 +584,7 @@ class Persistence:
             )
             return empty
         validate_ms = (time.perf_counter() - validate_started) * 1000.0
+        # promote_backup keeps primary in place, so bak must be an independent copy (distinct inode).
         backup_temporary = backup.with_suffix(backup.suffix + ".tmp")
         copy_started = time.perf_counter()
         with self.state_path.open("rb") as source, backup_temporary.open("wb") as target:
@@ -576,7 +593,6 @@ class Persistence:
             os.fsync(target.fileno())
         promote_bytes = self.state_path.stat().st_size
         replace_snapshot_file(backup_temporary, backup)
-        # R7-05: directory fsync so bak rename is durable (matches write_snapshot).
         _fsync_directory(backup)
         copy_ms = (time.perf_counter() - copy_started) * 1000.0
         self._cached_bak_lsn = self._cached_primary_lsn

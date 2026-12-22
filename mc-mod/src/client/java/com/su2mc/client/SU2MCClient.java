@@ -22,6 +22,8 @@ import net.minecraft.util.Identifier;
 public final class SU2MCClient implements ClientModInitializer {
     private static boolean openRequested;
     private static boolean openNativeRequested;
+    private static boolean pauseOverrideActive;
+    private static boolean savedPauseOnLostFocus;
     private static KeyBinding panelKey;
     private static volatile int exportRadius = 8;
     private static volatile int exportBelow = 2;
@@ -95,29 +97,24 @@ public final class SU2MCClient implements ClientModInitializer {
     }
 
     /**
-     * Close the panel (HUD sidebar or native Screen fallback). If a model sync is in progress,
-     * ask first inside the panel.
+     * Close the panel (HUD sidebar or native Screen fallback) immediately.
+     * If a model sync is running, let it continue in the background with a brief action-bar hint.
      */
     public static void requestClosePanel(boolean grab) {
         var client = MinecraftClient.getInstance();
-        String title = I18n.translate("message.su2mc.confirm.close.title");
-        String body = I18n.translate("message.su2mc.confirm.close.body");
-        String yes = I18n.translate("message.su2mc.confirm.close.yes");
-        String no = I18n.translate("message.su2mc.confirm.cancel");
+        boolean syncing = SU2MC.BRIDGE.syncInProgress();
         if (client != null && client.currentScreen instanceof SyncScreen screen && screen.isNativeScreen()) {
-            if (!SU2MC.BRIDGE.syncInProgress()) {
-                screen.forceCloseNative();
-                return;
+            screen.forceCloseNative();
+            if (syncing && client.inGameHud != null) {
+                client.inGameHud.setOverlayMessage(Text.translatable("message.su2mc.sync_continues_bg"), false);
             }
-            screen.showLocalConfirm(title, body, yes, no, screen::forceCloseNative, null);
             return;
         }
         if (!SyncPanelOverlay.isOpen()) return;
-        if (!SU2MC.BRIDGE.syncInProgress()) {
-            SyncPanelOverlay.close(grab);
-            return;
+        SyncPanelOverlay.close(grab);
+        if (syncing && client != null && client.inGameHud != null) {
+            client.inGameHud.setOverlayMessage(Text.translatable("message.su2mc.sync_continues_bg"), false);
         }
-        SyncPanelOverlay.showConfirm(title, body, yes, no, () -> SyncPanelOverlay.close(grab), null);
     }
 
     /** In-panel confirm before clearing the reference point. */
@@ -167,6 +164,23 @@ public final class SU2MCClient implements ClientModInitializer {
         }));
     }
 
+    /** Keep singleplayer ticking while the panel is open OR background sync is actively placing blocks. */
+    private static void syncPauseOnLostFocus(MinecraftClient client) {
+        if (client == null || client.options == null) return;
+        boolean preventPause = client.player != null && client.world != null
+                && (SyncPanelOverlay.isOpen() || SU2MC.BRIDGE.syncInProgress());
+        if (preventPause) {
+            if (!pauseOverrideActive) {
+                savedPauseOnLostFocus = client.options.pauseOnLostFocus;
+                pauseOverrideActive = true;
+            }
+            client.options.pauseOnLostFocus = false;
+        } else if (pauseOverrideActive) {
+            client.options.pauseOnLostFocus = savedPauseOnLostFocus;
+            pauseOverrideActive = false;
+        }
+    }
+
     @Override public void onInitializeClient() {
         SyncTool.clientUse = pos -> openRequested = true;
         var category = KeyBinding.Category.create(SU2MC.id("controls"));
@@ -191,17 +205,20 @@ public final class SU2MCClient implements ClientModInitializer {
                 openRequested = false;
                 openNativeRequested = false;
                 SyncPanelOverlay.close(false);
+                syncPauseOnLostFocus(client);
                 return;
             }
             if (!client.player.isInCreativeMode()) {
                 openRequested = false;
                 openNativeRequested = false;
                 SyncPanelOverlay.close(false);
+                syncPauseOnLostFocus(client);
                 return;
             }
             // InputEventHandler: re-assert GLFW cursor every tick while open.
             SyncPanelOverlay.ensureCursorState();
             SyncPanelOverlay.tick();
+            syncPauseOnLostFocus(client);
             // Panel key is handled in Keyboard mixin (PRESS only). Do not use
             // KeyBinding.wasPressed(): GLFW REPEAT would toggle every tick.
             if (openNativeRequested && client.currentScreen == null && client.getOverlay() == null) {
