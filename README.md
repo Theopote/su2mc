@@ -4,8 +4,8 @@
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](https://opensource.org/licenses/MIT)
 
-**当前版本：0.10.77**  
-E30 主体架构治理已冻结。0.10.77 修掉同步时区块票据过期后一直等待：票据改为永不过期，加载失败会重发，同一区块超过 60 秒未就绪会暂停并可重试。0.10.76 的流畅化（scene 锁外写盘、WAL compact、面板 deadline、同步停滞提示）仍在。当前工作重点仍是 [E28 实机联动验收](docs/phase23e-e28-live-acceptance.md)。
+**当前版本：0.10.78** · [Release](https://github.com/Theopote/su2mc/releases/tag/v0.10.78)  
+E30 主体架构治理已冻结。0.10.78 修复区块加载票据阻塞 tick（addTicket 替代 addChunkLoadingTicket），并合并 0.10.77 同步卡死修复；当前工作重点仍是 [E28 实机联动验收](docs/phase23e-e28-live-acceptance.md)。
 
 先阅读：[安装与使用](docs/quickstart.md) · [反向导入](docs/reverse-import.md) · [侧栏交互](docs/minecraft-sidebar.md) · [颜色映射](docs/color-mapping.md)
 
@@ -48,9 +48,9 @@ venv\Scripts\python.exe tools\check_package.py
 
 | 文件 | 用途 |
 | --- | --- |
-| `su2mc-0.10.77.jar` | Minecraft 模组 |
-| `su2mc-0.10.77.rbz` | SketchUp 扩展（内含 Core） |
-| `su2mc-core-0.10.77.zip` | 独立 Core 诊断包 |
+| `su2mc-0.10.78.jar` | Minecraft 模组 |
+| `su2mc-0.10.78.rbz` | SketchUp 扩展（内含 Core） |
+| `su2mc-core-0.10.78.zip` | 独立 Core 诊断包 |
 
 日常使用安装 **JAR + RBZ**（必须同版本）。详见 [quickstart](docs/quickstart.md)。
 
