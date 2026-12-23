@@ -387,6 +387,8 @@ public final class SyncBridge {
     volatile int port, generation;
     int cursor;
     boolean busy;
+    /** Wall-clock when busy became true; 0 when idle. S-6 watchdog clears stuck busy. */
+    long busySinceMs;
     long nextPoll, nextHeartbeat, nextBindCleanup;
     long requestSerial, requestTicket;
     int ackFailures;
@@ -1736,6 +1738,25 @@ public final class SyncBridge {
         }
     }
 
+    /**
+     * S-1: submit to cancelIo when alive; otherwise a one-shot daemon thread.
+     * Must never throw RejectedExecutionException into Fabric lifecycle hooks.
+     */
+    void runBestEffortOnCancelIo(Runnable task) {
+        if (task == null) return;
+        if (!cancelIo.isShutdown()) {
+            try {
+                cancelIo.execute(task);
+                return;
+            } catch (RejectedExecutionException ignored) {
+                // Fall through to one-shot thread.
+            }
+        }
+        Thread fallback = new Thread(task, "su2mc-http-cancel-exit");
+        fallback.setDaemon(true);
+        fallback.start();
+    }
+
     public void stop(MinecraftServer target) {
         if (target != server) return;
         // Best-effort Core unbind only — never delete owned/state/WAL here.
@@ -1777,14 +1798,16 @@ public final class SyncBridge {
         if (exitSession != null && exitPort > 0 && exitToken != null) {
             JsonObject unbindBody = new JsonObject();
             unbindBody.addProperty("session_id", exitSession);
-            CompletableFuture.runAsync(() -> {
+            // S-1: CLIENT_STOPPING may have already shutdownNow(cancelIo). Never let
+            // RejectedExecutionException escape SERVER_STOPPING and abort vanilla close.
+            runBestEffortOnCancelIo(() -> {
                 try {
                     sendHttp(URI.create("http://127.0.0.1:" + exitPort + "/v1/unbind"),
                             exitToken, unbindBody, 2, true);
                 } catch (Exception ignored) {
                     // World is closing; Core may already be offline.
                 }
-            }, cancelIo);
+            });
         }
         stopBackgroundHeartbeat();
         connected = false; reachable = false; busy = false; userPaused = false; persistenceBlocked = false; persistenceBlockReason=PersistenceBlockReason.NONE; checkpointMaintenancePending=false; checkpointMaintenanceError=null; bindCleanupPending=false; pendingRecovered=false; bindAfterRecovery=false; recoveryWalReplayed=false; recoveryFocusChunk=null; transportFailures=0;
@@ -1971,6 +1994,17 @@ public final class SyncBridge {
     }
 
     private void tickBody(MinecraftServer target) {
+        // S-6: HTTP completion resets busy on the server thread; if that callback never
+        // runs (tick stalled / cancelled ticket), free the single-flight gate.
+        if (busy && busySinceMs > 0L) {
+            long stuckMs = System.currentTimeMillis() - busySinceMs;
+            if (stuckMs > 90_000L) {
+                SU2MC.LOGGER.warn("SU2MC busy watchdog: clearing stuck busy after {}ms", stuckMs);
+                busy = false;
+                busySinceMs = 0L;
+                nextPoll = 0L;
+            }
+        }
         // E30-D3.1: admission snapshot — soft hold never early-returns before persistence drain.
         if (referencePlayer != null) {
             ServerPlayerEntity player = target.getPlayerManager().getPlayer(referencePlayer);
@@ -3500,9 +3534,11 @@ public final class SyncBridge {
         MinecraftServer executor = server;
         if (executor == null) {
             busy = false;
+            busySinceMs = 0L;
             return;
         }
         busy = true;
+        busySinceMs = System.currentTimeMillis();
         long ticket=++requestSerial;
         requestTicket=ticket;
         int requestGeneration = generation;
@@ -3519,6 +3555,7 @@ public final class SyncBridge {
         }, io).whenComplete((reply,error) -> executor.execute(() -> {
             if(ticket != requestTicket) return;
             busy=false;
+            busySinceMs = 0L;
             if(requestGeneration!=generation || executor!=server) {
                 nextPoll=0;
                 return;

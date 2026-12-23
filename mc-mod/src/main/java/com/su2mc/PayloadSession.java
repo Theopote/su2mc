@@ -142,7 +142,8 @@ final class PayloadSession {
         clearPayloadContext();
         if (snap == null) return;
         SyncBridge.PayloadCancelIdentity cancelSnap = snap;
-        CompletableFuture.runAsync(() -> postCancelHttp(reason, cancelSnap), bridge.cancelIo);
+        // S-1: world-exit may run after CLIENT_STOPPING shutdownNow(cancelIo).
+        bridge.runBestEffortOnCancelIo(() -> postCancelHttp(reason, cancelSnap));
     }
 
     /**
@@ -154,10 +155,16 @@ final class PayloadSession {
         clearPayloadContext();
         if (snap == null) return;
         long waitMs = Math.max(0L, Math.min(timeoutMs, 3000L));
-        CompletableFuture<Void> future = CompletableFuture.runAsync(
-                () -> postCancelHttp(reason, snap), bridge.cancelIo);
+        if (bridge.cancelIo.isShutdown()) {
+            // Closing world: skip await; lease expiry cleans Core staging.
+            return;
+        }
         try {
+            CompletableFuture<Void> future = CompletableFuture.runAsync(
+                    () -> postCancelHttp(reason, snap), bridge.cancelIo);
             future.get(waitMs, java.util.concurrent.TimeUnit.MILLISECONDS);
+        } catch (java.util.concurrent.RejectedExecutionException ignored) {
+            // Executor already dead — same as world-exit.
         } catch (Exception e) {
             SU2MC.LOGGER.warn("SU2MC payload cancel await ({}) timed out or failed: {}",
                     reason, SyncBridge.concise(e));

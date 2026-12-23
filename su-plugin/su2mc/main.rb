@@ -15,7 +15,7 @@ require_relative 'document_lifecycle'
 module SU2MC
   METERS = 0.0254
   IDENTITY = Geom::Transformation.new
-  VERSION = '0.10.74'
+  VERSION = '0.10.75'
   EXTENSION_NAME = 'SU2MC'
 
   class Changes < Sketchup::ModelObserver
@@ -1469,7 +1469,9 @@ module SU2MC
         begin
           if status_code == 200
             clear_core_transport_failures!
-            clear_pending_retry_budget!
+            # S-7: status probes must NOT reset pending retry budget — otherwise
+            # auto-sync never reaches paused when commit/part keeps failing.
+            clear_pending_retry_budget! unless status_probe
             callback.call(body)
           else
             code = body['code'].to_s

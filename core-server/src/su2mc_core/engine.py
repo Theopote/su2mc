@@ -70,6 +70,8 @@ class Engine:
         self.reverse_computing = threading.Lock()
         self.lock = threading.RLock()
         self.computing = threading.Lock()
+        # S-2: serialize snapshot writers (sync durable + async periodic share primary/.tmp).
+        self._checkpoint_io_lock = threading.Lock()
         self.binding = None
         self.revision = 0
         self.meshes = {}
@@ -200,6 +202,8 @@ class Engine:
         self.last_applied_lsn = 0
         # PERF-03: periodic checkpoint requested by ACK, executed on next batch/idle under lock.
         self._periodic_checkpoint_pending = False
+        # S-4: coalesce async checkpoint scheduling (single-flight thread).
+        self._periodic_checkpoint_scheduled = False
         self.starting = False
         if defer_restore:
             self.starting = True
@@ -718,6 +722,14 @@ class Engine:
 
     def _durable_checkpoint(self, *, preserve_backup: bool = False, promote_bak: bool = False):
         """Write snapshot at last_applied_lsn and compact. Optionally promote bak via copy."""
+        # S-2: take IO lock so async periodic cannot interleave on the same primary.
+        with self._checkpoint_io_lock:
+            return self._durable_checkpoint_locked(
+                preserve_backup=preserve_backup, promote_bak=promote_bak
+            )
+
+    def _durable_checkpoint_locked(self, *, preserve_backup: bool = False, promote_bak: bool = False):
+        """Caller must hold ``_checkpoint_io_lock``."""
         # R10-02: drop unreconciled failed-append tail before snapshot+compact so compact cannot
         # copy ghosts into a rewritten WAL and stale `_unreconciled_wal_offset` cannot mis-truncate.
         if self.store is not None and (
@@ -748,18 +760,33 @@ class Engine:
         return stats
 
     def _maybe_checkpoint(self):
+        """S-4: never sync-pay checkpoint on the submit path — mark + schedule async."""
         if not self.state_path:
             return
         self._sync_store()
         tx_since = self.last_applied_lsn - self.checkpoint_lsn
         if tx_since >= CHECKPOINT_TX_INTERVAL or self.store.wal_size() >= CHECKPOINT_WAL_BYTES:
             logging.info(
-                "checkpoint trigger reason=periodic tx_since=%s wal_bytes=%s lsn=%s",
+                "checkpoint trigger reason=periodic_deferred tx_since=%s wal_bytes=%s lsn=%s",
                 tx_since,
                 self.store.wal_size(),
                 self.last_applied_lsn,
             )
-            self._durable_checkpoint()
+            self._periodic_checkpoint_pending = True
+            self._schedule_background_checkpoint()
+
+    def _schedule_background_checkpoint(self):
+        """Start at most one background checkpoint thread (safe under or outside lock)."""
+        if self._periodic_checkpoint_scheduled:
+            return
+        if not self._periodic_checkpoint_pending:
+            return
+        self._periodic_checkpoint_scheduled = True
+        threading.Thread(
+            target=self._safe_background_checkpoint,
+            name="su2mc-deferred-checkpoint",
+            daemon=True,
+        ).start()
 
     def _prepare_periodic_checkpoint_job(self):
         """Under lock: if a periodic checkpoint is due, build an immutable snapshot job.
@@ -780,7 +807,8 @@ class Engine:
         if self.store.append_blocked or self.store._unreconciled_wal_offset is not None:
             self.store.repair_wal_tail()
         up_to = self.last_applied_lsn
-        value = self._snapshot_value()
+        # S-2: deep-copy shared mutable roots so lock-free encode cannot tear.
+        value = copy.deepcopy(self._snapshot_value())
         value["checkpoint_lsn"] = up_to
         self._periodic_checkpoint_pending = False
         logging.info(
@@ -789,10 +817,19 @@ class Engine:
             wal_bytes,
             up_to,
         )
-        return {"value": value, "up_to": up_to, "state_path": Path(self.state_path)}
+        return {
+            "value": value,
+            "up_to": up_to,
+            "state_path": Path(self.state_path),
+            "tmp_tag": f"ckpt-{up_to}-{uuid.uuid4().hex[:8]}",
+        }
 
     def _apply_periodic_checkpoint_job(self, job, stats):
         """Under lock: publish LSN / metrics after a successful lock-free snapshot write."""
+        if stats and stats.get("snapshot_skipped"):
+            # Stale writer lost the race — keep pending so a fresher pass can run.
+            self._periodic_checkpoint_pending = True
+            return
         up_to = int(job["up_to"])
         if up_to < self.checkpoint_lsn:
             return
@@ -817,7 +854,18 @@ class Engine:
         if job is None:
             return
         try:
-            stats = write_snapshot(job["state_path"], job["value"], preserve_backup=False)
+            with self._checkpoint_io_lock:
+                known = None if self.store is None else self.store._cached_primary_lsn
+                stats = write_snapshot(
+                    job["state_path"],
+                    job["value"],
+                    preserve_backup=False,
+                    tmp_tag=job.get("tmp_tag"),
+                    min_replace_lsn=job["up_to"],
+                    known_primary_lsn=known,
+                )
+                if not stats.get("snapshot_skipped") and self.store is not None:
+                    self.store._cached_primary_lsn = int(job["up_to"])
         except Exception as checkpoint_error:
             self._periodic_checkpoint_pending = True
             logging.error("Deferred periodic checkpoint failed: %s", checkpoint_error)
@@ -825,7 +873,11 @@ class Engine:
         self._apply_periodic_checkpoint_job(job, stats)
 
     def _safe_background_checkpoint(self):
-        """R-3: encode/write snapshot outside engine.lock; only LSN publish holds the lock."""
+        """R-3 / S-2: encode/write outside engine.lock; single-flight IO; LSN publish under lock.
+
+        Lock order: never acquire ``engine.lock`` while holding ``_checkpoint_io_lock``
+        (sync durable path already holds engine.lock then takes IO lock).
+        """
         job = None
         try:
             with self.lock:
@@ -833,12 +885,33 @@ class Engine:
             if job is None:
                 return
             started = time.perf_counter()
-            stats = write_snapshot(job["state_path"], job["value"], preserve_backup=False)
+            with self._checkpoint_io_lock:
+                # Int read is atomic; sync durable may have advanced LSN already.
+                if int(job["up_to"]) < self.checkpoint_lsn:
+                    logging.info(
+                        "checkpoint async abandoned stale lsn=%s current=%s",
+                        job["up_to"],
+                        self.checkpoint_lsn,
+                    )
+                    stats = {"snapshot_skipped": True, "snapshot_skip_reason": "stale_lsn"}
+                else:
+                    known = None if self.store is None else self.store._cached_primary_lsn
+                    stats = write_snapshot(
+                        job["state_path"],
+                        job["value"],
+                        preserve_backup=False,
+                        tmp_tag=job.get("tmp_tag"),
+                        min_replace_lsn=job["up_to"],
+                        known_primary_lsn=known,
+                    )
+                    if not stats.get("snapshot_skipped") and self.store is not None:
+                        self.store._cached_primary_lsn = int(job["up_to"])
             write_ms = (time.perf_counter() - started) * 1000.0
             logging.info(
-                "checkpoint async write done lsn=%s snapshot_ms=%.1f",
+                "checkpoint async write done lsn=%s snapshot_ms=%.1f skipped=%s",
                 job["up_to"],
                 write_ms,
+                bool(stats.get("snapshot_skipped")),
             )
             with self.lock:
                 self._apply_periodic_checkpoint_job(job, stats)
@@ -847,6 +920,12 @@ class Engine:
             with self.lock:
                 # Allow a later batch/idle to retry.
                 self._periodic_checkpoint_pending = True
+        finally:
+            with self.lock:
+                self._periodic_checkpoint_scheduled = False
+                # If still pending (stale skip / failure), kick another pass.
+                if self._periodic_checkpoint_pending:
+                    self._schedule_background_checkpoint()
 
     def _mark_applied(self, lsn):
         self.last_applied_lsn = max(self.last_applied_lsn, int(lsn))
@@ -2924,12 +3003,8 @@ class Engine:
         with self.lock:
             result = self._batch_locked(session)
             need_checkpoint = run_deferred_checkpoint and self._periodic_checkpoint_pending
-        if need_checkpoint:
-            threading.Thread(
-                target=self._safe_background_checkpoint,
-                name="su2mc-deferred-checkpoint",
-                daemon=True,
-            ).start()
+            if need_checkpoint:
+                self._schedule_background_checkpoint()
         return result
 
     def _batch_locked(self, session):
@@ -3033,13 +3108,8 @@ class Engine:
         with self.lock:
             status = self._ack_locked(data)
             nxt = self._batch_locked(data["session_id"])
-            need_checkpoint = self._periodic_checkpoint_pending
-        if need_checkpoint:
-            threading.Thread(
-                target=self._safe_background_checkpoint,
-                name="su2mc-deferred-checkpoint",
-                daemon=True,
-            ).start()
+            if self._periodic_checkpoint_pending:
+                self._schedule_background_checkpoint()
         return {**status, "next": nxt}
 
     def _rebuild_unit_ranks(self, positions):

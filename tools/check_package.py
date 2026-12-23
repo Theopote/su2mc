@@ -11,7 +11,7 @@ import urllib.request
 import zipfile
 
 ROOT = Path(__file__).resolve().parents[1]
-VERSION = '0.10.74'
+VERSION = '0.10.75'
 
 
 def main():

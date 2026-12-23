@@ -316,6 +316,20 @@ class WalPersistenceTests(unittest.TestCase):
         self.assertEqual(bak.read_text("utf-8"), healthy_bak)
         self.assertEqual(load_snapshot(self.state)["revision"], 3)
 
+    def test_write_snapshot_skips_stale_lsn_replace(self):
+        """S-2: stale async writer must not replace a newer primary."""
+        write_snapshot(self.state, {"format": 1, "revision": 2, "checkpoint_lsn": 2})
+        stats = write_snapshot(
+            self.state,
+            {"format": 1, "revision": 1, "checkpoint_lsn": 1},
+            min_replace_lsn=1,
+            known_primary_lsn=2,
+        )
+        self.assertTrue(stats.get("snapshot_skipped"))
+        self.assertEqual(load_snapshot(self.state)["revision"], 2)
+        # Unique staging names must not leave a fixed .tmp behind.
+        self.assertFalse(self.state.with_suffix(self.state.suffix + ".tmp").exists())
+
     def test_promote_primary_to_bak_uses_known_good_fast_path(self):
         """PERF-02: promote after write_snapshot should not re-parse JSON when SHA is known."""
         write_snapshot(self.state, {"format": 1, "revision": 1, "checkpoint_lsn": 1})
@@ -495,7 +509,7 @@ class WalPersistenceTests(unittest.TestCase):
         self.store.append_transaction(_issued("keep"))
         wal_before = self.store.wal_path.read_bytes()
 
-        def fail_write(path, value, preserve_backup=False):
+        def fail_write(path, value, preserve_backup=False, **_kwargs):
             raise OSError("snapshot failed")
 
         with patch("su2mc_core.persistence.write_snapshot", side_effect=fail_write):

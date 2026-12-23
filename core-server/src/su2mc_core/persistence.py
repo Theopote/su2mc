@@ -12,6 +12,7 @@ import logging
 import os
 import shutil
 import time
+import uuid
 from pathlib import Path
 
 _MOVEFILE_REPLACE_EXISTING = 0x1
@@ -177,10 +178,50 @@ def _primary_matches_known_good(path: Path) -> bool:
         return False
 
 
-def write_snapshot(path: Path, value: dict, preserve_backup: bool = False) -> dict:
-    """Atomically write a format-1 snapshot with optional .bak backup."""
+def write_snapshot(
+    path: Path,
+    value: dict,
+    preserve_backup: bool = False,
+    *,
+    tmp_tag: str | None = None,
+    min_replace_lsn: int | None = None,
+    known_primary_lsn: int | None = None,
+) -> dict:
+    """Atomically write a format-1 snapshot with optional .bak backup.
+
+    S-2: ``tmp_tag`` makes the staging name unique so concurrent writers cannot
+    clobber the same ``.tmp``. ``min_replace_lsn`` + ``known_primary_lsn`` skip
+    replace when a newer checkpoint is already published (stale async writer).
+    """
     path = Path(path)
     started = time.perf_counter()
+    # Cheap monotonic guard before encode — avoids writing a doomed 100MB+ blob.
+    if (
+        min_replace_lsn is not None
+        and known_primary_lsn is not None
+        and int(known_primary_lsn) > int(min_replace_lsn)
+    ):
+        logging.warning(
+            "Skipping snapshot write for %s; known primary lsn=%s > candidate lsn=%s",
+            path,
+            known_primary_lsn,
+            min_replace_lsn,
+        )
+        return {
+            "snapshot_bytes": 0,
+            "snapshot_ms": 0.0,
+            "checkpoint_encode_ms": 0.0,
+            "checkpoint_write_ms": 0.0,
+            "checkpoint_fsync_ms": 0.0,
+            "checkpoint_replace_ms": 0.0,
+            "backup_validate_ms": 0.0,
+            "backup_bytes": 0,
+            "backup_ms": 0.0,
+            "persist_bytes": 0,
+            "persist_ms": round((time.perf_counter() - started) * 1000.0, 3),
+            "snapshot_skipped": True,
+            "snapshot_skip_reason": "stale_lsn",
+        }
     encode_started = time.perf_counter()
     path.parent.mkdir(parents=True, exist_ok=True)
     payload = json.dumps(value, ensure_ascii=False, allow_nan=False, separators=(",", ":"))
@@ -188,15 +229,23 @@ def write_snapshot(path: Path, value: dict, preserve_backup: bool = False) -> di
     payload_bytes = len(encoded)
     encoded_digest = hashlib.sha256(encoded).hexdigest()
     encode_ms = (time.perf_counter() - encode_started) * 1000.0
-    temporary = path.with_suffix(path.suffix + ".tmp")
+    stamp = tmp_tag or f"{os.getpid()}.{uuid.uuid4().hex[:10]}"
+    temporary = path.with_name(f"{path.name}.{stamp}.tmp")
     write_started = time.perf_counter()
-    with temporary.open("wb") as stream:
-        stream.write(encoded)
-        stream.flush()
-        write_only_ms = (time.perf_counter() - write_started) * 1000.0
-        fsync_started = time.perf_counter()
-        os.fsync(stream.fileno())
-        fsync_ms = (time.perf_counter() - fsync_started) * 1000.0
+    try:
+        with temporary.open("wb") as stream:
+            stream.write(encoded)
+            stream.flush()
+            write_only_ms = (time.perf_counter() - write_started) * 1000.0
+            fsync_started = time.perf_counter()
+            os.fsync(stream.fileno())
+            fsync_ms = (time.perf_counter() - fsync_started) * 1000.0
+    except Exception:
+        try:
+            temporary.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
     write_ms = write_only_ms + fsync_ms
 
     backup = path.with_name(path.name + ".bak")
@@ -648,7 +697,14 @@ class Persistence:
             "bak_promote_bytes": promote_bytes,
         }
 
-    def write_snapshot(self, value: dict, preserve_backup: bool = False) -> dict:
+    def write_snapshot(
+        self,
+        value: dict,
+        preserve_backup: bool = False,
+        *,
+        tmp_tag: str | None = None,
+        min_replace_lsn: int | None = None,
+    ) -> dict:
         if not self.state_path:
             return {
                 "snapshot_bytes": 0,
@@ -663,12 +719,23 @@ class Persistence:
         value = dict(value)
         value.setdefault("checkpoint_lsn", self.checkpoint_lsn)
         previous_primary = self._cached_primary_lsn
+        candidate_lsn = int(value.get("checkpoint_lsn", self.checkpoint_lsn) or 0)
         try:
-            stats = write_snapshot(self.state_path, value, preserve_backup=preserve_backup)
+            stats = write_snapshot(
+                self.state_path,
+                value,
+                preserve_backup=preserve_backup,
+                tmp_tag=tmp_tag,
+                min_replace_lsn=min_replace_lsn if min_replace_lsn is not None else candidate_lsn,
+                known_primary_lsn=previous_primary,
+            )
         except Exception:
             self.invalidate_lsn_cache()
             raise
-        stamped = int(value.get("checkpoint_lsn", self.checkpoint_lsn) or 0)
+        if stats.get("snapshot_skipped"):
+            self._record_snapshot_stats(stats)
+            return stats
+        stamped = candidate_lsn
         self._cached_primary_lsn = stamped
         if (
             not preserve_backup
