@@ -240,6 +240,8 @@ public final class BatchEngine {
                 int pending = reply.has("pending") ? reply.get("pending").getAsInt() : 0;
                 int ops = operations.size();
                 bridge.status = "正在生成… 本批 " + ops + " · 待处理 " + pending;
+                bridge.notePendingProgress(pending);
+                bridge.lastPendingProgressMs = System.currentTimeMillis();
                 SU2MC.LOGGER.info("SU2MC batch accepted id={} ops={} pending={}",
                         reply.has("batch_id") ? reply.get("batch_id").getAsString() : "?",
                         ops, pending);

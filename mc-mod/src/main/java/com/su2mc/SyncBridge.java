@@ -389,6 +389,9 @@ public final class SyncBridge {
     boolean busy;
     /** Wall-clock when busy became true; 0 when idle. S-6 watchdog clears stuck busy. */
     long busySinceMs;
+    /** Last time pendingCount decreased or a batch was accepted — stall UX (S-6). */
+    long lastPendingProgressMs;
+    int lastObservedPending = -1;
     long nextPoll, nextHeartbeat, nextBindCleanup;
     long requestSerial, requestTicket;
     int ackFailures;
@@ -2493,7 +2496,9 @@ public final class SyncBridge {
         if (reverseSentId!=null && reply.has("reverse_pending") && reply.get("reverse_pending").isJsonNull()) {
             reverseSentId=null; reverseSentAtMs=0L; reverseStatus="SketchUp 已接收";
         }
-        pendingCount = reply.get("pending").getAsInt();
+        int newPending = reply.get("pending").getAsInt();
+        notePendingProgress(newPending);
+        pendingCount = newPending;
         conflictCount = reply.get("conflicts").getAsInt();
         skippedCount = reply.has("skipped") ? reply.get("skipped").getAsInt() : 0;
         ownedCount = owned.size();
@@ -2501,6 +2506,31 @@ public final class SyncBridge {
         // R13-02: never wipe owned/WAL fail-closed status with a transient conflict hint.
         if (conflictCount > 0 && !ownedCheckpointBlocked && !walRecoveryBlocked)
             status = "部分位置未加载或无法放置；靠近后可重新提交。已有方块已跳过";
+        else
+            maybeAnnounceSyncStall(reply);
+    }
+
+    void notePendingProgress(int newPending) {
+        long now = System.currentTimeMillis();
+        if (lastObservedPending < 0 || newPending < lastObservedPending || newPending == 0) {
+            lastPendingProgressMs = now;
+        } else if (lastPendingProgressMs == 0L) {
+            lastPendingProgressMs = now;
+        }
+        lastObservedPending = newPending;
+    }
+
+    void maybeAnnounceSyncStall(JsonObject reply) {
+        if (paused() || ownedCheckpointBlocked || walRecoveryBlocked) return;
+        if (pendingCount <= 0 || lastPendingProgressMs <= 0L) return;
+        long stalledMs = System.currentTimeMillis() - lastPendingProgressMs;
+        if (stalledMs < 15_000L) return;
+        int owned = reply.has("owned_blocks") ? reply.get("owned_blocks").getAsInt() : ownedCount;
+        int target = reply.has("target_blocks") ? reply.get("target_blocks").getAsInt() : 0;
+        String base = target > 0
+                ? ("同步停滞 " + (stalledMs / 1000) + "s · " + owned + "/" + target + " · 待处理 " + pendingCount)
+                : ("同步停滞 " + (stalledMs / 1000) + "s · 待处理 " + pendingCount);
+        status = base + "（可暂停后重连）";
     }
 
     /** Frozen construction budget (README / E29): WAL Group 64. */

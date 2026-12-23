@@ -4,8 +4,8 @@
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](https://opensource.org/licenses/MIT)
 
-**当前版本：0.10.75** · [Release](https://github.com/Theopote/su2mc/releases/tag/v0.10.75)  
-E30 主体架构治理已冻结。0.10.75 止血关游戏卡死与同步假死：关闭钩子不再因 executor 已关闭抛异常、checkpoint 异步单飞+LSN 单调、persist 路径不再同步付周期 checkpoint、status 轮询不再清零重试预算、busy 90s 看门狗；当前工作重点仍是 [E28 实机联动验收](docs/phase23e-e28-live-acceptance.md)。
+**当前版本：0.10.76** · [Release](https://github.com/Theopote/su2mc/releases/tag/v0.10.76)  
+E30 主体架构治理已冻结。0.10.76 继续流畅化同步：scene 全量快照锁外写盘（批次可并行）、WAL compact 移出提交热路径、面板逃生墙钟 deadline、Java 同步停滞提示；当前工作重点仍是 [E28 实机联动验收](docs/phase23e-e28-live-acceptance.md)。
 
 先阅读：[安装与使用](docs/quickstart.md) · [反向导入](docs/reverse-import.md) · [侧栏交互](docs/minecraft-sidebar.md) · [颜色映射](docs/color-mapping.md)
 
@@ -48,9 +48,9 @@ venv\Scripts\python.exe tools\check_package.py
 
 | 文件 | 用途 |
 | --- | --- |
-| `su2mc-0.10.75.jar` | Minecraft 模组 |
-| `su2mc-0.10.75.rbz` | SketchUp 扩展（内含 Core） |
-| `su2mc-core-0.10.75.zip` | 独立 Core 诊断包 |
+| `su2mc-0.10.76.jar` | Minecraft 模组 |
+| `su2mc-0.10.76.rbz` | SketchUp 扩展（内含 Core） |
+| `su2mc-core-0.10.76.zip` | 独立 Core 诊断包 |
 
 日常使用安装 **JAR + RBZ**（必须同版本）。详见 [quickstart](docs/quickstart.md)。
 

@@ -54,13 +54,24 @@ class SceneJobPersistTests(unittest.TestCase):
         })
         self.upload = SceneUploads(self.engine)
         self.snapshot_calls = []
-        self._orig_write = self.engine._write_full_snapshot
+        # S-3: scene path writes via _write_frozen_checkpoint (lock-free encode).
+        self._orig_write = self.engine._write_frozen_checkpoint
 
-        def counting_write(*, compact, preserve_backup=False):
-            self.snapshot_calls.append({"compact": compact, "preserve_backup": preserve_backup})
-            return self._orig_write(compact=compact, preserve_backup=preserve_backup)
+        def counting_write(value, up_to, *, preserve_backup=False, compact=True, tmp_tag=None):
+            self.snapshot_calls.append({
+                "compact": compact,
+                "preserve_backup": preserve_backup,
+                "up_to": up_to,
+            })
+            return self._orig_write(
+                value,
+                up_to,
+                preserve_backup=preserve_backup,
+                compact=compact,
+                tmp_tag=tmp_tag,
+            )
 
-        self.engine._write_full_snapshot = counting_write  # type: ignore[method-assign]
+        self.engine._write_frozen_checkpoint = counting_write  # type: ignore[method-assign]
 
     def tearDown(self):
         try:

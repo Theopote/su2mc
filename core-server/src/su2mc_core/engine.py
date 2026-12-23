@@ -547,15 +547,44 @@ class Engine:
         self.store.checkpoint_lsn = self.checkpoint_lsn
         self.store.next_lsn = max(self.store.next_lsn, self.last_applied_lsn + 1)
 
+    def _freeze_checkpoint_value(self, *, up_to: int | None = None):
+        """Build a lock-free-safe snapshot dict (caller must hold ``engine.lock``).
+
+        Position maps are freshly encoded; shared mutable roots are deep-copied so
+        encode/write can proceed without holding the engine lock (S-3).
+        """
+        value = self._snapshot_value()
+        stamped = self.last_applied_lsn if up_to is None else int(up_to)
+        value["checkpoint_lsn"] = stamped
+        # Shared refs that mutate under lock after we release:
+        for key in (
+            "meshes",
+            "instances",
+            "binding",
+            "inflight",
+            "scene_job",
+            "reverse_job",
+            "reverse_receipt",
+            "metrics",
+            "skipped",
+            "last_request",
+            "last_ack",
+            "retired_acks",
+            "undo_recovery",
+            "settings",
+        ):
+            if key in value:
+                value[key] = copy.deepcopy(value[key])
+        value["retired"] = copy.deepcopy(value.get("retired") or [])
+        return value, stamped
+
     def _write_full_snapshot(self, *, compact: bool, preserve_backup: bool = False):
         """Write full snapshot stamped with last_applied_lsn. Optionally compact WAL."""
         if not self.state_path:
             return {}
         self._sync_store()
-        up_to = self.last_applied_lsn
         build_started = time.perf_counter()
-        value = self._snapshot_value()
-        value["checkpoint_lsn"] = up_to
+        value, up_to = self._freeze_checkpoint_value()
         build_ms = (time.perf_counter() - build_started) * 1000.0
         if compact:
             stats = self.store.checkpoint(
@@ -573,6 +602,65 @@ class Engine:
         stats = {**stats, "snapshot_build_ms": round(build_ms, 3)}
         self._apply_persist_stats(stats)
         return stats
+
+    def _write_frozen_checkpoint(
+        self,
+        value: dict,
+        up_to: int,
+        *,
+        preserve_backup: bool = False,
+        compact: bool = True,
+        tmp_tag: str | None = None,
+    ):
+        """Encode/write a pre-frozen snapshot. Must NOT hold ``engine.lock`` (S-3).
+
+        Holds ``_checkpoint_io_lock`` only. Caller publishes LSN under engine.lock after.
+        """
+        if not self.state_path:
+            return {}
+        tag = tmp_tag or f"scene-{up_to}-{uuid.uuid4().hex[:8]}"
+        with self._checkpoint_io_lock:
+            known = None if self.store is None else self.store._cached_primary_lsn
+            if known is not None and int(known) > int(up_to):
+                return {
+                    "snapshot_skipped": True,
+                    "snapshot_skip_reason": "stale_lsn",
+                    "snapshot_bytes": 0,
+                    "persist_ms": 0.0,
+                }
+            # Repair WAL tail without engine.lock — store methods are process-local.
+            if self.store is not None and (
+                self.store.append_blocked or self.store._unreconciled_wal_offset is not None
+            ):
+                self.store.repair_wal_tail()
+            if self.store is not None and int(up_to) < int(self.store.checkpoint_lsn):
+                return {
+                    "snapshot_skipped": True,
+                    "snapshot_skip_reason": "stale_lsn",
+                    "snapshot_bytes": 0,
+                    "persist_ms": 0.0,
+                }
+            if compact and self.store is not None:
+                stats = self.store.checkpoint(
+                    value,
+                    up_to_lsn=up_to,
+                    last_applied_lsn=up_to,
+                    preserve_backup=preserve_backup,
+                    compact=True,
+                )
+            else:
+                stats = write_snapshot(
+                    Path(self.state_path),
+                    value,
+                    preserve_backup=preserve_backup,
+                    tmp_tag=tag,
+                    min_replace_lsn=up_to,
+                    known_primary_lsn=known,
+                )
+                if not stats.get("snapshot_skipped") and self.store is not None:
+                    self.store._cached_primary_lsn = int(up_to)
+                    self.store.checkpoint_lsn = int(up_to)
+            return stats or {}
 
     def persist(self):
         """Full snapshot write (undo / reverse / failed-scene). Advances LSN; no compact."""
@@ -806,10 +894,7 @@ class Engine:
             return None
         if self.store.append_blocked or self.store._unreconciled_wal_offset is not None:
             self.store.repair_wal_tail()
-        up_to = self.last_applied_lsn
-        # S-2: deep-copy shared mutable roots so lock-free encode cannot tear.
-        value = copy.deepcopy(self._snapshot_value())
-        value["checkpoint_lsn"] = up_to
+        value, up_to = self._freeze_checkpoint_value()
         self._periodic_checkpoint_pending = False
         logging.info(
             "checkpoint trigger reason=periodic_async tx_since=%s wal_bytes=%s lsn=%s",
@@ -2774,43 +2859,103 @@ class Engine:
                     self._mark_worker_scene_committed(
                         (data["session_id"], data["request_id"]), worker_token
                     )
-                else:
-                    self.perf["scene_storage_skipped"] = 0
-                    try:
-                        # D06: on checkpoint failure enter recovery-required — do not keep
-                        # a half-published scene under a rolled-back revision alone.
-                        logging.info(
-                            "checkpoint trigger reason=scene request_id=%s revision=%s lsn=%s",
-                            data.get("request_id"),
-                            self.revision,
-                            self.last_applied_lsn,
-                        )
-                        # Scene: write primary with write_snapshot's hardlink bak path.
-                        # Avoid a second full-file promote_primary_to_bak copy under the lock.
-                        self._durable_checkpoint(promote_bak=False)
-                    except Exception as persist_error:
-                        self.revision = previous_revision
-                        self.last_request = previous_last_request
-                        if previous_inflight is not None:
-                            self.retired.pop(previous_inflight["batch_id"], None)
-                            self.inflight = previous_inflight
+                    self.metrics["scene_storage_ms"] = round(
+                        self.metrics.get("scene_storage_ms", 0.0) + scene_storage_ms, 3
+                    )
+                    self.perf["scene_storage_ms"] = round(scene_storage_ms, 3)
+                    return self.status()
+
+                # S-3: freeze snapshot under lock, then encode/write WITHOUT engine.lock
+                # so /v1/batch and ack-next can proceed while the 100MB+ dump runs.
+                self.perf["scene_storage_skipped"] = 0
+                logging.info(
+                    "checkpoint trigger reason=scene request_id=%s revision=%s lsn=%s",
+                    data.get("request_id"),
+                    self.revision,
+                    self.last_applied_lsn,
+                )
+                build_started = time.perf_counter()
+                frozen_value, frozen_lsn = self._freeze_checkpoint_value()
+                build_ms = (time.perf_counter() - build_started) * 1000.0
+                self.perf["scene_storage_build_ms"] = round(build_ms, 3)
+                scene_revision = self.revision
+                scene_request_id = data["request_id"]
+                rollback = {
+                    "previous_revision": previous_revision,
+                    "previous_last_request": previous_last_request,
+                    "previous_inflight": previous_inflight,
+                    "scene_revision": scene_revision,
+                    "request_id": scene_request_id,
+                    "worker_token": worker_token,
+                    "session_id": data["session_id"],
+                }
+            # ---- engine.lock released: HTTP batch/ack can run during encode/write ----
+            try:
+                # compact=False: WAL rewrite stays off the scene return path; periodic
+                # checkpoint will compact once thresholds are hit.
+                stats = self._write_frozen_checkpoint(
+                    frozen_value,
+                    frozen_lsn,
+                    preserve_backup=False,
+                    compact=False,
+                    tmp_tag=f"scene-{frozen_lsn}-{uuid.uuid4().hex[:8]}",
+                )
+            except Exception as persist_error:
+                with self.lock:
+                    if self.revision == rollback["scene_revision"]:
+                        self.revision = rollback["previous_revision"]
+                        self.last_request = rollback["previous_last_request"]
+                        if rollback["previous_inflight"] is not None:
+                            self.retired.pop(rollback["previous_inflight"]["batch_id"], None)
+                            self.inflight = rollback["previous_inflight"]
                         self.ready = False
                         self._enter_recovery_failure(
                             f"Scene checkpoint failed after partial in-memory update: {persist_error}",
                             preserve_backup=True,
                         )
-                        raise Conflict(
-                            f"Core recovery failed; rebind and synchronize selection ({self.recovery_error})",
-                            code=RECOVERY_REQUIRED,
-                        ) from persist_error
-                    scene_storage_ms = (time.perf_counter() - storage_started) * 1000.0
-                    self._mark_worker_scene_committed(
-                        (data["session_id"], data["request_id"]), worker_token
+                    raise Conflict(
+                        f"Core recovery failed; rebind and synchronize selection ({self.recovery_error})",
+                        code=RECOVERY_REQUIRED,
+                    ) from persist_error
+            with self.lock:
+                if stats.get("snapshot_skipped"):
+                    # Rare: a newer durable checkpoint won the race. Scene memory is still
+                    # ahead — force a follow-up async checkpoint rather than rolling back.
+                    self._periodic_checkpoint_pending = True
+                    self._schedule_background_checkpoint()
+                    logging.warning(
+                        "scene checkpoint skipped stale_lsn=%s; scheduled follow-up",
+                        frozen_lsn,
                     )
+                elif self.revision == rollback["scene_revision"]:
+                    self._sync_store()
+                    self.checkpoint_lsn = max(self.checkpoint_lsn, int(frozen_lsn))
+                    if self.store is not None:
+                        self.store.checkpoint_lsn = self.checkpoint_lsn
+                        self.store.clear_append_block()
+                    self._apply_persist_stats(stats)
+                self._mark_worker_scene_committed(
+                    (rollback["session_id"], rollback["request_id"]),
+                    rollback["worker_token"],
+                )
+                scene_storage_ms = (time.perf_counter() - storage_started) * 1000.0
                 self.metrics["scene_storage_ms"] = round(
                     self.metrics.get("scene_storage_ms", 0.0) + scene_storage_ms, 3
                 )
                 self.perf["scene_storage_ms"] = round(scene_storage_ms, 3)
+                if stats:
+                    self.perf["scene_storage_encode_ms"] = round(
+                        float(stats.get("checkpoint_encode_ms", 0.0) or 0.0), 3
+                    )
+                    self.perf["scene_storage_write_ms"] = round(
+                        float(stats.get("checkpoint_write_ms", 0.0) or 0.0), 3
+                    )
+                    self.perf["scene_storage_fsync_ms"] = round(
+                        float(stats.get("checkpoint_fsync_ms", 0.0) or 0.0), 3
+                    )
+                    self.perf["scene_storage_compact_ms"] = round(
+                        float(stats.get("compact_ms", 0.0) or 0.0), 3
+                    )
                 return self.status()
         finally:
             self.computing.release()

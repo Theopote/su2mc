@@ -15,7 +15,7 @@ require_relative 'document_lifecycle'
 module SU2MC
   METERS = 0.0254
   IDENTITY = Geom::Transformation.new
-  VERSION = '0.10.75'
+  VERSION = '0.10.76'
   EXTENSION_NAME = 'SU2MC'
 
   class Changes < Sketchup::ModelObserver
@@ -111,7 +111,9 @@ module SU2MC
       @pending_fail_streak = 0
       @pending_retry_paused = false
       @busy_since = nil
+      @busy_escape_at = nil
       @processing_job_since = nil
+      @cleared_stale_job_ids = {}
       @settings_fingerprint = nil
       @auto_relaunch_at = nil
       @scale = Float(Sketchup.read_default('SU2MC', 'scale', 1.0)) rescue 1.0
@@ -397,8 +399,11 @@ module SU2MC
       return unless @processing_job
       started = @processing_job_since
       return unless started && (Time.now - started) >= 180
+      stale_id = @processing_job
+      @cleared_stale_job_ids[stale_id] = true if stale_id
       @processing_job = nil
       @processing_job_since = nil
+      @busy_escape_at = nil
       report('后台计算状态超时已清除，可重新连接或同步。')
     end
 
@@ -1340,13 +1345,14 @@ module SU2MC
       return unless @dialog && @dialog.visible?
       pause_list = auto_pause_reasons.to_a.map(&:to_s)
       busy_now = !!(@busy || @exporting || @starting || @processing_job)
+      # S-8: wall-clock deadline — do not depend on refresh advancing @busy_since.
       if busy_now
-        @busy_since ||= Time.now
+        @busy_escape_at ||= Time.now + 60
       else
+        @busy_escape_at = nil
         @busy_since = nil
       end
-      # R-1/R-5: after 60s of busy/computing, reopen connect so the user can escape.
-      busy_escape = busy_now && @busy_since && (Time.now - @busy_since) >= 60
+      busy_escape = busy_now && @busy_escape_at && Time.now >= @busy_escape_at
       data = { version: VERSION,
                status: @status, auto: !!@auto_wanted, auto_effective: !!@auto,
                auto_pause_reasons: pause_list,
@@ -1917,14 +1923,19 @@ module SU2MC
             waiting = wait_decision && wait_decision[:outcome] == :still_computing
             if waiting || @user_cancelled_request_id == job['request_id']
               report('正在取消后台计算…') unless @status.to_s.include?('正在取消')
+            elsif @cleared_stale_job_ids[job['request_id']]
+              # S-8: do not revive a job the user already timed out.
+              nil
             else
               @processing_job = job['request_id']
               @processing_job_since ||= Time.now
+              @busy_escape_at ||= Time.now + 60
               report('正在后台计算体素，可继续建模；完成后逐批生成。')
             end
           elsif @processing_job == job['request_id']
             @processing_job = nil
             @processing_job_since = nil
+            @busy_escape_at = nil
             if job['state'] == 'failed'
               if @user_cancelled_request_id == job['request_id'] ||
                   SceneUploadRecovery.user_cancelled_error?(job['error'])
@@ -2067,6 +2078,8 @@ module SU2MC
         end
       when :wait_computing
         @processing_job = (@pending && @pending[0].is_a?(Hash)) ? @pending[0]['request_id'] : @processing_job
+        @processing_job_since ||= Time.now
+        @busy_escape_at ||= Time.now + 60
         enter_sync_stage('compute') unless @sync_stage == 'compute'
       when :align_upload_index
         # Same staging identity only — align next_index without reminting request_id.
@@ -2745,6 +2758,7 @@ module SU2MC
       # D15-01: fresh authorized payload is ready to send (nil would fail-closed).
       @pending_mode = :ready_to_resume
       @pending = [payload, mesh_hashes, instance_hashes, color_hashes]
+      @cleared_stale_job_ids = {}
       clear_pending_retry_budget!
       # R-4: counts only — never re-serialize large meshes just for a status crumb.
       begin
@@ -2955,6 +2969,8 @@ module SU2MC
         enter_sync_stage('compute')
         set_progress('正在后台计算体素')
         @processing_job = @upload_id
+        @processing_job_since = Time.now
+        @busy_escape_at = Time.now + 60
         @color_matches = data['color_matches'] || []
         @palette_categories = data['palette_categories'] || []
         @candidate_count = data['candidate_count']
