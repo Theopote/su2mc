@@ -144,6 +144,39 @@ def _promote_backup_file(source: Path, backup: Path) -> int:
     return size
 
 
+# Bounded cache of last known-good primary snapshot (resolved path -> (size, sha256))
+# so checkpoint promotion verifies intact bytes in C (~50ms for 100 MB) instead of full JSON parse (~4s).
+_KNOWN_GOOD_PRIMARY: dict[str, tuple[int, str]] = {}
+_KNOWN_GOOD_MAX_ENTRIES = 16
+
+
+def _file_sha256(path: Path) -> str:
+    with path.open("rb") as stream:
+        return hashlib.file_digest(stream, "sha256").hexdigest()
+
+
+def _remember_known_good_primary(path: Path, size: int, digest: str) -> None:
+    key = str(path.resolve())
+    _KNOWN_GOOD_PRIMARY.pop(key, None)
+    _KNOWN_GOOD_PRIMARY[key] = (size, digest)
+    while len(_KNOWN_GOOD_PRIMARY) > _KNOWN_GOOD_MAX_ENTRIES:
+        _KNOWN_GOOD_PRIMARY.pop(next(iter(_KNOWN_GOOD_PRIMARY)))
+
+
+def _primary_matches_known_good(path: Path) -> bool:
+    key = str(path.resolve())
+    expected = _KNOWN_GOOD_PRIMARY.get(key)
+    if expected is None:
+        return False
+    expected_size, expected_digest = expected
+    try:
+        if path.stat().st_size != expected_size:
+            return False
+        return _file_sha256(path) == expected_digest
+    except OSError:
+        return False
+
+
 def write_snapshot(path: Path, value: dict, preserve_backup: bool = False) -> dict:
     """Atomically write a format-1 snapshot with optional .bak backup."""
     path = Path(path)
@@ -153,6 +186,7 @@ def write_snapshot(path: Path, value: dict, preserve_backup: bool = False) -> di
     payload = json.dumps(value, ensure_ascii=False, allow_nan=False, separators=(",", ":"))
     encoded = payload.encode("utf-8")
     payload_bytes = len(encoded)
+    encoded_digest = hashlib.sha256(encoded).hexdigest()
     encode_ms = (time.perf_counter() - encode_started) * 1000.0
     temporary = path.with_suffix(path.suffix + ".tmp")
     write_started = time.perf_counter()
@@ -170,13 +204,14 @@ def write_snapshot(path: Path, value: dict, preserve_backup: bool = False) -> di
     backup_ms = 0.0
     backup_validate_ms = 0.0
     # Only promote current primary → bak when it is known-good (not recovery).
-    # C-05: parse primary first so a corrupt primary cannot overwrite a healthy bak.
-    # Safe to hard-link here because `path` is immediately replaced below with the fresh `temporary` inode.
+    # C-05: verify primary integrity before promoting so a corrupt primary cannot overwrite a healthy bak.
+    # Fast-path SHA-256 check avoids re-parsing 100 MB JSON while still catching any 1-bit disk corruption.
     if path.exists() and not preserve_backup:
         backup_started = time.perf_counter()
         try:
             validate_started = time.perf_counter()
-            load_snapshot(path)
+            if not _primary_matches_known_good(path):
+                load_snapshot(path)
             backup_validate_ms = (time.perf_counter() - validate_started) * 1000.0
         except (OSError, ValueError, TypeError, json.JSONDecodeError) as error:
             logging.warning(
@@ -192,6 +227,7 @@ def write_snapshot(path: Path, value: dict, preserve_backup: bool = False) -> di
     replace_started = time.perf_counter()
     replace_snapshot_file(temporary, path)
     _fsync_directory(path)
+    _remember_known_good_primary(path, payload_bytes, encoded_digest)
     replace_ms = (time.perf_counter() - replace_started) * 1000.0
     elapsed_ms = (time.perf_counter() - started) * 1000.0
     return {
