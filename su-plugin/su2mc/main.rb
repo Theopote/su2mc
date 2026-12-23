@@ -15,7 +15,7 @@ require_relative 'document_lifecycle'
 module SU2MC
   METERS = 0.0254
   IDENTITY = Geom::Transformation.new
-  VERSION = '0.10.79'
+  VERSION = '0.10.80'
   EXTENSION_NAME = 'SU2MC'
 
   class Changes < Sketchup::ModelObserver
@@ -1923,7 +1923,7 @@ module SU2MC
             waiting = wait_decision && wait_decision[:outcome] == :still_computing
             if waiting || @user_cancelled_request_id == job['request_id']
               report('正在取消后台计算…') unless @status.to_s.include?('正在取消')
-            elsif @cleared_stale_job_ids[job['request_id']]
+            elsif (@cleared_stale_job_ids || {})[job['request_id']]
               # S-8: do not revive a job the user already timed out.
               nil
             else

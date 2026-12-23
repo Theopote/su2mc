@@ -277,6 +277,10 @@ def reset_su2mc_state!(model)
   SU2MC.instance_variable_set(:@request_epoch, 0)
   SU2MC.instance_variable_set(:@importing, false)
   SU2MC.instance_variable_set(:@retry_at, 0.0)
+  SU2MC.instance_variable_set(:@pending_fail_streak, 0)
+  SU2MC.instance_variable_set(:@pending_retry_paused, false)
+  SU2MC.instance_variable_set(:@cleared_stale_job_ids, {})
+  SU2MC.instance_variable_set(:@busy_escape_at, nil)
   SU2MC.instance_variable_set(:@last_change, 0.0)
   SU2MC.instance_variable_set(:@replace, false)
   SU2MC.instance_variable_set(:@handoff_in_progress, false)
@@ -340,6 +344,8 @@ check(FakeHttp.count == before, 'R25 storage resume: zero HTTP')
 check(SU2MC.instance_variable_get(:@pending), 'pending retained under resume hold')
 
 # --- C: Auto OFF manual pending still completes ---
+# R-1: with auto OFF the timer only retries after a failure (streak>=1).
+# Fresh pending is user-driven via send_pending (same as clicking 同步).
 SU2MC.clear_auto_pause!(:storage_resume_required)
 SU2MC.instance_variable_set(:@auto_wanted, false)
 SU2MC.recompute_auto_effective!
@@ -349,13 +355,28 @@ FakeHttp.on('/v1/scene/commit') do |_|
   { 'revision' => 4, 'ready' => true, 'minecraft_online' => true, 'color_matches' => [] }
 end
 parts_before = FakeHttp.count('/v1/scene/part')
+# Timer must NOT fire the first send when streak==0 and auto is off.
 SU2MC.auto_sync_tick!
+check(FakeHttp.count('/v1/scene/part') == parts_before, 'R-1: timer skips fresh manual pending')
+SU2MC.send_pending
 FakeClock.advance(0.1)
 check(FakeHttp.count('/v1/scene/part') > parts_before, 'manual pending uploads with auto OFF')
 # flush commit path
 FakeClock.advance(0.1)
 check(SU2MC.instance_variable_get(:@pending).nil? || FakeHttp.count('/v1/scene/commit') >= 1,
       'manual pending reaches commit or clears')
+# After one failure, timer may retry (budgeted) once computing slot is clear.
+SU2MC.instance_variable_set(:@processing_job, nil)
+SU2MC.instance_variable_set(:@processing_job_since, nil)
+SU2MC.instance_variable_set(:@busy, false)
+install_pending!(token_a, request_id: 'req-manual-retry', text: 'y' * 10)
+SU2MC.instance_variable_set(:@pending_fail_streak, 1)
+SU2MC.instance_variable_set(:@pending_retry_paused, false)
+SU2MC.instance_variable_set(:@retry_at, FakeClock.now)
+parts_retry_before = FakeHttp.count('/v1/scene/part')
+SU2MC.auto_sync_tick!
+FakeClock.advance(0.1)
+check(FakeHttp.count('/v1/scene/part') > parts_retry_before, 'R-1: timer retries manual after failure')
 
 # --- D: part response lost — same request_id, align via status + production accept_status ---
 reset_su2mc_state!(model_a)
@@ -602,6 +623,10 @@ check(SU2MC.instance_variable_get(:@accepted_generation) == 9, 'commit accepts p
 # --- K: D5-07 budget exhausted then manual re-auth ---
 reset_su2mc_state!(model_a)
 token_a = SU2MC.instance_variable_get(:@document_token)
+# Recovery-budget path is an auto-sync concern; keep auto wanted so the timer
+# may resume after status reconcile (R-1: auto always retries).
+SU2MC.instance_variable_set(:@auto_wanted, true)
+SU2MC.recompute_auto_effective!
 install_pending!(token_a, request_id: 'req-d507')
 SU2MC.pause_auto!(:recovery_budget_exhausted)
 before = FakeHttp.count
