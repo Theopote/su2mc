@@ -35,7 +35,7 @@ class AckMatrixTests(unittest.TestCase):
         })
         # Large desired so ack_next issues a follow-up batch.
         self.engine.ready = True
-        self.engine.desired = {(x, 80, 0): "minecraft:stone" for x in range(600)}
+        self.engine.desired = {(x, 80, 0): "minecraft:stone" for x in range(1200)}
         self.engine.remaining = set(self.engine.desired)
         self.engine.dispatch_order.extend(sorted(self.engine.desired))
 

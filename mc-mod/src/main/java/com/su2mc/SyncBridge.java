@@ -2363,7 +2363,7 @@ public final class SyncBridge {
     /** Independent of SyncBridge.busy / applyTick — keeps minecraft_online lease alive. */
     public void backgroundHeartbeatTick() {
         try {
-            if (!connected || !reachable) return;
+            if (!connected) return;
             String snapSession = session;
             String snapToken = token;
             int snapPort = port;
@@ -2392,8 +2392,9 @@ public final class SyncBridge {
                 int fails = ++heartbeatThreadFailures;
                 SU2MC.LOGGER.warn("SU2MC background heartbeat failed ({}/{}): {}", fails, HEARTBEAT_FAIL_DEMOTE, concise(e));
                 if (fails >= HEARTBEAT_FAIL_DEMOTE) {
-                    // Demote immediately on heartbeat thread so it stops spamming even when Server thread lags.
+                    // Demote and cancel schedule immediately so it stops spamming even when Server thread lags.
                     reachable = false;
+                    stopBackgroundHeartbeat();
                 }
                 runOnServerQuietly(executor, () -> {
                     if (snapGeneration != generation || !connected) return;
