@@ -608,6 +608,7 @@ public final class SyncBridge {
     }
 
     private void failChunkLoad(String message) {
+        SU2MC.LOGGER.warn("SU2MC {}", message);
         chunkLoadFailed = true;
         blockPersistence(PersistenceBlockReason.CHUNK_LOAD, message);
         chunkImports.releaseAll();

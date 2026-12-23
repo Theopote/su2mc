@@ -270,10 +270,13 @@ public final class ChunkImportScheduler {
         if (chunk == null) return;
         if (protectedChunks != null && protectedChunks.contains(chunk)) return;
         Held removed = held.remove(chunk);
-        if (removed != null && level != null) {
-            level.getChunkManager().removeTicket(IMPORT_TICKET, chunk, 0);
-            if (ticketReleaseListener != null) ticketReleaseListener.accept(1);
-            recordHoldLatency(removed);
+        if (removed != null) {
+            if (removed.future != null && !removed.future.isDone()) removed.future.cancel(false);
+            if (level != null) {
+                level.getChunkManager().removeTicket(IMPORT_TICKET, chunk, 0);
+                if (ticketReleaseListener != null) ticketReleaseListener.accept(1);
+                recordHoldLatency(removed);
+            }
         }
         if (chunk.equals(focus)) focus = null;
         noteActive();
@@ -289,19 +292,23 @@ public final class ChunkImportScheduler {
         }
         boolean reload = everRequested.contains(chunk);
         long now = System.nanoTime();
-        CompletableFuture<?> future = level.getChunkManager().addChunkLoadingTicket(IMPORT_TICKET, chunk, 0);
-        Held entry = new Held(future, now, !asFocus);
+        // addChunkLoadingTicket also calls updateChunks(), which flushes every pending
+        // chunk holder on this thread (TicketDistanceLevelPropagator.update(Integer.MAX_VALUE)).
+        // After a view-distance change that flush does not return, so the server tick,
+        // the 60s chunk timeout, and UI reconnect never run. addTicket only records the
+        // ticket; ServerChunkManager.tick promotes the chunk on later world ticks.
+        // The future stays incomplete until the chunk is actually addressable. A vanilla
+        // loading future can complete while isChunkLoaded is still false, and the rearm
+        // path would then treat that as a failed load on the next tick.
+        CompletableFuture<Void> ready = new CompletableFuture<>();
+        level.getChunkManager().addTicket(IMPORT_TICKET, chunk, 0);
+        Held entry = new Held(ready, now, !asFocus);
         held.put(chunk, entry);
         everRequested.add(chunk);
         if (ticketRequestListener != null) ticketRequestListener.accept(1);
         if (reload && reloadListener != null) reloadListener.accept(1);
         if (asFocus) focus = chunk;
         noteActive();
-        if (future.isCompletedExceptionally()) {
-            failed = true;
-            release(chunk, Set.of());
-            return false;
-        }
         if (isChunkLoaded(chunk)) noteReady(chunk);
         return true;
     }
@@ -320,8 +327,9 @@ public final class ChunkImportScheduler {
 
     private void noteReady(ChunkPos chunk) {
         Held h = held.get(chunk);
-        if (h == null) return;
-        if (h.loadedAtNanos == 0 && isChunkLoaded(chunk)) {
+        if (h == null || !isChunkLoaded(chunk)) return;
+        if (h.future != null && !h.future.isDone()) h.future.complete(null);
+        if (h.loadedAtNanos == 0) {
             h.loadedAtNanos = System.nanoTime();
             if (loadLatencyListener != null) {
                 long ms = Math.max(0L, (h.loadedAtNanos - h.requestedAtNanos) / 1_000_000L);
@@ -356,7 +364,7 @@ public final class ChunkImportScheduler {
     }
 
     private static final class Held {
-        final CompletableFuture<?> future;
+        final CompletableFuture<Void> future;
         final long requestedAtNanos;
         final boolean prefetch;
         long loadedAtNanos;
@@ -364,7 +372,7 @@ public final class ChunkImportScheduler {
         /** Already replaced once after a completed future left the chunk unloaded. */
         boolean rearmed;
 
-        Held(CompletableFuture<?> future, long requestedAtNanos, boolean prefetch) {
+        Held(CompletableFuture<Void> future, long requestedAtNanos, boolean prefetch) {
             this.future = future;
             this.requestedAtNanos = requestedAtNanos;
             this.prefetch = prefetch;
