@@ -2,15 +2,23 @@ package com.su2mc;
 
 import com.google.gson.JsonArray;
 import com.google.gson.JsonObject;
+import com.google.gson.JsonParser;
+import com.sun.net.httpserver.HttpServer;
+import com.su2mc.persistence.OwnedCheckpointEncode;
 import com.su2mc.persistence.PersistenceWorker;
 import com.su2mc.persistence.WalDisk;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
+import java.net.InetSocketAddress;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.ArrayList;
+import java.util.Comparator;
 import java.util.List;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
 
 import static org.junit.jupiter.api.Assertions.*;
 
@@ -166,6 +174,107 @@ class Su2mcRecoveryAndPayloadTest {
         cp.saveBytes(bytes2);
         assertEquals(99L, OwnedCheckpoint.readLsn(cp.primary));
         assertEquals(42L, OwnedCheckpoint.readLsn(cp.backup));
+    }
+
+    @Test
+    void ownedCheckpointEncodeMatchesGsonDomOrderAndEscaping() {
+        List<OwnedCheckpointEncode.Entry> input = List.of(
+                new OwnedCheckpointEncode.Entry(1, 64, 5, "minecraft:stone"),
+                new OwnedCheckpointEncode.Entry(-2, 10, 3, "custom:\"quoted\"\\slash"),
+                new OwnedCheckpointEncode.Entry(1, 64, -3, "ctrl:\n\t\u0007"),
+                new OwnedCheckpointEncode.Entry(1, -5, 0, "minecraft:white_concrete")
+        );
+        // Build reference Gson DOM using the exact (x, y, z) ordering contract.
+        List<OwnedCheckpointEncode.Entry> sorted = new ArrayList<>(input);
+        sorted.sort(Comparator.comparingInt(OwnedCheckpointEncode.Entry::x)
+                .thenComparingInt(OwnedCheckpointEncode.Entry::y)
+                .thenComparingInt(OwnedCheckpointEncode.Entry::z));
+        JsonArray expectedArray = new JsonArray();
+        for (OwnedCheckpointEncode.Entry e : sorted) {
+            JsonObject row = new JsonObject();
+            JsonArray pos = new JsonArray();
+            pos.add(e.x()); pos.add(e.y()); pos.add(e.z());
+            row.add("pos", pos);
+            row.addProperty("block", e.block());
+            expectedArray.add(row);
+        }
+        JsonObject expectedRoot = new JsonObject();
+        expectedRoot.addProperty("lsn", 77L);
+        expectedRoot.add("owned", expectedArray);
+
+        String actualArrayJson = OwnedCheckpointEncode.toOwnedArrayJson(input);
+        String actualRootJson = new String(OwnedCheckpointEncode.toRootJson(77L, input), StandardCharsets.UTF_8);
+
+        assertEquals(expectedArray, JsonParser.parseString(actualArrayJson).getAsJsonArray());
+        assertEquals(expectedRoot, JsonParser.parseString(actualRootJson).getAsJsonObject());
+    }
+
+    @Test
+    void heartbeatDemoteBacksOffAndRecoversAutomatically() throws Exception {
+        AtomicBoolean healthy = new AtomicBoolean(false);
+        AtomicInteger hits = new AtomicInteger(0);
+        HttpServer peer = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+        peer.createContext("/v1/heartbeat", exchange -> {
+            hits.incrementAndGet();
+            exchange.getRequestBody().readAllBytes();
+            if (healthy.get()) {
+                byte[] body = "{\"ok\":true,\"pending\":0}".getBytes(StandardCharsets.UTF_8);
+                exchange.sendResponseHeaders(200, body.length);
+                try (var out = exchange.getResponseBody()) { out.write(body); }
+            } else {
+                byte[] err = "{\"error\":\"core unavailable\"}".getBytes(StandardCharsets.UTF_8);
+                exchange.sendResponseHeaders(503, err.length);
+                try (var out = exchange.getResponseBody()) { out.write(err); }
+            }
+        });
+        peer.start();
+        java.util.concurrent.atomic.AtomicLong nowMs = new java.util.concurrent.atomic.AtomicLong(100_000L);
+        AtomicBoolean reachable = new AtomicBoolean(true);
+        HeartbeatLoop loop = new HeartbeatLoop(new CoreHttpClient(), nowMs::get);
+        int port = peer.getAddress().getPort();
+        HeartbeatLoop.Callbacks callbacks = new HeartbeatLoop.Callbacks() {
+            @Override public HeartbeatLoop.Snapshot snapshot() {
+                return new HeartbeatLoop.Snapshot(true, reachable.get(), "sess-1", "tok-heartbeat-backoff-test", port, 1);
+            }
+            @Override public void onImmediateDemote() {
+                reachable.set(false);
+            }
+            @Override public void onSuccess(int generation, JsonObject reply) {
+                reachable.set(true);
+            }
+            @Override public void onFailure(int generation, int consecutiveFailures) {
+                if (consecutiveFailures >= HeartbeatLoop.FAIL_DEMOTE_THRESHOLD) reachable.set(false);
+            }
+        };
+        try {
+            loop.start(callbacks, err -> {});
+
+            // 3 consecutive failures demote reachable and arm 30s backoff without cancelling the schedule.
+            for (int i = 0; i < HeartbeatLoop.FAIL_DEMOTE_THRESHOLD; i++) {
+                loop.tick(callbacks);
+            }
+            assertEquals(HeartbeatLoop.FAIL_DEMOTE_THRESHOLD, hits.get());
+            assertFalse(reachable.get(), "heartbeat must demote reachable after threshold failures");
+            assertNotNull(loop.task, "demote must keep scheduler alive for recovery probes");
+            assertFalse(loop.task.isCancelled(), "demote must not cancel scheduled heartbeat task");
+            assertEquals(100_000L + HeartbeatLoop.DEMOTE_BACKOFF_MS, loop.nextProbeMs);
+
+            // Calling again before 30s backoff elapses must not hit Core or spam.
+            nowMs.addAndGet(15_000L);
+            loop.tick(callbacks);
+            assertEquals(HeartbeatLoop.FAIL_DEMOTE_THRESHOLD, hits.get(), "backoff must suppress ticks until deadline");
+
+            // Once 30s elapses and Core recovers, next probe restores reachable automatically.
+            nowMs.addAndGet(15_000L);
+            healthy.set(true);
+            loop.tick(callbacks);
+            assertEquals(HeartbeatLoop.FAIL_DEMOTE_THRESHOLD + 1, hits.get());
+            assertTrue(reachable.get(), "successful probe must restore reachable=true");
+            assertEquals(0L, loop.nextProbeMs, "recovery must clear backoff");
+        } finally {
+            loop.stop();
+            peer.stop(0);
+        }
     }
 
     private static JsonObject undoRow(String type, String undoId, int x, int y, int z) {

@@ -70,10 +70,7 @@ public final class SyncBridge {
         Thread t = new Thread(r, "su2mc-http-cancel"); t.setDaemon(true); return t;
     });
     /** Lease keepalive independent of server-tick / busy single-flight. */
-    final ScheduledExecutorService heartbeatIo = Executors.newSingleThreadScheduledExecutor(r -> {
-        Thread t = new Thread(r, "su2mc-heartbeat"); t.setDaemon(true); return t;
-    });
-    volatile ScheduledFuture<?> heartbeatTask;
+    final HeartbeatLoop heartbeatLoop = new HeartbeatLoop(coreHttp);
     final UndoEngine undo = new UndoEngine(this);
     final BatchEngine batchEngine = new BatchEngine(this);
     final PayloadSession payload = new PayloadSession(this);
@@ -854,7 +851,7 @@ public final class SyncBridge {
             reconnectPhase = ReconnectPhase.IDLE;
             busy = false;
             transportFailures = 0;
-            heartbeatThreadFailures = 0;
+            heartbeatLoop.resetBackoff();
         }
         try {
             // D3-R15: explicit connect intent survives Soft Hold mid-bind.
@@ -2336,75 +2333,59 @@ public final class SyncBridge {
         // server-tick backlog. Tick-path keepAlive remains a no-op for HTTP.
     }
 
+    private final HeartbeatLoop.Callbacks heartbeatCallbacks = new HeartbeatLoop.Callbacks() {
+        @Override public HeartbeatLoop.Snapshot snapshot() {
+            if (server == null) return null;
+            return new HeartbeatLoop.Snapshot(connected, reachable, session, token, port, generation);
+        }
+        @Override public void onImmediateDemote() {
+            reachable = false;
+        }
+        @Override public void onSuccess(int snapGeneration, JsonObject reply) {
+            runOnServerQuietly(server, () -> {
+                if (snapGeneration != generation || !connected) return;
+                boolean recovered = !reachable;
+                reachable = true;
+                transportFailures = 0;
+                nextHeartbeat = System.currentTimeMillis() + 5000;
+                if (recovered && "核心心跳失败，游戏侧暂不可达；可点重连".equals(status)) {
+                    status = "已连接";
+                }
+                try {
+                    readCounts(reply);
+                } catch (Exception ignored) {
+                    /* counts are best-effort on keepalive */
+                }
+            });
+        }
+        @Override public void onFailure(int snapGeneration, int fails) {
+            runOnServerQuietly(server, () -> {
+                if (snapGeneration != generation || !connected) return;
+                transportFailures = Math.min(transportFailures + 1, 6);
+                if (fails >= HEARTBEAT_FAIL_DEMOTE || transportFailures >= HEARTBEAT_FAIL_DEMOTE) {
+                    reachable = false;
+                    status = "核心心跳失败，游戏侧暂不可达；可点重连";
+                }
+            });
+        }
+    };
+
     void startBackgroundHeartbeat() {
-        stopBackgroundHeartbeat();
-        heartbeatThreadFailures = 0;
-        // R16-04: never let one tick exception permanently cancel the fixed-rate schedule.
-        heartbeatTask = heartbeatIo.scheduleAtFixedRate(() -> {
-            try {
-                backgroundHeartbeatTick();
-            } catch (Throwable t) {
-                SU2MC.LOGGER.warn("SU2MC background heartbeat schedule guard: {}", concise(t));
-            }
-        }, 2, 5, TimeUnit.SECONDS);
+        heartbeatLoop.start(heartbeatCallbacks,
+                t -> SU2MC.LOGGER.warn("SU2MC background heartbeat schedule guard: {}", concise(t)));
     }
 
     void stopBackgroundHeartbeat() {
-        ScheduledFuture<?> task = heartbeatTask;
-        heartbeatTask = null;
-        if (task != null) task.cancel(false);
+        heartbeatLoop.stop();
     }
 
     /** Soft demote after this many consecutive background heartbeat failures (R15-01). */
-    static final int HEARTBEAT_FAIL_DEMOTE = 3;
-    /** Tracked directly on heartbeat thread so demote takes effect even if Server thread is stalled. */
-    private volatile int heartbeatThreadFailures;
+    static final int HEARTBEAT_FAIL_DEMOTE = HeartbeatLoop.FAIL_DEMOTE_THRESHOLD;
 
     /** Independent of SyncBridge.busy / applyTick — keeps minecraft_online lease alive. */
     public void backgroundHeartbeatTick() {
         try {
-            if (!connected) return;
-            String snapSession = session;
-            String snapToken = token;
-            int snapPort = port;
-            int snapGeneration = generation;
-            MinecraftServer executor = server;
-            if (snapSession == null || snapToken == null || snapPort <= 0 || executor == null) return;
-            try {
-                JsonObject body = new JsonObject();
-                body.addProperty("session_id", snapSession);
-                JsonObject reply = coreHttp.sendHttp(
-                        URI.create("http://127.0.0.1:" + snapPort + "/v1/heartbeat"),
-                        snapToken, body, 25, true);
-                heartbeatThreadFailures = 0;
-                runOnServerQuietly(executor, () -> {
-                    if (snapGeneration != generation || !connected) return;
-                    reachable = true;
-                    transportFailures = 0;
-                    nextHeartbeat = System.currentTimeMillis() + 5000;
-                    try {
-                        readCounts(reply);
-                    } catch (Exception ignored) {
-                        /* counts are best-effort on keepalive */
-                    }
-                });
-            } catch (Exception e) {
-                int fails = ++heartbeatThreadFailures;
-                SU2MC.LOGGER.warn("SU2MC background heartbeat failed ({}/{}): {}", fails, HEARTBEAT_FAIL_DEMOTE, concise(e));
-                if (fails >= HEARTBEAT_FAIL_DEMOTE) {
-                    // Demote and cancel schedule immediately so it stops spamming even when Server thread lags.
-                    reachable = false;
-                    stopBackgroundHeartbeat();
-                }
-                runOnServerQuietly(executor, () -> {
-                    if (snapGeneration != generation || !connected) return;
-                    transportFailures = Math.min(transportFailures + 1, 6);
-                    if (fails >= HEARTBEAT_FAIL_DEMOTE || transportFailures >= HEARTBEAT_FAIL_DEMOTE) {
-                        reachable = false;
-                        status = "核心心跳失败，游戏侧暂不可达；可点重连";
-                    }
-                });
-            }
+            heartbeatLoop.tick(heartbeatCallbacks);
         } catch (Throwable t) {
             // R16-04: keep the scheduled executor alive even if unexpected errors escape.
             SU2MC.LOGGER.warn("SU2MC background heartbeat tick aborted: {}", concise(t));
