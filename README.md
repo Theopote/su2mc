@@ -4,8 +4,8 @@
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](https://opensource.org/licenses/MIT)
 
-**当前版本：0.10.73** · [Release](https://github.com/Theopote/su2mc/releases/tag/v0.10.73)  
-E30 主体架构治理已冻结。0.10.73 修复 0.10.72 回归：pending 重试预算与退避、ack-next 后台 checkpoint、设置变更不再被 no-op 吞掉，并恢复忙碌超时重连逃生口；当前工作重点仍是 [E28 实机联动验收](docs/phase23e-e28-live-acceptance.md)。
+**当前版本：0.10.74** · [Release](https://github.com/Theopote/su2mc/releases/tag/v0.10.74)  
+E30 主体架构治理已冻结。0.10.74 继续止血假死：Core 同模型 no-op 不再要求 inflight 为空、周期 checkpoint 锁外写盘、scene 不再每次全量 promote_bak，并将批次/WAL/tick 预算回退冻结值（512 / 64 / 2ms）；当前工作重点仍是 [E28 实机联动验收](docs/phase23e-e28-live-acceptance.md)。
 
 先阅读：[安装与使用](docs/quickstart.md) · [反向导入](docs/reverse-import.md) · [侧栏交互](docs/minecraft-sidebar.md) · [颜色映射](docs/color-mapping.md)
 
@@ -48,9 +48,9 @@ venv\Scripts\python.exe tools\check_package.py
 
 | 文件 | 用途 |
 | --- | --- |
-| `su2mc-0.10.73.jar` | Minecraft 模组 |
-| `su2mc-0.10.73.rbz` | SketchUp 扩展（内含 Core） |
-| `su2mc-core-0.10.73.zip` | 独立 Core 诊断包 |
+| `su2mc-0.10.74.jar` | Minecraft 模组 |
+| `su2mc-0.10.74.rbz` | SketchUp 扩展（内含 Core） |
+| `su2mc-core-0.10.74.zip` | 独立 Core 诊断包 |
 
 日常使用安装 **JAR + RBZ**（必须同版本）。详见 [quickstart](docs/quickstart.md)。
 

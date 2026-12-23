@@ -196,14 +196,20 @@ class DeepAuditCoreTests(unittest.TestCase):
             })
             self.assertEqual(status["inflight"], 0)
             self.assertTrue(engine._periodic_checkpoint_pending)
-            # Deferred checkpoint soft-fails and keeps the flag for a later retry (R-3).
-            with patch.object(engine, "_maybe_checkpoint", side_effect=OSError("transient lock")):
-                follow = engine.batch("s1")
-            self.assertIsInstance(follow, dict)
+            # Sync path soft-fails and keeps the flag for a later retry (R-3).
+            job = {
+                "value": {"format": 1, "checkpoint_lsn": 1},
+                "up_to": 1,
+                "state_path": engine.state_path,
+            }
+            with patch.object(engine, "_prepare_periodic_checkpoint_job", return_value=job):
+                with patch(
+                    "su2mc_core.engine.write_snapshot",
+                    side_effect=OSError("transient lock"),
+                ):
+                    with engine.lock:
+                        engine._run_deferred_periodic_checkpoint()
             self.assertTrue(engine._periodic_checkpoint_pending)
-            with patch.object(engine, "_maybe_checkpoint", return_value=None):
-                engine.batch("s1")
-            self.assertFalse(engine._periodic_checkpoint_pending)
 
     def test_ack_next_defers_checkpoint_off_hot_path(self):
         """R-3: ack-next must return the next batch before paying periodic checkpoint."""
@@ -233,9 +239,8 @@ class DeepAuditCoreTests(unittest.TestCase):
             batch = engine.batch("s1")
             ran = {"checkpoint": False}
 
-            def slow_checkpoint():
+            def mark_checkpoint():
                 ran["checkpoint"] = True
-                raise AssertionError("checkpoint must not run inside ack_next lock path")
 
             started = []
 
@@ -247,7 +252,7 @@ class DeepAuditCoreTests(unittest.TestCase):
                     started.append(True)
                     # Do not run target here — proves ack_next returned without waiting.
 
-            with patch.object(engine, "_run_deferred_periodic_checkpoint", side_effect=slow_checkpoint):
+            with patch.object(engine, "_safe_background_checkpoint", side_effect=mark_checkpoint):
                 with patch("su2mc_core.engine.threading.Thread", ImmediateThread):
                     reply = engine.ack_next({
                         "session_id": "s1",

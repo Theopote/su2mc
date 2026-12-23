@@ -23,6 +23,7 @@ from .persistence import (
     PersistenceError,
     business_fingerprint,
     load_snapshot,
+    write_snapshot,
 )
 from .reverse import mesh_area
 
@@ -760,24 +761,92 @@ class Engine:
             )
             self._durable_checkpoint()
 
-    def _run_deferred_periodic_checkpoint(self):
-        """PERF-03: run ACK-deferred periodic checkpoint outside the ACK response path."""
+    def _prepare_periodic_checkpoint_job(self):
+        """Under lock: if a periodic checkpoint is due, build an immutable snapshot job.
+
+        Returns a job dict for lock-free encode/write, or None when not due / not pending.
+        """
         if not self._periodic_checkpoint_pending:
+            return None
+        if not self.state_path:
+            self._periodic_checkpoint_pending = False
+            return None
+        self._sync_store()
+        tx_since = self.last_applied_lsn - self.checkpoint_lsn
+        wal_bytes = self.store.wal_size()
+        if tx_since < CHECKPOINT_TX_INTERVAL and wal_bytes < CHECKPOINT_WAL_BYTES:
+            self._periodic_checkpoint_pending = False
+            return None
+        if self.store.append_blocked or self.store._unreconciled_wal_offset is not None:
+            self.store.repair_wal_tail()
+        up_to = self.last_applied_lsn
+        value = self._snapshot_value()
+        value["checkpoint_lsn"] = up_to
+        self._periodic_checkpoint_pending = False
+        logging.info(
+            "checkpoint trigger reason=periodic_async tx_since=%s wal_bytes=%s lsn=%s",
+            tx_since,
+            wal_bytes,
+            up_to,
+        )
+        return {"value": value, "up_to": up_to, "state_path": Path(self.state_path)}
+
+    def _apply_periodic_checkpoint_job(self, job, stats):
+        """Under lock: publish LSN / metrics after a successful lock-free snapshot write."""
+        up_to = int(job["up_to"])
+        if up_to < self.checkpoint_lsn:
+            return
+        self._sync_store()
+        self.checkpoint_lsn = up_to
+        self.store.checkpoint_lsn = up_to
+        self._apply_persist_stats(stats or {})
+        try:
+            compact_stats = self.store.compact_wal(up_to)
+            self._apply_persist_stats(compact_stats)
+        except Exception as compact_error:
+            logging.error("Periodic checkpoint compact failed after durable write: %s", compact_error)
+        self.store.clear_append_block()
+
+    def _run_deferred_periodic_checkpoint(self):
+        """Sync path (tests / idle): prepare under current lock, write, then publish.
+
+        Prefer ``_safe_background_checkpoint`` on production ack-next/batch so encode/write
+        do not hold ``engine.lock``.
+        """
+        job = self._prepare_periodic_checkpoint_job()
+        if job is None:
             return
         try:
-            self._maybe_checkpoint()
-            self._periodic_checkpoint_pending = False
+            stats = write_snapshot(job["state_path"], job["value"], preserve_backup=False)
         except Exception as checkpoint_error:
-            # Keep the flag so a later idle/batch path can retry.
+            self._periodic_checkpoint_pending = True
             logging.error("Deferred periodic checkpoint failed: %s", checkpoint_error)
+            return
+        self._apply_periodic_checkpoint_job(job, stats)
 
     def _safe_background_checkpoint(self):
-        """R-3: pay deferred checkpoint off the ack-next HTTP response path."""
+        """R-3: encode/write snapshot outside engine.lock; only LSN publish holds the lock."""
+        job = None
         try:
             with self.lock:
-                self._run_deferred_periodic_checkpoint()
+                job = self._prepare_periodic_checkpoint_job()
+            if job is None:
+                return
+            started = time.perf_counter()
+            stats = write_snapshot(job["state_path"], job["value"], preserve_backup=False)
+            write_ms = (time.perf_counter() - started) * 1000.0
+            logging.info(
+                "checkpoint async write done lsn=%s snapshot_ms=%.1f",
+                job["up_to"],
+                write_ms,
+            )
+            with self.lock:
+                self._apply_periodic_checkpoint_job(job, stats)
         except Exception as checkpoint_error:
             logging.error("Background periodic checkpoint failed: %s", checkpoint_error)
+            with self.lock:
+                # Allow a later batch/idle to retry.
+                self._periodic_checkpoint_pending = True
 
     def _mark_applied(self, lsn):
         self.last_applied_lsn = max(self.last_applied_lsn, int(lsn))
@@ -2501,12 +2570,13 @@ class Engine:
                 # Keep revision stable so clients are not stranded after a crash with a
                 # bumped-but-unpersisted revision. last_request stays in-memory only.
                 previous_inflight = self.inflight
-                # True no-op only: identical durable content and nothing left to re-dispatch.
+                # True no-op: identical durable content. Do NOT require inflight is None —
+                # mid-sync resubmits of the same model must skip revision/requeue/checkpoint
+                # instead of retiring the in-flight batch and paying another full snapshot.
                 needs_retry = bool(self.blocked) or bool(self.conflicts)
                 heavy_unchanged = (
                     not clear_revoked
                     and not needs_retry
-                    and previous_inflight is None
                     and desired == self.desired
                     and desired_units == self.desired_units
                     and contributions == previous
@@ -2636,7 +2706,9 @@ class Engine:
                             self.revision,
                             self.last_applied_lsn,
                         )
-                        self._durable_checkpoint(promote_bak=True)
+                        # Scene: write primary with write_snapshot's hardlink bak path.
+                        # Avoid a second full-file promote_primary_to_bak copy under the lock.
+                        self._durable_checkpoint(promote_bak=False)
                     except Exception as persist_error:
                         self.revision = previous_revision
                         self.last_request = previous_last_request
@@ -2850,23 +2922,32 @@ class Engine:
 
     def batch(self, session, *, run_deferred_checkpoint=True):
         with self.lock:
-            return self._batch_locked(session, run_deferred_checkpoint=run_deferred_checkpoint)
+            result = self._batch_locked(session)
+            need_checkpoint = run_deferred_checkpoint and self._periodic_checkpoint_pending
+        if need_checkpoint:
+            threading.Thread(
+                target=self._safe_background_checkpoint,
+                name="su2mc-deferred-checkpoint",
+                daemon=True,
+            ).start()
+        return result
 
-    def _batch_locked(self, session, *, run_deferred_checkpoint=True):
-        """Issue next batch. Caller must hold ``self.lock``."""
+    def _batch_locked(self, session):
+        """Issue next batch. Caller must hold ``self.lock``.
+
+        Periodic checkpoint is never paid here — callers schedule
+        ``_safe_background_checkpoint`` after releasing the lock.
+        """
         self.check(session)
         self.last_mc_seen = self.clock()
         # Only return a batch that was already durable (prior successful WAL).
         if self.inflight:
             return copy.deepcopy(self.inflight)
-        # PERF-03: pay periodic checkpoint here (not inside ACK) so ACK latency stays low.
-        # R-3: ack-next skips this and runs it on a background thread after returning.
-        if run_deferred_checkpoint:
-            self._run_deferred_periodic_checkpoint()
         operations = []
         taken = []
         if self.ready:
-            while len(operations) < 2048 and self.dispatch_order:
+            # Frozen construction budget: 512 ops/batch (README / E29).
+            while len(operations) < 512 and self.dispatch_order:
                 p = self.dispatch_order.popleft()
                 self._in_dispatch.discard(p)
                 # Lazy tombstones: skip stale/blocked/already-converged entries.
@@ -2951,7 +3032,7 @@ class Engine:
         # but do not pay periodic checkpoint before returning the next batch (R-3).
         with self.lock:
             status = self._ack_locked(data)
-            nxt = self._batch_locked(data["session_id"], run_deferred_checkpoint=False)
+            nxt = self._batch_locked(data["session_id"])
             need_checkpoint = self._periodic_checkpoint_pending
         if need_checkpoint:
             threading.Thread(

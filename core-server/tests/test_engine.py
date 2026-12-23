@@ -799,6 +799,27 @@ class EngineTests(unittest.TestCase):
         self.assertEqual(status["revision"], rev)
         self.assertEqual(self.engine.perf.get("scene_storage_skipped"), 1)
 
+    def test_noop_scene_skips_checkpoint_even_with_inflight(self):
+        """Same-model resubmit mid-sync must not retire inflight or rewrite snapshot."""
+        self.initial()
+        batch = self.engine.batch("session")
+        self.assertIsNotNone(self.engine.inflight)
+        rev = self.engine.revision
+        inflight_id = self.engine.inflight["batch_id"]
+        with patch.object(self.engine, "_durable_checkpoint") as checkpoint:
+            status = self.engine.scene(self.scene(
+                meshes={"cube": cube()},
+                instances={"a": instance()},
+                replace=False,
+            ))
+            checkpoint.assert_not_called()
+        self.assertEqual(self.engine.revision, rev)
+        self.assertEqual(status["revision"], rev)
+        self.assertEqual(self.engine.perf.get("scene_storage_skipped"), 1)
+        self.assertIsNotNone(self.engine.inflight)
+        self.assertEqual(self.engine.inflight["batch_id"], inflight_id)
+        self.assertEqual(batch["batch_id"], inflight_id)
+
     def test_e29_p03_unit_cache_reused_on_contribution_hit(self):
         """Cached contribution geometry must not rebuild connected unit maps."""
         self.initial()

@@ -1477,7 +1477,7 @@ public final class BatchEngine {
     void validateBatch(JsonObject value) throws IOException {
         if (!bridge.session.equals(value.get("session_id").getAsString())) throw new IOException("过期会话");
         JsonArray operations = value.getAsJsonArray("operations");
-        if (operations.isEmpty() || operations.size() > 2048) throw new IOException("批次过大");
+        if (operations.isEmpty() || operations.size() > 512) throw new IOException("批次过大");
         Set<BlockPos> seen = new HashSet<>();
         for (JsonElement element : operations) {
             JsonObject op = element.getAsJsonObject(); BlockPos p = SyncBridge.pos(op.getAsJsonArray("pos"));
