@@ -6,9 +6,12 @@ import com.google.gson.JsonArray;
 import com.google.gson.JsonElement;
 import com.google.gson.JsonObject;
 import com.google.gson.JsonParser;
+import com.su2mc.persistence.OwnedCheckpointEncode;
 import net.minecraft.util.math.BlockPos;
 
+import java.io.BufferedWriter;
 import java.io.IOException;
+import java.io.OutputStreamWriter;
 import java.nio.channels.FileChannel;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.AtomicMoveNotSupportedException;
@@ -17,6 +20,7 @@ import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
 import java.nio.file.StandardOpenOption;
 import java.util.LinkedHashMap;
+import java.util.List;
 import java.util.Map;
 
 /**
@@ -238,6 +242,23 @@ public final class OwnedCheckpoint {
     }
 
     /**
+     * Atomically stream-write checkpoint entries directly to disk with a 64 KB buffer
+     * (zero multi-hundred-MB StringBuilder/String/byte[] heap spikes on million-block worlds).
+     */
+    public void saveStreaming(long coveredLsn, List<OwnedCheckpointEncode.Entry> entries) throws IOException {
+        Path temp = primary.resolveSibling(primary.getFileName().toString() + ".tmp");
+        try (var out = Files.newOutputStream(temp, StandardOpenOption.CREATE, StandardOpenOption.TRUNCATE_EXISTING);
+             var writer = new BufferedWriter(new OutputStreamWriter(out, StandardCharsets.UTF_8), 65536)) {
+            OwnedCheckpointEncode.writeRootJson(coveredLsn, entries == null ? List.of() : entries, writer);
+            writer.flush();
+        }
+        try (var channel = FileChannel.open(temp, StandardOpenOption.WRITE)) {
+            channel.force(true);
+        }
+        promoteAndReplacePrimary(temp);
+    }
+
+    /**
      * Atomically write pre-serialized checkpoint bytes (Worker path, Phase 2.3c.3 E06).
      * Same bak promotion / force / rename semantics as {@link #save}.
      */
@@ -247,6 +268,10 @@ public final class OwnedCheckpoint {
         try (var channel = FileChannel.open(temp, StandardOpenOption.WRITE)) {
             channel.force(true);
         }
+        promoteAndReplacePrimary(temp);
+    }
+
+    private void promoteAndReplacePrimary(Path temp) throws IOException {
         if (Files.isRegularFile(primary)) {
             boolean primaryReadable = false;
             try {

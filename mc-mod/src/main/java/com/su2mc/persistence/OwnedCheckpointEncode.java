@@ -1,5 +1,7 @@
 package com.su2mc.persistence;
 
+import java.io.IOException;
+import java.io.Writer;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.Comparator;
@@ -52,6 +54,49 @@ public final class OwnedCheckpointEncode {
             appendJsonString(sb, e.block());
             sb.append('}');
         }
+    }
+
+    /**
+     * Stream-encode the full checkpoint JSON directly to a {@link Writer} (64 KB buffer)
+     * so multi-million-block worlds never allocate multi-hundred-MB String/byte[] copies.
+     */
+    public static void writeRootJson(long coveredLsn, List<Entry> entries, Writer out) throws IOException {
+        List<Entry> ordered = sortedCopy(entries);
+        out.write("{\"lsn\":");
+        out.write(Long.toString(coveredLsn));
+        out.write(",\"owned\":[");
+        for (int i = 0; i < ordered.size(); i++) {
+            if (i > 0) out.write(',');
+            Entry e = ordered.get(i);
+            out.write("{\"pos\":[");
+            out.write(Integer.toString(e.x()));
+            out.write(',');
+            out.write(Integer.toString(e.y()));
+            out.write(',');
+            out.write(Integer.toString(e.z()));
+            out.write("],\"block\":");
+            writeJsonString(out, e.block());
+            out.write('}');
+        }
+        out.write("]}");
+    }
+
+    private static void writeJsonString(Writer out, String s) throws IOException {
+        out.write('"');
+        if (s != null) {
+            for (int i = 0; i < s.length(); i++) {
+                char c = s.charAt(i);
+                if (c == '"' || c == '\\') {
+                    out.write('\\');
+                    out.write(c);
+                } else if (c < 0x20) {
+                    out.write(String.format("\\u%04x", (int) c));
+                } else {
+                    out.write(c);
+                }
+            }
+        }
+        out.write('"');
     }
 
     private static void appendJsonString(StringBuilder sb, String s) {

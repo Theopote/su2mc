@@ -76,6 +76,11 @@ final class HeartbeatLoop {
         if (current != null) current.cancel(false);
     }
 
+    void shutdownNow() {
+        stop();
+        scheduler.shutdownNow();
+    }
+
     void tick(Callbacks callbacks) {
         Snapshot snap = callbacks.snapshot();
         if (snap == null || !snap.connected()) return;

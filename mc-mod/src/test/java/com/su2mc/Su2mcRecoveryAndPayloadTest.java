@@ -192,11 +192,13 @@ class Su2mcRecoveryAndPayloadTest {
         assertEquals("minecraft:stone", loaded.owned().get(new net.minecraft.util.math.BlockPos(2, 64, -1)));
         assertEquals("minecraft:white_concrete", loaded.owned().get(new net.minecraft.util.math.BlockPos(-5, 70, 3)));
 
-        // Second save promotes primary -> .bak via streaming validator.
-        byte[] bytes2 = com.su2mc.persistence.OwnedCheckpointEncode.toRootJson(99L, entries);
-        cp.saveBytes(bytes2);
+        // Second save promotes primary -> .bak via streaming validator (using direct 64 KB file streaming).
+        cp.saveStreaming(99L, entries);
         assertEquals(99L, OwnedCheckpoint.readLsn(cp.primary));
         assertEquals(42L, OwnedCheckpoint.readLsn(cp.backup));
+        OwnedCheckpoint.Loaded loaded2 = cp.load();
+        assertEquals(99L, loaded2.lsn());
+        assertEquals(2, loaded2.owned().size());
     }
 
     @Test

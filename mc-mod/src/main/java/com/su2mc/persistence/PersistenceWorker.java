@@ -214,10 +214,9 @@ public final class PersistenceWorker {
             }
             case OWNED_CHECKPOINT_ENCODE -> {
                 PersistenceIoFault.maybeFailWrite(task.failToken());
-                byte[] bytes = OwnedCheckpointEncode.toRootJson(
+                new com.su2mc.OwnedCheckpoint(task.target()).saveStreaming(
                         task.coveredLsn(),
                         task.ownedEntries() == null ? List.of() : task.ownedEntries());
-                new com.su2mc.OwnedCheckpoint(task.target()).saveBytes(bytes);
                 yield true;
             }
             case TEST_HOLD -> {

@@ -1725,6 +1725,17 @@ public final class SyncBridge {
             clearPersistenceBlock();
     }
 
+    public void shutdownExecutors() {
+        stopBackgroundHeartbeat();
+        heartbeatLoop.shutdownNow();
+        io.shutdownNow();
+        cancelIo.shutdownNow();
+        if (persistenceWorker != null) {
+            persistenceWorker.shutdownGracefully(500);
+            persistenceWorker = null;
+        }
+    }
+
     public void stop(MinecraftServer target) {
         if (target != server) return;
         // Best-effort Core unbind only — never delete owned/state/WAL here.
@@ -3003,7 +3014,7 @@ public final class SyncBridge {
         long coveredLsn = Math.max(ownedCheckpointLsn, durableAppliedLsn);
         List<OwnedCheckpointEncode.Entry> entries = snapshotOwnedEntries(owned);
         int ownedCountSnap = entries.size();
-        ownedCheckpoint.saveBytes(OwnedCheckpointEncode.toRootJson(coveredLsn, entries));
+        ownedCheckpoint.saveStreaming(coveredLsn, entries);
         long backupLsn;
         try {
             backupLsn = OwnedCheckpoint.readLsn(ownedCheckpoint.backup);
@@ -3454,8 +3465,7 @@ public final class SyncBridge {
                     p.getX(), p.getY(), p.getZ(), e.getValue()));
         }
         if (persistenceWorker == null || persistenceWorker.isShutdown() || stateFile == null) {
-            byte[] bytes = com.su2mc.persistence.OwnedCheckpointEncode.toRootJson(coveredLsn, entries);
-            ownedCheckpoint.saveBytes(bytes);
+            ownedCheckpoint.saveStreaming(coveredLsn, entries);
             if (onSuccess != null) onSuccess.run();
             return;
         }
