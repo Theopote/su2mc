@@ -86,6 +86,12 @@ public final class SyncScreen extends Screen {
         return I18n.translate(key, args);
     }
 
+    private static String formatCount(int n) {
+        if (n >= 1_000_000) return String.format(java.util.Locale.ROOT, "%.2fM", n / 1_000_000.0);
+        if (n >= 100_000) return String.format(java.util.Locale.ROOT, "%.1fK", n / 1_000.0);
+        return Integer.toString(n);
+    }
+
     @Override protected void init() {
         lastUndoHint = null; hoveredWidget = null; hoverHelp.clear();
         int maxAllowed = Math.max(116, width - 20);
@@ -400,10 +406,10 @@ public final class SyncScreen extends Screen {
         int pending = SU2MC.BRIDGE.pendingCount();
         int skipped = SU2MC.BRIDGE.skippedCount();
         int conflicts = SU2MC.BRIDGE.conflictCount();
-        g.drawText(textRenderer, textRenderer.trimToWidth(tr("screen.su2mc.stat.owned", owned), colW), ix, statY1, 0xFFD5E1EE, false);
-        g.drawText(textRenderer, textRenderer.trimToWidth(tr("screen.su2mc.stat.pending", pending), colW), col2X, statY1, pending > 0 ? 0xFF8DE2C5 : 0xFF9FB0C3, false);
-        g.drawText(textRenderer, textRenderer.trimToWidth(tr("screen.su2mc.stat.skipped", skipped), colW), ix, statY2, 0xFF9FB0C3, false);
-        g.drawText(textRenderer, textRenderer.trimToWidth(tr("screen.su2mc.stat.conflicts", conflicts), colW), col2X, statY2, conflicts > 0 ? 0xFFFF8A8A : 0xFF9FB0C3, false);
+        g.drawText(textRenderer, textRenderer.trimToWidth(tr("screen.su2mc.stat.owned", formatCount(owned)), colW), ix, statY1, 0xFFD5E1EE, false);
+        g.drawText(textRenderer, textRenderer.trimToWidth(tr("screen.su2mc.stat.pending", formatCount(pending)), colW), col2X, statY1, pending > 0 ? 0xFF8DE2C5 : 0xFF9FB0C3, false);
+        g.drawText(textRenderer, textRenderer.trimToWidth(tr("screen.su2mc.stat.skipped", formatCount(skipped)), colW), ix, statY2, 0xFF9FB0C3, false);
+        g.drawText(textRenderer, textRenderer.trimToWidth(tr("screen.su2mc.stat.conflicts", formatCount(conflicts)), colW), col2X, statY2, conflicts > 0 ? 0xFFFF8A8A : 0xFF9FB0C3, false);
 
         // Compact anchor summary inside Card 2.
         var anchor = SU2MC.BRIDGE.referenceAnchor();

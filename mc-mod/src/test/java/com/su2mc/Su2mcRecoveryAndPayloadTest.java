@@ -144,6 +144,29 @@ class Su2mcRecoveryAndPayloadTest {
     }
 
     @Test
+    void deleteHistoryFilesKeepStateAndCleanTempJunkPreserveLiveState(@TempDir Path dir) throws Exception {
+        Path state = dir.resolve("su2mc-state.json");
+        Path owned = dir.resolve("su2mc-owned.json");
+        Path wal = dir.resolve("su2mc-batch.jsonl");
+        Path tmpJunk = dir.resolve("su2mc-owned.json.tmp");
+        Path otherTmp = dir.resolve("unrelated.tmp");
+        for (Path p : List.of(state, owned, wal, tmpJunk, otherTmp)) {
+            Files.writeString(p, "{}", StandardCharsets.UTF_8);
+        }
+
+        List<String> failed = WalDisk.deleteHistoryFilesKeepState(state);
+        assertTrue(failed.isEmpty());
+        assertTrue(Files.exists(state), "su2mc-state.json must be preserved");
+        assertFalse(Files.exists(owned));
+        assertFalse(Files.exists(wal));
+
+        WalDisk.cleanTempJunk(state);
+        assertFalse(Files.exists(tmpJunk), "su2mc-*.tmp junk must be cleaned on exit");
+        assertTrue(Files.exists(state), "live state must remain untouched");
+        assertTrue(Files.exists(otherTmp), "non-su2mc tmp files must remain untouched");
+    }
+
+    @Test
     void clearReferenceConfirmLangMentionsHistoryAndUndo() throws Exception {
         Path langDir = Path.of("src/main/resources/assets/su2mc/lang");
         String zh = Files.readString(langDir.resolve("zh_cn.json"), StandardCharsets.UTF_8);

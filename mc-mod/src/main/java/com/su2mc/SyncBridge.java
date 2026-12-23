@@ -405,7 +405,7 @@ public final class SyncBridge {
     /** Soft limit before switching bind/undo to segmented /v1/payload uploads. */
     static final int PAYLOAD_SOFT_LIMIT = 6 * 1024 * 1024;
     /** Hard assemble cap — must match Core MAX_PAYLOAD_BYTES. */
-    static final int MAX_PAYLOAD_BYTES = 64 * 1024 * 1024;
+    static final int MAX_PAYLOAD_BYTES = 256 * 1024 * 1024;
     static final int PAYLOAD_PART_CHARS = 4 * 1024 * 1024;
     List<String> payloadParts;
     int payloadPartIndex;
@@ -955,10 +955,42 @@ public final class SyncBridge {
         }
         // Oversized terminal: skip full owned serialization until owned size changes or bind succeeds.
         if (payloadOversized && payloadTerminalOwnedCount >= 0 && ownedCount == payloadTerminalOwnedCount) {
-            status = "模型数据超过 " + (MAX_PAYLOAD_BYTES / 1024 / 1024) + " MiB 上限，已停止自动重试";
+            automaticConnect = false;
+            status = "模型数据超过 " + (MAX_PAYLOAD_BYTES / 1024 / 1024) + " MiB 上限，请点“清除”重置历史（不删方块）";
             return;
         }
         String ownedText = encodeOwnedArrayJson(owned);
+        if (ownedText.getBytes(StandardCharsets.UTF_8).length > MAX_PAYLOAD_BYTES) {
+            int cleared = owned.size();
+            SU2MC.LOGGER.warn("SU2MC owned history ({} blocks) exceeded {} MiB cap; auto-clearing management history (world blocks untouched) and continuing bind",
+                    cleared, MAX_PAYLOAD_BYTES / 1024 / 1024);
+            owned.clear();
+            ownedCount = 0;
+            undo.undoBlocks.clear();
+            undo.undoLogPending.clear();
+            undo.undoCount = 0;
+            undo.undoStamp = null;
+            undo.resetUndoLog = false;
+            undo.undoNotice = null;
+            undo.undoReconcilePending = false;
+            ownedCheckpointLsn = 0;
+            durableAppliedLsn = 0;
+            nextWalLsn = 1;
+            completedBatchesSinceCheckpoint = 0;
+            walBytesSinceCheckpoint = 0;
+            payloadOversized = false;
+            payloadSendTerminal = false;
+            payloadTerminalOwnedCount = -1;
+            WalDisk.deleteHistoryFilesKeepState(stateFile);
+            try { writeState(null); } catch (IOException ignored) { /* best-effort metadata refresh */ }
+            status = "历史超上限，已自动清理管理记录（方块不变），正在连接…";
+            ServerPlayerEntity player = server != null && referencePlayer != null
+                    ? server.getPlayerManager().getPlayer(referencePlayer) : null;
+            if (player != null) {
+                notifyReference(player, "已管理历史超上限，已自动清理管理记录（世界方块不变）并继续同步");
+            }
+            ownedText = "[]";
+        }
         status = "正在连接本机服务…";
         if (ownedText.length() <= PAYLOAD_SOFT_LIMIT) {
             JsonObject hello = new JsonObject();
@@ -1723,7 +1755,10 @@ public final class SyncBridge {
                 archiveWriteBlocked = true;
                 // Keep old worker as gate holder; do not release.
             } else {
-                if (gatePath != null) ArchiveDiskGate.release(gatePath, old);
+                if (gatePath != null) {
+                    WalDisk.cleanTempJunk(gatePath);
+                    ArchiveDiskGate.release(gatePath, old);
+                }
                 archiveWriteBlocked = false;
             }
             persistenceWorker = null;

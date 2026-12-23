@@ -11,7 +11,7 @@ from urllib.error import HTTPError
 from urllib.request import Request, urlopen
 
 from su2mc_core.engine import Engine
-from su2mc_core.server import handler_factory
+from su2mc_core.server import cleanup_runtime_junk, handler_factory
 
 
 class StartupTests(unittest.TestCase):
@@ -72,3 +72,24 @@ class StartupTests(unittest.TestCase):
             finally:
                 server.shutdown()
                 server.server_close()
+
+    def test_cleanup_runtime_junk_removes_tmp_and_forensics_but_keeps_live_files(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            live_state = root / 'core-state.json'
+            live_bak = root / 'core-state.json.bak'
+            live_conn = root / 'connection.json'
+            junk_tmp = root / 'core-state.json.tmp'
+            junk_corrupt = root / 'core-state.json.corrupt-123'
+            junk_quarantine = root / 'core-runtime.wal.quarantine.456'
+            for p in (live_state, live_bak, live_conn, junk_tmp, junk_corrupt, junk_quarantine):
+                p.write_text('{}', encoding='utf-8')
+
+            cleanup_runtime_junk(root, keep_forensics=False)
+
+            self.assertTrue(live_state.exists())
+            self.assertTrue(live_bak.exists())
+            self.assertTrue(live_conn.exists())
+            self.assertFalse(junk_tmp.exists())
+            self.assertFalse(junk_corrupt.exists())
+            self.assertFalse(junk_quarantine.exists())

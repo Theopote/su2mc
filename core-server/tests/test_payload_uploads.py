@@ -48,7 +48,7 @@ class PayloadBaselineTests(unittest.TestCase):
         self.assertLessEqual(samples[100_000][0], MAX_BODY)
         undo_700k = len(json.dumps(positions(700_000), separators=(",", ":")).encode("utf-8"))
         self.assertGreater(undo_700k, MAX_BODY)
-        self.assertLessEqual(MAX_PAYLOAD_BYTES, 64 * 1024 * 1024)
+        self.assertLessEqual(MAX_PAYLOAD_BYTES, 256 * 1024 * 1024)
 
 
 class PayloadUploadTests(unittest.TestCase):
@@ -1077,7 +1077,7 @@ class PayloadUploadTests(unittest.TestCase):
         self.payloads.part({
             "session_id": "s1", "request_id": "big", "kind": "bind", "index": 0, "text": "x",
         })
-        huge = "y" * (64 * 1024 * 1024)
+        huge = "y" * MAX_PAYLOAD_BYTES
         with self.assertRaises(Conflict) as raised:
             self.payloads.part({
                 "session_id": "s1", "request_id": "big", "kind": "bind", "index": 1, "text": huge,

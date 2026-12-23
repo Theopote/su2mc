@@ -24,8 +24,8 @@ from pathlib import Path
 from .engine import Conflict
 from .lifecycle import process_alive
 
-MAX_PAYLOAD_BYTES = 64 * 1024 * 1024
-MAX_PAYLOAD_PARTS = 1024
+MAX_PAYLOAD_BYTES = 256 * 1024 * 1024
+MAX_PAYLOAD_PARTS = 2048
 PAYLOAD_TTL_SECONDS = 300
 # Authenticated part(0) may reclaim staging abandoned by a crashed/lagged client.
 # Shorter than full TTL so reconnect after cancel identity-mismatch is not stuck 5 minutes.

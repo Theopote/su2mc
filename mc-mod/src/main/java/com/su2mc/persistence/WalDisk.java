@@ -91,4 +91,49 @@ public final class WalDisk {
         }
         return failed;
     }
+
+    /**
+     * Delete only historical ownership/WAL/undo files while keeping {@code su2mc-state.json}
+     * (used when auto-clearing oversized history so world blocks and anchor remain intact).
+     */
+    public static java.util.List<String> deleteHistoryFilesKeepState(Path statePath) {
+        if (statePath == null) return java.util.List.of();
+        Path[] files = {
+                statePath.resolveSibling("su2mc-owned.json"),
+                statePath.resolveSibling("su2mc-owned.json.bak"),
+                statePath.resolveSibling("su2mc-batch.jsonl"),
+                statePath.resolveSibling("su2mc-undo.jsonl"),
+                statePath.resolveSibling("su2mc-undo-notice.jsonl")
+        };
+        java.util.List<String> failed = new java.util.ArrayList<>();
+        for (Path file : files) {
+            try {
+                Files.deleteIfExists(file);
+            } catch (IOException e) {
+                failed.add(file.getFileName().toString());
+            }
+        }
+        return failed;
+    }
+
+    /** Clean leftover SU2MC temporary {@code .tmp} files in the world save directory on clean exit. */
+    public static void cleanTempJunk(Path statePath) {
+        if (statePath == null) return;
+        Path dir = statePath.getParent();
+        if (dir == null || !Files.isDirectory(dir)) return;
+        try (var stream = Files.list(dir)) {
+            stream.filter(Files::isRegularFile).forEach(path -> {
+                String name = path.getFileName().toString();
+                if (name.startsWith("su2mc-") && name.endsWith(".tmp")) {
+                    try {
+                        Files.deleteIfExists(path);
+                    } catch (IOException ignored) {
+                        /* best-effort temp cleanup */
+                    }
+                }
+            });
+        } catch (IOException ignored) {
+            /* best-effort temp cleanup */
+        }
+    }
 }

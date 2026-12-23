@@ -16,7 +16,7 @@ from unittest.mock import patch
 from urllib.request import Request, urlopen
 
 from su2mc_core.engine import Conflict, Engine, IDENTITY
-from su2mc_core.payload_uploads import PayloadUploads, PAYLOAD_TOO_LARGE
+from su2mc_core.payload_uploads import PayloadUploads, PAYLOAD_TOO_LARGE, MAX_PAYLOAD_BYTES
 from su2mc_core.server import handler_factory
 from su2mc_core.uploads import SceneUploads
 
@@ -245,7 +245,7 @@ class Phase23eE26CoreTests(unittest.TestCase):
         self.payloads.part({
             "session_id": "s", "request_id": "cap", "kind": "bind", "index": 0, "text": "x",
         })
-        huge = "y" * (64 * 1024 * 1024)
+        huge = "y" * MAX_PAYLOAD_BYTES
         with self.assertRaises(Conflict) as raised:
             self.payloads.part({
                 "session_id": "s", "request_id": "cap", "kind": "bind", "index": 1, "text": huge,

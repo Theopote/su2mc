@@ -13,8 +13,8 @@ from urllib.parse import parse_qs, urlsplit
 
 from .engine import Conflict, Engine
 from . import __version__
-from .uploads import SceneUploads
-from .payload_uploads import PayloadUploads
+from .uploads import SceneUploads, cleanup_abandoned
+from .payload_uploads import PayloadUploads, cleanup_abandoned_payloads
 from .lifecycle import process_alive
 
 MAX_BODY = 8 * 1024 * 1024
@@ -275,6 +275,38 @@ def main():
         server.server_close()
         server.RequestHandlerClass.uploads.close()
         server.RequestHandlerClass.payloads.close()
+        cleanup_runtime_junk(args.data_dir, keep_forensics=bool(engine.recovery_error))
+
+
+def cleanup_runtime_junk(data_dir: Path, keep_forensics: bool = False) -> None:
+    """Remove orphaned SU2MC temp/staging junk on clean Core shutdown without touching live state."""
+    import tempfile
+    try:
+        cleanup_abandoned(tempfile.gettempdir())
+    except Exception:
+        pass
+    try:
+        cleanup_abandoned_payloads(tempfile.gettempdir())
+    except Exception:
+        pass
+    try:
+        if not data_dir.is_dir():
+            return
+        for entry in data_dir.iterdir():
+            if not entry.is_file():
+                continue
+            name = entry.name
+            is_tmp = name.endswith(".tmp")
+            is_forensic = (not keep_forensics) and (
+                ".corrupt-" in name or ".quarantine." in name
+            )
+            if is_tmp or is_forensic:
+                try:
+                    entry.unlink()
+                except OSError:
+                    pass
+    except OSError:
+        pass
 
 
 if __name__ == "__main__":

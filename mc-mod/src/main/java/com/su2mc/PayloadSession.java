@@ -28,9 +28,10 @@ final class PayloadSession {
 
     void startPayloadUpload(String kind, String assembledJson, JsonObject commitMeta) {
         if (bridge.payloadOversized || bridge.payloadSendTerminal) {
+            bridge.automaticConnect = false;
             bridge.status = bridge.payloadOversized
-                    ? ("模型数据超过 " + (SyncBridge.MAX_PAYLOAD_BYTES / 1024 / 1024) + " MiB 上限，已停止自动重试")
-                    : "分段上传已终止，保留记录等待处理";
+                    ? ("数据超过 " + (SyncBridge.MAX_PAYLOAD_BYTES / 1024 / 1024) + " MiB 上限，请点“清除”重置历史（不删方块）")
+                    : "分段上传已终止，请点“重连”或“清除”后重试";
             return;
         }
         byte[] utf8 = assembledJson.getBytes(StandardCharsets.UTF_8);
@@ -39,13 +40,14 @@ final class PayloadSession {
             clearPayloadContext();
             bridge.payloadOversized = true;
             bridge.payloadSendTerminal = true;
+            bridge.automaticConnect = false;
             if ("bind".equals(kind)) bridge.payloadTerminalOwnedCount = bridge.ownedCount;
             if ("undo".equals(kind)) {
                 // Keep notice on disk for forensics but stop the send loop.
                 bridge.payloadUndoNotice = null;
                 if (bridge.undo.undoNotice != null) bridge.undo.quarantineUndoNotice("payload exceeds " + (SyncBridge.MAX_PAYLOAD_BYTES / 1024 / 1024) + " MiB");
             }
-            bridge.status = "模型数据超过 " + (SyncBridge.MAX_PAYLOAD_BYTES / 1024 / 1024) + " MiB 上限，已停止自动重试";
+            bridge.status = "数据超过 " + (SyncBridge.MAX_PAYLOAD_BYTES / 1024 / 1024) + " MiB 上限，请点“清除”重置历史（不删方块）";
             return;
         }
         // D14-01: pin assembled body hash into commit metadata so cleared-staging replay cannot swap content.
