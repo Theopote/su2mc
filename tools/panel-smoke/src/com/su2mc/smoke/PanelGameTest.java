@@ -3448,12 +3448,14 @@ public final class PanelGameTest implements FabricClientGameTest {
             world.getServer().runOnServer(server->{
                 var anchor=com.su2mc.SU2MC.BRIDGE.referenceAnchor();
                 var player=server.getPlayerManager().getPlayerList().getFirst();
+                player.setStackInHand(net.minecraft.util.Hand.MAIN_HAND, new net.minecraft.item.ItemStack(SyncTool.ITEM));
                 player.setPosition(anchor.getX()+6.5,anchor.getY()+0.5,anchor.getZ()+0.5);
                 player.setYaw(90.0f); player.setPitch(0.0f);
             });
             c.waitTicks(5);
             c.runOnClient(mc->{
                 var anchor=com.su2mc.SU2MC.BRIDGE.referenceAnchor();
+                mc.player.setStackInHand(net.minecraft.util.Hand.MAIN_HAND, new net.minecraft.item.ItemStack(SyncTool.ITEM));
                 mc.player.setPosition(anchor.getX()+6.5,anchor.getY()+0.5,anchor.getZ()+0.5);
                 mc.player.setYaw(90.0f); mc.player.setPitch(0.0f);
             });
