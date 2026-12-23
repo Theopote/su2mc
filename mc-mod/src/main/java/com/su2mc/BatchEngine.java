@@ -237,7 +237,12 @@ public final class BatchEngine {
                 rebuildBatchChunkIndex();
                 // J02: index only here — window sync runs on first ensure/apply (tickets must not fail accept).
                 bridge.windowSyncedFocus = null;
-                bridge.status = "正在生成…";
+                int pending = reply.has("pending") ? reply.get("pending").getAsInt() : 0;
+                int ops = operations.size();
+                bridge.status = "正在生成… 本批 " + ops + " · 待处理 " + pending;
+                SU2MC.LOGGER.info("SU2MC batch accepted id={} ops={} pending={}",
+                        reply.has("batch_id") ? reply.get("batch_id").getAsString() : "?",
+                        ops, pending);
                 return true;
             } catch (Exception e) {
                 bridge.ack=null; bridge.batch=null; bridge.ackFailures=0;
@@ -253,9 +258,19 @@ public final class BatchEngine {
             else if (bridge.walRecoveryBlocked)
                 bridge.status = bridge.walRecoveryError != null && !bridge.walRecoveryError.isBlank()
                         ? bridge.walRecoveryError : "所有权日志恢复失败，已暂停生成";
-            else
-                bridge.status = bridge.paused() ? "生成已暂停"
-                        : (reply.get("pending").getAsInt() == 0 ? "已连接 · 等待模型变化" : "正在同步…");
+            else {
+                int pending = reply.has("pending") ? reply.get("pending").getAsInt() : 0;
+                int owned = reply.has("owned_blocks") ? reply.get("owned_blocks").getAsInt() : bridge.ownedCount;
+                int target = reply.has("target_blocks") ? reply.get("target_blocks").getAsInt() : 0;
+                if (bridge.paused())
+                    bridge.status = "生成已暂停 · 已管理 " + owned + " · 待处理 " + pending;
+                else if (pending == 0)
+                    bridge.status = "已连接 · 等待模型变化 · 已管理 " + owned;
+                else if (target > 0)
+                    bridge.status = "正在同步… " + owned + "/" + target + " · 待处理 " + pending;
+                else
+                    bridge.status = "正在同步… 已管理 " + owned + " · 待处理 " + pending;
+            }
             bridge.readCounts(reply);
             return true;
         }

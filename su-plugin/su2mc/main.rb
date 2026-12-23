@@ -15,7 +15,7 @@ require_relative 'document_lifecycle'
 module SU2MC
   METERS = 0.0254
   IDENTITY = Geom::Transformation.new
-  VERSION = '0.10.71'
+  VERSION = '0.10.72'
   EXTENSION_NAME = 'SU2MC'
 
   class Changes < Sketchup::ModelObserver
@@ -184,6 +184,8 @@ module SU2MC
       @health_timer = start_timer!(1, true) do
         check_sync_stall!
         poll_health
+        # PERF-05: wire auto sync + deferred retry onto the existing 1s health timer.
+        auto_sync_tick!
       end
       @timer = nil
       load_stable_swatches
@@ -959,8 +961,9 @@ module SU2MC
       @model = model
       @document_token = DocumentLifecycle.document_token(model)
       ensure_observers!
-      # D4-R28: only first bind, true switch, or scope/roots force full replace.
-      if first_bind || switching || reason == :scope || reason == :roots
+      # D4-R28 / PERF-04: first bind, true switch, or whole-model scope force full replace.
+      # Same-document selection re-sync keeps hash baselines and walks incremental diff.
+      if first_bind || switching || reason == :scope
         @replace = true
       end
       true
@@ -1292,7 +1295,7 @@ module SU2MC
                scale: @scale, block: @block, mode: @mode, palette: @palette,
                exclude_falling: !!@exclude_falling, exclude_fluid: !!@exclude_fluid,
                roots: @roots.length, revision: @revision,
-               busy: !!(@busy || @exporting || @starting),
+               busy: !!(@busy || @exporting || @starting || @processing_job),
                starting: !!@starting, exporting: !!@exporting,
                cancellable: cancellable?,
                anchor: @minecraft_anchor, origin: @origin,
@@ -1943,6 +1946,10 @@ module SU2MC
         @color_hashes = hashes[2]
         @replace = false
         @revision = revision unless revision.nil?
+      elsif mode == :idempotent_complete
+        # PERF-04: keep hash baselines so a repeated sync can no-op instead of full replace.
+        @replace = false
+        @revision = revision unless revision.nil?
       else
         # Recovery complete / abandoned — clear upload temps and stale sync UI.
         @mesh_hashes = {}
@@ -2051,7 +2058,8 @@ module SU2MC
       @roots = roots; @selected_faces = selected_faces; @scope = 'selection'
       # The global model origin is fixed; never re-center on the selected bounds.
       @origin = [0.0, 0.0, 0.0]
-      @color_hashes = {}; @mesh_hashes = {}; @instance_hashes = {}
+      # PERF-04: keep mesh/instance/color hash baselines so a repeated selection sync
+      # can no-op or send a true incremental diff instead of another full replace.
       changed
       job = @sync_job
       connect { sync_now(job: job) }
@@ -2610,11 +2618,32 @@ module SU2MC
       clear_sync_job
       # D4-R30: pending generation at payload create; accepted only after Core accept.
       @pending_generation = @generation
+      # PERF-04: even under replace, identical baselines mean a true no-op — do not
+      # re-upload or pay another Core scene/checkpoint round.
+      baselines_match = mesh_hashes == @mesh_hashes &&
+                        color_hashes == @color_hashes &&
+                        instance_hashes == @instance_hashes
+      if baselines_match && !clear_revoked
+        @replace = false
+        @dirty = false
+        clear_sync_stage
+        set_progress(nil)
+        report('模型无变化，已跳过同步。')
+        return
+      end
       changed_meshes, changed_colors, changed_instances, deleted = Incremental.changes(
         meshes, instances, mesh_hashes, color_hashes, instance_hashes,
         @mesh_hashes, @color_hashes, @instance_hashes, replace: replace
       )
       yield_export
+      if !replace && changed_meshes.empty? && changed_colors.empty? &&
+          changed_instances.empty? && deleted.empty? && !clear_revoked
+        @dirty = false
+        clear_sync_stage
+        set_progress(nil)
+        report('模型无变化，已跳过同步。')
+        return
+      end
       # E27-R09: new independent Scene export gets a fresh recovery budget.
       # Remint of an existing pending must never call this path.
       apply_recovery_budget_reset!
@@ -2631,6 +2660,17 @@ module SU2MC
       # D15-01: fresh authorized payload is ready to send (nil would fail-closed).
       @pending_mode = :ready_to_resume
       @pending = [payload, mesh_hashes, instance_hashes, color_hashes]
+      # PERF-01: one-line payload size breadcrumb for sync wait diagnosis.
+      begin
+        mesh_bytes = JSON.generate(changed_meshes).bytesize
+        instance_bytes = JSON.generate(changed_instances).bytesize
+        Sketchup.set_status_text(
+          "SU2MC: 打包 replace=#{replace} meshes=#{changed_meshes.length} " \
+          "instances=#{changed_instances.length} deleted=#{deleted.length} " \
+          "bytes≈#{mesh_bytes + instance_bytes}"
+        )
+      rescue StandardError
+      end
       yield_export
       send_pending
     end

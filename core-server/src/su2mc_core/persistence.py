@@ -595,9 +595,11 @@ class Persistence:
         self._cached_bak_lsn = None
 
     def promote_primary_to_bak(self) -> dict:
-        """C-16: copy validated primary → bak without a second snapshot encode.
+        """C-16 / PERF-02: promote validated primary → bak without a second encode.
 
-        Returns timing/byte stats for bak promote (validate + copy + fsync + replace).
+        Use known-good SHA validation when possible (avoid re-parsing 100MB JSON).
+        Always copy to a distinct inode: this path keeps primary in place, so a
+        hard-link would make in-place primary corruption destroy bak too.
         """
         empty = {
             "bak_promote_ms": 0.0,
@@ -611,7 +613,10 @@ class Persistence:
         backup = self.state_path.with_name(self.state_path.name + ".bak")
         validate_started = time.perf_counter()
         try:
-            load_snapshot(self.state_path)
+            if not _primary_matches_known_good(self.state_path):
+                load_snapshot(self.state_path)
+                size = self.state_path.stat().st_size
+                _remember_known_good_primary(self.state_path, size, _file_sha256(self.state_path))
         except (OSError, ValueError, TypeError, json.JSONDecodeError) as error:
             logging.warning(
                 "Skipping bak promote for %s; primary failed validation: %s",
@@ -620,8 +625,12 @@ class Persistence:
             )
             return empty
         validate_ms = (time.perf_counter() - validate_started) * 1000.0
-        # promote_backup keeps primary in place, so bak must be an independent copy (distinct inode).
         backup_temporary = backup.with_suffix(backup.suffix + ".tmp")
+        if backup_temporary.exists():
+            try:
+                backup_temporary.unlink()
+            except OSError:
+                pass
         copy_started = time.perf_counter()
         with self.state_path.open("rb") as source, backup_temporary.open("wb") as target:
             shutil.copyfileobj(source, target)

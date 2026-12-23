@@ -316,6 +316,17 @@ class WalPersistenceTests(unittest.TestCase):
         self.assertEqual(bak.read_text("utf-8"), healthy_bak)
         self.assertEqual(load_snapshot(self.state)["revision"], 3)
 
+    def test_promote_primary_to_bak_uses_known_good_fast_path(self):
+        """PERF-02: promote after write_snapshot should not re-parse JSON when SHA is known."""
+        write_snapshot(self.state, {"format": 1, "revision": 1, "checkpoint_lsn": 1})
+        self.store._cached_primary_lsn = 1
+        with patch("su2mc_core.persistence.load_snapshot", side_effect=AssertionError("should use SHA path")):
+            stats = self.store.promote_primary_to_bak()
+        self.assertGreater(stats["bak_promote_bytes"], 0)
+        self.assertLess(stats["bak_promote_validate_ms"], 2_000.0)
+        bak = self.state.with_name(self.state.name + ".bak")
+        self.assertEqual(load_snapshot(bak)["revision"], 1)
+
     def test_successful_repair_clears_append_block(self):
         """C-06: repair_wal_tail clears append_blocked after consistency is restored."""
         self.store.append_transaction(_issued("keep"))

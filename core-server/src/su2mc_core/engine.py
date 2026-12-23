@@ -197,6 +197,8 @@ class Engine:
         self.store = Persistence(self.state_path, repair=False)
         self.checkpoint_lsn = 0
         self.last_applied_lsn = 0
+        # PERF-03: periodic checkpoint requested by ACK, executed on next batch/idle under lock.
+        self._periodic_checkpoint_pending = False
         self.starting = False
         if defer_restore:
             self.starting = True
@@ -454,7 +456,8 @@ class Engine:
         self.metrics["snapshot_ms"] = round(
             self.metrics.get("snapshot_ms", 0.0) + stats.get("snapshot_ms", 0.0), 3
         )
-        if stats.get("snapshot_bytes", 0) or stats.get("snapshot_ms", 0) or stats.get("backup_bytes", 0):
+        # PERF-02: count only real snapshot writes — bak promote alone must not inflate snapshot_calls.
+        if stats.get("snapshot_bytes", 0) or stats.get("snapshot_ms", 0):
             self.metrics["snapshot_calls"] = int(self.metrics.get("snapshot_calls", 0)) + 1
         self.metrics["backup_bytes"] = int(self.metrics.get("backup_bytes", 0)) + int(
             stats.get("backup_bytes", 0)
@@ -749,7 +752,23 @@ class Engine:
         self._sync_store()
         tx_since = self.last_applied_lsn - self.checkpoint_lsn
         if tx_since >= CHECKPOINT_TX_INTERVAL or self.store.wal_size() >= CHECKPOINT_WAL_BYTES:
+            logging.info(
+                "checkpoint trigger reason=periodic tx_since=%s wal_bytes=%s lsn=%s",
+                tx_since,
+                self.store.wal_size(),
+                self.last_applied_lsn,
+            )
             self._durable_checkpoint()
+
+    def _run_deferred_periodic_checkpoint(self):
+        """PERF-03: run ACK-deferred periodic checkpoint outside the ACK response path."""
+        if not self._periodic_checkpoint_pending:
+            return
+        self._periodic_checkpoint_pending = False
+        try:
+            self._maybe_checkpoint()
+        except Exception as checkpoint_error:
+            logging.error("Deferred periodic checkpoint failed: %s", checkpoint_error)
 
     def _mark_applied(self, lsn):
         self.last_applied_lsn = max(self.last_applied_lsn, int(lsn))
@@ -2218,7 +2237,13 @@ class Engine:
             if self.last_request and data["request_id"] == self.last_request[0]:
                 if fingerprint != self.last_request[1]:
                     raise Conflict("Request ID reused with different content")
-                self._durable_checkpoint(promote_bak=True)
+                # PERF-03: idempotent replay is already durable — skip full snapshot/promote tax.
+                logging.info(
+                    "scene idempotent replay skip_checkpoint request_id=%s revision=%s lsn=%s",
+                    data["request_id"],
+                    self.revision,
+                    self.last_applied_lsn,
+                )
                 # Idempotent replay still marks this worker's durable commit point.
                 self._mark_worker_scene_committed(
                     (data["session_id"], data["request_id"]), worker_token
@@ -2596,6 +2621,12 @@ class Engine:
                     try:
                         # D06: on checkpoint failure enter recovery-required — do not keep
                         # a half-published scene under a rolled-back revision alone.
+                        logging.info(
+                            "checkpoint trigger reason=scene request_id=%s revision=%s lsn=%s",
+                            data.get("request_id"),
+                            self.revision,
+                            self.last_applied_lsn,
+                        )
                         self._durable_checkpoint(promote_bak=True)
                     except Exception as persist_error:
                         self.revision = previous_revision
@@ -2815,6 +2846,8 @@ class Engine:
             # Only return a batch that was already durable (prior successful WAL).
             if self.inflight:
                 return copy.deepcopy(self.inflight)
+            # PERF-03: pay periodic checkpoint here (not inside ACK) so ACK latency stays low.
+            self._run_deferred_periodic_checkpoint()
             operations = []
             taken = []
             if self.ready:
@@ -2890,14 +2923,8 @@ class Engine:
             }
             self._apply_ack_transaction(apply_txn)
             self._mark_applied(durable["lsn"])
-            try:
-                self._maybe_checkpoint()
-            except Exception as checkpoint_error:
-                logging.error(
-                    "Batch ACK %s WAL durable but periodic checkpoint failed: %s",
-                    txn["batch_id"],
-                    checkpoint_error,
-                )
+            # PERF-03: never sync-checkpoint inside ACK; next batch()/idle runs it.
+            self._periodic_checkpoint_pending = True
             return self.status()
 
     def ack_next(self, data):

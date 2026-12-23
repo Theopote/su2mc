@@ -188,13 +188,19 @@ class DeepAuditCoreTests(unittest.TestCase):
                 },
             })
             batch = engine.batch("s1")
-            with patch.object(engine, "_maybe_checkpoint", side_effect=OSError("transient lock")):
-                status = engine.ack({
-                    "session_id": "s1",
-                    "batch_id": batch["batch_id"],
-                    "results": ["ok"] * len(batch["operations"]),
-                })
+            # PERF-03: ACK only marks checkpoint pending; failure must not fail ACK.
+            status = engine.ack({
+                "session_id": "s1",
+                "batch_id": batch["batch_id"],
+                "results": ["ok"] * len(batch["operations"]),
+            })
             self.assertEqual(status["inflight"], 0)
+            self.assertTrue(engine._periodic_checkpoint_pending)
+            # Deferred checkpoint runs on the next batch()/idle path and must stay soft-fail.
+            with patch.object(engine, "_maybe_checkpoint", side_effect=OSError("transient lock")):
+                follow = engine.batch("s1")
+            self.assertIsInstance(follow, dict)
+            self.assertFalse(engine._periodic_checkpoint_pending)
 
     def test_repair_wal_tail_advances_next_lsn_past_trailing_dead_record(self):
         with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:

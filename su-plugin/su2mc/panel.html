@@ -740,7 +740,8 @@ window.update = function (s) {
   const showPrimaryConnect = !connected || fault;
   document.getElementById("connect-cta").hidden = !showPrimaryConnect;
   document.getElementById("reconnect-compact").hidden = showPrimaryConnect;
-  const startDisabled = !!(s.starting || s.exporting);
+  // PERF-06: do not allow connect/reconnect to interrupt an in-flight upload/compute.
+  const startDisabled = !!(s.starting || s.exporting || s.busy || s.computing);
   document.getElementById("start-connect").disabled = startDisabled;
   document.getElementById("reconnect-compact").disabled = startDisabled;
 
