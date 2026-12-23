@@ -15,7 +15,7 @@ require_relative 'document_lifecycle'
 module SU2MC
   METERS = 0.0254
   IDENTITY = Geom::Transformation.new
-  VERSION = '0.10.76'
+  VERSION = '0.10.77'
   EXTENSION_NAME = 'SU2MC'
 
   class Changes < Sketchup::ModelObserver
