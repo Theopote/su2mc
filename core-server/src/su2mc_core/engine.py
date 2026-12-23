@@ -2865,6 +2865,19 @@ class Engine:
                     self.perf["scene_storage_ms"] = round(scene_storage_ms, 3)
                     return self.status()
 
+                # In-memory engines (unit tests without state_path): no durable write.
+                if not self.state_path:
+                    self.perf["scene_storage_skipped"] = 0
+                    self._mark_worker_scene_committed(
+                        (data["session_id"], data["request_id"]), worker_token
+                    )
+                    scene_storage_ms = (time.perf_counter() - storage_started) * 1000.0
+                    self.metrics["scene_storage_ms"] = round(
+                        self.metrics.get("scene_storage_ms", 0.0) + scene_storage_ms, 3
+                    )
+                    self.perf["scene_storage_ms"] = round(scene_storage_ms, 3)
+                    return self.status()
+
                 # S-3: freeze snapshot under lock, then encode/write WITHOUT engine.lock
                 # so /v1/batch and ack-next can proceed while the 100MB+ dump runs.
                 self.perf["scene_storage_skipped"] = 0
@@ -2893,13 +2906,20 @@ class Engine:
             try:
                 # compact=False: WAL rewrite stays off the scene return path; periodic
                 # checkpoint will compact once thresholds are hit.
+                # preserve_backup=True during replace so a mid-write crash keeps the prior
+                # bak; then promote new primary→bak so primary loss recovers scene content.
                 stats = self._write_frozen_checkpoint(
                     frozen_value,
                     frozen_lsn,
-                    preserve_backup=False,
+                    preserve_backup=True,
                     compact=False,
                     tmp_tag=f"scene-{frozen_lsn}-{uuid.uuid4().hex[:8]}",
                 )
+                if not stats.get("snapshot_skipped"):
+                    with self._checkpoint_io_lock:
+                        if self.store is not None and self.state_path:
+                            promote_stats = self.store.promote_primary_to_bak()
+                            stats = {**stats, **promote_stats}
             except Exception as persist_error:
                 with self.lock:
                     if self.revision == rollback["scene_revision"]:
@@ -2955,6 +2975,9 @@ class Engine:
                     )
                     self.perf["scene_storage_compact_ms"] = round(
                         float(stats.get("compact_ms", 0.0) or 0.0), 3
+                    )
+                    self.perf["scene_storage_promote_ms"] = round(
+                        float(stats.get("bak_promote_ms", 0.0) or 0.0), 3
                     )
                 return self.status()
         finally:

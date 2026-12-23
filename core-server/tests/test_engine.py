@@ -567,16 +567,28 @@ class EngineTests(unittest.TestCase):
     def test_scene_checkpoint_failure_enters_recovery_required(self):
         """D06: failed scene checkpoint blocks subsequent batch()."""
         from su2mc_core.engine import RECOVERY_REQUIRED
-        self.initial()
-        with patch.object(self.engine, "_durable_checkpoint", side_effect=OSError("disk full")):
-            with self.assertRaises(Conflict) as ctx:
-                self.engine.scene(self.scene(instances={"a": instance(2)}))
-        self.assertEqual(getattr(ctx.exception, "code", None), RECOVERY_REQUIRED)
-        self.assertIsNotNone(self.engine.recovery_error)
-        self.assertFalse(self.engine.ready)
-        with self.assertRaises(Conflict) as batch_ctx:
-            self.engine.batch("session")
-        self.assertEqual(getattr(batch_ctx.exception, "code", None), RECOVERY_REQUIRED)
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "core-state.json"
+            engine = Engine(state_path=path)
+            engine.bind(self.binding)
+            engine.scene(self.scene(
+                meshes={"cube": cube()},
+                instances={"a": instance()},
+            ))
+            # S-3: scene durability goes through lock-free _write_frozen_checkpoint.
+            with patch.object(engine, "_write_frozen_checkpoint", side_effect=OSError("disk full")):
+                with self.assertRaises(Conflict) as ctx:
+                    engine.scene(self.scene(
+                        base_revision=engine.revision,
+                        meshes={"cube": cube()},
+                        instances={"a": instance(2)},
+                    ))
+            self.assertEqual(getattr(ctx.exception, "code", None), RECOVERY_REQUIRED)
+            self.assertIsNotNone(engine.recovery_error)
+            self.assertFalse(engine.ready)
+            with self.assertRaises(Conflict) as batch_ctx:
+                engine.batch("session")
+            self.assertEqual(getattr(batch_ctx.exception, "code", None), RECOVERY_REQUIRED)
 
     def test_bind_checkpoint_failure_enters_recovery_required(self):
         """D06: failed bind checkpoint blocks subsequent batch()."""
