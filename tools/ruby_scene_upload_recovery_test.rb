@@ -219,6 +219,9 @@ c_stall = R.stall_check(
   stage: 'compute', last_progress_at: 220.0, stage_started_at: 100.0, now: 230.0, already_warned: false
 )
 check(c_stall && c_stall[:message].include?('后台计算已运行'), "compute elapsed stall #{c_stall}")
+p_stall = R.stall_check(stage: 'place', last_progress_at: 100.0, now: 200.0, already_warned: false)
+check(p_stall && p_stall[:message].include?('暂停生成') && !p_stall[:message].include?('继续等待'),
+      "place stall tells the user to pause #{p_stall}")
 # Fresh last_progress_at alone must not suppress compute elapsed stall.
 check(c_stall[:elapsed_seconds] >= 120, 'compute elapsed from stage start')
 

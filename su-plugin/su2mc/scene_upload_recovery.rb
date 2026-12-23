@@ -567,6 +567,9 @@ module SU2MC
                   mins = [(elapsed / 60.0).ceil, 1].max
                   "后台计算已运行约 #{mins} 分钟仍未结束。" \
                     "可点「取消并重来」，或继续等待大型模型。"
+                elsif stage_s == 'place'
+                  "同步似乎卡住：#{label} 已约 #{elapsed.round} 秒无进展。" \
+                    "请在游戏里暂停生成后再继续；仍不动可点「取消并重来」。"
                 else
                   "同步似乎卡住：#{label} 已约 #{elapsed.round} 秒无进展。" \
                     "可点「取消并重来」，或继续等待大型模型。"

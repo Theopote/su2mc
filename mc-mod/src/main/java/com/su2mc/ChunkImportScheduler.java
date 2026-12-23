@@ -26,7 +26,13 @@ public final class ChunkImportScheduler {
     public static final int DEFAULT_PREFETCH = 2;
     public static final int DEFAULT_MAX_TICKETS = 3;
 
-    static final ChunkTicketType IMPORT_TICKET = new ChunkTicketType(6000, ChunkTicketType.FOR_LOADING);
+    /**
+     * Never expires. A 6000-tick ticket was removed by vanilla once the chunk was savable,
+     * while {@code held} still blocked a new request — sync then waited forever.
+     * Same flags as {@link ChunkTicketType#PLAYER_LOADING}: load to FULL, no simulation.
+     */
+    static final ChunkTicketType IMPORT_TICKET =
+            new ChunkTicketType(ChunkTicketType.NO_EXPIRATION, ChunkTicketType.FOR_LOADING);
 
     private ServerWorld level;
     private final int maxTickets;
@@ -123,7 +129,16 @@ public final class ChunkImportScheduler {
 
         if (asFocus) {
             if (focus != null && !focus.equals(chunk) && held.containsKey(focus) && !isChunkLoaded(focus)) {
-                return false;
+                Held focusHeld = held.get(focus);
+                // In-flight load of the current focus: do not abandon it for another chunk.
+                if (focusHeld != null && focusHeld.future != null && !focusHeld.future.isDone()) return false;
+                if (focusHeld != null && focusHeld.future != null && focusHeld.future.isCompletedExceptionally()) {
+                    failed = true;
+                    release(focus, Set.of());
+                    return false;
+                }
+                // Finished ticket, chunk still not addressable. Drop it so this request can proceed.
+                release(focus, Set.of());
             }
             focus = chunk;
         }
@@ -133,6 +148,20 @@ public final class ChunkImportScheduler {
             if (existing.future != null && existing.future.isCompletedExceptionally()) {
                 failed = true;
                 release(chunk, Set.of());
+                return false;
+            }
+            if (existing.future != null && existing.future.isDone() && !isChunkLoaded(chunk)) {
+                if (existing.rearmed) {
+                    failed = true;
+                    release(chunk, Set.of());
+                    return false;
+                }
+                // One fresh ticket. A completed future is not proof the chunk stayed loaded.
+                release(chunk, Set.of());
+                if (requestTicket(chunk, asFocus, Set.of(chunk))) {
+                    Held again = held.get(chunk);
+                    if (again != null) again.rearmed = true;
+                }
                 return false;
             }
             return false;
@@ -332,6 +361,8 @@ public final class ChunkImportScheduler {
         final boolean prefetch;
         long loadedAtNanos;
         boolean prefetchConsumed;
+        /** Already replaced once after a completed future left the chunk unloaded. */
+        boolean rearmed;
 
         Held(CompletableFuture<?> future, long requestedAtNanos, boolean prefetch) {
             this.future = future;

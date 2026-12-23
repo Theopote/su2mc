@@ -521,6 +521,11 @@ public final class SyncBridge {
 
     // Wave B: multi-ticket sliding window via ChunkImportScheduler (G07–G15).
     boolean chunkLoadFailed;
+    /** Chunk currently shown as "loading", and when that wait started. Cleared on success, release, or timeout. */
+    private ChunkPos chunkWaitPos;
+    private long chunkWaitSinceMs;
+    /** Backstop when a ticket never makes the chunk addressable. Pause enters the existing CHUNK_LOAD retry. */
+    static final long CHUNK_WAIT_TIMEOUT_MS = 60_000L;
     /** Reflection/GameTest alias for current focus ticket (kept in sync with scheduler). */
     private ChunkPos importChunk;
     private CompletableFuture<?> importChunkFuture;
@@ -545,6 +550,7 @@ public final class SyncBridge {
         chunkImports.releaseAll();
         syncImportChunkAlias();
         windowSyncedFocus = null;
+        clearChunkWait();
     }
 
 
@@ -571,20 +577,43 @@ public final class SyncBridge {
         batchEngine.maybeSyncImportWindow(chunk, false);
         if (chunkImports.ensure(p)) {
             chunkLoadFailed = false;
+            clearChunkWait();
             syncImportChunkAlias();
             return true;
         }
         syncImportChunkAlias();
         if (chunkImports.isFailed()) {
-            chunkLoadFailed = true;
-            blockPersistence(PersistenceBlockReason.CHUNK_LOAD, "区块加载失败，已暂停；可继续重试");
-            chunkImports.releaseAll();
-            windowSyncedFocus = null;
-            syncImportChunkAlias();
+            failChunkLoad("区块加载失败，已暂停；可继续重试");
             return false;
         }
-        status = "正在加载模型区块 " + chunk.x + ", " + chunk.z + "…";
+        long now = System.currentTimeMillis();
+        if (chunkWaitPos == null || !chunkWaitPos.equals(chunk)) {
+            chunkWaitPos = chunk;
+            chunkWaitSinceMs = now;
+        }
+        long waitedMs = Math.max(0L, now - chunkWaitSinceMs);
+        if (waitedMs >= CHUNK_WAIT_TIMEOUT_MS) {
+            failChunkLoad("区块 " + chunk.x + ", " + chunk.z + " 加载超过 "
+                    + (CHUNK_WAIT_TIMEOUT_MS / 1000) + " 秒，已暂停；暂停后可重试");
+            return false;
+        }
+        status = "正在加载模型区块 " + chunk.x + ", " + chunk.z
+                + "… 已等待 " + (waitedMs / 1000) + " 秒（可暂停后继续）";
         return false;
+    }
+
+    private void clearChunkWait() {
+        chunkWaitPos = null;
+        chunkWaitSinceMs = 0L;
+    }
+
+    private void failChunkLoad(String message) {
+        chunkLoadFailed = true;
+        blockPersistence(PersistenceBlockReason.CHUNK_LOAD, message);
+        chunkImports.releaseAll();
+        windowSyncedFocus = null;
+        clearChunkWait();
+        syncImportChunkAlias();
     }
 
     /** Query the server chunk cache without requesting chunk loading/generation. */
@@ -2522,6 +2551,8 @@ public final class SyncBridge {
 
     void maybeAnnounceSyncStall(JsonObject reply) {
         if (paused() || ownedCheckpointBlocked || walRecoveryBlocked) return;
+        // Chunk-load line already carries the elapsed time and the pause hint. A poll must not replace it.
+        if (chunkWaitPos != null) return;
         if (pendingCount <= 0 || lastPendingProgressMs <= 0L) return;
         long stalledMs = System.currentTimeMillis() - lastPendingProgressMs;
         if (stalledMs < 15_000L) return;
