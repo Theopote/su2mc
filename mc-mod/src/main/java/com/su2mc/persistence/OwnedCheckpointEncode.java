@@ -15,14 +15,36 @@ public final class OwnedCheckpointEncode {
     public record Entry(int x, int y, int z, String block) {}
 
     public static byte[] toRootJson(long coveredLsn, List<Entry> entries) {
-        List<Entry> ordered = new ArrayList<>(entries);
-        ordered.sort(Comparator.comparingInt(Entry::x)
-                .thenComparingInt(Entry::y)
-                .thenComparingInt(Entry::z));
+        List<Entry> ordered = sortedCopy(entries);
         // Each entry is ~48 bytes; pre-size StringBuilder to avoid repeated array copies.
         int cap = Math.min(Integer.MAX_VALUE - 64, 32 + ordered.size() * 52);
         StringBuilder sb = new StringBuilder(Math.max(64, cap));
         sb.append("{\"lsn\":").append(coveredLsn).append(",\"owned\":[");
+        appendOwnedEntries(sb, ordered);
+        sb.append("]}");
+        return sb.toString().getBytes(StandardCharsets.UTF_8);
+    }
+
+    /** Stream-encode just the sorted owned JSON array without building a Gson DOM tree. */
+    public static String toOwnedArrayJson(List<Entry> entries) {
+        List<Entry> ordered = sortedCopy(entries);
+        int cap = Math.min(Integer.MAX_VALUE - 64, 16 + ordered.size() * 52);
+        StringBuilder sb = new StringBuilder(Math.max(16, cap));
+        sb.append('[');
+        appendOwnedEntries(sb, ordered);
+        sb.append(']');
+        return sb.toString();
+    }
+
+    private static List<Entry> sortedCopy(List<Entry> entries) {
+        List<Entry> ordered = new ArrayList<>(entries);
+        ordered.sort(Comparator.comparingInt(Entry::x)
+                .thenComparingInt(Entry::y)
+                .thenComparingInt(Entry::z));
+        return ordered;
+    }
+
+    private static void appendOwnedEntries(StringBuilder sb, List<Entry> ordered) {
         for (int i = 0; i < ordered.size(); i++) {
             if (i > 0) sb.append(',');
             Entry e = ordered.get(i);
@@ -30,8 +52,6 @@ public final class OwnedCheckpointEncode {
             appendJsonString(sb, e.block());
             sb.append('}');
         }
-        sb.append("]}");
-        return sb.toString().getBytes(StandardCharsets.UTF_8);
     }
 
     private static void appendJsonString(StringBuilder sb, String s) {

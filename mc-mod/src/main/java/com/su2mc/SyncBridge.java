@@ -18,6 +18,7 @@ import net.minecraft.util.math.ChunkSectionPos;
 
 import com.su2mc.persistence.ActivePersistenceTask;
 import com.su2mc.persistence.ArchiveDiskGate;
+import com.su2mc.persistence.OwnedCheckpointEncode;
 import com.su2mc.persistence.PersistenceContext;
 import com.su2mc.persistence.PersistenceResult;
 import com.su2mc.persistence.PersistenceTask;
@@ -817,7 +818,7 @@ public final class SyncBridge {
         if (payloadParts != null) {
             if ("bind".equals(payloadKind)) {
                 SU2MC.LOGGER.info("SU2MC connect(): cancelling stale segmented bind upload");
-                cancelActivePayload("manual-reconnect");
+                cancelActivePayloadAwait("manual-reconnect", 1500L);
                 busy = false;
                 requestTicket = ++requestSerial;
                 transportFailures = 0;
@@ -960,13 +961,13 @@ public final class SyncBridge {
             status = "模型数据超过 " + (MAX_PAYLOAD_BYTES / 1024 / 1024) + " MiB 上限，已停止自动重试";
             return;
         }
-        JsonArray ownedPayload = ownedJson();
-        String ownedText = ownedPayload.toString();
+        String ownedText = encodeOwnedArrayJson(owned);
         status = "正在连接本机服务…";
         if (ownedText.length() <= PAYLOAD_SOFT_LIMIT) {
             JsonObject hello = new JsonObject();
             hello.addProperty("world_id", worldId); hello.addProperty("dimension", dimension());
-            hello.addProperty("session_id", session); hello.add("anchor", xyz(anchor)); hello.add("owned", ownedPayload);
+            hello.addProperty("session_id", session); hello.add("anchor", xyz(anchor));
+            hello.add("owned", JsonParser.parseString(ownedText).getAsJsonArray());
             putBuildHeight(hello);
             request("/v1/bind", hello, this::onBindSuccess);
             return;
@@ -2983,12 +2984,9 @@ public final class SyncBridge {
         long started = System.nanoTime();
         // D13-01: empty world must not claim coverage of unallocated LSN 1.
         long coveredLsn = Math.max(ownedCheckpointLsn, durableAppliedLsn);
-        Map<BlockPos, String> ownedSnap = Map.copyOf(owned);
-        JsonArray entries = ownedJsonFrom(ownedSnap);
-        JsonObject root = new JsonObject();
-        root.addProperty("lsn", coveredLsn);
-        root.add("owned", entries);
-        ownedCheckpoint.saveBytes(root.toString().getBytes(StandardCharsets.UTF_8));
+        List<OwnedCheckpointEncode.Entry> entries = snapshotOwnedEntries(owned);
+        int ownedCountSnap = entries.size();
+        ownedCheckpoint.saveBytes(OwnedCheckpointEncode.toRootJson(coveredLsn, entries));
         long backupLsn;
         try {
             backupLsn = OwnedCheckpoint.readLsn(ownedCheckpoint.backup);
@@ -2996,7 +2994,7 @@ public final class SyncBridge {
             ownedCheckpointLsn = coveredLsn;
             completedBatchesSinceCheckpoint = 0;
             writeState(pendingBatch);
-            recordOwnedCheckpointPerf(entries, started);
+            recordOwnedCheckpointPerf(ownedCountSnap, started);
             return;
         }
         ownedCheckpointLsn = coveredLsn;
@@ -3008,7 +3006,7 @@ public final class SyncBridge {
             compactWalThrough(Math.min(coveredLsn, backupLsn));
         }
         writeState(pendingBatch);
-        recordOwnedCheckpointPerf(entries, started);
+        recordOwnedCheckpointPerf(ownedCountSnap, started);
     }
 
     void writeOwnedCheckpoint() throws IOException {
@@ -3381,6 +3379,22 @@ public final class SyncBridge {
             catch (IOException ignored) { perf.addStateWrite(payload.length()); }
         }
         perf.recordNanos(McPerfStats.STATE_WRITE, System.nanoTime() - started);
+    }
+
+    private List<OwnedCheckpointEncode.Entry> snapshotOwnedEntries(Map<BlockPos, String> source) {
+        List<OwnedCheckpointEncode.Entry> entries = new ArrayList<>(source.size());
+        for (Map.Entry<BlockPos, String> entry : source.entrySet()) {
+            BlockPos p = entry.getKey();
+            entries.add(new OwnedCheckpointEncode.Entry(p.getX(), p.getY(), p.getZ(), entry.getValue()));
+        }
+        return entries;
+    }
+
+    private String encodeOwnedArrayJson(Map<BlockPos, String> source) {
+        long buildStarted = System.nanoTime();
+        String json = OwnedCheckpointEncode.toOwnedArrayJson(snapshotOwnedEntries(source));
+        perf.recordNanos(McPerfStats.OWNED_JSON_BUILD, System.nanoTime() - buildStarted);
+        return json;
     }
 
     JsonArray ownedJson() {

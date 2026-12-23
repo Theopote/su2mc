@@ -45,6 +45,7 @@ public final class SyncScreen extends Screen {
     private final java.util.Map<ClickableWidget, Text> hoverHelp = new java.util.IdentityHashMap<>();
     private ClickableWidget hoveredWidget;
     private long hoverStarted;
+    private long lastReconnectClickMs;
 
     public SyncScreen() { this(false); }
     public SyncScreen(boolean nativeScreen) {
@@ -114,6 +115,9 @@ public final class SyncScreen extends Screen {
 
         // Section 1: Connection & Status controls.
         reconnectButton = addDrawableChild(ButtonWidget.builder(fit(tr("screen.su2mc.btn.reconnect"), halfW), b -> {
+            long now = System.currentTimeMillis();
+            if (now - lastReconnectClickMs < 1500L) return;
+            lastReconnectClickMs = now;
             SU2MC.LOGGER.info("SU2MC UI reconnect clicked (nativeScreen={}, hasClient={}, hasPlayer={}, hasIntegratedServer={})",
                     nativeScreen, client != null, client != null && client.player != null,
                     client != null && client.getServer() != null);
