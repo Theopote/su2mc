@@ -15,7 +15,7 @@ require_relative 'document_lifecycle'
 module SU2MC
   METERS = 0.0254
   IDENTITY = Geom::Transformation.new
-  VERSION = '0.10.72'
+  VERSION = '0.10.73'
   EXTENSION_NAME = 'SU2MC'
 
   class Changes < Sketchup::ModelObserver
@@ -108,6 +108,11 @@ module SU2MC
       @next_health = Time.at(0)
       @status_fail_streak = 0
       @health_fail_streak = 0
+      @pending_fail_streak = 0
+      @pending_retry_paused = false
+      @busy_since = nil
+      @processing_job_since = nil
+      @settings_fingerprint = nil
       @auto_relaunch_at = nil
       @scale = Float(Sketchup.read_default('SU2MC', 'scale', 1.0)) rescue 1.0
       @scale = 1.0 unless @scale.finite? && @scale.between?(0.01, 100)
@@ -344,10 +349,13 @@ module SU2MC
     def auto_sync_tick!
       return if @shutdown
       return if @handoff_in_progress
+      clear_stale_processing_job!
       return if @processing_job || @busy || @exporting || @starting
       return unless @model && @model.equal?(Sketchup.active_model)
       return if Time.now < (@retry_at || Time.at(0))
       if @pending && pending_continuation_ok?
+        # R-1: timer-driven pending resend needs budget / auto; do not spin forever.
+        return unless pending_timer_retry_allowed?
         return send_pending
       end
       quiet = @sync_quiet_s || 0.35
@@ -355,6 +363,47 @@ module SU2MC
           Time.now - (@last_change || Time.at(0)) >= quiet
         sync_now(job: begin_sync_job(:automatic))
       end
+    end
+
+    # R-1: auto-wanted always retries; manual only gets 3 budgeted retries then stops.
+    def pending_timer_retry_allowed?
+      return false if @pending_retry_paused
+      return true if @auto_wanted
+      streak = @pending_fail_streak.to_i
+      streak >= 1 && streak < 3
+    end
+
+    def note_pending_retry_failure!(reason: nil)
+      @pending_fail_streak = @pending_fail_streak.to_i + 1
+      delays = [5, 15, 45]
+      if @pending_fail_streak >= 3
+        @pending_retry_paused = true
+        @retry_at = Time.at(0)
+        tip = reason.to_s.empty? ? '' : "（#{reason}）"
+        report("同步自动重试已达上限（3 次）#{tip}。请点「取消并重来」或菜单「启动并连接」。")
+      else
+        delay = delays[@pending_fail_streak - 1] || 45
+        @retry_at = Time.now + delay
+      end
+    end
+
+    def clear_pending_retry_budget!
+      @pending_fail_streak = 0
+      @pending_retry_paused = false
+    end
+
+    # R-5: drop a stuck processing_job so the panel can reconnect.
+    def clear_stale_processing_job!
+      return unless @processing_job
+      started = @processing_job_since
+      return unless started && (Time.now - started) >= 180
+      @processing_job = nil
+      @processing_job_since = nil
+      report('后台计算状态超时已清除，可重新连接或同步。')
+    end
+
+    def settings_sync_fingerprint
+      [@scale, @block, @mode, @palette, !!@exclude_falling, !!@exclude_fluid]
     end
 
     def pending_continuation_ok?
@@ -816,6 +865,7 @@ module SU2MC
         @upload_text = nil
         @upload_index = 0
         @processing_job = nil
+        @processing_job_since = nil
         @tracking_import = false
         @progress = nil
         clear_sync_stage
@@ -1146,6 +1196,7 @@ module SU2MC
         @upload_text = nil
         @upload_index = 0
         @processing_job = nil
+        @processing_job_since = nil
         @document_paused = false
       end
       @material_paint_cache = nil
@@ -1288,6 +1339,14 @@ module SU2MC
       update_auto_command
       return unless @dialog && @dialog.visible?
       pause_list = auto_pause_reasons.to_a.map(&:to_s)
+      busy_now = !!(@busy || @exporting || @starting || @processing_job)
+      if busy_now
+        @busy_since ||= Time.now
+      else
+        @busy_since = nil
+      end
+      # R-1/R-5: after 60s of busy/computing, reopen connect so the user can escape.
+      busy_escape = busy_now && @busy_since && (Time.now - @busy_since) >= 60
       data = { version: VERSION,
                status: @status, auto: !!@auto_wanted, auto_effective: !!@auto,
                auto_pause_reasons: pause_list,
@@ -1295,7 +1354,8 @@ module SU2MC
                scale: @scale, block: @block, mode: @mode, palette: @palette,
                exclude_falling: !!@exclude_falling, exclude_fluid: !!@exclude_fluid,
                roots: @roots.length, revision: @revision,
-               busy: !!(@busy || @exporting || @starting || @processing_job),
+               busy: busy_now,
+               busy_escape: !!busy_escape,
                starting: !!@starting, exporting: !!@exporting,
                cancellable: cancellable?,
                anchor: @minecraft_anchor, origin: @origin,
@@ -1364,7 +1424,7 @@ module SU2MC
           @busy = false
           note_core_transport_failure!(soft: status_probe, message: '核心服务响应超时')
           @dirty = true unless status_probe
-          @retry_at = Time.now + 5
+          note_pending_retry_failure!(reason: '响应超时') unless status_probe
           if failure
             failure.call(SceneUploadRecovery.http_failure(message: '核心服务响应超时'))
           else
@@ -1372,7 +1432,7 @@ module SU2MC
             tip = stage ? "（阶段：#{stage}）" : ''
             if status_probe && @status_fail_streak.to_i < 3
               report("服务忙#{tip}，稍后自动重试（连续失败才会断开）。")
-            else
+            elsif !@pending_retry_paused
               report("服务响应超时#{tip}，保留同步请求并稍后重试。可点「取消并重来」。")
             end
           end
@@ -1400,14 +1460,16 @@ module SU2MC
             next
           end
           # Timeout / transport: keep valid request identity (@pending).
-          @dirty = true; @retry_at = Time.now + 5
-          report("连接中断: #{e.message}。点击立即同步可重试同一请求。")
+          @dirty = true
+          note_pending_retry_failure!(reason: e.message) unless status_probe
+          report("连接中断: #{e.message}。点击立即同步可重试同一请求。") unless @pending_retry_paused
           refresh if epoch == @request_epoch.to_i
           next
         end
         begin
           if status_code == 200
             clear_core_transport_failures!
+            clear_pending_retry_budget!
             callback.call(body)
           else
             code = body['code'].to_s
@@ -1447,7 +1509,9 @@ module SU2MC
               next
             elsif response.status_code == 409 && scene_busy
               @dirty = true
-              @retry_at = Time.now + 2
+              note_pending_retry_failure!(reason: 'Core 忙碌')
+              report("服务拒绝: #{labeled}。#{@pending_retry_paused ? '请点取消并重来或启动并连接。' : '稍后按退避重试。'}")
+              next
             elsif response.status_code == 409 && SceneUploadRecovery.clears_scene_session_on_409?(path)
               @session = nil
               finalize_upload_terminal!(mode: :clear_pending)
@@ -1466,12 +1530,17 @@ module SU2MC
               report('检测到旧核心服务，正在切换到新版…')
               start_timer!(0.1, false) { start_service }
             else
-              scene_retry = response.status_code == 409 && scene_busy
               @dirty = true
-              @retry_at = Time.now + (scene_retry ? 2 : 5)
               fatal = [400, 413].include?(response.status_code)
               pause_auto!(:invalid_payload) if fatal
-              report("服务拒绝: #{labeled.empty? ? response.status_code : labeled}。#{fatal ? '请修正模型或设置后重新开启自动同步。' : '自动同步保留，稍后重试。'}")
+              if fatal
+                @retry_at = Time.now + 5
+              elsif @pending
+                note_pending_retry_failure!(reason: labeled)
+              else
+                @retry_at = Time.now + 5
+              end
+              report("服务拒绝: #{labeled.empty? ? response.status_code : labeled}。#{fatal ? '请修正模型或设置后重新开启自动同步。' : (@pending_retry_paused ? '请点取消并重来或启动并连接。' : '稍后按退避重试。')}")
             end
           end
         rescue StandardError => e
@@ -1488,7 +1557,8 @@ module SU2MC
       note_core_transport_failure!(soft: !!status_probe, message: e.message) unless local_validation_error
       return failure.call(SceneUploadRecovery.http_failure(message: e.message)) if failure
       @dirty = true unless status_probe || local_validation_error
-      @retry_at = Time.now + 5
+      note_pending_retry_failure!(reason: e.message) if @pending && !status_probe && !local_validation_error
+      @retry_at = Time.now + 5 if !@pending || status_probe || local_validation_error
       report(local_validation_error ? e.message : "连接失败: #{e.message}。点击启动并连接重试。")
     end
 
@@ -1703,6 +1773,7 @@ module SU2MC
       bump_connection_generation!
       settle_cancel_wait!(job: data['scene_job'], session_id: binding['session_id'])
       @processing_job = nil
+      @processing_job_since = nil
       @tracking_import = false
       @progress = nil
       clear_sync_stage
@@ -1846,10 +1917,12 @@ module SU2MC
               report('正在取消后台计算…') unless @status.to_s.include?('正在取消')
             else
               @processing_job = job['request_id']
+              @processing_job_since ||= Time.now
               report('正在后台计算体素，可继续建模；完成后逐批生成。')
             end
           elsif @processing_job == job['request_id']
             @processing_job = nil
+            @processing_job_since = nil
             if job['state'] == 'failed'
               if @user_cancelled_request_id == job['request_id'] ||
                   SceneUploadRecovery.user_cancelled_error?(job['error'])
@@ -1869,6 +1942,7 @@ module SU2MC
           end
         elsif @processing_job
           @processing_job = nil
+          @processing_job_since = nil
         end
         # Auto-sync / quiet polls: non-modal clip notice once per revision.
         maybe_report_height_clip(data) if data['ready'] && !data['computing']
@@ -1944,20 +2018,26 @@ module SU2MC
         @mesh_hashes = hashes[0]
         @instance_hashes = hashes[1]
         @color_hashes = hashes[2]
+        @settings_fingerprint = settings_sync_fingerprint
         @replace = false
         @revision = revision unless revision.nil?
+        clear_pending_retry_budget!
       elsif mode == :idempotent_complete
         # PERF-04: keep hash baselines so a repeated sync can no-op instead of full replace.
+        @settings_fingerprint = settings_sync_fingerprint
         @replace = false
         @revision = revision unless revision.nil?
+        clear_pending_retry_budget!
       else
         # Recovery complete / abandoned — clear upload temps and stale sync UI.
         @mesh_hashes = {}
         @instance_hashes = {}
         @color_hashes = {}
+        @settings_fingerprint = nil
         @replace = true
         @revision = revision unless revision.nil?
         @processing_job = nil
+        @processing_job_since = nil
         @tracking_import = false
         @progress = nil
         clear_sync_stage
@@ -2618,11 +2698,14 @@ module SU2MC
       clear_sync_job
       # D4-R30: pending generation at payload create; accepted only after Core accept.
       @pending_generation = @generation
-      # PERF-04: even under replace, identical baselines mean a true no-op — do not
-      # re-upload or pay another Core scene/checkpoint round.
+      # PERF-04 / R-2: geometry + settings must both match before no-op.
+      settings_unchanged = settings_sync_fingerprint == @settings_fingerprint
+      # Settings drift (scale/block/mode/palette/exclude) needs a full replace rebuild.
+      replace = true if !settings_unchanged && !@settings_fingerprint.nil?
       baselines_match = mesh_hashes == @mesh_hashes &&
                         color_hashes == @color_hashes &&
-                        instance_hashes == @instance_hashes
+                        instance_hashes == @instance_hashes &&
+                        settings_unchanged
       if baselines_match && !clear_revoked
         @replace = false
         @dirty = false
@@ -2637,7 +2720,7 @@ module SU2MC
       )
       yield_export
       if !replace && changed_meshes.empty? && changed_colors.empty? &&
-          changed_instances.empty? && deleted.empty? && !clear_revoked
+          changed_instances.empty? && deleted.empty? && !clear_revoked && settings_unchanged
         @dirty = false
         clear_sync_stage
         set_progress(nil)
@@ -2660,14 +2743,12 @@ module SU2MC
       # D15-01: fresh authorized payload is ready to send (nil would fail-closed).
       @pending_mode = :ready_to_resume
       @pending = [payload, mesh_hashes, instance_hashes, color_hashes]
-      # PERF-01: one-line payload size breadcrumb for sync wait diagnosis.
+      clear_pending_retry_budget!
+      # R-4: counts only — never re-serialize large meshes just for a status crumb.
       begin
-        mesh_bytes = JSON.generate(changed_meshes).bytesize
-        instance_bytes = JSON.generate(changed_instances).bytesize
         Sketchup.set_status_text(
           "SU2MC: 打包 replace=#{replace} meshes=#{changed_meshes.length} " \
-          "instances=#{changed_instances.length} deleted=#{deleted.length} " \
-          "bytes≈#{mesh_bytes + instance_bytes}"
+          "instances=#{changed_instances.length} deleted=#{deleted.length}"
         )
       rescue StandardError
       end

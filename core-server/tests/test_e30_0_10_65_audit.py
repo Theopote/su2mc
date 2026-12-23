@@ -196,11 +196,68 @@ class DeepAuditCoreTests(unittest.TestCase):
             })
             self.assertEqual(status["inflight"], 0)
             self.assertTrue(engine._periodic_checkpoint_pending)
-            # Deferred checkpoint runs on the next batch()/idle path and must stay soft-fail.
+            # Deferred checkpoint soft-fails and keeps the flag for a later retry (R-3).
             with patch.object(engine, "_maybe_checkpoint", side_effect=OSError("transient lock")):
                 follow = engine.batch("s1")
             self.assertIsInstance(follow, dict)
+            self.assertTrue(engine._periodic_checkpoint_pending)
+            with patch.object(engine, "_maybe_checkpoint", return_value=None):
+                engine.batch("s1")
             self.assertFalse(engine._periodic_checkpoint_pending)
+
+    def test_ack_next_defers_checkpoint_off_hot_path(self):
+        """R-3: ack-next must return the next batch before paying periodic checkpoint."""
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
+            engine = Engine(state_path=Path(tmp) / "core-state.json")
+            engine.bind({
+                "session_id": "s1",
+                "world_id": "w1",
+                "dimension": "minecraft:overworld",
+                "anchor": [0, 80, 0],
+            })
+            engine.scene_direct({
+                "session_id": "s1",
+                "request_id": "req-1",
+                "base_revision": 0,
+                "scale": 1,
+                "origin": [0, 0, 0],
+                "block": "minecraft:stone",
+                "meshes": {"m": _cube()},
+                "instances": {
+                    "i": {
+                        "mesh_id": "m",
+                        "transform": [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1],
+                    }
+                },
+            })
+            batch = engine.batch("s1")
+            ran = {"checkpoint": False}
+
+            def slow_checkpoint():
+                ran["checkpoint"] = True
+                raise AssertionError("checkpoint must not run inside ack_next lock path")
+
+            started = []
+
+            class ImmediateThread:
+                def __init__(self, target=None, name=None, daemon=None):
+                    self._target = target
+
+                def start(self):
+                    started.append(True)
+                    # Do not run target here — proves ack_next returned without waiting.
+
+            with patch.object(engine, "_run_deferred_periodic_checkpoint", side_effect=slow_checkpoint):
+                with patch("su2mc_core.engine.threading.Thread", ImmediateThread):
+                    reply = engine.ack_next({
+                        "session_id": "s1",
+                        "batch_id": batch["batch_id"],
+                        "results": ["ok"] * len(batch["operations"]),
+                    })
+            self.assertIn("next", reply)
+            self.assertTrue(started)
+            self.assertFalse(ran["checkpoint"])
+            self.assertTrue(engine._periodic_checkpoint_pending)
 
     def test_repair_wal_tail_advances_next_lsn_past_trailing_dead_record(self):
         with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:

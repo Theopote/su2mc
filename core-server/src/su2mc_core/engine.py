@@ -764,11 +764,20 @@ class Engine:
         """PERF-03: run ACK-deferred periodic checkpoint outside the ACK response path."""
         if not self._periodic_checkpoint_pending:
             return
-        self._periodic_checkpoint_pending = False
         try:
             self._maybe_checkpoint()
+            self._periodic_checkpoint_pending = False
         except Exception as checkpoint_error:
+            # Keep the flag so a later idle/batch path can retry.
             logging.error("Deferred periodic checkpoint failed: %s", checkpoint_error)
+
+    def _safe_background_checkpoint(self):
+        """R-3: pay deferred checkpoint off the ack-next HTTP response path."""
+        try:
+            with self.lock:
+                self._run_deferred_periodic_checkpoint()
+        except Exception as checkpoint_error:
+            logging.error("Background periodic checkpoint failed: %s", checkpoint_error)
 
     def _mark_applied(self, lsn):
         self.last_applied_lsn = max(self.last_applied_lsn, int(lsn))
@@ -2839,100 +2848,118 @@ class Engine:
                 ) from persist_error
             return self.status()
 
-    def batch(self, session):
+    def batch(self, session, *, run_deferred_checkpoint=True):
         with self.lock:
-            self.check(session)
-            self.last_mc_seen = self.clock()
-            # Only return a batch that was already durable (prior successful WAL).
-            if self.inflight:
-                return copy.deepcopy(self.inflight)
-            # PERF-03: pay periodic checkpoint here (not inside ACK) so ACK latency stays low.
-            self._run_deferred_periodic_checkpoint()
-            operations = []
-            taken = []
-            if self.ready:
-                while len(operations) < 2048 and self.dispatch_order:
-                    p = self.dispatch_order.popleft()
-                    self._in_dispatch.discard(p)
-                    # Lazy tombstones: skip stale/blocked/already-converged entries.
-                    if p not in self.remaining or p in self.blocked:
-                        continue
-                    if not self._position_needs_dispatch(p, set()):
-                        self.remaining.discard(p)
-                        continue
-                    operation = {"pos": list(p)}
-                    if p in self.desired:
-                        operation.update(op="set", block=self.desired[p])
-                    else:
-                        # R7-02: unreachable for new dispatch — `_position_needs_dispatch`
-                        # never enqueues acknowledged orphans. Kept for WAL-replayed
-                        # inflight batches that still carry legacy release ops.
-                        operation["op"] = "release"
-                    operations.append(operation)
-                    taken.append(p)
-            if not operations:
-                return {"type": "idle", **self.status()}
-            previous_sequence = self.sequence
-            self.sequence += 1
-            batch_id = str(uuid.uuid4())
-            record = {
-                "type": "batch_issued",
-                "batch_id": batch_id,
-                "sequence": self.sequence,
-                "session_id": session,
-                "revision": self.revision,
-                "bind_generation": self.bind_generation,
-                "operations": operations,
-            }
-            try:
-                durable = self._append_durable_transaction(record)
-            except Exception:
-                self.sequence = previous_sequence
-                for p in taken:
-                    if self._position_needs_dispatch(p, set()):
-                        self.remaining.add(p)
-                self._merge_into_dispatch(taken)
-                raise
-            # Durable first, then memory.
-            self._apply_batch_issued_transaction(durable)
-            self._mark_applied(durable["lsn"])
+            return self._batch_locked(session, run_deferred_checkpoint=run_deferred_checkpoint)
+
+    def _batch_locked(self, session, *, run_deferred_checkpoint=True):
+        """Issue next batch. Caller must hold ``self.lock``."""
+        self.check(session)
+        self.last_mc_seen = self.clock()
+        # Only return a batch that was already durable (prior successful WAL).
+        if self.inflight:
             return copy.deepcopy(self.inflight)
+        # PERF-03: pay periodic checkpoint here (not inside ACK) so ACK latency stays low.
+        # R-3: ack-next skips this and runs it on a background thread after returning.
+        if run_deferred_checkpoint:
+            self._run_deferred_periodic_checkpoint()
+        operations = []
+        taken = []
+        if self.ready:
+            while len(operations) < 2048 and self.dispatch_order:
+                p = self.dispatch_order.popleft()
+                self._in_dispatch.discard(p)
+                # Lazy tombstones: skip stale/blocked/already-converged entries.
+                if p not in self.remaining or p in self.blocked:
+                    continue
+                if not self._position_needs_dispatch(p, set()):
+                    self.remaining.discard(p)
+                    continue
+                operation = {"pos": list(p)}
+                if p in self.desired:
+                    operation.update(op="set", block=self.desired[p])
+                else:
+                    # R7-02: unreachable for new dispatch — `_position_needs_dispatch`
+                    # never enqueues acknowledged orphans. Kept for WAL-replayed
+                    # inflight batches that still carry legacy release ops.
+                    operation["op"] = "release"
+                operations.append(operation)
+                taken.append(p)
+        if not operations:
+            return {"type": "idle", **self.status()}
+        previous_sequence = self.sequence
+        self.sequence += 1
+        batch_id = str(uuid.uuid4())
+        record = {
+            "type": "batch_issued",
+            "batch_id": batch_id,
+            "sequence": self.sequence,
+            "session_id": session,
+            "revision": self.revision,
+            "bind_generation": self.bind_generation,
+            "operations": operations,
+        }
+        try:
+            durable = self._append_durable_transaction(record)
+        except Exception:
+            self.sequence = previous_sequence
+            for p in taken:
+                if self._position_needs_dispatch(p, set()):
+                    self.remaining.add(p)
+            self._merge_into_dispatch(taken)
+            raise
+        # Durable first, then memory.
+        self._apply_batch_issued_transaction(durable)
+        self._mark_applied(durable["lsn"])
+        return copy.deepcopy(self.inflight)
 
     def ack(self, data):
         with self.lock:
-            self.check(data["session_id"])
-            self.last_mc_seen = self.clock()
-            txn = self._validate_ack(data)
-            if txn.get("idempotent"):
-                # Durable no-op: optional WAL fsync already implied by prior record.
-                return self.status()
-            record = {
-                "type": "batch_ack",
-                "batch_id": txn["batch_id"],
-                "session_id": txn["session_id"],
-                "revision": txn["revision"],
-                "bind_generation": txn["bind_generation"],
-                "results": txn["results"],
-                "fingerprint": txn["fingerprint"],
-                "stale": txn["stale"],
-            }
-            durable = self._append_durable_transaction(record)
-            apply_txn = {
-                **txn,
-                "lsn": durable["lsn"],
-            }
-            self._apply_ack_transaction(apply_txn)
-            self._mark_applied(durable["lsn"])
-            # PERF-03: never sync-checkpoint inside ACK; next batch()/idle runs it.
-            self._periodic_checkpoint_pending = True
+            return self._ack_locked(data)
+
+    def _ack_locked(self, data):
+        """Apply ACK. Caller must hold ``self.lock``."""
+        self.check(data["session_id"])
+        self.last_mc_seen = self.clock()
+        txn = self._validate_ack(data)
+        if txn.get("idempotent"):
+            # Durable no-op: optional WAL fsync already implied by prior record.
             return self.status()
+        record = {
+            "type": "batch_ack",
+            "batch_id": txn["batch_id"],
+            "session_id": txn["session_id"],
+            "revision": txn["revision"],
+            "bind_generation": txn["bind_generation"],
+            "results": txn["results"],
+            "fingerprint": txn["fingerprint"],
+            "stale": txn["stale"],
+        }
+        durable = self._append_durable_transaction(record)
+        apply_txn = {
+            **txn,
+            "lsn": durable["lsn"],
+        }
+        self._apply_ack_transaction(apply_txn)
+        self._mark_applied(durable["lsn"])
+        # PERF-03: never sync-checkpoint inside ACK; next batch()/idle runs it.
+        self._periodic_checkpoint_pending = True
+        return self.status()
 
     def ack_next(self, data):
-        # Keep acknowledgment and the next immutable batch under the same lock.
-        # A retry of the same ACK returns the still-inflight next batch.
+        # Keep acknowledgment and the next immutable batch under the same lock,
+        # but do not pay periodic checkpoint before returning the next batch (R-3).
         with self.lock:
-            status = self.ack(data)
-            return {**status, 'next': self.batch(data['session_id'])}
+            status = self._ack_locked(data)
+            nxt = self._batch_locked(data["session_id"], run_deferred_checkpoint=False)
+            need_checkpoint = self._periodic_checkpoint_pending
+        if need_checkpoint:
+            threading.Thread(
+                target=self._safe_background_checkpoint,
+                name="su2mc-deferred-checkpoint",
+                daemon=True,
+            ).start()
+        return {**status, "next": nxt}
 
     def _rebuild_unit_ranks(self, positions):
         """Rank placement units by centroid chunk so blobs finish nearby without hopping."""
