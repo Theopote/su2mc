@@ -16,6 +16,11 @@ from pathlib import Path
 from .geometry import assign_unit_ids, validate_mesh, vector, voxelize
 from .colors import FAMILIES, DEFAULT_PALETTE, candidates, nearest, normalize_exclude, rgb, rgba, color_or_block
 from .palette import PALETTE, PALETTE_VERSION, CATALOG, CATEGORY_LABELS, CATEGORY_BLOCKS, BLOCK_ALLOWLIST
+from .material_resolver import (
+    material_cache_get as _material_cache_get_impl,
+    remember_material_match as _remember_material_match_impl,
+    resolve_material_color as _resolve_material_color_impl,
+)
 from .persistence import (
     CHECKPOINT_TX_INTERVAL,
     CHECKPOINT_WAL_BYTES,
@@ -288,94 +293,29 @@ class Engine:
         return value, False, True, previous != value
 
     def _remember_material_match(self, key, entry):
-        self._material_match_cache[key] = entry
-        self._material_match_cache.move_to_end(key)
-        while len(self._material_match_cache) > MATERIAL_CACHE_LIMIT:
-            self._material_match_cache.popitem(last=False)
+        _remember_material_match_impl(self._material_match_cache, key, entry, MATERIAL_CACHE_LIMIT)
 
     def _material_cache_get(self, key):
-        hit = self._material_match_cache.get(key)
-        if hit is not None:
-            self._material_match_cache.move_to_end(key)
-        return hit
+        return _material_cache_get_impl(self._material_match_cache, key)
 
     def _resolve_material_color(
         self, color, families, exclude, mode, block, matches,
         *, cache_snapshot=None, new_cache_entries=None, cache_stats=None,
     ):
-        """Map one triangle/instance color; uses cross-scene material LRU cache."""
-        if color is None:
-            return block
-        if isinstance(color, str):
-            mapped = color_or_block(color, BLOCKS)
-            cache_key = ("id", mapped, families, exclude, mode, block, PALETTE_VERSION)
-            if cache_snapshot is not None:
-                hit = cache_snapshot.get(cache_key)
-                if hit is None:
-                    hit = {
-                        "rgb": list(PALETTE.get(mapped, (0, 0, 0))),
-                        "block": mapped,
-                        "delta_e": 0.0,
-                        "source": "material_id",
-                    }
-                    cache_snapshot[cache_key] = hit
-                    if new_cache_entries is not None:
-                        new_cache_entries[cache_key] = hit
-                    if cache_stats is not None:
-                        cache_stats[1] += 1
-                elif cache_stats is not None:
-                    cache_stats[0] += 1
-            else:
-                hit = self._material_cache_get(cache_key)
-                if hit is None:
-                    hit = {
-                        "rgb": list(PALETTE.get(mapped, (0, 0, 0))),
-                        "block": mapped,
-                        "delta_e": 0.0,
-                        "source": "material_id",
-                    }
-                    self._remember_material_match(cache_key, hit)
-                    self.metrics["material_cache_misses"] = int(self.metrics.get("material_cache_misses", 0)) + 1
-                else:
-                    self.metrics["material_cache_hits"] = int(self.metrics.get("material_cache_hits", 0)) + 1
-            matches[mapped] = hit
-            return mapped
-        source, alpha = rgba(color)
-        cache_key = ("rgba" if alpha is not None else "rgb", source, alpha, families, exclude, mode, block, PALETTE_VERSION)
-        if cache_snapshot is not None:
-            hit = cache_snapshot.get(cache_key)
-            if hit is None:
-                mapped, distance = nearest(source, families, exclude, alpha=alpha)
-                hit = {
-                    "rgb": list(source),
-                    "block": mapped,
-                    "delta_e": round(distance, 3),
-                    "source": CATALOG[mapped]["source"],
-                }
-                cache_snapshot[cache_key] = hit
-                if new_cache_entries is not None:
-                    new_cache_entries[cache_key] = hit
-                if cache_stats is not None:
-                    cache_stats[1] += 1
-            elif cache_stats is not None:
-                cache_stats[0] += 1
-        else:
-            hit = self._material_cache_get(cache_key)
-            if hit is None:
-                mapped, distance = nearest(source, families, exclude, alpha=alpha)
-                hit = {
-                    "rgb": list(source),
-                    "block": mapped,
-                    "delta_e": round(distance, 3),
-                    "source": CATALOG[mapped]["source"],
-                }
-                self._remember_material_match(cache_key, hit)
-                self.metrics["material_cache_misses"] = int(self.metrics.get("material_cache_misses", 0)) + 1
-            else:
-                self.metrics["material_cache_hits"] = int(self.metrics.get("material_cache_hits", 0)) + 1
-        matches[(source, alpha)] = hit
-        return hit["block"]
-
+        return _resolve_material_color_impl(
+            color,
+            families,
+            exclude,
+            mode,
+            block,
+            matches,
+            cache=self._material_match_cache,
+            cache_limit=MATERIAL_CACHE_LIMIT,
+            metrics=self.metrics,
+            cache_snapshot=cache_snapshot,
+            new_cache_entries=new_cache_entries,
+            cache_stats=cache_stats,
+        )
     def _clipped_delta_maps(self):
         """Sparse SceneTarget \\ Desired for snapshot (E30-B01). Runtime keeps full target."""
         delta = {
