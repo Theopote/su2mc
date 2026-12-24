@@ -39,6 +39,19 @@ class CoreLoggingTests(unittest.TestCase):
             # Windows: release RotatingFileHandler before TemporaryDirectory deletes.
             self._close_root_handlers()
 
+    def test_configure_logging_without_console_uses_only_file_handler(self):
+        with tempfile.TemporaryDirectory() as directory:
+            data_dir = Path(directory)
+            log_path = configure_logging(data_dir, console=False)
+            handlers = logging.getLogger().handlers
+            self.assertEqual(len(handlers), 1)
+            logging.info("file-only-probe")
+            handlers[0].flush()
+            lines = log_path.read_text(encoding="utf-8").splitlines()
+            self.assertEqual(len(lines), 1)
+            self.assertIn("file-only-probe", lines[0])
+            self._close_root_handlers()
+
 
 if __name__ == "__main__":
     unittest.main()

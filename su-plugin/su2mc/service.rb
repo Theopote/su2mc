@@ -42,20 +42,21 @@ module SU2MC
       directory ||= File.join(ENV.fetch('USERPROFILE', Dir.home), '.su2mc')
       FileUtils.mkdir_p(directory)
       log = File.join(directory, 'core.log')
-      if File.file?(log) && File.size(log) > 5 * 1024 * 1024
+      stderr_log = File.join(directory, 'core-stderr.log')
+      if File.file?(stderr_log) && File.size(stderr_log) > 2 * 1024 * 1024
         begin
-          File.truncate(log, 0)
+          File.truncate(stderr_log, 0)
         rescue SystemCallError => e
-          warn("[SU2MC] core.log truncate skipped: #{e.message}")
+          warn("[SU2MC] core-stderr.log truncate skipped: #{e.message}")
         end
       end
       pid = Process.spawn({'PYTHONPATH' => source, 'PYTHONUNBUFFERED' => '1'}, *python,
                           '-m', 'su2mc_core.server', '--port', port.to_s, '--data-dir', directory,
-                          '--parent-pid', Process.pid.to_s,
-                          out: [log, 'a'], err: [:child, :out], in: File::NULL,
+                          '--parent-pid', Process.pid.to_s, '--no-console-log',
+                          out: [stderr_log, 'a'], err: [:child, :out], in: File::NULL,
                           chdir: source, new_pgroup: true)
       Process.detach(pid)
-      {pid: pid, log: log}
+      {pid: pid, log: log, stderr_log: stderr_log}
     rescue Errno::ENOENT, Errno::EACCES, Errno::ENOEXEC
       raise '未找到 Python 3.12。在高级设置中选择 Python312 的 pythonw.exe，再重试。'
     end

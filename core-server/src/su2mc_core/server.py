@@ -23,8 +23,8 @@ MAX_REVERSE_BODY = 32 * 1024 * 1024
 LOG_FORMAT = "%(asctime)s %(levelname)s su2mc-core: %(message)s"
 
 
-def configure_logging(data_dir: Path) -> Path:
-    """Console + rotating ~/.su2mc/core.log for stuck/error triage."""
+def configure_logging(data_dir: Path, *, console: bool = True) -> Path:
+    """Rotating ~/.su2mc/core.log (plus optional console stream) for triage."""
     data_dir.mkdir(parents=True, exist_ok=True)
     log_path = data_dir / "core.log"
     root = logging.getLogger()
@@ -37,9 +37,10 @@ def configure_logging(data_dir: Path) -> Path:
             handler.close()
         except Exception:
             pass
-    stream = logging.StreamHandler()
-    stream.setFormatter(formatter)
-    root.addHandler(stream)
+    if console:
+        stream = logging.StreamHandler()
+        stream.setFormatter(formatter)
+        root.addHandler(stream)
     file_handler = RotatingFileHandler(
         log_path,
         maxBytes=2_000_000,
@@ -227,9 +228,10 @@ def main():
     parser.add_argument("--parent-pid", type=int, default=None)
     parser.add_argument("--port", type=int, default=28761)
     parser.add_argument("--data-dir", type=Path, default=Path.home() / ".su2mc")
+    parser.add_argument("--no-console-log", action="store_true")
     args = parser.parse_args()
     args.data_dir.mkdir(parents=True, exist_ok=True)
-    log_path = configure_logging(args.data_dir)
+    log_path = configure_logging(args.data_dir, console=not args.no_console_log)
     config_file = args.data_dir / "connection.json"
     token = None
     if config_file.exists():
