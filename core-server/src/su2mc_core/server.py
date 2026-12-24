@@ -4,6 +4,7 @@ import argparse
 import hmac
 import json
 import logging
+import os
 import threading
 import secrets
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -228,7 +229,14 @@ def main():
     # redirect both clients away from a running core.
     try:
         temporary = config_file.with_suffix('.json.tmp')
-        temporary.write_text(json.dumps({"port": args.port, "token": token}, indent=2), encoding="utf-8")
+        payload = json.dumps({"port": args.port, "token": token}, indent=2).encode("utf-8")
+        if os.name != "nt":
+            fd = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+            with os.fdopen(fd, 'wb') as handle:
+                handle.write(payload)
+            os.chmod(temporary, 0o600)
+        else:
+            temporary.write_bytes(payload)
         temporary.replace(config_file)
     except OSError:
         server.server_close()

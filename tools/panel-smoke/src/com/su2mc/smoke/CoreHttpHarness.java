@@ -315,6 +315,17 @@ final class CoreHttpHarness implements AutoCloseable {
             return override;
         Path win = Path.of("C:\\Program Files\\Python313\\python.exe");
         if (Files.isRegularFile(win)) return win.toString();
+        String pathEnv = System.getenv("PATH");
+        if (pathEnv != null && !pathEnv.isBlank()) {
+            String[] dirs = pathEnv.split(java.util.regex.Pattern.quote(java.io.File.pathSeparator));
+            for (String candidate : new String[] { "python3", "python" }) {
+                for (String dir : dirs) {
+                    if (dir == null || dir.isBlank()) continue;
+                    Path p = Path.of(dir, candidate);
+                    if (Files.isRegularFile(p) && Files.isExecutable(p)) return p.toString();
+                }
+            }
+        }
         return "python";
     }
 
