@@ -17,7 +17,7 @@ require_relative 'mesh_exporter'
 module SU2MC
   METERS = 0.0254
   IDENTITY = Geom::Transformation.new
-  VERSION = '0.10.80'
+  VERSION = '0.10.81'
   EXTENSION_NAME = 'SU2MC'
 
   class Changes < Sketchup::ModelObserver

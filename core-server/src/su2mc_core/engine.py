@@ -869,6 +869,36 @@ class Engine:
             logging.error("Periodic checkpoint compact failed after durable write: %s", compact_error)
         self.store.clear_append_block()
 
+    def _write_periodic_snapshot_io(self, job):
+        """Write periodic snapshot then align bak LSN so ``compact_wal`` can shrink.
+
+        ``preserve_backup=False`` used to push the *old* primary into bak, leaving
+        ``bak_lsn << primary_lsn``. ``compact_wal`` then retains
+        ``min(primary, bak, up_to) == bak_lsn``, so the 16MB WAL never shrinks and
+        every ACK re-triggers a full snapshot storm (seen in 0.10.80 live logs).
+
+        Match the scene path: keep prior bak during replace, then promote the new
+        primary → bak so both durable copies share the same LSN.
+        """
+        known = None if self.store is None else self.store._cached_primary_lsn
+        stats = write_snapshot(
+            job["state_path"],
+            job["value"],
+            preserve_backup=True,
+            tmp_tag=job.get("tmp_tag"),
+            min_replace_lsn=job["up_to"],
+            known_primary_lsn=known,
+        )
+        if stats.get("snapshot_skipped"):
+            return stats
+        if self.store is not None:
+            up_to = int(job["up_to"])
+            self.store._cached_primary_lsn = up_to
+            self.store.checkpoint_lsn = max(int(self.store.checkpoint_lsn or 0), up_to)
+            promote_stats = self.store.promote_primary_to_bak()
+            stats = {**stats, **promote_stats}
+        return stats
+
     def _run_deferred_periodic_checkpoint(self):
         """Sync path (tests / idle): prepare under current lock, write, then publish.
 
@@ -880,17 +910,7 @@ class Engine:
             return
         try:
             with self._checkpoint_io_lock:
-                known = None if self.store is None else self.store._cached_primary_lsn
-                stats = write_snapshot(
-                    job["state_path"],
-                    job["value"],
-                    preserve_backup=False,
-                    tmp_tag=job.get("tmp_tag"),
-                    min_replace_lsn=job["up_to"],
-                    known_primary_lsn=known,
-                )
-                if not stats.get("snapshot_skipped") and self.store is not None:
-                    self.store._cached_primary_lsn = int(job["up_to"])
+                stats = self._write_periodic_snapshot_io(job)
         except Exception as checkpoint_error:
             self._periodic_checkpoint_pending = True
             logging.error("Deferred periodic checkpoint failed: %s", checkpoint_error)
@@ -920,23 +940,14 @@ class Engine:
                     )
                     stats = {"snapshot_skipped": True, "snapshot_skip_reason": "stale_lsn"}
                 else:
-                    known = None if self.store is None else self.store._cached_primary_lsn
-                    stats = write_snapshot(
-                        job["state_path"],
-                        job["value"],
-                        preserve_backup=False,
-                        tmp_tag=job.get("tmp_tag"),
-                        min_replace_lsn=job["up_to"],
-                        known_primary_lsn=known,
-                    )
-                    if not stats.get("snapshot_skipped") and self.store is not None:
-                        self.store._cached_primary_lsn = int(job["up_to"])
+                    stats = self._write_periodic_snapshot_io(job)
             write_ms = (time.perf_counter() - started) * 1000.0
             logging.info(
-                "checkpoint async write done lsn=%s snapshot_ms=%.1f skipped=%s",
+                "checkpoint async write done lsn=%s snapshot_ms=%.1f skipped=%s bak_promote_ms=%s",
                 job["up_to"],
                 write_ms,
                 bool(stats.get("snapshot_skipped")),
+                stats.get("bak_promote_ms"),
             )
             with self.lock:
                 self._apply_periodic_checkpoint_job(job, stats)

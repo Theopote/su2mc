@@ -573,6 +573,58 @@ class EngineBatchWalTests(unittest.TestCase):
             restored = Engine(state_path=engine.state_path)
             self.assertEqual(restored.inflight["batch_id"], batch["batch_id"])
 
+    def test_periodic_checkpoint_promotes_bak_so_wal_compacts(self):
+        """Stale bak_lsn must not pin compact retain floor (0.10.80 WAL storm)."""
+        from su2mc_core.engine import Engine
+        from su2mc_core import persistence as persist_mod
+
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "core-state.json"
+            engine = self._bound_engine(path, n=8)
+            # Tiny threshold so a few batch/ack pairs trip periodic checkpoint.
+            with patch.object(persist_mod, "CHECKPOINT_WAL_BYTES", 800):
+                with patch("su2mc_core.engine.CHECKPOINT_WAL_BYTES", 800):
+                    for _ in range(12):
+                        batch = engine.batch("s", run_deferred_checkpoint=False)
+                        if batch.get("type") == "idle":
+                            engine.desired = {
+                                (i, 80, 0): "minecraft:stone" for i in range(8)
+                            }
+                            engine.acknowledged.clear()
+                            engine.ready = True
+                            engine.requeue()
+                            batch = engine.batch("s", run_deferred_checkpoint=False)
+                        engine.ack({
+                            "session_id": "s",
+                            "batch_id": batch["batch_id"],
+                            "results": ["ok"] * len(batch["operations"]),
+                        })
+                        engine._periodic_checkpoint_pending = False
+                        engine._periodic_checkpoint_scheduled = False
+                    wal_before = engine.store.wal_size()
+                    self.assertGreaterEqual(wal_before, 800)
+                    engine._periodic_checkpoint_pending = True
+                    engine._safe_background_checkpoint()
+            bak = path.with_name(path.name + ".bak")
+            primary_lsn = int(load_snapshot(path)["checkpoint_lsn"])
+            bak_lsn = int(load_snapshot(bak)["checkpoint_lsn"])
+            self.assertEqual(
+                primary_lsn,
+                bak_lsn,
+                "periodic checkpoint must align bak LSN for compact",
+            )
+            self.assertEqual(engine.store._cached_bak_lsn, engine.store._cached_primary_lsn)
+            wal_after = engine.store.wal_size()
+            self.assertLess(
+                wal_after,
+                800,
+                f"WAL should compact under threshold (before={wal_before} after={wal_after})",
+            )
+            # Next prepare must not immediately re-fire solely due to bloated WAL.
+            engine._periodic_checkpoint_pending = True
+            job = engine._prepare_periodic_checkpoint_job()
+            self.assertIsNone(job)
+
     def test_ack_uses_wal_not_full_snapshot_each_time(self):
         with tempfile.TemporaryDirectory() as tmp:
             engine = self._bound_engine(Path(tmp) / "core-state.json", n=3)
