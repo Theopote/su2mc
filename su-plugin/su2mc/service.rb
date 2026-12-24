@@ -43,7 +43,11 @@ module SU2MC
       FileUtils.mkdir_p(directory)
       log = File.join(directory, 'core.log')
       if File.file?(log) && File.size(log) > 5 * 1024 * 1024
-        File.truncate(log, 0) rescue nil
+        begin
+          File.truncate(log, 0)
+        rescue SystemCallError => e
+          warn("[SU2MC] core.log truncate skipped: #{e.message}")
+        end
       end
       pid = Process.spawn({'PYTHONPATH' => source, 'PYTHONUNBUFFERED' => '1'}, *python,
                           '-m', 'su2mc_core.server', '--port', port.to_s, '--data-dir', directory,

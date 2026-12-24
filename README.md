@@ -5,11 +5,11 @@
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](https://opensource.org/licenses/MIT)
 
 **当前版本：0.10.80** · [Release](https://github.com/Theopote/su2mc/releases/tag/v0.10.80)  
-E30 主体架构治理已冻结。0.10.80 修复 Ruby auto-sync harness（R-1 手动首传走 send_pending）与 cleared_stale_job_ids 空安全；当前工作重点仍是 [E28 实机联动验收](docs/phase23e-e28-live-acceptance.md)。
+E30 主体架构治理已冻结。0.10.80 修复 Ruby auto-sync harness（R-1 手动首传走 send_pending）与 cleared_stale_job_ids 空安全；当前工作重点仍是 [E28 实机联动验收](docs/phases/phase23e-e28-live-acceptance.md)。
 
 先阅读：[安装与使用](docs/quickstart.md) · [反向导入](docs/reverse-import.md) · [侧栏交互](docs/minecraft-sidebar.md) · [颜色映射](docs/color-mapping.md)
 
-`docs/architecture.md`、`docs/protocol.md` 是长期设计参考；阶段验收与开发记录在 `docs/phase23e-*.md` 与 [validation.md](docs/validation.md)。
+`docs/architecture.md`、`docs/protocol.md` 是长期设计参考；阶段验收与开发记录在 `docs/phases/phase23e-*.md` 与 [validation.md](docs/validation.md)。
 
 ## 当前能力（摘要）
 
@@ -81,7 +81,7 @@ Fabric Mod / Minecraft 逻辑服务端
 
 ## 开发状态
 
-- **E29** 性能基线已冻结（见 `docs/phase23e-e29-performance-baseline.md`）。
+- **E29** 性能基线已冻结（见 `docs/phases/phase23e-e29-performance-baseline.md`）。
 - **E30** A–D 及后续连接/恢复补丁（至 0.10.70）代码治理已收尾。
 - **E28** 真实三端联动：**NOT RUN**（验收清单见上）。
 - 安装器与纹理 UV 逐像素采样尚未提供。

@@ -93,3 +93,29 @@ class StartupTests(unittest.TestCase):
             self.assertFalse(junk_tmp.exists())
             self.assertFalse(junk_corrupt.exists())
             self.assertFalse(junk_quarantine.exists())
+
+    def test_non_loopback_host_header_rejected(self):
+        with tempfile.TemporaryDirectory() as directory:
+            engine = Engine(state_path=Path(directory) / 'core-state.json')
+            token = 'tok-host-test'
+            server = ThreadingHTTPServer(('127.0.0.1', 0), handler_factory(engine, token))
+            port = server.server_address[1]
+            thread = threading.Thread(target=server.serve_forever, daemon=True)
+            thread.start()
+            try:
+                good = Request(
+                    f'http://127.0.0.1:{port}/v1/health',
+                    headers={'Authorization': f'Bearer {token}', 'Host': f'localhost:{port}'},
+                )
+                with urlopen(good, timeout=5) as response:
+                    self.assertEqual(response.status, 200)
+                bad = Request(
+                    f'http://127.0.0.1:{port}/v1/health',
+                    headers={'Authorization': f'Bearer {token}', 'Host': 'evil.example:28761'},
+                )
+                with self.assertRaises(HTTPError) as ctx:
+                    urlopen(bad, timeout=5)
+                self.assertEqual(ctx.exception.code, 403)
+            finally:
+                server.shutdown()
+                server.server_close()

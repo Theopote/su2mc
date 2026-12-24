@@ -2655,13 +2655,20 @@ module SU2MC
       # Prefer a coarse UV grid over ImageRep#colors to keep large textures cheap.
       samples = []
       steps = 8
+      uv_errors = 0
       steps.times do |y|
         steps.times do |x|
-          color = rep.color_at_uv((x + 0.5) / steps, (y + 0.5) / steps, true) rescue nil
+          color = begin
+            rep.color_at_uv((x + 0.5) / steps, (y + 0.5) / steps, true)
+          rescue StandardError
+            uv_errors += 1
+            nil
+          end
           next unless color && color.alpha.to_i > 16
           samples << color
         end
       end
+      warn("[SU2MC] texture UV sampling skipped #{uv_errors} point(s)") if uv_errors > 0 && samples.empty?
       return nil if samples.empty?
       weight = samples.sum { |c| c.alpha.to_f }
       return nil if weight <= 0

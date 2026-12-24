@@ -1,6 +1,7 @@
 package com.su2mc;
 
 import com.google.gson.*;
+import net.fabricmc.loader.api.FabricLoader;
 import net.minecraft.block.BlockState;
 import net.minecraft.network.packet.s2c.play.OverlayMessageS2CPacket;
 import net.minecraft.registry.Registries;
@@ -256,6 +257,7 @@ public final class SyncBridge {
 
     final Map<BlockPos, String> owned = new HashMap<>();
     volatile String status = "未连接";
+    private volatile String lastCoreVersionMismatch;
     volatile boolean connected, reachable;
     /** User-initiated pause — highest priority; never cleared by disk callbacks (H03). */
     volatile boolean userPaused;
@@ -1073,6 +1075,7 @@ public final class SyncBridge {
         payloadOversized = false;
         payloadSendTerminal = false;
         payloadTerminalOwnedCount = -1;
+        checkCoreVersion(reply);
         if (reply.has("revoke_epoch")) revokeEpoch = reply.get("revoke_epoch").getAsInt();
         if (undo.undoEpochResync && undo.undoNotice != null) {
             undo.undoNotice.addProperty("epoch", revokeEpoch);
@@ -1080,6 +1083,38 @@ public final class SyncBridge {
         }
         bindCleanupPending = true;
                 finishBindCleanup();
+    }
+
+    static String modVersion() {
+        try {
+            return FabricLoader.getInstance()
+                    .getModContainer(SU2MC.MOD_ID)
+                    .map(c -> c.getMetadata().getVersion().getFriendlyString())
+                    .orElse(null);
+        } catch (Throwable ignored) {
+            return null;
+        }
+    }
+
+    void checkCoreVersion(JsonObject reply) {
+        if (reply == null || !reply.has("core_version") || !reply.get("core_version").isJsonPrimitive()) {
+            return;
+        }
+        String coreVersion = reply.get("core_version").getAsString();
+        String localVersion = modVersion();
+        if (coreVersion == null || coreVersion.isBlank() || localVersion == null || localVersion.isBlank()) {
+            return;
+        }
+        if (coreVersion.equals(localVersion)) {
+            lastCoreVersionMismatch = null;
+            return;
+        }
+        String key = coreVersion + "->" + localVersion;
+        if (!key.equals(lastCoreVersionMismatch)) {
+            lastCoreVersionMismatch = key;
+            SU2MC.LOGGER.warn("SU2MC Core version {} does not match mod version {}; update JAR and RBZ together",
+                    coreVersion, localVersion);
+        }
     }
 
     /** Parse optional Conflict {@code code} from {@code HTTP NNN: {...}} detail bodies. */
@@ -3272,7 +3307,7 @@ public final class SyncBridge {
         try { perf.addOwnedCheckpointWriteBytes(ownedCheckpoint.sizeBytes()); }
         catch (IOException e) { perf.addOwnedCheckpointWriteBytes(Math.max(0, ownedCountSnap) * 32L); }
         try { perf.addOwnedCheckpointDiskBytes(ownedCheckpoint.sizeBytes()); }
-        catch (IOException ignored) {}
+        catch (IOException e) { SU2MC.LOGGER.debug("SU2MC owned checkpoint size read skipped", e); }
         perf.recordNanos(McPerfStats.OWNED_CHECKPOINT, System.nanoTime() - started);
     }
 

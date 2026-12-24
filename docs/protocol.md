@@ -1,5 +1,7 @@
 # 0.8.0 正向大模型
 
+> 注意：本文件为长期设计方案草案，**当前已实现的 HTTP 接口请以 [`protocol-preview.md`](protocol-preview.md) 为准**。
+
 SU 使用 POST /v1/scene/part {session_id,request_id,index,text} 按顺序上传 UTF-8 JSON 文本的字符串分段，同序号相同内容可重试，差异内容拒绝。POST /v1/scene/commit {session_id,request_id,parts} 幂等提交后台任务；GET /v1/status 的 scene_job 返回 computing/complete/failed 和错误信息。上传临时文件随核心生命周期管理；重启需重新上传。旧 /v1/scene 同步接口保留供诊断，小请求单包限 8 MiB，不能把这个单包限制当作场景总量限制。
 
 移除正向预览总量与 ±256 格门槛。合法性与世界坐标检查保留，分帧、批次上限保留。正向按区块排序且每批最多 512 操作，ACK/幂等/补空气策略不变。反向半径 64 与网格复杂度限制本次保持不变。

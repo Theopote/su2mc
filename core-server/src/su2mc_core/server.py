@@ -51,6 +51,28 @@ def configure_logging(data_dir: Path) -> Path:
     return log_path
 
 
+def _is_loopback_host(host: str | None) -> bool:
+    if not host:
+        return True
+    value = host.strip().lower()
+    if value.startswith("["):
+        end = value.find("]")
+        if end < 0:
+            return False
+        name = value[1:end]
+        rest = value[end + 1:]
+        if rest and (not rest.startswith(":") or not rest[1:].isdigit()):
+            return False
+        return name == "::1"
+    if ":" in value:
+        name, port = value.rsplit(":", 1)
+        if not port.isdigit():
+            return False
+    else:
+        name = value
+    return name in ("127.0.0.1", "localhost")
+
+
 def handler_factory(engine, token):
     uploads = SceneUploads(engine)
     payloads = PayloadUploads(engine)
@@ -87,6 +109,9 @@ def handler_factory(engine, token):
                 # from HtmlDialog. Bearer authentication is still mandatory.
                 # A web page cannot send these headers without a CORS preflight,
                 # which this server does not accept.
+                if not _is_loopback_host(self.headers.get("Host")):
+                    self.reply(403, {"error": "Invalid Host header"})
+                    return
                 if self.headers.get("Origin") and self.headers.get("X-SU2MC-Client") != "sketchup":
                     self.reply(403, {"error": "Browser requests are not accepted"})
                     return

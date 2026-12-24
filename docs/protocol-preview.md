@@ -1,5 +1,7 @@
 # 0.5.1 实际预览协议
 
+> 注意：本文件是**当前正在使用的实际 HTTP 协议说明**（[`protocol.md`](protocol.md) 为早期长期设计草案）。
+
 本文件描述已实现接口。`protocol.md` 为后续完整方案，不是本次预览版的准确接口表。
 
 全部请求需 `Authorization: Bearer <token>`。服务仅绑定 loopback；带 Origin 的请求须同时携带 X-SU2MC-Client: sketchup 及有效 Bearer 配对认证；其他 Origin 请求被拒绝，不开放 CORS 和 OPTIONS 预检。JSON UTF-8，单请求上限 8 MiB，不支持压缩或 chunked request；场景可按段上传，整次上传最多 64 MiB、1024 段。
