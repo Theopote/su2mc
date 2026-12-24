@@ -352,7 +352,9 @@ public final class SyncBridge {
     ) {}
     PendingAckContinuation pendingAckAfterCheckpoint;
     /** Async persistence worker; FORCE/append may leave the server thread. */
-    PersistenceWorker persistenceWorker = new PersistenceWorker();
+    volatile PersistenceWorker persistenceWorker = new PersistenceWorker();
+    /** Set true on CLIENT_STOPPING so Server thread stops starting new HTTP/WAL work immediately. */
+    volatile boolean clientStopping;
     /** In-flight async persistence handle — never leave stuck after generation change (D01). */
     ActivePersistenceTask activePersistence;
     /** Latest Worker future — GameTest drain joins this before pumping server tasks (D11). */
@@ -1796,14 +1798,24 @@ public final class SyncBridge {
     }
 
     public void shutdownExecutors() {
+        long started = System.nanoTime();
+        clientStopping = true;
         stopBackgroundHeartbeat();
         heartbeatLoop.shutdownNow();
         io.shutdownNow();
         cancelIo.shutdownNow();
-        if (persistenceWorker != null) {
-            persistenceWorker.shutdownGracefully(500);
-            persistenceWorker = null;
+        boolean serverActive = server != null;
+        // When a singleplayer world is still open, SERVER_STOPPING (stop()) owns PersistenceWorker teardown
+        // on the Server thread; shutting it down here avoids cross-thread races while keeping title-screen exit clean.
+        if (!serverActive) {
+            PersistenceWorker worker = persistenceWorker;
+            if (worker != null) {
+                worker.shutdownGracefully(500);
+                persistenceWorker = null;
+            }
         }
+        long elapsedMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - started);
+        SU2MC.LOGGER.info("SU2MC CLIENT_STOPPING finished in {} ms (serverActive={})", elapsedMs, serverActive);
     }
 
     /**
@@ -1827,6 +1839,8 @@ public final class SyncBridge {
 
     public void stop(MinecraftServer target) {
         if (target != server) return;
+        long stopStarted = System.nanoTime();
+        SU2MC.LOGGER.info("SU2MC SERVER_STOPPING start (clientStopping={}, owned={})", clientStopping, owned.size());
         // Best-effort Core unbind only — never delete owned/state/WAL here.
         // Deleting the archive on clean exit broke E25-10 (and real re-enter): prepareWorld
         // must restore ownership after leave/rejoin. Fresh wipe stays on clearReference.
@@ -1926,6 +1940,8 @@ public final class SyncBridge {
         canUndoSnapshot = false;
         syncInProgressSnapshot = false;
         status = "世界已关闭 · 重新进入后连接";
+        SU2MC.LOGGER.info("SU2MC SERVER_STOPPING finished in {} ms",
+                TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - stopStarted));
     }
 
     /**
@@ -2042,7 +2058,7 @@ public final class SyncBridge {
     }
 
     public void tick(MinecraftServer target) {
-        if (target != server) return;
+        if (clientStopping || target != server) return;
         long bridgeTickStarted = System.nanoTime();
         bridgeTickSeq++;
         try {
@@ -3629,7 +3645,7 @@ public final class SyncBridge {
     }
     void request(String path, JsonObject body, Consumer<JsonObject> success) {
         MinecraftServer executor = server;
-        if (executor == null) {
+        if (executor == null || clientStopping || io.isShutdown()) {
             busy = false;
             busySinceMs = 0L;
             return;
@@ -3645,11 +3661,12 @@ public final class SyncBridge {
         // still sees handleCoreRecoveryFailure(detail) before path.equals("/v1/payload/part").
         int timeoutSec = path.equals("/v1/reverse") ? 60
                 : (path.equals("/v1/bind") || path.equals("/v1/bind/commit") || "/v1/payload/part".equals(path) ? 30 : 25);
-        CompletableFuture.supplyAsync(() -> {
-            try {
-                return sendHttp(uri, requestToken, body, timeoutSec, true);
-            } catch(Exception e) { throw new CompletionException(e); }
-        }, io).whenComplete((reply,error) -> executor.execute(() -> {
+        try {
+            CompletableFuture.supplyAsync(() -> {
+                try {
+                    return sendHttp(uri, requestToken, body, timeoutSec, true);
+                } catch(Exception e) { throw new CompletionException(e); }
+            }, io).whenComplete((reply,error) -> executor.execute(() -> {
             if(ticket != requestTicket) return;
             busy=false;
             busySinceMs = 0L;
@@ -3875,6 +3892,10 @@ public final class SyncBridge {
                 }
             }
         }));
+        } catch (RejectedExecutionException ignored) {
+            busy = false;
+            busySinceMs = 0L;
+        }
     }
     /**
      * ED-R04: structured Core HTTP failure — protocol fields stay complete; logs may truncate.
