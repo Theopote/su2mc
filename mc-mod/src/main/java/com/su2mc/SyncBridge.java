@@ -411,6 +411,7 @@ public final class SyncBridge {
     final List<JsonObject> pendingResultWal = new ArrayList<>();
     final McPerfStats perf = new McPerfStats();
     int revokeEpoch;
+    int lastImportEpoch;
     /** Soft limit before switching bind/undo to segmented /v1/payload uploads. */
     static final int PAYLOAD_SOFT_LIMIT = 6 * 1024 * 1024;
     /** Hard assemble cap — must match Core MAX_PAYLOAD_BYTES. */
@@ -1279,6 +1280,7 @@ public final class SyncBridge {
                 anchor = null;
             userPaused=saved.has("paused") && saved.get("paused").getAsBoolean();
             anchorLocked=anchor != null && saved.has("anchor_locked") && saved.get("anchor_locked").getAsBoolean();
+            lastImportEpoch = saved.has("import_epoch") ? saved.get("import_epoch").getAsInt() : 0;
             boolean stateHasUndoNotice=saved.has("undo_notice");
             if(stateHasUndoNotice) undo.undoNotice=saved.getAsJsonObject("undo_notice");
             boolean savedUndoReconcilePending=saved.has("undo_reconcile_pending")
@@ -1916,7 +1918,7 @@ public final class SyncBridge {
         batchCommitMetaDurable = false;
         // The write-ahead journal already describes an unfinished batch.
         server = null; level = null; batch = null; ack = null; pendingBatch=null;
-        worldLoaded=false; anchor=null; anchorDimension=null; anchorLocked=false; updateAnchorDescription();
+        worldLoaded=false; anchor=null; anchorDimension=null; anchorLocked=false; lastImportEpoch=0; updateAnchorDescription();
         automaticConnect=false; referencePlayer=null;
         owned.clear(); ownedCount = 0; undo.undoLogPending.clear(); undo.resetUndoLog=false;
         undo.undoBlocks.clear(); undo.undoCount=0; undo.undoRunning=false; undo.undoRequested=false; undo.undoIterator=null;
@@ -2616,12 +2618,12 @@ public final class SyncBridge {
         status = base + "（可暂停后重连）";
     }
 
-    /** Frozen construction budget (README / E29): WAL Group 64. */
-    private static final int WAL_GROUP_DEFAULT = 64;
+    /** High-throughput construction budget: WAL Group 512, 8ms per-tick world mutation. */
+    private static final int WAL_GROUP_DEFAULT = 512;
     /** Mutable for E12 Group-size benchmarks; production stays at {@link #WAL_GROUP_DEFAULT}. */
     static volatile int walGroupSize = WAL_GROUP_DEFAULT;
-    /** L04: per-tick world mutation soft budget — frozen at 2 ms. */
-    private static final long WORLD_MUTATE_BUDGET_DEFAULT_NS = 2_000_000L;
+    /** L04: per-tick world mutation soft budget. */
+    private static final long WORLD_MUTATE_BUDGET_DEFAULT_NS = 8_000_000L;
     static volatile long worldMutateBudgetNanos = WORLD_MUTATE_BUDGET_DEFAULT_NS;
 
     /** GameTest / McPerf only — restores to 64 when {@code size <= 0}. */
@@ -3504,6 +3506,37 @@ public final class SyncBridge {
     }
 
 
+    /**
+     * Scheme A: when Core starts a new independent import ({@code import_epoch} bumped),
+     * release prior ownership/undo history so each import stays lightweight without
+     * touching any placed world blocks or the player's reference anchor.
+     */
+    void resetOwnedForFreshImport(int newImportEpoch) {
+        if (newImportEpoch <= 0 || newImportEpoch == lastImportEpoch) return;
+        int clearedOwned = owned.size();
+        owned.clear();
+        ownedCount = 0;
+        undo.undoBlocks.clear();
+        undo.undoLogPending.clear();
+        undo.undoCount = 0;
+        undo.undoStamp = null;
+        undo.resetUndoLog = false;
+        undo.undoNotice = null;
+        undo.undoReconcilePending = false;
+        ownedCheckpointLsn = 0;
+        durableAppliedLsn = 0;
+        nextWalLsn = 1;
+        completedBatchesSinceCheckpoint = 0;
+        walBytesSinceCheckpoint = 0;
+        payloadOversized = false;
+        payloadSendTerminal = false;
+        payloadTerminalOwnedCount = -1;
+        lastImportEpoch = newImportEpoch;
+        WalDisk.deleteHistoryFilesKeepState(stateFile);
+        SU2MC.LOGGER.info("SU2MC fresh import epoch={}: cleared {} prior owned history (world blocks & anchor preserved)",
+                newImportEpoch, clearedOwned);
+    }
+
     void writeState(JsonObject pending) throws IOException {
         long started = System.nanoTime();
         JsonObject value = new JsonObject(); value.addProperty("world_id", worldId); value.addProperty("dimension", dimension());
@@ -3513,6 +3546,7 @@ public final class SyncBridge {
         value.addProperty("owned_checkpoint_lsn", ownedCheckpointLsn);
         value.addProperty("paused",userPaused);
         value.addProperty("anchor_locked", anchor != null && anchorLocked);
+        value.addProperty("import_epoch", lastImportEpoch);
             if (walRecoveryBlocked) {
             value.addProperty("wal_recovery_blocked", true);
             if (walRecoveryError != null) value.addProperty("wal_recovery_error", walRecoveryError);

@@ -24,7 +24,7 @@ class LargeModels(unittest.TestCase):
         mesh={'vertices':[[0,0,0],[400,0,0],[400,300,0],[0,300,0]],'triangles':[[0,1,2],[0,2,3]]}
         self.engine.scene(self.scene(meshes={'cube':mesh}))
         self.assertGreater(self.engine.status()['target_blocks'],100000)
-        self.assertEqual(len(self.engine.batch('s')['operations']),512)
+        self.assertEqual(len(self.engine.batch('s')['operations']),2048)
         self.assertEqual(self.engine.revision,1)
     def test_mesh_and_instance_totals_no_longer_have_preview_caps(self):
         validate_mesh({'vertices':[[0,0,0]]*150001,'triangles':[[0,1,2]]*50001})

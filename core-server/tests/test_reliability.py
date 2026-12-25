@@ -60,34 +60,23 @@ class ReliabilityTests(unittest.TestCase):
         engine.remaining=set(engine.desired)
         engine.dispatch_order.extend(engine.desired)
         first=engine.batch('s')
-        # Frozen batch size 512; 4172 targets → 8 full batches + 76 remainder.
-        ack={'session_id':'s','batch_id':first['batch_id'],'results':['ok']*512}
+        # High-throughput batch size 2048; 4172 targets → 2 full batches + 76 remainder.
+        ack={'session_id':'s','batch_id':first['batch_id'],'results':['ok']*2048}
         reply=engine.ack_next(ack)
-        self.assertEqual(reply['pending'],4172 - 512)
-        self.assertEqual(len(reply['next']['operations']),512)
+        self.assertEqual(reply['pending'],4172 - 2048)
+        self.assertEqual(len(reply['next']['operations']),2048)
         self.assertNotEqual(first['batch_id'],reply['next']['batch_id'])
         self.assertEqual(engine.ack_next(ack)['next'],reply['next'])
-        self.assertEqual(engine.metrics['applied'],512)
+        self.assertEqual(engine.metrics['applied'],2048)
         with self.assertRaises(Conflict):
-            engine.ack_next({**ack,'results':['skipped']*512})
-        next_ack={'session_id':'s','batch_id':reply['next']['batch_id'],'results':['skipped']*512}
+            engine.ack_next({**ack,'results':['skipped']*2048})
+        next_ack={'session_id':'s','batch_id':reply['next']['batch_id'],'results':['skipped']*2048}
         third=engine.ack_next(next_ack)
-        self.assertEqual(len(third['next']['operations']),512)
-        # Drain remaining full batches until remainder.
-        current = third
-        while len(current['next'].get('operations', [])) == 512:
-            bid = current['next']['batch_id']
-            current = engine.ack_next({
-                'session_id': 's',
-                'batch_id': bid,
-                'results': ['ok'] * 512,
-            })
-        remainder = len(current['next']['operations'])
-        self.assertEqual(remainder, 76)
+        self.assertEqual(len(third['next']['operations']),76)
         final=engine.ack_next({
             'session_id': 's',
-            'batch_id': current['next']['batch_id'],
-            'results': ['ok'] * remainder,
+            'batch_id': third['next']['batch_id'],
+            'results': ['ok'] * 76,
         })
         self.assertEqual(final['pending'],0)
         self.assertEqual(final['next']['type'],'idle')

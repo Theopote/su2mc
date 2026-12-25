@@ -97,6 +97,30 @@ class EngineTests(unittest.TestCase):
             self.engine.ack({"session_id":"session","batch_id":batch["batch_id"],"results":["ok"]*len(batch["operations"])})
         self.fail("Queue did not converge")
 
+    def test_fresh_import_clears_prior_acknowledged_and_bumps_import_epoch(self):
+        self.engine.scene(self.scene(
+            meshes={"cube": cube()},
+            instances={"a": instance(0)},
+            replace=True,
+            fresh_import=True,
+        ))
+        first = self.engine.batch("session")
+        self.assertEqual(first["import_epoch"], 1)
+        self.engine.ack({"session_id": "session", "batch_id": first["batch_id"], "results": ["ok"] * len(first["operations"])})
+        self.assertGreater(len(self.engine.acknowledged), 0)
+
+        # Second independent import drops prior acknowledged history (never emits release ops) and bumps epoch.
+        self.engine.scene(self.scene(
+            meshes={"cube": cube()},
+            instances={"b": instance(10)},
+            replace=True,
+            fresh_import=True,
+        ))
+        self.assertEqual(len(self.engine.acknowledged), 0)
+        second = self.engine.batch("session")
+        self.assertEqual(second["import_epoch"], 2)
+        self.assertTrue(all(op["op"] == "set" for op in second["operations"]))
+
     def test_no_scene_does_not_delete_existing_world(self):
         binding={**self.binding,"session_id":"new","owned":[{"pos":[0,80,-1],"block":"minecraft:white_concrete"}]}
         self.engine.bind(binding)

@@ -2445,6 +2445,7 @@ module SU2MC
       apply_recovery_budget_reset!
       payload = { 'session_id' => @session, 'request_id' => SecureRandom.uuid,
                   'base_revision' => @revision, 'replace' => replace,
+                  'fresh_import' => true,
                   'clear_revoked' => !!clear_revoked,
                   'scale' => @scale, 'block' => @block, 'origin' => @origin,
                   'mode' => @mode || 'single', 'palette' => palette_families(@palette),

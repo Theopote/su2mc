@@ -108,6 +108,7 @@ class Engine:
         self.blocked = set()
         self.revoked = set()
         self.revoke_epoch = 0
+        self.import_epoch = 0
         self.bind_generation = 0  # shared by direct /v1/bind and segmented bind commits
         # undo_id -> fingerprint; order tracks eviction (oldest first).
         self.processed_undo_ids = {}
@@ -354,6 +355,7 @@ class Engine:
             "blocked": [list(item) for item in self.blocked],
             "revoked": [list(item) for item in self.revoked],
             "revoke_epoch": self.revoke_epoch,
+            "import_epoch": self.import_epoch,
             "bind_generation": self.bind_generation,
             "checkpoint_lsn": self.checkpoint_lsn,
             "processed_undo_ids": [
@@ -1586,6 +1588,7 @@ class Engine:
                 self.desired.pop(pos, None)
                 self.desired_units.pop(pos, None)
         self.revoke_epoch = int(value.get("revoke_epoch", 0))
+        self.import_epoch = int(value.get("import_epoch", 0) or 0)
         self.bind_generation = int(value.get("bind_generation", 0))
         self.build_min_y, self.build_max_y = self._coerce_build_height(
             value.get("build_min_y"), value.get("build_max_y")
@@ -1800,6 +1803,7 @@ class Engine:
             "session_id": record["session_id"],
             "revision": int(record["revision"]),
             "bind_generation": int(record.get("bind_generation", self.bind_generation)),
+            "import_epoch": int(record.get("import_epoch", self.import_epoch)),
             "operations": operations,
         }
         for operation in operations:
@@ -2299,6 +2303,7 @@ class Engine:
             self.revoked = revoked if same_target else set()
             if not same_target:
                 self.revoke_epoch = 0
+                self.import_epoch = 0
             self.dispatch_order.clear()
             self._in_dispatch.clear()
             self.color_matches, self.color_count = [], 0
@@ -2699,6 +2704,15 @@ class Engine:
                     and instances == old_instances
                     and next_meshes == self.meshes
                 )
+                fresh_import = bool(data.get("fresh_import", False))
+                if fresh_import:
+                    # Scheme A: independent import — drop prior acknowledged history (never erase placed world blocks).
+                    self.acknowledged.clear()
+                    self.acknowledged_seq.clear()
+                    self.revoked.clear()
+                    self.forced.clear()
+                    self.import_epoch += 1
+                    heavy_unchanged = False
                 self.meshes = next_meshes
                 self.instances, self.contributions = instances, contributions
                 self.mesh_geometry_hashes = committed_next_hashes
@@ -3140,8 +3154,8 @@ class Engine:
         operations = []
         taken = []
         if self.ready:
-            # Frozen construction budget: 512 ops/batch (README / E29).
-            while len(operations) < 512 and self.dispatch_order:
+            # High-throughput batch size: 2048 ops/batch.
+            while len(operations) < 2048 and self.dispatch_order:
                 p = self.dispatch_order.popleft()
                 self._in_dispatch.discard(p)
                 # Lazy tombstones: skip stale/blocked/already-converged entries.
@@ -3172,6 +3186,7 @@ class Engine:
             "session_id": session,
             "revision": self.revision,
             "bind_generation": self.bind_generation,
+            "import_epoch": self.import_epoch,
             "operations": operations,
         }
         try:
@@ -3533,7 +3548,8 @@ class Engine:
                     "catalog_count": len(CATALOG), "palette_categories": [{"id":key, "label":label, "count":len(CATEGORY_BLOCKS[key])} for key,label in CATEGORY_LABELS.items()],
                     "exclude": list(self.exclude), "color_count": self.color_count,
                     "color_matches": self.color_matches, "migration_warning": self.last_migration_warning,
-                    "revoke_epoch": self.revoke_epoch, "bind_generation": self.bind_generation,
+                    "revoke_epoch": self.revoke_epoch,
+            "import_epoch": self.import_epoch, "bind_generation": self.bind_generation,
                     "recovery_error": self.recovery_error,
                     # C-06: surface WAL append lock so operators can see half-stuck dispatch.
                     "wal_append_blocked": bool(getattr(self.store, "append_blocked", False))}
